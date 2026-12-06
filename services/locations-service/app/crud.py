@@ -410,6 +410,7 @@ async def get_location_tree(session: AsyncSession, location: Location) -> dict:
             "is_sea_zone": bool(getattr(location, 'is_sea_zone', False)),
             "port_sea_zone_id": getattr(location, 'port_sea_zone_id', None),
             "is_customs": bool(getattr(location, 'is_customs', False)),
+            "is_pirate_haven": bool(getattr(location, 'is_pirate_haven', False)),
             "description": location.description,
             "parent_id": location.parent_id,
             "children": children_list
@@ -428,6 +429,7 @@ async def get_location_tree(session: AsyncSession, location: Location) -> dict:
             "is_sea_zone": bool(getattr(location, 'is_sea_zone', False)),
             "port_sea_zone_id": getattr(location, 'port_sea_zone_id', None),
             "is_customs": bool(getattr(location, 'is_customs', False)),
+            "is_pirate_haven": bool(getattr(location, 'is_pirate_haven', False)),
             "description": location.description,
             "parent_id": location.parent_id,
             "children": []
@@ -743,6 +745,7 @@ async def get_region_full_details(session: AsyncSession, region_id: int) -> Opti
         "is_sea_zone": bool(getattr(loc, 'is_sea_zone', False)),
         "port_sea_zone_id": getattr(loc, 'port_sea_zone_id', None),
         "is_customs": bool(getattr(loc, 'is_customs', False)),
+        "is_pirate_haven": bool(getattr(loc, 'is_pirate_haven', False)),
         "description": loc.description,
         "parent_id": loc.parent_id,
         "marker_type": loc.marker_type,
@@ -1042,8 +1045,11 @@ async def create_location(session: AsyncSession, location_data: LocationCreate) 
         location_dict['port_sea_zone_id'] = location_dict.get('port_sea_zone_id') or None
         # FEAT-216: is_customs is NOT NULL as well — null on create means "not a post".
         location_dict['is_customs'] = bool(location_dict.get('is_customs'))
+        # FEAT-217: is_pirate_haven is NOT NULL as well — null on create means "not a haven".
+        location_dict['is_pirate_haven'] = bool(location_dict.get('is_pirate_haven'))
         await validate_sea_fields(session, None, location_dict)
         await validate_customs_flag(session, None, location_dict)
+        validate_pirate_haven_flag(None, location_dict)
         print(f"Данные после установки значений по умолчанию: {location_dict}")
 
         # Создаем новую локацию
@@ -1109,13 +1115,14 @@ async def update_location(session: AsyncSession, location_id: int, location_data
             update_data.pop('is_starting')
         # FEAT-213: is_port / is_sea_zone are NOT NULL too — an explicit null means "leave as is";
         # port_sea_zone_id: null = leave as is, 0 = clear. Then the §3.12 sea rules (409).
-        for flag in ('is_port', 'is_sea_zone', 'port_sea_zone_id', 'is_customs'):
+        for flag in ('is_port', 'is_sea_zone', 'port_sea_zone_id', 'is_customs', 'is_pirate_haven'):
             if flag in update_data and update_data[flag] is None:
                 update_data.pop(flag)
         if update_data.get('port_sea_zone_id') == 0:
             update_data['port_sea_zone_id'] = None
         await validate_sea_fields(session, location, update_data)
         await validate_customs_flag(session, location, update_data)
+        validate_pirate_haven_flag(location, update_data)
 
         for field, value in update_data.items():
             setattr(location, field, value)
@@ -1324,6 +1331,7 @@ async def get_location_details(session: AsyncSession, location_id: int) -> Optio
         "is_sea_zone": bool(getattr(loc, 'is_sea_zone', False)),
         "port_sea_zone_id": getattr(loc, 'port_sea_zone_id', None),
         "is_customs": bool(getattr(loc, 'is_customs', False)),
+        "is_pirate_haven": bool(getattr(loc, 'is_pirate_haven', False)),
         "district_id": loc.district_id,
         "region_id": loc.region_id,
         "marker_type": loc.marker_type,
@@ -2822,6 +2830,7 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
         "is_sea_zone": bool(getattr(loc, 'is_sea_zone', False)),
         "port_sea_zone_id": getattr(loc, 'port_sea_zone_id', None),
         "is_customs": bool(getattr(loc, 'is_customs', False)),
+        "is_pirate_haven": bool(getattr(loc, 'is_pirate_haven', False)),
         "marker_type": loc.marker_type,
         "district_id": loc.district_id,
         # FEAT-153: return the RESOLVED region id, not Location.region_id.
@@ -3340,6 +3349,7 @@ async def get_world_graph(session: AsyncSession) -> dict:
             "is_sea_zone": False,  # zones are dropped above
             "port_sea_zone_id": getattr(loc, 'port_sea_zone_id', None),
             "is_customs": bool(getattr(loc, 'is_customs', False)),
+            "is_pirate_haven": bool(getattr(loc, 'is_pirate_haven', False)),
             "quick_travel_marker": bool(loc.quick_travel_marker),
         })
 
@@ -7282,6 +7292,115 @@ async def validate_customs_flag(session: AsyncSession, location: Optional[Locati
     location_id = prev('id')
     if location_id is not None and await sea_read.ship_by_deck(session, location_id) is not None:
         raise HTTPException(status_code=400, detail=CUSTOMS_NOT_AT_SEA)
+
+
+# FEAT-217: a pirate haven («Пиратская гавань») is a port that accepts every ship and has no customs.
+PIRATE_HAVEN_PORTS_ONLY = "Пиратской гаванью может быть только порт"
+PIRATE_HAVEN_NOT_CUSTOMS = "Пиратская гавань не может быть таможней"
+
+
+def validate_pirate_haven_flag(location: Optional[Location], data: dict) -> None:
+    """FEAT-217 §3.2: ``is_pirate_haven`` only on a port and never together with ``is_customs`` (400).
+
+    ``data`` holds only the fields being written (explicit nulls already removed); checked against the
+    resulting state, so unflagging the port of a haven or making a haven a customs post is refused too."""
+    def prev(name, default=None):
+        return getattr(location, name, default) if location is not None else default
+
+    if not bool(data.get('is_pirate_haven', prev('is_pirate_haven', False))):
+        return
+    if not bool(data.get('is_port', prev('is_port', False))):
+        raise HTTPException(status_code=400, detail=PIRATE_HAVEN_PORTS_ONLY)
+    if bool(data.get('is_customs', prev('is_customs', False))):
+        raise HTTPException(status_code=400, detail=PIRATE_HAVEN_NOT_CUSTOMS)
+
+
+# FEAT-217 §3.8 L1: decks of player-owned ships. character-service picks an orphan deck (no ship bound, nobody
+# standing there) or asks for a new one; the deck is a plain location of a hidden-country region with no links.
+SHIP_DECK_REGION_NOT_FOUND = "Регион для палуб не найден"
+SHIP_DECK_REGION_NOT_HIDDEN = "Палубы кораблей создаются в регионе скрытой страны"
+SHIP_DECK_NOT_FOUND = "Локация палубы не найдена"
+SHIP_DECK_OTHER_REGION = "Локация палубы находится в другом регионе"
+SHIP_DECK_NOT_PLAIN = "Порт или морская зона не может быть палубой"
+SHIP_DECK_HAS_LINKS = "У палубы не должно быть переходов"
+SHIP_DECK_TAKEN = "Это уже палуба корабля «{name}»"
+SHIP_DECK_DESCRIPTION = ""
+SHIP_DECK_RECOMMENDED_LEVEL = 1
+# Locations.image_url is VARCHAR(255) while the contract allows 512 — a longer url is dropped, not failed.
+LOCATION_IMAGE_URL_MAX = 255
+
+
+def _deck_image(image_url: Optional[str]) -> Optional[str]:
+    if image_url is None:
+        return None
+    if len(image_url) > LOCATION_IMAGE_URL_MAX:
+        logger.warning("Ship deck image url longer than %s chars is dropped", LOCATION_IMAGE_URL_MAX)
+        return ""
+    return image_url
+
+
+async def create_or_rename_ship_deck(session: AsyncSession, region_id: int, name: str,
+                                     image_url: Optional[str], location_id: Optional[int]) -> Location:
+    """Create a deck location in ``region_id`` (a region of a hidden country) or rename an orphan one.
+
+    400 region not hidden; 404 region / location missing; 409 the orphan is in another region, is a port / zone,
+    has LocationNeighbors / arrow links or is already a ship's deck. Commits."""
+    region_hidden = (await session.execute(
+        select(Country.is_hidden)
+        .select_from(Region)
+        .join(Country, Country.id == Region.country_id)
+        .where(Region.id == int(region_id))
+    )).first()
+    if region_hidden is None:
+        raise HTTPException(status_code=404, detail=SHIP_DECK_REGION_NOT_FOUND)
+    if not bool(region_hidden[0]):
+        raise HTTPException(status_code=400, detail=SHIP_DECK_REGION_NOT_HIDDEN)
+    image = _deck_image(image_url)
+
+    if location_id is None:
+        deck = Location(
+            name=name, region_id=int(region_id), district_id=None, parent_id=None, type='location',
+            image_url=image or "", description=SHIP_DECK_DESCRIPTION,
+            recommended_level=SHIP_DECK_RECOMMENDED_LEVEL, quick_travel_marker=False, no_quick_move=False,
+            marker_type='safe', is_starting=False, is_port=False, is_sea_zone=False, port_sea_zone_id=None,
+            is_customs=False, is_pirate_haven=False,
+        )
+        session.add(deck)
+        await session.commit()
+        await session.refresh(deck)
+        return deck
+
+    deck = (await session.execute(select(Location).where(Location.id == int(location_id)))).scalars().first()
+    if deck is None:
+        raise HTTPException(status_code=404, detail=SHIP_DECK_NOT_FOUND)
+    deck_region = deck.region_id
+    if deck_region is None and deck.district_id is not None:
+        deck_region = (await session.execute(
+            select(District.region_id).where(District.id == deck.district_id)
+        )).scalar()
+    if deck_region is None or int(deck_region) != int(region_id):
+        raise HTTPException(status_code=409, detail=SHIP_DECK_OTHER_REGION)
+    if bool(deck.is_port) or bool(deck.is_sea_zone):
+        raise HTTPException(status_code=409, detail=SHIP_DECK_NOT_PLAIN)
+    linked = (await session.execute(
+        select(LocationNeighbor.id).where(
+            (LocationNeighbor.location_id == deck.id) | (LocationNeighbor.neighbor_id == deck.id)
+        ).limit(1)
+    )).scalar()
+    arrow = (await session.execute(
+        select(ArrowNeighbor.id).where(ArrowNeighbor.location_id == deck.id).limit(1)
+    )).scalar()
+    if linked is not None or arrow is not None:
+        raise HTTPException(status_code=409, detail=SHIP_DECK_HAS_LINKS)
+    ship = await sea_read.ship_by_deck(session, deck.id)
+    if ship is not None:
+        raise HTTPException(status_code=409, detail=SHIP_DECK_TAKEN.format(name=ship.name))
+    deck.name = name
+    if image is not None:
+        deck.image_url = image
+    await session.commit()
+    await session.refresh(deck)
+    return deck
 
 
 async def check_neighbor_links(session: AsyncSession, location_id: int, other_ids) -> None:

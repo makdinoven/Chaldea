@@ -48,6 +48,8 @@ export const seaPassTitle = (p: SeaPass): string => {
 
 /** Status line of a ship: «У причала «X», отплытие через …» / «В море: зона, море → порт, прибытие через …». */
 export const ShipStatusLine = ({ ship, onTimer }: { ship: ShipPublic; onTimer?: () => void }) => {
+  // FEAT-217: a sunk ship is nowhere until its restore.
+  if (ship.status === 'sunk') return <span>Затонул</span>;
   if (ship.status === 'docked') {
     return (
       <span>

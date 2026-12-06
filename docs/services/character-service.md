@@ -3587,3 +3587,191 @@ seized_customs | seized_patrol`, `seized_region_id / seized_country_id`, `finish
 
 **Маскировка.** Признак контрабанды не попадает в `caravans_here` (у всех, кроме встревоженного таможенника,
 `can_inspect = false`), в тексты налётчиков и в ответы инспекта (один 404).
+
+## Свои корабли, абордаж, НПС-пираты (FEAT-217)
+
+Последний морской этап. Источник истины — `features/FEAT-217-player-ships-pirates.md` §3. Чистая логика —
+`sea_owned_core.py` (без БД: классы, диапазоны, `boarding_groups`, `boarding_outcome`, корпус, ремонт/восстановление,
+команда, ближайший порт, отказ в стоянке, доля марок, сезонный множитель пиратов, `clean_ship_name`).
+
+### Миграция `056_player_ships` (revises `055_customs_smuggling`; без FK, идемпотентные проверки)
+
+- `sea_ship_classes` (сид по `code`: шлюп / бриг / галеон, редактирует админ, не удаляется — `is_active`).
+  Характеристики копируются на корабль при покупке (места, матросы, трюм, минуты на зону, `hull_max`); цена, цена
+  ремонта за единицу и минимальная команда читаются вживую по `class_id`.
+- `sea_ships` + `kind` (`line` | `owned`), `owner_character_id`, `class_id`, `home_port_id`, `hull_max`, `hull`,
+  `guard_count` (охрана-мобы НПС-линии против игроков-пиратов, 0..5), `npc_sailors`, `voyage_port_id`,
+  `ticket_price`, `autopilot`, `last_order_at`, `sunk_at`, `restore_ready_at`, `sink_count`; статус `sunk`.
+- `sea_passes.payout_op_id`; `sea_raids.kind` (`monster` | `pirate`), `hull_applied_at` (бэкфилл всем старым строкам —
+  без задним числом урона), `loot_done`.
+- `sea_pirate_seas` (конфиг НПС-пиратов по морю = регион LS), `sea_boardings` (одна атака; UNIQUE
+  `active_attacker_id` / `active_victim_id` — один абордаж на корабль) + `sea_boarding_groups` (один бой каждая).
+- `sea_settings` + 22 колонки (§3.4, диапазоны в `sea_core`, `SeaParams` / `load_params`; нет колонки → умолчание).
+
+### Корабли игроков (кратко)
+
+Покупка у НПС «Владелец порта» (`npc_role = port_owner`); порт покупки — порт приписки. Палуба создаётся/переиспользуется
+через LS `POST /locations/internal/ship-decks` в регионе `player_deck_region_id` (NULL → регион палубы с минимальным id).
+Владелец = капитан, должен стоять на палубе; приказы (отплыть, курс в соседнюю зону, встать в порт) пишутся на
+заблокированную строку корабля, исполняет проход `sea_pass`. Нет команды/капитана/приказов `owner_idle_minutes` →
+автопилот в ближайший принимающий порт (× `autopilot_slow_mult`). Капитан в розыске в стране порта → отказ в
+стоянке (кроме пиратских гаваней LS `is_pirate_haven`). Корпус бьют шторма (`hull_storm_pct`), монстры
+(`hull_monster_pct`), НПС-пираты (`hull_pirate_pct`), абордаж (`hull_boarding_pct`); урон налётов/абордажей
+применяется только внутри `process_ship` под блокировкой корабля. `hull ≤ 0` → потопление: все на борту — в ближайший
+по морю порт без сознания (`sink_ko_minutes`), груз потерян, билеты возвращены; восстановление в порту приписки за
+`restore_pct` % цены класса + `restore_hours`. НПС-линии чинятся бесплатно при каждой швартовке и восстанавливаются сами.
+
+### Плавание своих кораблей (`sea_owned_pass.py`, приказы в `sea_owned_api.py`)
+
+Приказы владельца (JWT + владелец персонажа + владелец корабля) только проверяют и пишут приказ на заблокированную
+строку корабля; исполняет проход `sea_pass.process_ship` → `sea_owned_pass.owned_tick` (≤ 25 с). Все места, где
+НПС-линии живут по расписанию (`plan`, `sea_pairs`, `board`, `arrive`, `place_captain`, отсрочка в шторм), для
+`kind = 'owned'` идут отдельной веткой; поведение НПС-линий не изменилось (общий обход палубы вынесен в
+`sea_pass.sweep_deck`).
+
+| # | Метод / путь | Что |
+|---|---|---|
+| P6 | `GET /characters/sea/ships/{id}/bridge?character_id=` | `OwnedShipOut` + `owner_aboard, crew_count, crew_ok, wage_total, neighbours [{zone_id, name, storm}], ports_here [{id, name, refused, haven}], ports_reachable [ref] (у причала), cargo_waiting / cargo [{caravan_id, group_name, alight_port}], targets [{ship_id, name, kind, can_board, reason}] (`reason` — текст отказа абордажа или null), boarding, hold_until` |
+| P9 | `POST .../ships/{id}/depart` `{character_id}` | 202 `OwnedShipOut`; 409 «Капитан должен быть на палубе» / «Не хватает команды: N из M» / «Корабль не в порту» / «Из этого порта не выйти в море»; 402 жалованье |
+| P10 | `POST .../ships/{id}/course` `{character_id, zone_id}` | курс в соседнюю зону (`leg_path = [текущая, зона]`, через `zone_minutes` (+ задержка шторма текущей зоны)); снимает автопилот; 409 не в море / бой («На корабле идёт бой») / абордаж / «Туда отсюда не проплыть» / капитан не на палубе |
+| P11 | `POST .../ships/{id}/dock` `{character_id, port_id}` | 202; порт текущей зоны, иначе 409 «Этого порта нет в текущей зоне»; розыск → 409 «Порт не принимает: капитан в розыске» |
+| P12 / P13 | `POST` / `DELETE .../ships/{id}/cargo/{caravan_id}` | взять в трюм караван, ждущий в этом порту и идущий в порт рейса (не под налётом/таможней, есть место) / вернуть на причал (только погруженный здесь) |
+
+Проход: **отплытие** — владелец на палубе (не без сознания / не в тюрьме), команда (владелец + матросы на палубе +
+НПС-матросы) ≥ `min_crew` класса, жалованье `sea_crew_wage` (НПС × `npc_sailor_wage` → казна порта, ключ
+`ship:s<id>:wage:t<k>`); отказ снимает `departs_at` и шлёт владельцу уведомление (`depart_refused`, нехватка марок —
+`wage_unpaid`). Шторм отплытие своего корабля не откладывает (D6). Обход палубы — общий с НПС-линиями: владелец и
+команда плывут без проверки поста, билеты рейса плывут, зайцы — бросок, конвой трюма плывёт, остальных высаживают;
+билет без пассажира сгорает и выплачивается владельцу (D7). Затем корабль стоит в зоне порта и ждёт курса.
+**Капитан:** владелец исчез / не на палубе / без сознания / в тюрьме, или нет приказов `owner_idle_minutes` при
+стоящем корабле (D9) → автопилот в ближайший принимающий порт (BFS по зонам, время зоны × `autopilot_slow_mult`;
+уведомление `autopilot`). **Шаг:** обычный `sea_pass.step` (эффекты зоны те же); простой курс заканчивается входом в
+зону (корабль ждёт следующего приказа). **Стоянка** (`dock_owned`): отказ, если владелец в розыске в любом регионе
+страны порта (`law_crud.wanted_in_country`) и порт не пиратская гавань (LS `Locations.is_pirate_haven`, нет колонки →
+гаваней нет) — уведомление `dock_refused`; на автопилоте отказ ведёт в другой принимающий порт, а если такого нет —
+корабль всё равно встаёт. Конец рейса: билеты до этого порта → `sea_owner_payout` владельцу (уведомление
+`voyage_paid`), остальные → `sea_owner_refund`; держатели билетов сходят на берег (проверка закона порта), трюм:
+груз для этого порта выгружается (фрахт `caravan_freight` целиком владельцу, без налога), прочий высаживается
+(`stranded` → отмена проходом караванов); `voyage_port_id` сбрасывается. Между рейсами каждый проход возвращает на
+причал груз, чей порт высадки уже не порт рейса или который ждёт в трюме дольше `caravan_sea_wait_hours`.
+Владелец удалён → корабль встаёт на автопилоте и выключается (`blocked_reason = owner_missing`); стоящий у причала
+корабль без владельца выключается на ближайшем проходе.
+
+### Корпус, потопление, восстановление (`sea_owned_pass.hull_tick`, все корабли — и НПС-линии)
+
+В начале `sea_pass.process_ship` (корабль заблокирован, палуба есть): **отложенный урон** — завершённые атаки
+`sea_raids` корабля (все группы `attack_key` финальны, `hull_applied_at IS NULL`): `hull_monster_pct` (kind
+`monster`) / `hull_pirate_pct` (kind `pirate`) от `hull_max` × проиграно/решено групп (ceil; прерванные не в счёт;
+одна строка `lost` без боя — полная доля) и завершённые абордажи, где корабль — жертва, с `hull_damage > 0`
+(абсолютный урон, его пишет задача #7). Захват — условный `UPDATE … SET hull_applied_at` в транзакции корабля
+(порядок: пассажиры → трюм → `sea_raids` → `sea_boardings`), поэтому урон применяется ровно один раз; затонувший
+корабль и стоящая у причала НПС-линия захватывают строки без урона. **Шторм**: каждое действительное вхождение в
+штормовую зону снимает `hull_storm_pct` от `hull_max` (`sea_pass._zone_effects`); корпус 0 — дрейф и бросок монстров
+пропускаются, потопление в конце того же прохода. НПС-линия при каждой швартовке (`sea_pass._dock`) чинится до
+`hull_max` бесплатно.
+
+**Потопление** (`hull ≤ 0`, стоящая у причала НПС-линия не тонет): место высадки — порт стоянки, иначе ближайший по
+морю порт от зоны крушения (любой, розыск не важен), иначе `landing_target`. Все на палубе, кто не в бою, —
+`put_ashore` (проверка закона порта, кроме запасного места) + без сознания `sink_ko_minutes` (только продлевается);
+уведомление `sunk` с `location_id`. Трюм (кроме каравана под активным налётом — он тонет на следующем проходе):
+`sunk_units += остаток`, строка `econ_caravan_sea_losses` (`attack_key = sink:s<id>:<n>`, 100 %), `sea_stage = 'sunk'`,
+караван «на месте высадки» в конце маршрута (`arrived_at`) — проход караванов доставляет его с 0 единиц (продавцу
+платят, покупатель ничего не получает, неснятый фрахт — обратно покупателю); конвой — на берег, уведомление
+`cargo_sunk`. Все активные билеты возвращаются (`sea_owner_refund` из «Билетов в пути» / `sea_refund` у НПС-линий),
+прочие пропуска (в т.ч. команда своего корабля) — `completed`. Корабль: `status = 'sunk'`, `sunk_at`, `sink_count + 1`,
+`hull = 0`, `last_port_id` = место высадки, зона/путь/стоянка/удержание/автопилот/рейс сброшены; НПС-линия —
+`restore_ready_at = now + restore_hours`, свой — `NULL` (ждёт оплаты P4); владельцу не на палубе — уведомление
+`sunk`. `plan()` затонувшего корабля пуст (билеты, матросы, зайцы, планировщик караванов — нет); капитан НПС-линии не
+переставляется до восстановления. Каждый проход по затонувшему кораблю высаживает (без сознания) тех, кого бой
+удержал на палубе, и топит оставшийся трюм. **Восстановление** (`restore_ready_at ≤ now`): свой — у причала порта
+приписки, НПС-линия — на первой остановке (`stop_index 0`, вперёд, отплытие через `boarding_minutes`); `hull =
+hull_max`; владельцу — `ship_restored`. Порт пропал → корабль остаётся затонувшим (лог, повтор).
+
+### Абордаж и НПС-пираты
+
+- Абордаж (игрок-пират): бой BS `POST /battles/internal/sea-boarding`, колбэк `POST
+  /characters/internal/sea/boarding-result`; бои `n = min(max(⌈A/5⌉, ⌈D/5⌉), A, D)`, стороны поровну; пираты
+  победили, если выигранных боёв больше проигранных. Добыча: тюки из трюма (налёт `econ_caravan_raids.kind =
+  boarding`), `boarding_marks_pct` % марок каждого проигравшего игрока (в обе стороны). Преступление `piracy`
+  (`piracy_wanted_points`) в регионе порта отплытия жертвы. Нельзя: у причала, в шторм, при налёте монстров, второй
+  пират на ту же жертву.
+- Реализация — `sea_boarding.py` (задача #7). P14 `POST /characters/sea/ships/{id}/board` `{character_id,
+  target_ship_id}` → 201 `{boarding_id, battles: [{battle_id}], free_win}`: транзакция старта (оба корабля asc id,
+  проверки `attacker_refusal` / `target_refusal`, строки `sea_boardings` + `sea_boarding_groups`, удержание обоих
+  кораблей как при налёте), затем по каждой группе после коммита: охрана-мобы НПС-линии (`guard_count`, шаблон из пула
+  охраны караванов по `recommended_level` зоны) спавнятся на палубе жертвы, вызов BS; BS 409 «Палубу некому
+  защищать» → группа `free_win`, прочие отказы → `aborted`. Все группы сорвались: BS недоступен → 503 «Абордаж
+  временно недоступен», иначе 409 с текстом BS (абордаж `aborted`, без преступления). Нападающие — владелец + члены
+  команды на палубе пирата; защитники — все годные игроки на палубе жертвы; места защитников — **сначала игроки (по
+  id), затем охрана** (D10). Палубу некому защищать (ни игроков, ни охраны) → абордаж сразу `won`, без боя.
+- Итог (I1 / опрос через 2 мин / «залипший» `starting` > 10 мин → привязка к бою по `battles.sea_boarding_id` или
+  `expired`): когда все группы финальны — D2; при победе пиратов `hull_damage = ceil(hull_max × hull_boarding_pct)`
+  (применяет следующий проход по жертве). Затем добыча (`loot_done`; откладывается, пока идёт экономический прогон):
+  каждый караван из снимка трюма, всё ещё на борту жертвы и без строки налёта → `econ_caravan_raids` (`kind =
+  boarding`, `won`, `law_done = faction_done = guards_despawned = 1`) + `caravan_raid_crud._pay_out` (тюки + марки
+  эскроу; тюки доставляет и довозит проход караванов); марки D1 — операция `sea_boarding_loot` на каждого
+  проигравшего (ключ `boarding:b<id>:c<loser>`). Закон (`law_done`) — `piracy` каждому вставшему в бой пирату
+  (ключ `law:piracy:b<id>:<cid>`), нет региона → без преступления. Хвосты — `sea_boarding.boarding_followups` в конце
+  `sea_pass.run_pass`. `sea_raid_crud.has_active_fight` (налёт ИЛИ абордаж) держит корабль в `release_hold` и
+  блокирует бросок монстров.
+- WS `sea` (события): старт — `boarding` обеим сторонам со ссылкой на свой бой (пиратам `location_id` = своя палуба);
+  победа пиратов — жертвам `boarding_won`, пиратам `boarding_free` (и при победе без боя); отбит — защитникам
+  `boarding_repelled`, пиратам `boarding`; сорвался — пиратам `boarding`, защитникам `boarding_repelled`.
+- НПС-пираты — вид морского налёта (`sea_raids.kind = 'pirate'`): бросок на эффективном входе в зону по конфигу моря
+  (`sea_pirate_seas`, × `pirate_season_mult_<сезон>`), не в «гаванных водах» (`pirate_skip_harbour_zones`); потеря
+  груза `pirate_cargo_loss_pct`, марки проигравших игроков (`pirate_marks_pct`) уходят из игры.
+
+### Деньги (econ_core ×4)
+
+Счёт `sea_escrow` («Билеты в пути»). Операции `SHIP_OP_TYPES`: `ship_purchase`, `ship_repair`, `ship_restore`,
+`sea_crew_wage` (с налогом, в казну порта), `sea_owner_fare` / `sea_owner_payout` / `sea_owner_refund` (через
+эскроу, без налога), `sea_boarding_loot`. Фрахт на своих кораблях — `caravan_freight` сразу владельцу. Инвариант:
+`balance(sea_escrow) == Σ fare` билетов своих кораблей без выплаты и без возврата.
+
+### Порядок блокировок (заменяет FEAT-216 §3.3)
+
+`sea_ships (asc) → sea_passes → econ_regions → econ_region_goods → econ_region_events → econ_caravans (asc) →
+econ_caravan_raids → econ_caravan_escorts (asc) → econ_customs_officers → econ_caravan_raid_shares →
+econ_caravan_sea_losses → sea_raids → sea_boardings → sea_boarding_groups → … → characters (asc, ОДИН
+отсортированный вызов) → econ_accounts (asc) → character_attributes`. Старт абордажа: оба корабля по возрастанию id →
+INSERT абордажа и групп. Итог боя (колбэк/опрос) корабли не блокирует. HTTP (LS палуба, BS бои, CAS, IS тюки) —
+всегда вне транзакций.
+
+### Админка (`sea_admin.py`, префикс `/characters/admin/sea`; права `locations:read` / `locations:update`, новых разрешений нет)
+
+| # | Метод / путь | Право | Что |
+|---|---|---|---|
+| A1 | `GET /ship-classes` | `locations:read` | `{classes: [ShipClassOut]}`, `ShipClassOut = {id, code, name, price, hull_max, capacity, crew_slots, min_crew, cargo_capacity, zone_minutes, repair_price_per_point, deck_image_url, sort_order, is_active, ships_count, created_at, updated_at}`; сортировка `sort_order, id` |
+| A2 | `POST /ship-classes` | `locations:update` | `ShipClassIn` (все поля, кроме `deck_image_url` / `sort_order` = 0 / `is_active` = true) → 201 `ShipClassOut`; занятый код → 409 «Класс с кодом «x» уже есть» |
+| A3 | `PUT /ship-classes/{id}` | `locations:update` | частичное обновление (не переданы = прежние; `deck_image_url: null`/`""` — убрать картинку) → `ShipClassOut`; 404 «Класс корабля не найден»; удаления нет — `is_active = false` |
+| A4 | `GET /pirates` | `locations:read` | `{season, season_mult (пиратский множитель сезона), seas: [{region_id, name, zones_count, is_enabled, attack_pct, mob_template_ids, templates: [{id, name}], pack_size}], boardings: [BoardingAdminOut]}`; море без строки = выкл., 0 %, без шаблонов, стая 3 |
+| A5 | `PUT /pirates/{region_id}` | `locations:update` | `{is_enabled, attack_pct 0..100, mob_template_ids (≤ 10, дубли схлопываются), pack_size 1..5}` → строка моря; включено без шаблонов → 400 «Для пиратов нужно выбрать от 1 до 10 шаблонов мобов»; нет шаблона → 400 «Шаблон моба #N не найден»; регион без морских зон → 404 «Море не найдено» |
+
+Границы классов (§3.3): цена 0..10 000 000, `hull_max` 1..100 000, места 0..200, матросы 0..20, `min_crew` 1..20
+(и ≤ 1 + матросы + 20 → иначе 400), трюм 0..20, минуты на зону 1..1440, ремонт 0..100 000, `sort_order` 0..100 000,
+название 1..100 без `<>`, код `^[a-z0-9_]{2,32}$`, картинка — http(s) до 512 символов; нарушения — 422 с русским
+`msg` (свои валидаторы) / стандартный 422 Pydantic для чисел.
+
+`BoardingAdminOut = {id, attacker: {id, name}, victim: {id, name}, zone: {id, name}, status (starting / fighting /
+won / repelled / aborted), battles: [{group_no, battle_id, status}], hull_damage, created_at, ended_at}` — активные
+(новые сначала) + 20 последних завершённых; то же поле `boardings` добавлено в `GET /weather`, у `raids[]` — `kind`
+(`monster` | `pirate`). Нет таблиц 056 → A1–A5 503 «Корабли игроков пока недоступны», в погоде `boardings = []`.
+
+**Дополнения к существующим эндпоинтам (обратно совместимы):**
+- `GET/PUT /settings` (A7): 22 поля §3.4 — `player_deck_region_id` (null = не задан; в PUT явный `null` — сбросить,
+  не передан — прежний; не регион скрытой страны → 400), `owner_max_ships`, `npc_sailor_wage`, `owner_idle_minutes`,
+  `autopilot_slow_mult`, `hull_storm_pct`, `hull_monster_pct`, `hull_pirate_pct`, `hull_boarding_pct`,
+  `line_hull_max_default`, `sink_ko_minutes`, `restore_pct`, `restore_hours`, `boarding_marks_pct`,
+  `piracy_wanted_points`, `pirate_cargo_loss_pct`, `pirate_marks_pct`, `pirate_skip_harbour_zones` (bool),
+  `pirate_season_mult_spring/_summer/_autumn/_winter`; в PUT все необязательны. В ответе ещё `deck_region_options:
+  [{id, name, country_name}]` — регионы скрытых стран для выбора.
+- Корабли (A1–A4): в ответе `kind`, `owner_id`, `owner_name`, `class_id`, `class_name`, `home_port: {id, name}|null`,
+  `hull`, `hull_max`, `guard_count`, `sunk_at`, `restore_ready_at` (у своих кораблей `captain_problem = null`,
+  `stops = legs = []`). Создание (только НПС-линии): `hull_max` (по умолчанию `line_hull_max_default`), `hull`
+  (по умолчанию = `hull_max`), `guard_count` 0..5. Правка: `hull_max`, `hull` (`hull > hull_max` → 400 «Прочность
+  корпуса не может быть больше максимальной»; уменьшение одного `hull_max` обрезает `hull`), `guard_count`. Для
+  своих кораблей маршрут/круг → 409 «У корабля игрока нет маршрута — курс задаёт владелец», капитан → 409 «У корабля
+  игрока нет НПС-капитана — капитан его владелец», охрана ≠ 0 → 409 «Охрана-мобы бывает только у НПС-кораблей»;
+  включение/выключение своего корабля не планирует отплытие и не возвращает билеты (выключение у причала снимает
+  приказ `departs_at`). Удаление при активном абордаже (атакующий или жертва) → 409 «Идёт абордаж с участием
+  корабля — удалите корабль после его окончания».

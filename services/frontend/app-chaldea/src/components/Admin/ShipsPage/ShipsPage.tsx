@@ -12,12 +12,33 @@ import { ExpandableRow, ExpandedPanelShell } from '../ExpandableList';
 import ShipForm from './ShipForm';
 import SeaSettingsCard from './SeaSettingsCard';
 import SeaWeatherCard from './SeaWeatherCard';
+import ShipClassesCard from './ShipClassesCard';
+import SeaPiratesCard from './SeaPiratesCard';
 
-type Tab = 'ships' | 'weather' | 'settings';
+type Tab = 'ships' | 'classes' | 'weather' | 'pirates' | 'settings';
 
-const TABS: Tab[] = ['ships', 'weather', 'settings'];
+const TABS: Tab[] = ['ships', 'classes', 'weather', 'pirates', 'settings'];
 
-const TAB_LABEL: Record<Tab, string> = { ships: 'Корабли', weather: 'Погода', settings: 'Настройки моря' };
+const TAB_LABEL: Record<Tab, string> = {
+  ships: 'Корабли',
+  classes: 'Классы кораблей',
+  weather: 'Погода',
+  pirates: 'Пираты',
+  settings: 'Настройки моря',
+};
+
+/** FEAT-217: a player's ship (no route, no NPC captain). */
+const isOwned = (ship: SeaShipAdmin): boolean => ship.kind === 'owned';
+
+/** «Корпус 120/300», null on an older backend. */
+const hullText = (ship: SeaShipAdmin): string | null =>
+  ship.hull !== undefined && ship.hull_max !== undefined ? `корпус ${ship.hull}/${ship.hull_max}` : null;
+
+const hullCls = (ship: SeaShipAdmin): string => {
+  if (ship.hull === undefined || !ship.hull_max) return 'text-white/50';
+  const ratio = ship.hull / ship.hull_max;
+  return ratio <= 0.25 ? 'text-site-red' : ratio <= 0.6 ? 'text-gold' : 'text-white/50';
+};
 
 const BLOCKED_LABEL: Record<string, string> = {
   no_path: 'Нет морского пути к следующему порту',
@@ -29,8 +50,12 @@ const TIME_OPTS: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', 
 
 const GRID = 'sm:grid-cols-[minmax(0,1.6fr)_minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,1.3fr)_auto]';
 
-/** One-line state: docked / at sea / off. */
+/** One-line state: docked / at sea / sunk. */
 const stateText = (ship: SeaShipAdmin): string => {
+  if (ship.status === 'sunk') {
+    if (ship.restore_ready_at) return `Затонул — восстановят ${formatServerDateTime(ship.restore_ready_at, TIME_OPTS)}`;
+    return isOwned(ship) ? 'Затонул — ждёт оплаты восстановления' : 'Затонул — восстанавливается';
+  }
   if (ship.status === 'sailing') {
     const zone = ship.current_zone
       ? `${ship.current_zone.name ?? '—'}${ship.current_zone.sea_name ? `, ${ship.current_zone.sea_name}` : ''}`
@@ -42,6 +67,7 @@ const stateText = (ship: SeaShipAdmin): string => {
 
 const timeText = (ship: SeaShipAdmin): string | null => {
   if (!ship.is_active) return 'Не ходит (выключен)';
+  if (ship.status === 'sunk') return ship.sunk_at ? `затонул ${formatServerDateTime(ship.sunk_at, TIME_OPTS)}` : null;
   if (ship.status === 'sailing') {
     return ship.arrives_at ? `прибытие ≈ ${formatServerDateTime(ship.arrives_at, TIME_OPTS)}` : null;
   }
@@ -51,7 +77,7 @@ const timeText = (ship: SeaShipAdmin): string | null => {
 const problemsOf = (ship: SeaShipAdmin): string[] => {
   const out: string[] = [];
   if (ship.blocked_reason) out.push(BLOCKED_LABEL[ship.blocked_reason] ?? `Корабль стоит: ${ship.blocked_reason}`);
-  if (ship.captain_problem) out.push(ship.captain_problem);
+  if (ship.captain_problem && !isOwned(ship)) out.push(ship.captain_problem);
   ship.legs
     .filter((l) => !l.ok || l.problem)
     .forEach((l) =>
@@ -133,7 +159,7 @@ const ShipsPage = () => {
           <p className="text-white/60 text-sm max-w-2xl">
             Корабль — это локация-палуба с НПС-капитаном. Он ходит между портами по морским зонам скрытой страны
             «Моря»: стоит в каждом порту время сборов, затем отплывает. Порты и морские зоны настраиваются в
-            редакторе локаций.
+            редакторе локаций. Корабли игроков покупаются у НПС «Владелец порта»: курс задаёт сам владелец.
           </p>
         </div>
         <div className="flex flex-col sm:flex-row gap-2 shrink-0">
@@ -170,6 +196,10 @@ const ShipsPage = () => {
       </div>
 
       {tab === 'settings' && <SeaSettingsCard canUpdate={canUpdate} />}
+
+      {tab === 'classes' && <ShipClassesCard canUpdate={canUpdate} />}
+
+      {tab === 'pirates' && <SeaPiratesCard canUpdate={canUpdate} deckByShip={deckByShip} />}
 
       {tab === 'weather' && (
         <>
@@ -223,12 +253,41 @@ const ShipsPage = () => {
                       )
                     }
                     title={ship.name}
-                    subtitle={`#${ship.id} · ${ship.captain?.name ? `кап. ${ship.captain.name}` : 'без капитана'} · рейсов ${ship.trip_no}`}
+                    subtitle={
+                      <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+                        {isOwned(ship) && (
+                          <span className="inline-flex rounded-full border border-site-blue/40 bg-site-blue/10 px-2 text-[10px] text-site-blue uppercase tracking-[0.04em] whitespace-nowrap">
+                            Игрока
+                          </span>
+                        )}
+                        {ship.status === 'sunk' && (
+                          <span className="inline-flex rounded-full border border-site-red/40 bg-site-red/10 px-2 text-[10px] text-site-red uppercase tracking-[0.04em] whitespace-nowrap">
+                            Затонул
+                          </span>
+                        )}
+                        <span className="min-w-0 break-words">
+                          #{ship.id} ·{' '}
+                          {isOwned(ship)
+                            ? `владелец ${ship.owner_name ?? (ship.owner_id ? `#${ship.owner_id}` : '—')}`
+                            : ship.captain?.name
+                              ? `кап. ${ship.captain.name}`
+                              : 'без капитана'}{' '}
+                          · рейсов {ship.trip_no}
+                        </span>
+                      </span>
+                    }
                     cells={
                       <>
                         <span className="pl-[52px] sm:pl-0 flex flex-col min-w-0 text-sm">
-                          <span className={`truncate ${ship.is_active ? 'text-white/85' : 'text-white/40'}`}>{stateText(ship)}</span>
+                          <span
+                            className={`truncate ${
+                              ship.status === 'sunk' ? 'text-site-red' : ship.is_active ? 'text-white/85' : 'text-white/40'
+                            }`}
+                          >
+                            {stateText(ship)}
+                          </span>
                           {when && <span className="text-white/40 text-xs truncate">{when}</span>}
+                          {hullText(ship) && <span className={`text-xs truncate ${hullCls(ship)}`}>{hullText(ship)}</span>}
                         </span>
                         <span className="pl-[52px] sm:pl-0 text-white/70 text-xs sm:text-sm">
                           {ship.passengers_count} чел. · мест {ship.active_passes}/{ship.capacity + ship.crew_slots}
@@ -283,12 +342,25 @@ const ShipsPage = () => {
                               <Link to={`/location/${ship.deck.id}`} className="site-link">
                                 {ship.deck.name ?? `#${ship.deck.id}`}
                               </Link>
-                              {ship.captain && (
+                              {ship.captain && !isOwned(ship) && (
                                 <>
                                   {' '}· капитан сейчас: {ship.captain.location_name ?? '—'}
                                 </>
                               )}
                             </span>
+                            {hullText(ship) && (
+                              <span className={`text-xs ${hullCls(ship)}`}>
+                                Прочность {hullText(ship)}
+                                {!isOwned(ship) && ship.guard_count !== undefined && ` · охрана ${ship.guard_count}`}
+                              </span>
+                            )}
+                            {isOwned(ship) && (
+                              <span className="text-white/50 text-xs">
+                                Владелец: {ship.owner_name ?? (ship.owner_id ? `#${ship.owner_id}` : '—')}
+                                {ship.owner_id ? ` (персонаж #${ship.owner_id})` : ''}
+                                {ship.class_id ? ` · класс #${ship.class_id}` : ''}
+                              </span>
+                            )}
                             <span className="text-white/50 text-xs">
                               На палубе {ship.passengers_count} чел. · действующих мест {ship.active_passes} · рейсов{' '}
                               {ship.trip_no}

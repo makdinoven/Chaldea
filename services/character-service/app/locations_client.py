@@ -359,3 +359,41 @@ async def check_npc_gate(character_id: int, location_id: int, npc_id: int) -> bo
     if not isinstance(value, bool):
         raise GateUnavailable()
     return value
+
+
+# ============================================================
+# FEAT-217 — deck of a bought ship (§3.0 T1, §3.8 L1)
+# ============================================================
+
+class ShipDeckError(Exception):
+    """locations-service refused or could not create the deck. ``status`` = the HTTP status (None = transport)."""
+
+    def __init__(self, status: Optional[int] = None):
+        super().__init__(f"ship deck: {status}")
+        self.status = status
+
+
+async def create_ship_deck(region_id: int, name: str, image_url: Optional[str] = None,
+                           location_id: Optional[int] = None) -> int:
+    """`POST /locations/internal/ship-decks` — a new deck location in ``region_id`` or the orphan ``location_id``
+    renamed (+ image). Called BEFORE the purchase transaction (no DB transaction open).
+
+    :return: the deck's location id.
+    :raises ShipDeckError: transport failure, non-201 answer or a payload without ``location_id``.
+    """
+    url = f"{_base_url()}/locations/internal/ship-decks"
+    payload = {"region_id": int(region_id), "name": name, "image_url": image_url,
+               "location_id": int(location_id) if location_id else None}
+    try:
+        async with httpx.AsyncClient(timeout=INTERNAL_TIMEOUT_SECONDS) as client:
+            response = await client.post(url, json=payload, headers=_internal_headers())
+    except Exception as e:
+        logger.warning(f"ship-decks недоступен (регион {region_id}): {e.__class__.__name__}")
+        raise ShipDeckError(None) from e
+    if response.status_code not in (200, 201):
+        logger.warning(f"ship-decks вернул {response.status_code} (регион {region_id}, локация {location_id})")
+        raise ShipDeckError(response.status_code)
+    try:
+        return int((response.json() or {})["location_id"])
+    except Exception as e:
+        raise ShipDeckError(response.status_code) from e

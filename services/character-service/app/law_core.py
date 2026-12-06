@@ -43,6 +43,8 @@ CRIME_FACTION_MEMBERSHIP = "faction_membership"
 CRIME_STOWAWAY = "stowaway"
 # FEAT-216: an escort of a contraband caravan seized by customs / a guard patrol (crime in the seizure region)
 CRIME_SMUGGLING = "smuggling"
+# FEAT-217: a player pirate who boarded a ship (crime in the region of the victim's departure port)
+CRIME_PIRACY = "piracy"
 
 # crime statuses: 2a applies every crime at once; 2b (FEAT-199) defers unwitnessed / masked crimes
 CRIME_REPORTED = "reported"

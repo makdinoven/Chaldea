@@ -23,6 +23,7 @@ async def create_battle(
     law_encounter_id: int = None,
     caravan_raid_id: int = None,
     sea_raid_id: int = None,
+    sea_boarding_id: int = None,
 ) -> tuple[models.Battle, list[models.BattleParticipant]]:
 
     battle = models.Battle(
@@ -31,6 +32,7 @@ async def create_battle(
         law_encounter_id=law_encounter_id,  # FEAT-198: guard battles only
         caravan_raid_id=caravan_raid_id,  # FEAT-211: caravan raid battles only
         sea_raid_id=sea_raid_id,  # FEAT-214: sea raid battles only
+        sea_boarding_id=sea_boarding_id,  # FEAT-217: boarding battles only
     )
     db.add(battle)
     await db.flush()

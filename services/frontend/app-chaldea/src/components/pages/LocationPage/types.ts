@@ -142,7 +142,9 @@ export interface LocationData {
   /** FEAT-213: this location is the deck of this ship; null — not a deck. */
   ship_id?: number | null;
   /** FEAT-213: ships at the pier of this port («У причала: …»). */
-  docked_ships?: { id: number; name: string }[];
+  docked_ships?: { id: number; name: string; /** FEAT-217: a player's ship */ is_owned?: boolean }[];
+  /** FEAT-217: a pirate haven port — no docking refusal for wanted captains, no customs. */
+  is_pirate_haven?: boolean;
   /** FEAT-214: a port whose sea zone is under an active storm («В море неспокойно»). */
   sea_unrest?: boolean;
 }

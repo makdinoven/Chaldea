@@ -4951,12 +4951,14 @@ from fence_api import router as fence_router  # noqa: E402
 from caravan_escort_api import router as caravan_escort_router  # noqa: E402
 from sea_api import router as sea_router  # noqa: E402
 from sea_admin import router as sea_admin_router  # noqa: E402
+from sea_owned_api import router as sea_owned_router  # noqa: E402
 from customs_api import router as customs_router  # noqa: E402
 app.include_router(customs_router)       # FEAT-216; first: /admin/economy/caravans/customs beats .../caravans/{caravan_id}
 app.include_router(economy_router)
 app.include_router(caravan_router)      # FEAT-211; after the economy router (its /admin/economy/caravans/overview)
 app.include_router(caravan_escort_router)  # FEAT-212; player escorts C1–C6 (static /caravans/escort... paths)
 app.include_router(sea_router)          # FEAT-213; sea routes S1–S5 (static /sea/... paths)
+app.include_router(sea_owned_router)    # FEAT-217; own ships P1–P5, P7, P8, P15–P18 (static /sea/... paths)
 app.include_router(sea_admin_router)    # FEAT-213; ship admin A1–A7 (static /admin/sea/... paths)
 app.include_router(reputation_router)   # FEAT-197; before the main router like the economy one
 app.include_router(law_router)          # FEAT-198; before the main router (static /law/..., /admin/law/... paths)

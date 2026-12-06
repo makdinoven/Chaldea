@@ -1908,6 +1908,7 @@ class EconTotals(BaseModel):
     banks: int = 0                           # FEAT-184: own money of all banks (`bank` accounts)
     bank_deposits: int = 0                   # FEAT-184: vaults of player deposits (`bank_deposits` accounts)
     caravan_escrow: int = 0                  # FEAT-192: money of caravans on the road («Караваны в пути»)
+    sea_escrow: int = 0                      # FEAT-217: own-ship tickets held until arrival («Билеты в пути»)
     factions: int = 0                        # FEAT-206: all faction treasuries (`faction_treasury` accounts)
 
 
@@ -1929,6 +1930,8 @@ class EconInvariant(BaseModel):
     bank_deposits_actual: int = 0            # FEAT-184: Σ vault balances — part of `ok`
     caravan_escrow_expected: int = 0         # FEAT-192: Σ (paid_purse + paid_treasury) of caravans in transit
     caravan_escrow_actual: int = 0           # FEAT-192: the `caravan_escrow` balance — part of `ok`
+    sea_escrow_expected: int = 0             # FEAT-217: Σ fare of own-ship tickets neither paid out nor refunded
+    sea_escrow_actual: int = 0               # FEAT-217: the `sea_escrow` balance — part of `ok`
     drifting_characters: List[EconDriftingCharacter]
 
 

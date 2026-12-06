@@ -12,9 +12,14 @@ Ships, their stops and the boarding passes belong to character-service (migratio
 
 Deploy-order tolerance (§3.15): every read treats a missing table / SQL error as "no ships" and logs a warning
 (pattern of ``faction_read._rows``). character-service re-checks every move authoritatively under the ship lock.
+
+FEAT-217: a player-owned ship (``sea_ships.kind = 'owned'``) lets its owner (``owner_character_id``) board without a
+pass (implicit entitlement, §3.0 T2). Both columns come with character-service ``056_player_ships``; until it is
+applied the ship reads fall back to the old column list (every ship = a line ship without an owner).
 """
 
 import logging
+import re
 from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional
@@ -42,14 +47,21 @@ MSG_OPEN_SEA = "В открытое море не выйти"
 MSG_POST_ONLY = "На борт и на берег сходят только постом"
 SHIP_NAME_TEMPLATE = "Корабль «{name}»"
 
-SQL_SHIPS_BY_DECKS = text(
-    "SELECT id, name, deck_location_id, is_active, status, trip_no, docked_port_id "
-    "FROM sea_ships WHERE deck_location_id IN :ids ORDER BY id"
-).bindparams(bindparam("ids", expanding=True))
-SQL_SHIPS_DOCKED_AT = text(
-    "SELECT id, name, deck_location_id, is_active, status, trip_no, docked_port_id "
-    "FROM sea_ships WHERE docked_port_id = :port AND status = :docked ORDER BY id"
-)
+KIND_LINE = "line"
+KIND_OWNED = "owned"
+
+_SHIP_COLUMNS = "id, name, deck_location_id, is_active, status, trip_no, docked_port_id"
+# FEAT-217: + kind, owner_character_id (character-service 056); the legacy twins serve an older CS schema.
+_SHIP_COLUMNS_OWNED = _SHIP_COLUMNS + ", kind, owner_character_id"
+_OWNER_COLUMNS = ("kind", "owner_character_id")
+_SHIPS_BY_DECKS = "SELECT {cols} FROM sea_ships WHERE deck_location_id IN :ids ORDER BY id"
+_SHIPS_DOCKED_AT = "SELECT {cols} FROM sea_ships WHERE docked_port_id = :port AND status = :docked ORDER BY id"
+SQL_SHIPS_BY_DECKS = text(_SHIPS_BY_DECKS.format(cols=_SHIP_COLUMNS_OWNED)).bindparams(
+    bindparam("ids", expanding=True))
+SQL_SHIPS_BY_DECKS_LEGACY = text(_SHIPS_BY_DECKS.format(cols=_SHIP_COLUMNS)).bindparams(
+    bindparam("ids", expanding=True))
+SQL_SHIPS_DOCKED_AT = text(_SHIPS_DOCKED_AT.format(cols=_SHIP_COLUMNS_OWNED))
+SQL_SHIPS_DOCKED_AT_LEGACY = text(_SHIPS_DOCKED_AT.format(cols=_SHIP_COLUMNS))
 SQL_PASSES_OF = text(
     "SELECT ship_id, first_trip, last_trip FROM sea_passes "
     "WHERE character_id = :cid AND status = :status AND kind IN :kinds AND ship_id IN :ships"
@@ -79,6 +91,12 @@ class ShipInfo:
     status: str
     trip_no: int
     docked_port_id: Optional[int]
+    kind: str = KIND_LINE                         # FEAT-217: line | owned
+    owner_character_id: Optional[int] = None      # FEAT-217: owned ships only
+
+    @property
+    def is_owned(self) -> bool:
+        return self.kind == KIND_OWNED
 
     @property
     def docked(self) -> bool:
@@ -122,6 +140,29 @@ async def _rows(session: AsyncSession, stmt, params: dict, what: str) -> Optiona
         return None
 
 
+_MISSING_COLUMN_RE = re.compile(r"(?:unknown column\s+['\"`]?|no such column:\s*)([\w.]+)")
+
+
+def _is_missing_owner_column(exc: Exception) -> bool:
+    """MySQL "Unknown column 'kind'" / SQLite "no such column: kind" for one of the FEAT-217 columns."""
+    return any(found.rsplit(".", 1)[-1] in _OWNER_COLUMNS
+               for found in _MISSING_COLUMN_RE.findall(str(exc).lower()))
+
+
+async def _ship_rows(session: AsyncSession, stmt, legacy_stmt, params: dict, what: str) -> Optional[list]:
+    """Ship rows with the FEAT-217 owner columns; an older character-service schema (no ``kind`` /
+    ``owner_character_id``) → the legacy column list; anything else → ``_rows`` semantics (None + warning)."""
+    try:
+        return (await session.execute(stmt, params)).fetchall()
+    except SQLAlchemyError as exc:
+        if not _is_missing_owner_column(exc):
+            logger.warning("Sea read (%s) failed, treated as no ships: %s", what, exc)
+            return None
+    logger.warning("sea_ships.kind/owner_character_id ещё нет (миграция character-service 056 не применена) "
+                   "— корабли читаются без владельцев (%s)", what)
+    return await _rows(session, legacy_stmt, params, what)
+
+
 def _as_dt(value) -> Optional[datetime]:
     if value is None or isinstance(value, datetime):
         return value
@@ -140,6 +181,8 @@ def _ship(row) -> ShipInfo:
         status=str(row[4] or ""),
         trip_no=int(row[5] or 0),
         docked_port_id=int(row[6]) if row[6] is not None else None,
+        kind=str(row[7] or KIND_LINE) if len(row) > 7 else KIND_LINE,
+        owner_character_id=int(row[8]) if len(row) > 8 and row[8] is not None else None,
     )
 
 
@@ -150,7 +193,8 @@ async def ships_by_decks(session: AsyncSession, location_ids: Iterable) -> Dict[
     ids = _ids(location_ids)
     if not ids:
         return {}
-    rows = await _rows(session, SQL_SHIPS_BY_DECKS, {"ids": ids}, "ships by deck") or []
+    rows = await _ship_rows(session, SQL_SHIPS_BY_DECKS, SQL_SHIPS_BY_DECKS_LEGACY,
+                            {"ids": ids}, "ships by deck") or []
     return {int(r[2]): _ship(r) for r in rows}
 
 
@@ -159,23 +203,30 @@ async def ship_by_deck(session: AsyncSession, location_id: int) -> Optional[Ship
 
 
 async def ships_docked_at(session: AsyncSession, port_id: int) -> List[ShipInfo]:
-    rows = await _rows(session, SQL_SHIPS_DOCKED_AT,
-                       {"port": int(port_id), "docked": STATUS_DOCKED}, "ships docked at port") or []
+    rows = await _ship_rows(session, SQL_SHIPS_DOCKED_AT, SQL_SHIPS_DOCKED_AT_LEGACY,
+                            {"port": int(port_id), "docked": STATUS_DOCKED}, "ships docked at port") or []
     return [_ship(r) for r in rows]
 
 
 async def entitled_ship_ids(session: AsyncSession, character_id: Optional[int],
                             ships: Iterable[ShipInfo]) -> set:
-    """Ids of the ships on which the character holds an active pass covering the ship's next trip."""
+    """Ids of the ships on which the character holds an active pass covering the ship's next trip.
+
+    FEAT-217 §3.0 T2: the owner of an owned ship is entitled without any pass (implicit entitlement)."""
     ships = list(ships)
     if character_id is None or not ships:
         return set()
+    owned = {s.id for s in ships
+             if s.is_owned and s.owner_character_id is not None and s.owner_character_id == int(character_id)}
+    ships = [s for s in ships if s.id not in owned]
+    if not ships:
+        return owned
     rows = await _rows(session, SQL_PASSES_OF, {
         "cid": int(character_id), "status": PASS_ACTIVE, "kinds": list(PASS_KINDS),
         "ships": _ids(s.id for s in ships),
     }, "passes") or []
     next_trip = {s.id: s.next_trip for s in ships}
-    out = set()
+    out = set(owned)
     for ship_id, first_trip, last_trip in rows:
         k = next_trip.get(int(ship_id))
         if k is not None and int(first_trip) <= k <= int(last_trip):
@@ -275,7 +326,7 @@ async def passages_for(session: AsyncSession, location_id: int,
                 "passage": PASSAGE_DISEMBARK, "ship_id": deck_ship.id,
             })
 
-    out.docked_ships = [{"id": s.id, "name": s.name} for s in docked]
+    out.docked_ships = [{"id": s.id, "name": s.name, "is_owned": s.is_owned} for s in docked]
     out.sea_unrest = await zone_in_storm(session, port_sea_zone_id)
     entitled = await entitled_ship_ids(session, viewer_character_id, [s for s in docked if s.is_active])
     for ship in docked:

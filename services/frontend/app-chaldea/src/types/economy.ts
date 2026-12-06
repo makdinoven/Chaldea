@@ -20,7 +20,9 @@ export type EconAccountKind =
   /** FEAT-192: singleton «Караваны в пути» — money of caravans on the road (never negative) */
   | 'caravan_escrow'
   /** FEAT-206: a faction's treasury (ref = faction id, never negative) */
-  | 'faction_treasury';
+  | 'faction_treasury'
+  /** FEAT-217: singleton «Билеты в пути» — fares of player-ship tickets held until arrival (never negative) */
+  | 'sea_escrow';
 
 export type EconLegType = 'main' | 'refund' | 'commission' | 'tax' | 'trade_tax' | 'interest';
 
@@ -1513,10 +1515,10 @@ export type CaravanKindFilter = 'all' | 'physical' | 'abstract' | 'sea' | 'contr
 export type CaravanCustomsState = 'pending' | 'inspecting' | 'cleared';
 
 /** FEAT-216 (3.0 A1): what kind of fight a caravan raid row is. */
-export type CaravanFightKind = 'raid' | 'customs' | 'patrol';
+export type CaravanFightKind = 'raid' | 'customs' | 'patrol' | 'boarding';
 
 /** FEAT-215 (3.4): stage of a sea caravan; null on a land caravan. */
-export type CaravanSeaStage = 'to_port' | 'waiting' | 'aboard' | 'landed' | 'stranded';
+export type CaravanSeaStage = 'to_port' | 'waiting' | 'aboard' | 'landed' | 'stranded' | 'sunk';
 
 /** FEAT-215 (3.9): one monster attack that took part of the cargo. */
 export interface CaravanSeaLoss {

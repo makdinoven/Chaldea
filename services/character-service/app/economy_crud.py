@@ -33,10 +33,11 @@ REGION_ACCOUNT_KINDS = frozenset({core.KIND_REGION_TREASURY, core.KIND_POPULATIO
 # Accounts an admin correction must never touch: the money sources themselves and the auction
 # accounts, whose balances must equal the auction tables (sub-invariants). FEAT-184: bank accounts too — the vault
 # must equal the deposit rows, the bank's own money moves only via the capital endpoint. FEAT-192: the caravan escrow
-# must equal the caravans on the road.
+# must equal the caravans on the road. FEAT-217: the own-ship ticket escrow must equal the unsettled tickets.
 ADJUST_FORBIDDEN_KINDS = frozenset({core.KIND_EMISSION, core.KIND_ADJUSTMENT,
                                     core.KIND_AUCTION_ESCROW, core.KIND_AUCTION_STORAGE,
-                                    core.KIND_BANK, core.KIND_BANK_DEPOSITS, core.KIND_CARAVAN_ESCROW})
+                                    core.KIND_BANK, core.KIND_BANK_DEPOSITS, core.KIND_CARAVAN_ESCROW,
+                                    core.KIND_SEA_ESCROW})
 
 MAX_DRIFTING_CHARACTERS = 50
 # LIKE escape character; '!' instead of a backslash so the same SQL works in MySQL and SQLite.
@@ -175,6 +176,7 @@ def get_summary(db: Session) -> dict:
     banks = kind_sums.get(core.KIND_BANK, 0)
     vaults = kind_sums.get(core.KIND_BANK_DEPOSITS, 0)
     caravan_escrow = kind_sums.get(core.KIND_CARAVAN_ESCROW, 0)
+    sea_escrow = kind_sums.get(core.KIND_SEA_ESCROW, 0)
     factions_total = kind_sums.get(core.KIND_FACTION_TREASURY, 0)
     sources = sum(kind_sums.get(k, 0) for k in core.SOURCE_KINDS)
 
@@ -194,6 +196,9 @@ def get_summary(db: Session) -> dict:
     # FEAT-192 sub-invariant: the caravan escrow holds exactly what the caravans on the road were paid
     import economy_caravan_crud  # late: economy_caravan_crud imports this module
     caravan_escrow_expected = economy_caravan_crud.escrow_expected(db)
+    # FEAT-217 sub-invariant: `sea_escrow` holds exactly the own-ship tickets neither paid out nor refunded
+    import sea_owned  # late: the sea modules import this module
+    sea_escrow_expected = sea_owned.escrow_expected(db)
 
     drifting = [
         {"character_id": int(r[0]), "name": r[1], "balance": _int(r[2]), "ledger": _int(r[3])}
@@ -202,7 +207,8 @@ def get_summary(db: Session) -> dict:
 
     invariant = {
         "ok": (ledger_sum == 0 and escrow_expected == escrow and storage_expected == storage
-               and vaults_expected == vaults and caravan_escrow_expected == caravan_escrow and not drifting),
+               and vaults_expected == vaults and caravan_escrow_expected == caravan_escrow
+               and sea_escrow_expected == sea_escrow and not drifting),
         "ledger_sum": ledger_sum,
         "escrow_expected": escrow_expected,
         "escrow_actual": escrow,
@@ -212,6 +218,8 @@ def get_summary(db: Session) -> dict:
         "bank_deposits_actual": vaults,
         "caravan_escrow_expected": caravan_escrow_expected,
         "caravan_escrow_actual": caravan_escrow,
+        "sea_escrow_expected": sea_escrow_expected,
+        "sea_escrow_actual": sea_escrow,
         "drifting_characters": drifting,
     }
 
@@ -222,7 +230,7 @@ def get_summary(db: Session) -> dict:
             "auction_storage": storage, "region_treasuries": regions_total,
             "country_treasuries": countries_total, "world_treasury": world,
             "population_purses": purses, "banks": banks, "bank_deposits": vaults, "caravan_escrow": caravan_escrow,
-            "factions": factions_total,
+            "sea_escrow": sea_escrow, "factions": factions_total,
         },
         "invariant": invariant,
         "countries": _treasury_tree(db),

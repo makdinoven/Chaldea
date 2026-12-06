@@ -4,7 +4,8 @@
 * :func:`get_battle_result`   — ``GET /battles/internal/{id}/result`` (sync; the law pass polls lost callbacks);
 * :func:`create_caravan_raid_battle` — ``POST /battles/internal/caravan-raid`` (async; FEAT-211 raid start, B1);
 * :func:`create_sea_raid_battle` — ``POST /battles/internal/sea-raid`` (async; FEAT-214 sea monsters on a deck);
-* :func:`create_customs_battle` — ``POST /battles/internal/customs-fight`` (async; FEAT-216 customs / patrol fight).
+* :func:`create_customs_battle` — ``POST /battles/internal/customs-fight`` (async; FEAT-216 customs / patrol fight);
+* :func:`create_sea_boarding_battle` — ``POST /battles/internal/sea-boarding`` (async; FEAT-217 one boarding group).
 
 Both send ``X-Internal-Token``. Errors are raised as :class:`BattleServiceError` (the caller decides what the player
 sees); a 404 battle is reported as :data:`BATTLE_NOT_FOUND`.
@@ -156,6 +157,39 @@ async def create_customs_battle(caravan_raid_id: int, caravan_id: int, location_
         return {"battle_id": int(data["battle_id"]),
                 "attacker_character_ids": [int(a) for a in (data.get("attacker_character_ids") or [])],
                 "escort_character_ids": [int(e) for e in (data.get("escort_character_ids") or [])]}
+    except Exception as e:
+        raise BattleServiceError("bad battle-service answer", response.status_code) from e
+
+
+async def create_sea_boarding_battle(sea_boarding_group_id: int, location_id: int, attacker_location_id: int,
+                                     attacker_character_ids, defender_character_ids=(), guard_mob_ids=()) -> dict:
+    """FEAT-217 B1: start one boarding battle group. Team 0 = the boarding party (checked on the pirate deck
+    ``attacker_location_id``), team 1 = the victim deck players (checked on ``location_id``, the battle's location) +
+    the spawned guard mobs; battle-service silently skips busy players. Returns ``{"battle_id": int,
+    "attacker_character_ids": [int], "defender_character_ids": [int]}`` (placed). Raises :class:`BattleServiceError`
+    (409 «Абордажной команде некому идти в бой» / «Палубу некому защищать» (→ free win) / «Охрана корабля
+    недоступна», 400 team size)."""
+    url = f"{_base_url()}/battles/internal/sea-boarding"
+    payload = {"sea_boarding_group_id": int(sea_boarding_group_id), "location_id": int(location_id),
+               "attacker_location_id": int(attacker_location_id),
+               "attacker_character_ids": [int(a) for a in attacker_character_ids],
+               "defender_character_ids": [int(d) for d in (defender_character_ids or ())],
+               "guard_mob_ids": [int(g) for g in (guard_mob_ids or ())]}
+    try:
+        async with httpx.AsyncClient(timeout=BATTLE_TIMEOUT_SECONDS) as client:
+            response = await client.post(url, json=payload, headers=_internal_headers())
+    except Exception as e:
+        logger.error("boarding battle create failed (group %s): %s", sea_boarding_group_id, e)
+        raise BattleServiceError("battle-service unavailable") from e
+    if response.status_code >= 400:
+        logger.warning("boarding battle create refused (group %s): %s %s", sea_boarding_group_id,
+                       response.status_code, response.text[:200])
+        raise BattleServiceError("boarding battle refused", response.status_code, _detail(response))
+    try:
+        data = response.json()
+        return {"battle_id": int(data["battle_id"]),
+                "attacker_character_ids": [int(a) for a in (data.get("attacker_character_ids") or [])],
+                "defender_character_ids": [int(d) for d in (data.get("defender_character_ids") or [])]}
     except Exception as e:
         raise BattleServiceError("bad battle-service answer", response.status_code) from e
 

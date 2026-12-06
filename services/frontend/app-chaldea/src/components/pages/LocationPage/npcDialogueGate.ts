@@ -24,6 +24,10 @@ export const NPC_DIALOGUE_HINT_CUSTOMS =
 export const NPC_DIALOGUE_HINT_FENCE =
   'Напишите в локации пост с намерением «Диалог с НПС», указав скупщика, и откройте окно снова.';
 
+/** FEAT-217: buying, repairing and restoring a ship need the dialogue post with the «Владелец порта». */
+export const NPC_DIALOGUE_HINT_PORT_OWNER =
+  'Напишите в локации пост с намерением «Диалог с НПС», указав владельца порта, и откройте окно снова.';
+
 const HTTP_FORBIDDEN = 403;
 const GATE_MARKER = 'Диалог с НПС';
 

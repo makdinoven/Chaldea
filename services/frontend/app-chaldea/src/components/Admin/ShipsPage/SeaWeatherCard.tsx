@@ -422,7 +422,7 @@ const SeaWeatherCard = ({ canUpdate, zones, deckByShip }: SeaWeatherCardProps) =
 
       {/* Raids */}
       <section className={CARD}>
-        <h2 className={H2}>Нападения монстров</h2>
+        <h2 className={H2}>Нападения монстров и пиратов</h2>
         {weather.raids.length === 0 ? (
           <p className="text-white/40 text-sm italic">Нападений пока не было.</p>
         ) : (
@@ -442,11 +442,16 @@ const SeaWeatherCard = ({ canUpdate, zones, deckByShip }: SeaWeatherCardProps) =
                     <span className="text-white/85 break-words">
                       {r.ship_name ? `«${r.ship_name}»` : `Корабль #${r.ship_id} (удалён)`}
                     </span>
+                    {r.kind === 'pirate' && (
+                      <span className="inline-flex rounded-full border border-gold/40 bg-gold/10 px-2 py-0.5 text-[11px] text-gold whitespace-nowrap">
+                        НПС-пираты
+                      </span>
+                    )}
                     <span className={`text-xs ${status.className}`}>{status.label}</span>
                     <span className="text-white/40 text-xs">{formatServerDateTime(r.created_at, TIME_OPTS)}</span>
                   </div>
                   <span className="text-white/60 text-xs break-words">
-                    {r.monster_name ?? 'Монстр'} · {r.zone.name ?? `зона #${r.zone.id}`}
+                    {r.monster_name ?? (r.kind === 'pirate' ? 'Пираты' : 'Монстр')} · {r.zone.name ?? `зона #${r.zone.id}`}
                   </span>
                   <span className="text-white/50 text-xs break-words">
                     Игроки: {r.players.length ? r.players.map((p) => p.name ?? `#${p.id}`).join(', ') : '—'}

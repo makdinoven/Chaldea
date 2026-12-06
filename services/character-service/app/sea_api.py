@@ -7,7 +7,9 @@ Included from main.py before the main ``/characters`` router (static ``/characte
 * S4 ``POST /characters/sea/ships/{ship_id}/stowaway`` — try to sneak aboard (201, a neutral message);
 * S5 ``GET  /characters/sea/decks/{location_id}?character_id=`` — the deck header;
 * FEAT-214 ``POST /characters/internal/sea/raid-result`` — the battle-service callback of a monster fight on a deck
-  (X-Internal-Token; nginx blocks ``/characters/internal/`` outside).
+  (X-Internal-Token; nginx blocks ``/characters/internal/`` outside);
+* FEAT-217 I1 ``POST /characters/internal/sea/boarding-result`` — the battle-service callback of one boarding battle
+  (X-Internal-Token).
 
 Auth: JWT + the character's owner on every call. S2 / S3 gate order (caravaneer template): owner + player, the
 Captain exists / role / alive / bound to a ship, same location (read transaction closed) → the FEAT-145
@@ -28,6 +30,7 @@ import locations_client
 import sea_crud
 import sea_raid_crud
 import sea_schemas as schemas
+import sea_owned_schemas
 from auth_http import UserRead, get_current_user_via_http, verify_internal_token
 from economy_api import get_db
 from economy_crud import EconomyApiError
@@ -39,6 +42,7 @@ router = APIRouter(prefix="/characters", tags=["sea"])
 MSG_LOAD_FAILED = "Не удалось загрузить данные корабля"
 MSG_WRITE_FAILED = "Не удалось выполнить действие с кораблём"
 MSG_SETTLE_FAILED = "Не удалось завершить бой с морскими монстрами"
+MSG_BOARDING_SETTLE_FAILED = "Не удалось завершить абордажный бой"
 
 
 def _read(db: Session, action):
@@ -183,4 +187,25 @@ def post_sea_raid_result(
         db.rollback()
         logger.exception("sea raid %s: settlement failed (the sea pass polls it)", body.sea_raid_id)
         raise HTTPException(status_code=500, detail=MSG_SETTLE_FAILED)
+    return {"status": status}
+
+
+# ---------------------------------------------------------------------------------------------------- FEAT-217 I1
+
+@router.post("/internal/sea/boarding-result", response_model=sea_owned_schemas.SeaBoardingResultOut)
+def post_sea_boarding_result(
+    body: sea_owned_schemas.SeaBoardingResultIn,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+):
+    """One boarding battle ended (or was force-finished). Idempotent; an unknown group answers ``unknown``. The
+    boarding is finalised (loot, law) when it was its last battle; the ships' hold is released by the next sea pass."""
+    import sea_boarding  # local: sea_boarding imports the sea pass modules
+    try:
+        status = sea_boarding.battle_result(db, battle_id=body.battle_id, group_id=body.sea_boarding_group_id,
+                                            winner_team=body.winner_team, aborted=body.aborted)
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("boarding group %s: settlement failed (the sea pass polls it)", body.sea_boarding_group_id)
+        raise HTTPException(status_code=500, detail=MSG_BOARDING_SETTLE_FAILED)
     return {"status": status}

@@ -304,6 +304,8 @@ class TestGetLocationClientDetails:
             "sea_unrest",
             # FEAT-216: customs post flag
             "is_customs",
+            # FEAT-217: pirate haven flag
+            "is_pirate_haven",
             # FEAT-152: breadcrumb fields
             "country_id", "country_name", "region_name", "district_name",
             "neighbors", "players", "npcs", "posts", "loot", "gathering_nodes",

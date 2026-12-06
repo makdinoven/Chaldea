@@ -917,7 +917,11 @@ const LocationPage = () => {
         />
       )}
       {/* FEAT-213: ships at the pier of this port */}
-      <DockedShips ships={location.docked_ships ?? []} seaUnrest={Boolean(location.sea_unrest)} />
+      <DockedShips
+        ships={location.docked_ships ?? []}
+        seaUnrest={Boolean(location.sea_unrest)}
+        characterHere={isCharacterHere}
+      />
 
       <LocationHeader
         location={location}

@@ -4,9 +4,14 @@ import type {
   SeaCandidates,
   SeaLeg,
   SeaLegsPreviewRequest,
+  SeaPirateSea,
+  SeaPirateSeaUpdate,
+  SeaPirates,
   SeaPort,
   SeaSettings,
   SeaShipAdmin,
+  SeaShipClass,
+  SeaShipClassInput,
   SeaShipCreate,
   SeaShipUpdate,
   SeaStormAdmin,
@@ -63,6 +68,41 @@ export const SEA_LIMITS = {
   chance_per_hour_pct: [0, 100],
   radius: [0, 5],
   minutes: [10, 1440],
+  // FEAT-217 ship admin fields
+  hull_max: [1, 100_000],
+  hull: [0, 100_000],
+  guard_count: [0, 5],
+  // FEAT-217 ship classes (§3.3)
+  price: [0, 10_000_000],
+  min_crew: [1, 20],
+  repair_price_per_point: [0, 100_000],
+  sort_order: [-1_000_000, 1_000_000],
+  // FEAT-217 settings (§3.4)
+  owner_max_ships: [0, 10],
+  npc_sailor_wage: [0, 100_000],
+  owner_idle_minutes: [5, 1440],
+  autopilot_slow_mult: [1, 10],
+  hull_storm_pct: [0, 100],
+  hull_monster_pct: [0, 100],
+  hull_pirate_pct: [0, 100],
+  hull_boarding_pct: [0, 100],
+  line_hull_max_default: [1, 100_000],
+  sink_ko_minutes: [0, 1440],
+  restore_pct: [0, 100],
+  restore_hours: [0, 168],
+  boarding_marks_pct: [0, 100],
+  piracy_wanted_points: [1, 1000],
+  pirate_cargo_loss_pct: [0, 100],
+  pirate_marks_pct: [0, 100],
+  pirate_skip_harbour_zones: [0, 1],
+  pirate_season_mult_spring: [0, 10],
+  pirate_season_mult_summer: [0, 10],
+  pirate_season_mult_autumn: [0, 10],
+  pirate_season_mult_winter: [0, 10],
+  // FEAT-217 NPC pirates per sea (A5)
+  attack_pct: [0, 100],
+  pack_size: [1, 5],
+  mob_template_ids: [1, 10],
 } as const;
 
 export type SeaLimitKey = keyof typeof SEA_LIMITS;
@@ -111,6 +151,41 @@ export const SEA_FIELD_LABELS: Record<string, string> = {
   radius: 'Радиус шторма',
   zone_id: 'Морская зона',
   minutes: 'Длительность (мин)',
+  // FEAT-217
+  hull_max: 'Прочность корпуса (макс.)',
+  hull: 'Прочность корпуса сейчас',
+  guard_count: 'Охрана корабля',
+  code: 'Код класса',
+  price: 'Цена',
+  min_crew: 'Минимальная команда',
+  repair_price_per_point: 'Ремонт за единицу прочности',
+  deck_image_url: 'Картинка палубы',
+  sort_order: 'Порядок',
+  player_deck_region_id: 'Регион палуб купленных кораблей',
+  owner_max_ships: 'Кораблей на персонажа',
+  npc_sailor_wage: 'Плата НПС-матросу за рейс',
+  owner_idle_minutes: 'Бездействие капитана до автопилота (мин)',
+  autopilot_slow_mult: 'Замедление на автопилоте',
+  hull_storm_pct: 'Урон корпусу в шторм',
+  hull_monster_pct: 'Урон корпусу от монстров',
+  hull_pirate_pct: 'Урон корпусу от НПС-пиратов',
+  hull_boarding_pct: 'Урон корпусу при абордаже',
+  line_hull_max_default: 'Корпус новых НПС-кораблей',
+  sink_ko_minutes: 'Без сознания после крушения (мин)',
+  restore_pct: 'Цена восстановления',
+  restore_hours: 'Время восстановления (ч)',
+  boarding_marks_pct: 'Доля марок проигравших при абордаже',
+  piracy_wanted_points: 'Очки розыска за пиратство',
+  pirate_cargo_loss_pct: 'Потеря груза от НПС-пиратов',
+  pirate_marks_pct: 'Доля марок, отнимаемая НПС-пиратами',
+  pirate_skip_harbour_zones: 'Пираты не нападают у портов',
+  pirate_season_mult_spring: 'Пираты: множитель весны',
+  pirate_season_mult_summer: 'Пираты: множитель лета',
+  pirate_season_mult_autumn: 'Пираты: множитель осени',
+  pirate_season_mult_winter: 'Пираты: множитель зимы',
+  attack_pct: 'Шанс нападения пиратов',
+  pack_size: 'Пиратов в группе',
+  mob_template_ids: 'Шаблоны пиратов',
 };
 
 /** «Поле «X»: допустимо от A до B» when the field has known limits. */
@@ -219,4 +294,63 @@ export const createSeaStorm = async (body: { zone_id: number; minutes: number })
 
 export const endSeaStorm = async (stormId: number): Promise<void> => {
   await axios.delete(`${BASE}/storms/${stormId}`);
+};
+
+// ---------- FEAT-217 ship classes (A1–A3) ----------
+
+export const fetchSeaShipClasses = async (): Promise<SeaShipClass[]> => {
+  const { data } = await axios.get<{ classes: SeaShipClass[] }>(`${BASE}/ship-classes`);
+  return data.classes;
+};
+
+export const createSeaShipClass = async (body: SeaShipClassInput): Promise<SeaShipClass> => {
+  const { data } = await axios.post<SeaShipClass>(`${BASE}/ship-classes`, body);
+  return data;
+};
+
+export const updateSeaShipClass = async (id: number, body: SeaShipClassInput): Promise<SeaShipClass> => {
+  const { data } = await axios.put<SeaShipClass>(`${BASE}/ship-classes/${id}`, body);
+  return data;
+};
+
+// ---------- FEAT-217 NPC pirates (A4 / A5) ----------
+
+/** Seas with their NPC pirate settings plus active and recent boardings. */
+export const fetchSeaPirates = async (): Promise<SeaPirates> => {
+  const { data } = await axios.get<SeaPirates>(`${BASE}/pirates`);
+  return data;
+};
+
+export const putSeaPirateSea = async (regionId: number, body: SeaPirateSeaUpdate): Promise<SeaPirateSea> => {
+  const { data } = await axios.put<SeaPirateSea>(`${BASE}/pirates/${regionId}`, body);
+  return data;
+};
+
+// ---------- FEAT-217 deck region picker (locations-service, public) ----------
+
+export interface SeaRegionOption {
+  id: number;
+  name: string;
+  country_name: string;
+}
+
+/**
+ * Regions of hidden countries — the only valid `player_deck_region_id` values (the backend re-checks).
+ * `/locations/countries/list` carries `is_hidden`; the regions come from each hidden country's details.
+ */
+export const fetchHiddenRegionOptions = async (): Promise<SeaRegionOption[]> => {
+  const { data: countries } = await axios.get<{ id: number; name: string; is_hidden?: boolean }[]>(
+    '/locations/countries/list',
+  );
+  const hidden = countries.filter((c) => c.is_hidden);
+  const details = await Promise.all(
+    hidden.map((c) =>
+      axios
+        .get<{ regions?: { id: number; name: string }[] }>(`/locations/countries/${c.id}/details`)
+        .then(({ data }) => (data.regions ?? []).map((r) => ({ id: r.id, name: r.name, country_name: c.name }))),
+    ),
+  );
+  return details
+    .flat()
+    .sort((a, b) => a.country_name.localeCompare(b.country_name, 'ru') || a.name.localeCompare(b.name, 'ru'));
 };

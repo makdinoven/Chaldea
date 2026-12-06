@@ -16,6 +16,7 @@ import GuildModal from './GuildModal/GuildModal';
 import CaravaneerModal from './CaravaneerModal/CaravaneerModal';
 import CaptainModal from './CaptainModal/CaptainModal';
 import CustomsOfficerModal from './CustomsOfficerModal/CustomsOfficerModal';
+import ShipyardModal from './ShipyardModal/ShipyardModal';
 import QuartermasterModal from './QuartermasterModal/QuartermasterModal';
 import { QM_SILENT_TEXT, probeQuartermaster, type QuartermasterProbeState } from '../../../api/factions';
 import TeleportMenu from './TeleportMenu';
@@ -59,6 +60,8 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
   const [caravaneerOpen, setCaravaneerOpen] = useState(false);
   const [captainOpen, setCaptainOpen] = useState(false);
   const [customsOpen, setCustomsOpen] = useState(false);
+  /** FEAT-217: «Владелец порта» — the shipyard (buy / repair / restore own ships). */
+  const [shipyardOpen, setShipyardOpen] = useState(false);
   /** FEAT-206: faction quartermaster binding as seen by this character (none / silent / open). */
   const [qmState, setQmState] = useState<QuartermasterProbeState>('none');
   const [qmOpen, setQmOpen] = useState(false);
@@ -230,6 +233,17 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcName={npc.name}
         npcAvatar={npc.avatar}
         onClose={() => setCustomsOpen(false)}
+      />
+    );
+  }
+
+  if (shipyardOpen && npc) {
+    return (
+      <ShipyardModal
+        npcId={npc.id}
+        npcName={npc.name}
+        npcAvatar={npc.avatar}
+        onClose={() => setShipyardOpen(false)}
       />
     );
   }
@@ -561,6 +575,24 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
             >
               <span aria-hidden className="text-lg leading-none">🛃</span>
               Таможня
+            </button>
+          )}
+
+          {/* Shipyard button — a «Владелец порта» NPC sells, repairs and restores own ships (FEAT-217) */}
+          {npc.npc_role === 'port_owner' && isCharacterHere && characterId && (
+            <button
+              onClick={() => setShipyardOpen(true)}
+              className="
+                mt-2 w-full px-6 py-3 rounded-card
+                border border-gold/50 bg-gold/10
+                text-gold text-sm sm:text-base font-medium uppercase tracking-wide
+                hover:bg-gold/20 hover:border-gold/80
+                transition-all duration-200
+                flex items-center justify-center gap-2
+              "
+            >
+              <span aria-hidden className="text-lg leading-none">⛵</span>
+              Верфь
             </button>
           )}
 

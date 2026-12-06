@@ -124,6 +124,8 @@ class LocationCreate(BaseModel):
     port_sea_zone_id: Optional[int] = Field(None, ge=0)
     # FEAT-216: a customs post («Таможня»); null = not a post. Refused on ships / sea zones (400).
     is_customs: Optional[bool] = None
+    # FEAT-217: a pirate haven; null = not a haven. Ports only, never with is_customs (400).
+    is_pirate_haven: Optional[bool] = None
 
 class LocationCreateResponse(BaseModel):
     id: int
@@ -140,6 +142,7 @@ class LocationCreateResponse(BaseModel):
     is_sea_zone: bool = False
     port_sea_zone_id: Optional[int] = None
     is_customs: bool = False
+    is_pirate_haven: bool = False
     marker_type: str = "safe"
     map_icon_url: Optional[str] = None
     map_x: Optional[float] = None
@@ -171,6 +174,8 @@ class LocationUpdate(BaseModel):
     port_sea_zone_id: Optional[int] = Field(None, ge=0)
     # FEAT-216: customs post; null = leave as is. Refused on ships / sea zones (400).
     is_customs: Optional[bool] = None
+    # FEAT-217: pirate haven; null = leave as is. Ports only, never with is_customs (400).
+    is_pirate_haven: Optional[bool] = None
 
 class LocationRead(BaseModel):
     id: int
@@ -184,6 +189,7 @@ class LocationRead(BaseModel):
     is_sea_zone: bool = False
     port_sea_zone_id: Optional[int] = None
     is_customs: bool = False
+    is_pirate_haven: bool = False
     image_url: Optional[str] = None
     parent_id: Optional[int] = None
     marker_type: str = "safe"
@@ -708,6 +714,8 @@ class DockedShipClient(BaseModel):
     """FEAT-213: a ship docked in this port («У причала: …»)."""
     id: int
     name: str
+    # FEAT-217: a player-owned ship (CS sea_ships.kind == 'owned'); false on an old CS schema.
+    is_owned: bool = False
 
 class ClientPost(BaseModel):
     post_id: int
@@ -784,6 +792,8 @@ class LocationClientDetails(BaseModel):
     port_sea_zone_id: Optional[int] = None
     # FEAT-216: a customs post
     is_customs: bool = False
+    # FEAT-217: a pirate haven
+    is_pirate_haven: bool = False
     ship_id: Optional[int] = None
     docked_ships: List[DockedShipClient] = []
     # FEAT-214: the port's sea zone is under an active storm («В море неспокойно»)
@@ -1842,6 +1852,27 @@ class SeaZoneRead(BaseModel):
     region_name: Optional[str] = None
     country_name: Optional[str] = None
     neighbor_ids: List[int] = []
+
+
+class ShipDeckCreate(BaseModel):
+    """FEAT-217 §3.8 L1: character-service creates (or renames an orphan) deck for a bought ship."""
+    region_id: int = Field(..., ge=1)
+    name: str = Field(..., min_length=1, max_length=100)
+    image_url: Optional[str] = Field(None, max_length=512)
+    # An orphan deck to reuse (renamed + image set); null = create a new location.
+    location_id: Optional[int] = Field(None, ge=1)
+
+    @validator('name')
+    def _name_not_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError('Название палубы не может быть пустым')
+        return v
+
+
+class ShipDeckOut(BaseModel):
+    location_id: int
+    name: str
 
 
 # -------------------------------

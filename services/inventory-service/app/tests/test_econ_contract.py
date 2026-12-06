@@ -406,3 +406,35 @@ def test_faction_op_types_and_treasury_kind():
     assert kind in econ_core.SQL_ACCOUNT_NAME
     assert econ_core.AccountRef.faction(3) == econ_core.AccountRef(kind, 3)
     assert not econ_core.AccountRef.faction(3).allow_negative
+
+
+# --------------------------------------------------------------------------------------------- FEAT-213 / FEAT-217 sea
+
+def test_sea_op_types():
+    assert frozenset(cc.SEA_OP_TYPE_NAMES) == econ_core.SEA_OP_TYPES
+    assert econ_core.SEA_OP_TYPES <= econ_core.OP_TYPES
+    assert not (econ_core.SEA_OP_TYPES & econ_core.SOURCE_OP_TYPES)
+    assert not (econ_core.SEA_OP_TYPES & econ_core.COMMENT_REQUIRED_OP_TYPES)
+
+
+def test_ship_op_types_and_sea_escrow_kind():
+    assert frozenset(cc.SHIP_OP_TYPE_NAMES) == econ_core.SHIP_OP_TYPES
+    assert len(cc.SHIP_OP_TYPE_NAMES) == 8
+    assert econ_core.SHIP_OP_TYPES <= econ_core.OP_TYPES
+    assert not (econ_core.SHIP_OP_TYPES & econ_core.SOURCE_OP_TYPES)
+    assert not (econ_core.SHIP_OP_TYPES & econ_core.COMMENT_REQUIRED_OP_TYPES)
+    for group in (econ_core.BANK_OP_TYPES, econ_core.MINT_OP_TYPES, econ_core.CARAVAN_OP_TYPES,
+                  econ_core.GUILD_OP_TYPES, econ_core.LAW_OP_TYPES, econ_core.FACTION_OP_TYPES,
+                  econ_core.SEA_OP_TYPES):
+        assert not (econ_core.SHIP_OP_TYPES & group)
+    kind = cc.SEA_ESCROW_KIND_NAME
+    assert kind == econ_core.KIND_SEA_ESCROW
+    assert kind in econ_core.ACCOUNT_KINDS
+    assert kind not in econ_core.REF_KINDS
+    assert kind not in econ_core.NEGATIVE_ALLOWED_KINDS
+    assert kind not in econ_core.TAX_SOURCE_KINDS
+    assert kind not in econ_core.SOURCE_KINDS
+    assert econ_core.SINGLETON_NAMES[kind] == "Билеты в пути"
+    assert econ_core.AccountRef.sea_escrow() == econ_core.AccountRef(kind, 0)
+    assert cc.SEA_ESCROW == econ_core.AccountRef.sea_escrow()
+    assert not econ_core.AccountRef.sea_escrow().allow_negative

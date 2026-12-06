@@ -87,8 +87,29 @@ const SEA_ERROR_EVENTS: ReadonlySet<string> = new Set([
   'raid',
   'raid_lost',
   'drift',
+  // FEAT-217: own ships, boarding, NPC pirates, sinking
+  'boarding',
+  'boarding_won',
+  'pirates',
+  'sunk',
+  'depart_refused',
+  'dock_refused',
+  'autopilot',
+  'wage_unpaid',
 ]);
-const SEA_SUCCESS_EVENTS: ReadonlySet<string> = new Set(['arrived', 'refund', 'raid_won', 'storm_relief', 'raid_repelled']);
+const SEA_SUCCESS_EVENTS: ReadonlySet<string> = new Set([
+  'arrived',
+  'refund',
+  'raid_won',
+  'storm_relief',
+  'raid_repelled',
+  // FEAT-217
+  'boarding_repelled',
+  'boarding_free',
+  'pirates_repelled',
+  'ship_restored',
+  'voyage_paid',
+]);
 const SEA_BELL_ONLY_EVENTS: ReadonlySet<string> = new Set(['ticket', 'sailor']);
 /** Sea texts are a sentence or two — keep them on screen long enough to read. */
 const SEA_TOAST_DURATION = 9000;
@@ -520,6 +541,11 @@ const useWebSocket = (): UseWebSocketReturn => {
                 typeof sea.battle_id === 'number' && typeof sea.location_id === 'number'
                   ? battlePath(sea.location_id, sea.battle_id)
                   : undefined;
+              // FEAT-217: a sunk ship threw the deck ashore — the bell leads to that port.
+              const seaShore =
+                !seaBattle && event === 'sunk' && typeof sea.location_id === 'number'
+                  ? `/location/${sea.location_id}`
+                  : undefined;
               if (sea.notification_id && typeof sea.message === 'string') {
                 dispatch(addNotification({
                   id: sea.notification_id,
@@ -527,7 +553,7 @@ const useWebSocket = (): UseWebSocketReturn => {
                   message: sea.message,
                   status: 'unread',
                   created_at: new Date().toISOString(),
-                  link: seaBattle,
+                  link: seaBattle ?? seaShore,
                 } as NotificationItem));
                 const tone = SEA_ERROR_EVENTS.has(event) ? 'error' : SEA_SUCCESS_EVENTS.has(event) ? 'success' : 'default';
                 alertPlayer({

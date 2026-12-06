@@ -318,6 +318,7 @@ def test_migration_054_is_followed_by_055_single_head():
             revs.add(mod.revision)
             d = getattr(mod, "down_revision", None)
             downs.update(r for r in (d if isinstance(d, (tuple, list)) else (d,)) if r)
-    # FEAT-216: 055_customs_smuggling follows 054 and is now the single head
+    # FEAT-216: 055_customs_smuggling follows 054; FEAT-217: 056_player_ships follows 055 and is now the single head
     assert "054_sea_caravans" in downs
-    assert revs - downs == {"055_customs_smuggling"}
+    assert "055_customs_smuggling" in downs
+    assert revs - downs == {"056_player_ships"}

@@ -20,6 +20,13 @@
   ``starting`` rows (> 10 min: attach a tagged battle or expire), ``fighting`` rows polled after 2 min (lost callbacks),
   final rows with monsters still spawned, final attacks whose cargo is not settled yet.
 
+FEAT-217 §3.7 **NPC pirates** = rows of ``kind = 'pirate'`` on the same machinery: :func:`roll_pirates` (per-sea
+``sea_pirate_seas`` config, D8 harbour waters, season multiplier) runs when no monster attacked; D3 — nobody able to
+fight: guards aboard repel them (no row), no guards → :func:`plan_plunder` (one final ``lost`` row: cargo + hull, no
+marks). The pack size comes from the sea config; the cargo share from ``pirate_cargo_loss_pct``; a lost group pays
+``pirate_marks_pct`` of each placed player's marks to the world treasury (:func:`loot_pirate_raid`, ``loot_done``).
+The hull is applied by ``sea_owned_pass`` (``hull_pirate_pct``).
+
 Lock order of the cargo loss (§3.6): ``econ_caravans (asc) → econ_caravan_sea_losses (insert) → sea_raids (UPDATE)``;
 the ship row is never locked here, escorts are a plain read.
 
@@ -31,7 +38,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -41,11 +48,13 @@ import activity_lock
 import caravan_escort_crud as escort_crud
 import econ_caravan
 import econ_core as core
+import econ_ledger
 import economy_caravan_crud as caravan_crud
 import law_notify
 import models
 import sea_core
 import sea_crud
+import sea_owned_core as oc
 
 logger = logging.getLogger("character-service.sea_raids")
 
@@ -78,6 +87,20 @@ MSG_WON = "Монстры отбиты! «{monster}» больше не угро
 MSG_LOST = "Монстры одолели вас — «{monster}» хозяйничает на палубе"
 MSG_CARGO_SUNK = "Часть груза утащили в пучину: «{monster}» унёс {units} ед. с корабля «{ship}»"
 EV_CARGO_SUNK = "cargo_sunk"               # escort WS event (``caravan_escort`` channel)
+
+# FEAT-217 §3.7 NPC pirates (``kind = 'pirate'`` rows; FE tones §3.Z: ``pirates`` error, ``pirates_repelled`` success)
+EV_PIRATES = "pirates"
+EV_PIRATES_REPELLED = "pirates_repelled"
+PIRATE_DEFAULT_NAME = "пираты"
+PIRATE_LOG_EVENT_TYPE = "sea_pirates"
+MSG_PIRATES = "К кораблю «{ship}» подходит пиратский корабль — пираты идут на абордаж!"
+MSG_PIRATES_BATTLE = "Пираты «{monster}» на палубе — защищайте корабль!"
+MSG_PIRATES_GUARDS = "Охрана корабля «{ship}» отбила пиратов «{monster}»"
+MSG_PIRATES_PLUNDER = "Пираты «{monster}» взяли корабль «{ship}» на абордаж без боя — защищать его было некому"
+MSG_PIRATES_WON = "Пираты отбиты! «{monster}» уходят ни с чем"
+MSG_PIRATES_LOST = "Пираты «{monster}» одолели вас и грабят корабль"
+MSG_PIRATES_MARKS = "Пираты «{monster}» отняли у вас {marks} марок"
+MSG_PIRATES_CARGO = "Пираты «{monster}» забрали {units} ед. груза с корабля «{ship}»"
 
 
 def now_utc() -> datetime:
@@ -144,6 +167,73 @@ def roll_monster(db: Session, zone_id: int, params: "sea_crud.SeaParams", rng) -
     return None
 
 
+def _pirate_sea(db: Session, zone_id: int) -> Optional["models.SeaPirateSea"]:
+    """The NPC pirate config of the zone's sea (LS region), None when the zone has no sea / no row / no 056 table."""
+    import sea_weather                                  # late: sea_weather imports sea_crud (heavy chain)
+    try:
+        with db.begin_nested():
+            region_id = sea_weather.zone_seas(db, [int(zone_id)]).get(int(zone_id))
+            if not region_id:
+                return None
+            return db.get(models.SeaPirateSea, int(region_id))
+    except DBAPIError:
+        return None
+
+
+def is_harbour_zone(db: Session, zone_id: int) -> bool:
+    """D8: «harbour waters» = the ``port_sea_zone_id`` of any port (a missing column → False)."""
+    rows = sea_crud._rows(db, "SELECT id FROM Locations WHERE is_port = 1 AND port_sea_zone_id = :z LIMIT 1",
+                          {"z": int(zone_id)})
+    return bool(rows)
+
+
+def _season_mult(db: Session, params: "sea_crud.SeaParams", now: datetime):
+    import sea_weather
+    try:
+        with db.begin_nested():
+            season = sea_weather.current_season(db, now)
+    except Exception:                                   # no calendar → neutral multiplier
+        season = None
+    return oc.pirate_season_mult(season, params)
+
+
+def roll_pirates(db: Session, ship: "models.SeaShip", params: "sea_crud.SeaParams", rng,
+                 now: datetime) -> Optional[MonsterPick]:
+    """FEAT-217 §3.7: the NPC pirate attack on the effective entry into ``current_zone_id`` (None = no attack). Only a
+    sailing ship at sea; the zone's sea has an enabled ``sea_pirate_seas`` row; D8: never in harbour waters while
+    ``pirate_skip_harbour_zones`` is on; chance = ``pirate_chance(attack_pct, season mult)``; the template is a random
+    existing one of ``mob_template_ids``. ``max_active`` of the pick = the sea's ``pack_size``."""
+    zone_id = _i(ship.current_zone_id)
+    if not zone_id or ship.status != sea_core.STATUS_SAILING or ship.docked_port_id:
+        return None
+    sea = _pirate_sea(db, zone_id)
+    if sea is None or not sea.is_enabled or float(sea.attack_pct or 0) <= 0:
+        return None
+    templates = _ids(sea.mob_template_ids)
+    if not templates:
+        return None
+    if params.pirate_skip_harbour_zones and is_harbour_zone(db, zone_id):
+        return None
+    chance = oc.pirate_chance(sea.attack_pct, _season_mult(db, params, now))
+    if chance <= 0 or rng.random() >= float(chance):
+        return None
+    names = {int(r[0]): r[1] for r in db.query(models.MobTemplate.id, models.MobTemplate.name)
+             .filter(models.MobTemplate.id.in_(templates)).all()}
+    existing = [t for t in templates if t in names]
+    if not existing:
+        logger.warning("sea zone %s: NPC pirate templates %s do not exist", zone_id, templates)
+        return None
+    template_id = existing[rng.randrange(len(existing))]
+    pack = sea_core.clamp(_i(sea.pack_size) or 1, oc.PIRATE_PACK_SIZE_RANGE)
+    return MonsterPick(int(template_id), (names[template_id] or "").strip() or PIRATE_DEFAULT_NAME, pack)
+
+
+def has_guards(ship: "models.SeaShip") -> bool:
+    """D3: merchant guards aboard (a line ship with ``guard_count > 0``) — they repel NPC pirates without a battle
+    (mob vs mob battles are not supported)."""
+    return not sea_crud.is_owned(ship) and _i(getattr(ship, "guard_count", 0)) > 0
+
+
 def _health(db: Session, character_id: int) -> Optional[int]:
     """``character_attributes.current_health`` (None = unknown: no table / row — battle-service re-checks)."""
     rows = sea_crud._rows(db, "SELECT current_health FROM character_attributes WHERE character_id = :c",
@@ -181,6 +271,13 @@ def has_active_raid(db: Session, ship_id: int) -> bool:
         is not None
 
 
+def has_active_fight(db: Session, ship_id: int) -> bool:
+    """FEAT-217 §3.7: a monster / NPC pirate raid on the deck OR a boarding where the ship is the attacker or the
+    victim (holds the ship; no new attack is rolled meanwhile)."""
+    import sea_boarding                                 # late: sea_boarding imports this module
+    return has_active_raid(db, ship_id) or sea_boarding.has_active_boarding(db, ship_id)
+
+
 def attack_key(ship: "models.SeaShip") -> str:
     """One attack per zone entry: ship, trip, position, zone and the entry's timer (a drift resets ``leg_pos``)."""
     stamp = int(ship.next_zone_at.timestamp() // 60) if ship.next_zone_at is not None else 0
@@ -188,10 +285,11 @@ def attack_key(ship: "models.SeaShip") -> str:
 
 
 def plan_raid(db: Session, ship: "models.SeaShip", pick: MonsterPick, player_ids: Sequence[int],
-              now: datetime, caravan_ids: Optional[Sequence[int]] = None) -> List["models.SeaRaid"]:
+              now: datetime, caravan_ids: Optional[Sequence[int]] = None,
+              kind: str = oc.RAID_KIND_MONSTER) -> List["models.SeaRaid"]:
     """Insert one ``starting`` row per battle group (no commit). A duplicate entry (UNIQUE attack_key + group) →
     ``[]`` — the attack has already been planned. FEAT-215 §3.5: ``caravan_ids`` = the caravans in the hold at this
-    moment, written on every group row (None / empty → NULL: no cargo to lose)."""
+    moment, written on every group row (None / empty → NULL: no cargo to lose). FEAT-217: ``kind`` monster | pirate."""
     key = attack_key(ship)
     cargo = sorted({int(c) for c in caravan_ids}) if caravan_ids else None
     rows: List["models.SeaRaid"] = []
@@ -203,7 +301,7 @@ def plan_raid(db: Session, ship: "models.SeaShip", pick: MonsterPick, player_ids
                                      mob_template_id=int(pick.template_id), monster_name=pick.name,
                                      player_ids=[int(c) for c in group], status=sea_core.RAID_STARTING,
                                      mobs_despawned=False, created_at=now,
-                                     caravan_ids=list(cargo) if cargo else None)
+                                     caravan_ids=list(cargo) if cargo else None, kind=kind)
                 db.add(row)
                 rows.append(row)
             db.flush()
@@ -211,6 +309,28 @@ def plan_raid(db: Session, ship: "models.SeaShip", pick: MonsterPick, player_ids
         logger.info("sea ship %s: attack %s already planned", ship.id, key)
         return []
     return rows
+
+
+def plan_plunder(db: Session, ship: "models.SeaShip", pick: MonsterPick, now: datetime,
+                 caravan_ids: Optional[Sequence[int]] = None) -> Optional["models.SeaRaid"]:
+    """D3: nobody on deck can fight and there are no guards → the NPC pirates plunder without a battle: ONE final
+    ``lost`` row (no players, no mobs, no marks — ``loot_done``), so the cargo loss (``cargo_followups``) and the hull
+    (``sea_owned_pass`` pending reader) go through the ordinary paths. No commit; a duplicate entry → None."""
+    cargo = sorted({int(c) for c in caravan_ids}) if caravan_ids else None
+    row = models.SeaRaid(ship_id=int(ship.id), attack_key=attack_key(ship), group_no=0,
+                         deck_location_id=int(ship.deck_location_id), zone_id=_i(ship.current_zone_id),
+                         mob_template_id=int(pick.template_id), monster_name=pick.name, player_ids=[],
+                         placed_ids=[], mob_ids=[], status=sea_core.RAID_LOST, mobs_despawned=True, created_at=now,
+                         started_at=now, ended_at=now, caravan_ids=list(cargo) if cargo else None,
+                         kind=oc.RAID_KIND_PIRATE, loot_done=True)
+    try:
+        with db.begin_nested():
+            db.add(row)
+            db.flush()
+    except IntegrityError:
+        logger.info("sea ship %s: attack %s already planned", ship.id, row.attack_key)
+        return None
+    return row
 
 
 # =====================================================================================================================
@@ -241,14 +361,22 @@ def _claim_start(db: Session, raid_id: int) -> bool:
     return (result.rowcount or 0) == 1
 
 
+def is_pirate(raid: "models.SeaRaid") -> bool:
+    return (getattr(raid, "kind", None) or oc.RAID_KIND_MONSTER) == oc.RAID_KIND_PIRATE
+
+
 def _spawn(db: Session, raid: "models.SeaRaid") -> List[int]:
     """Spawn the pack (``crud.spawn_mob_from_template`` commits per mob); ``mob_ids`` is stored after each one so a
     crash never leaks an untracked monster."""
     import crud                                         # late: crud imports half of the service
     raid_id, template_id = int(raid.id), int(raid.mob_template_id)
     deck = int(raid.deck_location_id)
-    max_active = db.execute(text("SELECT max_active FROM location_mob_spawns WHERE mob_template_id = :t "
-                                 "AND location_id = :l"), {"t": template_id, "l": _i(raid.zone_id)}).scalar()
+    if is_pirate(raid):                                 # FEAT-217: the pack size of the sea's pirate config
+        sea = _pirate_sea(db, _i(raid.zone_id))
+        max_active = sea.pack_size if sea is not None else None
+    else:
+        max_active = db.execute(text("SELECT max_active FROM location_mob_spawns WHERE mob_template_id = :t "
+                                     "AND location_id = :l"), {"t": template_id, "l": _i(raid.zone_id)}).scalar()
     count = sea_core.pack_size(_i(max_active) or 1, len(_ids(raid.player_ids)))
     db.rollback()
     spawned: List[int] = []
@@ -333,6 +461,7 @@ def start_raid(db: Session, raid_id: int, now: Optional[datetime] = None) -> Sta
             return out
         players = _ids(raid.player_ids)
         ship_id, deck, monster = int(raid.ship_id), int(raid.deck_location_id), raid.monster_name or "монстр"
+        pirate = is_pirate(raid)
         mob_ids = _spawn(db, raid)
     except Exception:
         db.rollback()
@@ -364,7 +493,8 @@ def start_raid(db: Session, raid_id: int, now: Optional[datetime] = None) -> Sta
             logger.exception("sea raid %s: mark fighting failed (attempt %s)", raid_id, attempt + 1)
     out.status, out.battle_id = START_FIGHTING, battle_id
     try:
-        out.notices = _notices(db, placed, MSG_RAID_BATTLE.format(monster=monster), ship_id, EV_RAID,
+        message, event = (MSG_PIRATES_BATTLE, EV_PIRATES) if pirate else (MSG_RAID_BATTLE, EV_RAID)
+        out.notices = _notices(db, placed, message.format(monster=monster), ship_id, event,
                                battle_id=battle_id, location_id=deck, sea_raid_id=int(raid_id))
     except Exception:
         db.rollback()
@@ -446,13 +576,16 @@ def settle(db: Session, raid_id: int, *, battle_id: Optional[int], winner_team: 
         raid.battle_id = int(battle_id)
     players = _ids(raid.placed_ids) or _ids(raid.player_ids)
     monster, ship_id = raid.monster_name or "монстр", int(raid.ship_id)
+    pirate = is_pirate(raid)
     db.flush()
     result = SettleResult(status, int(raid_id))
     if status == sea_core.RAID_WON:
-        result.notices = _notices(db, players, MSG_WON.format(monster=monster), ship_id, EV_RAID_WON,
+        message, event = (MSG_PIRATES_WON, EV_PIRATES_REPELLED) if pirate else (MSG_WON, EV_RAID_WON)
+        result.notices = _notices(db, players, message.format(monster=monster), ship_id, event,
                                   sea_raid_id=int(raid_id))
     elif status == sea_core.RAID_LOST:
-        result.notices = _notices(db, players, MSG_LOST.format(monster=monster), ship_id, EV_RAID_LOST,
+        message, event = (MSG_PIRATES_LOST, EV_PIRATES) if pirate else (MSG_LOST, EV_RAID_LOST)
+        result.notices = _notices(db, players, message.format(monster=monster), ship_id, event,
                                   sea_raid_id=int(raid_id))
     db.commit()
     logger.info("sea raid %s settled: %s (battle %s, winner %s)", raid_id, status, battle_id, winner_team)
@@ -473,6 +606,7 @@ def battle_result(db: Session, *, battle_id: int, raid_id: int, winner_team: Opt
             db.rollback()
             logger.exception("sea raid %s: monsters not despawned, retried by the sea pass", raid_id)
         settle_cargo_of_raid(db, raid_id, now)
+        loot_pirate_raid_safe(db, raid_id, now)
     return result.status
 
 
@@ -560,6 +694,7 @@ def _poll_one(db: Session, raid_id: int, now: datetime) -> bool:
     if outcome.status in sea_core.RAID_FINAL_STATUSES:
         despawn_mobs(db, raid_id)
         settle_cargo_of_raid(db, raid_id, now)
+        loot_pirate_raid_safe(db, raid_id, now)
         return True
     return False
 
@@ -568,7 +703,8 @@ def raid_followups(factory: SessionFactory, now: Optional[datetime] = None) -> D
     """End of the sea pass (each step best effort): unstarted rows, stale ``starting`` rows, lost callbacks of
     ``fighting`` rows, final rows with monsters still spawned."""
     now = now or now_utc()
-    stats = {"raid_started": 0, "raid_expired": 0, "raid_polled": 0, "raid_despawned": 0, "cargo_settled": 0}
+    stats = {"raid_started": 0, "raid_expired": 0, "raid_polled": 0, "raid_despawned": 0, "cargo_settled": 0,
+             "pirate_looted": 0}
     db = factory()
     try:
         stats["raid_started"] = sum(1 for r in start_pending(db, None, now) if r.status == START_FIGHTING)
@@ -587,6 +723,7 @@ def raid_followups(factory: SessionFactory, now: Optional[datetime] = None) -> D
         factory, f"SELECT id FROM sea_raids WHERE mobs_despawned = 0 AND status IN ({final}) ORDER BY id LIMIT :n",
         {f"f{i}": s for i, s in enumerate(sea_core.RAID_FINAL_STATUSES)}, despawn_mobs, "despawn")
     stats["cargo_settled"] = cargo_followups(factory, now)
+    stats["pirate_looted"] = pirate_loot_followups(factory, now)
     return stats
 
 
@@ -607,7 +744,10 @@ class CargoLoss:
     notices: List[law_notify.Notice] = field(default_factory=list)
 
 
-def _loss_pct(db: Session) -> float:
+def _loss_pct(db: Session, kind: Optional[str] = None) -> float:
+    """Cargo share of a lost attack: ``caravan_sea_loss_pct`` (monsters) / ``pirate_cargo_loss_pct`` (FEAT-217)."""
+    if kind == oc.RAID_KIND_PIRATE:
+        return float(sea_crud.load_params(db).pirate_cargo_loss_pct or 0)
     import econ_tick                                  # late: econ_tick imports most of the service
     return float(getattr(econ_tick.load_params(db), "caravan_sea_loss_pct", 0.0) or 0.0)
 
@@ -650,10 +790,11 @@ def apply_cargo_loss(db: Session, key: str, now: Optional[datetime] = None) -> C
     cargo = sorted({c for r in rows for c in _ids(r.caravan_ids)})
     ship_id = int(rows[0].ship_id)
     monster = rows[0].monster_name or "монстр"
+    kind = getattr(rows[0], "kind", None) or oc.RAID_KIND_MONSTER
     result = CargoLoss(CARGO_APPLIED)
     hit: List[tuple] = []
     if cargo and lost > 0:
-        pct = max(0.0, min(100.0, _loss_pct(db)))
+        pct = max(0.0, min(100.0, _loss_pct(db, kind)))
         C = models.EconCaravan
         caravans = sea_crud._locked(db.query(C).filter(C.id.in_(cargo), C.status == caravan_crud.STATUS_IN_TRANSIT)
                                     .order_by(C.id), db).all()
@@ -677,7 +818,8 @@ def apply_cargo_loss(db: Session, key: str, now: Optional[datetime] = None) -> C
         ship_name = db.execute(text("SELECT name FROM sea_ships WHERE id = :s"), {"s": ship_id}).scalar() or "корабль"
         escorts = _escorts_by_caravan(db, [c for c, _u in hit])
         for caravan_id, units in hit:
-            message = MSG_CARGO_SUNK.format(monster=monster, units=f"{units:g}", ship=ship_name)
+            template = MSG_PIRATES_CARGO if kind == oc.RAID_KIND_PIRATE else MSG_CARGO_SUNK
+            message = template.format(monster=monster, units=f"{units:g}", ship=ship_name)
             for character_id, user_id in escorts.get(caravan_id, []):
                 result.notices.append(escort_crud._notice(user_id, message, character_id, caravan_id,
                                                           event=EV_CARGO_SUNK, ship_id=ship_id))
@@ -740,6 +882,108 @@ def cargo_followups(factory: SessionFactory, now: Optional[datetime] = None) -> 
     finally:
         db.close()
     return sum(1 for k in keys if apply_cargo_loss_tx(factory, k, now).status == CARGO_APPLIED)
+
+
+# =====================================================================================================================
+# FEAT-217 D3: marks taken by NPC pirates (own transaction; after the settlement)
+# =====================================================================================================================
+
+LOOT_DONE = "done"
+LOOT_SKIPPED = "skipped"
+LOOT_BUSY = "busy"                                    # an economy run is running — retried by the pass
+
+
+def _players_only(db: Session, ids: Sequence[int]) -> List[int]:
+    ids = sorted({int(i) for i in ids})
+    if not ids:
+        return []
+    ph, params = core.in_params("c", ids)
+    return [int(r[0]) for r in db.execute(text(
+        f"SELECT id FROM characters WHERE id IN ({ph}) AND is_npc = 0 ORDER BY id"), params).fetchall()]
+
+
+def loot_pirate_raid(db: Session, raid_id: int, now: Optional[datetime] = None) -> Tuple[str, Dict[int, int]]:
+    """A ``lost`` NPC pirate group (``loot_done = 0``): each placed player loses ``pirate_marks_pct`` of the locked
+    balance to the world treasury («Казна Скитальцев»), one ``sea_boarding_loot`` op per loser (key
+    ``sea_raid:r<id>:c<loser>``; 0 → no op). Lock order: sea_raids (claim ``loot_done``) → characters (one sorted
+    call) → econ_accounts. Postponed while an economy run is running. Commits and publishes the notices."""
+    import caravan_raid_crud
+    import sea_boarding
+    now = now or now_utc()
+    raid = db.get(models.SeaRaid, int(raid_id))
+    if raid is None or not is_pirate(raid) or raid.loot_done or raid.status != sea_core.RAID_LOST:
+        db.rollback()
+        return LOOT_SKIPPED, {}
+    if sea_boarding._economy_running(db):
+        db.rollback()
+        return LOOT_BUSY, {}
+    losers = _players_only(db, _ids(raid.placed_ids) or _ids(raid.player_ids))
+    monster, ship_id = raid.monster_name or PIRATE_DEFAULT_NAME, int(raid.ship_id)
+    db.rollback()
+    taken: Dict[int, int] = {}
+    notices: List[law_notify.Notice] = []
+    try:
+        claimed = db.execute(text("UPDATE sea_raids SET loot_done = 1 WHERE id = :id AND loot_done = 0 "
+                                  "AND status = :s AND kind = :k"),
+                             {"id": int(raid_id), "s": sea_core.RAID_LOST, "k": oc.RAID_KIND_PIRATE})
+        if (claimed.rowcount or 0) != 1:
+            db.rollback()
+            return LOOT_SKIPPED, {}
+        if losers:
+            caravan_raid_crud._lock_characters(db, losers)
+            pct = sea_crud.load_params(db).pirate_marks_pct
+            for loser in losers:
+                balance = _i(db.execute(text("SELECT currency_balance FROM characters WHERE id = :c"),
+                                        {"c": loser}).scalar())
+                amount = oc.marks_take(balance, pct)
+                if amount <= 0:
+                    continue
+                try:
+                    econ_ledger.post_operation(
+                        db, op_type=core.OP_SEA_BOARDING_LOOT,
+                        legs=[econ_ledger.Leg(econ_ledger.AccountRef.character(loser), econ_ledger.AccountRef.world(),
+                                              int(amount))],
+                        source_service=sea_crud.SOURCE_SERVICE, idempotency_key=f"sea_raid:r{int(raid_id)}:c{loser}",
+                        apply_tax=False, metadata={"sea_raid_id": int(raid_id), "loser_id": loser, "pct": str(pct)})
+                except econ_ledger.DuplicateOperation:
+                    continue
+                taken[loser] = int(amount)
+                db.add(models.CharacterLog(character_id=loser, event_type=PIRATE_LOG_EVENT_TYPE,
+                                           description=MSG_PIRATES_MARKS.format(monster=monster, marks=amount),
+                                           metadata_={"sea_raid_id": int(raid_id), "marks": -int(amount)}))
+            users = _user_ids(db, list(taken))
+            notices = [sea_crud.notice(users.get(c), MSG_PIRATES_MARKS.format(monster=monster, marks=m), c, ship_id,
+                                       EV_PIRATES, sea_raid_id=int(raid_id)) for c, m in sorted(taken.items())]
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    if notices:
+        law_notify.publish(notices)
+    if taken:
+        logger.info("sea raid %s: NPC pirates took marks %s", raid_id, taken)
+    return LOOT_DONE, taken
+
+
+def loot_pirate_raid_safe(db: Session, raid_id: int, now: Optional[datetime] = None) -> None:
+    """:func:`loot_pirate_raid` after a callback / poll settlement; never raises (the pass retries)."""
+    try:
+        loot_pirate_raid(db, raid_id, now)
+    except Exception:
+        db.rollback()
+        logger.exception("sea raid %s: pirate marks failed (the sea pass retries)", raid_id)
+
+
+def pirate_loot_followups(factory: SessionFactory, now: Optional[datetime] = None) -> int:
+    """Pass fallback: lost NPC pirate groups whose marks are not taken yet (a missing 056 column → 0)."""
+    now = now or now_utc()
+    try:
+        return _each(factory, "SELECT id FROM sea_raids WHERE kind = :k AND status = :s AND loot_done = 0 "
+                              "ORDER BY id LIMIT :n", {"k": oc.RAID_KIND_PIRATE, "s": sea_core.RAID_LOST},
+                     lambda db, rid: loot_pirate_raid(db, rid, now)[0] == LOOT_DONE, "pirate marks")
+    except DBAPIError:
+        logger.warning("sea pass: unlooted pirate raids unreadable", exc_info=True)
+        return 0
 
 
 # =====================================================================================================================

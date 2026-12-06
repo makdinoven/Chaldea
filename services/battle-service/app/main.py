@@ -16,6 +16,7 @@ from schemas import (
     PackAttack, PartyPackAttack,
     CaravanRaidBattleCreate, CaravanRaidBattleCreated, CustomsFightCreate,
     SeaRaidBattleCreate, SeaRaidBattleCreated,
+    SeaBoardingBattleCreate, SeaBoardingBattleCreated,
     PvpInviteRequest, PvpInviteResponse, PvpRespondRequest, PvpRespondAcceptResponse,
     PendingInvitationsResponse, IncomingInvitation, OutgoingInvitation,
     CancelInvitationResponse, InBattleResponse,
@@ -947,7 +948,8 @@ async def _is_activity_locked(db, character_id: int) -> bool:
 
 async def _assemble_battle(db, player_ids, teams, battle_type, location_id, dungeon_session_id=None,
                           law_encounter_id=None, caravan_raid_id=None,
-                          autobattle_forbidden_character_ids=None, sea_raid_id=None):
+                          autobattle_forbidden_character_ids=None, sea_raid_id=None,
+                          sea_boarding_id=None):
     """Create the Battle + participants, init Redis state, register NPCs.
 
     Shared by the public create endpoint and the party-start flow. Validation
@@ -964,6 +966,9 @@ async def _assemble_battle(db, player_ids, teams, battle_type, location_id, dung
     # FEAT-214: the sea-raid tag, same rule.
     if sea_raid_id is not None:
         tag["sea_raid_id"] = sea_raid_id
+    # FEAT-217: the boarding tag, same rule.
+    if sea_boarding_id is not None:
+        tag["sea_boarding_id"] = sea_boarding_id
     battle_obj, participant_objs = await create_battle(
         db, player_ids, teams, battle_type=battle_type, location_id=location_id,
         dungeon_session_id=dungeon_session_id, **tag,
@@ -2325,6 +2330,137 @@ async def _notify_sea_battle_end(db, battle_id: int, winner_team, aborted: bool 
     asyncio.create_task(_post_sea_callback(payload))
 
 
+# ---------------------------------------------------------------------------
+# FEAT-217: boarding battles. A player pirate ship boards another ship; character-service
+# splits both decks into battle groups and asks battle-service for one fight per group.
+# Nobody is moved: the boarding party stays on the pirate deck, the defenders on the victim
+# deck (= the battle's location). Participant access (state / actions / WS) is by ownership,
+# so a participant need not stand at the battle's location.
+# ---------------------------------------------------------------------------
+BOARDING_ATTACKER_TEAM = 0
+BOARDING_DEFENDER_TEAM = 1
+BOARDING_GUARDS_UNAVAILABLE = "Охрана корабля недоступна"
+BOARDING_NO_ATTACKERS = "Абордажной команде некому идти в бой"
+BOARDING_NO_DEFENDERS = "Палубу некому защищать"
+BOARDING_JOIN_FORBIDDEN = "К абордажному бою нельзя присоединиться"
+
+
+@router.post(
+    "/internal/sea-boarding",
+    response_model=SeaBoardingBattleCreated,
+    status_code=201,
+    dependencies=[Depends(verify_internal_token)],
+)
+async def internal_create_sea_boarding_battle(
+    body: SeaBoardingBattleCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    """FEAT-217 section 3.8 (B1): one battle group of a boarding (character-service only).
+
+    Server-initiated: no post gate, no ownership. Defenders + guards > 5 -> 400. Guards = NPC
+    mobs spawned on the victim deck (`_ensure_caravan_guards` -> 409). Team 0 = attackers, each
+    silently skipped unless `_sea_fighter_available` on `attacker_location_id` (none -> 409);
+    team 1 = defenders skipped unless `_sea_fighter_available` on `location_id`, + the guards
+    (no defender and no guard -> 409, character-service treats it as a free win). The battle is
+    `pve` at `location_id` (victim deck), tagged `sea_boarding_id`; its end is reported to
+    character-service (`_notify_sea_boarding_end`). Rewards / loss = the ordinary PvE end."""
+    guard_ids = list(body.guard_mob_ids or [])
+    defender_requested = list(dict.fromkeys(body.defender_character_ids or []))  # dedupe, keep order
+    if len(guard_ids) + len(defender_requested) > settings.BATTLE_MAX_TEAM_SIZE:
+        raise HTTPException(
+            400,
+            f"В одной команде не может быть больше {settings.BATTLE_MAX_TEAM_SIZE} участников",
+        )
+    loc = body.location_id
+    if guard_ids:
+        await _ensure_caravan_guards(db, guard_ids, loc, message=BOARDING_GUARDS_UNAVAILABLE)
+
+    taken = set(guard_ids)
+    attackers = []
+    for cid in dict.fromkeys(body.attacker_character_ids):
+        if cid in taken:
+            continue
+        if await _sea_fighter_available(db, cid, body.attacker_location_id):
+            attackers.append(cid)
+            taken.add(cid)
+    if not attackers:
+        raise HTTPException(409, BOARDING_NO_ATTACKERS)
+
+    defenders = []
+    for cid in defender_requested:
+        if cid in taken:
+            continue
+        if await _sea_fighter_available(db, cid, loc):
+            defenders.append(cid)
+            taken.add(cid)
+    if not defenders and not guard_ids:
+        raise HTTPException(409, BOARDING_NO_DEFENDERS)
+
+    player_ids = attackers + defenders + guard_ids
+    teams = ([BOARDING_ATTACKER_TEAM] * len(attackers)
+             + [BOARDING_DEFENDER_TEAM] * (len(defenders) + len(guard_ids)))
+    battle_obj, participant_objs, first_actor_pid, deadline = await _assemble_battle(
+        db, player_ids, teams, "pve", loc, sea_boarding_id=body.sea_boarding_group_id,
+    )
+    return SeaBoardingBattleCreated(
+        battle_id=battle_obj.id,
+        participants=[p.id for p in participant_objs],
+        next_actor=first_actor_pid,
+        deadline_at=deadline,
+        attacker_character_ids=attackers,
+        defender_character_ids=defenders,
+    )
+
+
+async def _get_sea_boarding_id(db, battle_id: int):
+    row = (await db.execute(
+        text("SELECT sea_boarding_id FROM battles WHERE id = :bid"),
+        {"bid": battle_id},
+    )).fetchone()
+    value = row[0] if row else None
+    return value if isinstance(value, int) else None
+
+
+async def _post_sea_boarding_callback(payload: dict) -> None:
+    """Fire-and-forget POST to character-service with 3 retries. A miss is not fatal: the
+    sea pass polls GET /battles/internal/{id}/result for `fighting` boarding groups."""
+    url = f"{settings.CHARACTER_SERVICE_URL}/characters/internal/sea/boarding-result"
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(url, json=payload, headers=_internal_token_headers())
+            if resp.status_code < 500:
+                if resp.status_code >= 400:
+                    logger.warning(
+                        "Boarding callback for battle %s answered %s: %s",
+                        payload.get("battle_id"), resp.status_code, resp.text[:200],
+                    )
+                return
+        except httpx.RequestError as e:
+            logger.warning("Boarding callback for battle %s failed: %s", payload.get("battle_id"), e)
+        await asyncio.sleep(1 + attempt * 2)
+    logger.error("Boarding callback for battle %s gave up after retries", payload.get("battle_id"))
+
+
+async def _notify_sea_boarding_end(db, battle_id: int, winner_team, aborted: bool = False) -> None:
+    """FEAT-217: if this is a boarding battle, report the outcome to character-service (I1).
+    No-op for every battle without the `sea_boarding_id` tag."""
+    try:
+        group_id = await _get_sea_boarding_id(db, battle_id)
+    except Exception as e:  # never break the battle ending over the callback
+        logger.error("Boarding callback lookup failed for battle %s: %s", battle_id, e)
+        return
+    if group_id is None:
+        return
+    payload = {
+        "battle_id": battle_id,
+        "sea_boarding_group_id": group_id,
+        "winner_team": winner_team,
+        "aborted": aborted,
+    }
+    asyncio.create_task(_post_sea_boarding_callback(payload))
+
+
 async def _post_faction_callback(payload: dict) -> None:
     """FEAT-207: fire-and-forget POST of a finished battle to character-service (kill points), 3 retries. A miss
     only loses the points of that battle (the endpoint is idempotent per battle, so retries are safe)."""
@@ -2494,6 +2630,8 @@ async def internal_battle_result(battle_id: int, db: AsyncSession = Depends(get_
     )
     sea_raid_id = getattr(battle, "sea_raid_id", None)
     sea_raid_id = sea_raid_id if isinstance(sea_raid_id, int) else None
+    sea_boarding_id = getattr(battle, "sea_boarding_id", None)
+    sea_boarding_id = sea_boarding_id if isinstance(sea_boarding_id, int) else None
     return {
         "battle_id": battle_id,
         "status": status,
@@ -2501,6 +2639,7 @@ async def internal_battle_result(battle_id: int, db: AsyncSession = Depends(get_
         "law_encounter_id": law_encounter_id,  # FEAT-198 (additive)
         "caravan_raid_id": caravan_raid_id,  # FEAT-211 (additive)
         "sea_raid_id": sea_raid_id,  # FEAT-214 (additive)
+        "sea_boarding_id": sea_boarding_id,  # FEAT-217 (additive)
         "winner_team": winner_team,
         "fallen_character_ids": fallen_character_ids,  # FEAT-212 (additive, caravan raids only)
         # Finished without history = force-finished (admin / abandonment).
@@ -3381,6 +3520,8 @@ async def _finalize_battle(
     await _notify_caravan_battle_end(db_session, battle_id, winner_team, state=battle_state)
     # FEAT-214: a sea raid reports its outcome (character-service settles the raid row, despawns).
     await _notify_sea_battle_end(db_session, battle_id, winner_team)
+    # FEAT-217: a boarding battle reports its outcome (character-service settles the group).
+    await _notify_sea_boarding_end(db_session, battle_id, winner_team)
     # FEAT-207: faction kill points (fire-and-forget; character-service decides who gets what)
     if winner_team is not None:
         await _notify_faction_battle_end(db_session, battle_id, battle_state, winner_team)
@@ -6281,6 +6422,8 @@ async def _force_finish_battle(
     await _notify_caravan_battle_end(db, battle_id, None, aborted=True)
     # FEAT-214: an aborted sea raid releases the ship hold and despawns the monsters.
     await _notify_sea_battle_end(db, battle_id, None, aborted=True)
+    # FEAT-217: an aborted boarding battle settles its group as aborted.
+    await _notify_sea_boarding_end(db, battle_id, None, aborted=True)
 
     logger.info("Battle %s force-finished (reason=%s)", battle_id, reason)
 
@@ -6845,6 +6988,9 @@ async def create_join_request(
         # FEAT-214: late boarders may only stand with the crew against the sea monsters.
         if isinstance(getattr(battle, "sea_raid_id", None), int) and req.team != SEA_CREW_TEAM:
             raise HTTPException(400, SEA_JOIN_TEAM)
+        # FEAT-217: boarding sides are fixed at the start (groups, loot and marks rely on it).
+        if isinstance(getattr(battle, "sea_boarding_id", None), int):
+            raise HTTPException(400, BOARDING_JOIN_FORBIDDEN)
 
         # 3. Character belongs to current user
         await verify_character_ownership(db, req.character_id, current_user.id)

@@ -24,6 +24,7 @@ export const NPC_ROLES = [
   { value: 'caravaneer', label: 'Караванщик' },
   { value: 'captain', label: 'Капитан' },
   { value: 'customs', label: 'Таможенник' },
+  { value: 'port_owner', label: 'Владелец порта' },
 ] as const;
 
 export const NPC_ROLE_LABELS: Record<string, string> = Object.fromEntries(
@@ -56,6 +57,7 @@ export const NPC_ROLE_ICONS: Record<string, string> = {
   caravaneer: '🐫',
   captain: '⚓',
   customs: '🛃',
+  port_owner: '⛵',
 };
 
 export const NPC_SEXES = [

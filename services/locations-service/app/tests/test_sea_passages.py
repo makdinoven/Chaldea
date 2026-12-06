@@ -159,7 +159,7 @@ class TestPassagesFor:
         world.add_pass()
         sea = _sea(world, PORT_A)
         assert sea.ship_id is None and sea.disembark == []
-        assert sea.docked_ships == [{"id": SHIP, "name": SHIP_NAME}]
+        assert sea.docked_ships == [{"id": SHIP, "name": SHIP_NAME, "is_owned": False}]
         assert sea.board == [{
             "id": DECK, "name": f"Корабль «{SHIP_NAME}»", "image_url": f"img/{DECK}.png", "recommended_level": 3,
             "energy_cost": 0, "passage": "board", "ship_id": SHIP, "access_label": None, "access_allowed": True,
@@ -169,19 +169,19 @@ class TestPassagesFor:
     def test_port_others_see_only_docked_ships(self, world, viewer):
         world.add_pass()
         sea = _sea(world, PORT_A, viewer=viewer)
-        assert sea.board == [] and sea.docked_ships == [{"id": SHIP, "name": SHIP_NAME}]
+        assert sea.board == [] and sea.docked_ships == [{"id": SHIP, "name": SHIP_NAME, "is_owned": False}]
 
     def test_inactive_ship_no_board_entry(self, world):
         world.add_pass()
         world.ship(is_active=0)
         sea = _sea(world, PORT_A)
-        assert sea.board == [] and sea.docked_ships == [{"id": SHIP, "name": SHIP_NAME}]
+        assert sea.board == [] and sea.docked_ships == [{"id": SHIP, "name": SHIP_NAME, "is_owned": False}]
 
     def test_two_ships_at_one_pier(self, world):
         world.ship(SHIP2, status="docked", docked_port_id=PORT_A, trip_no=7)
         world.add_pass(ship=SHIP2, first=8, last=8)
         sea = _sea(world, PORT_A)
-        assert sea.docked_ships == [{"id": SHIP, "name": SHIP_NAME}, {"id": SHIP2, "name": SHIP2_NAME}]
+        assert sea.docked_ships == [{"id": SHIP, "name": SHIP_NAME, "is_owned": False}, {"id": SHIP2, "name": SHIP2_NAME, "is_owned": False}]
         assert [b["ship_id"] for b in sea.board] == [SHIP2]
 
     def test_docked_deck_disembark_for_anyone(self, world):
@@ -443,7 +443,7 @@ class TestClientDetails:
         data = _details(world, PORT_A, character_id=CHAR)
         assert data["is_port"] is True and data["is_sea_zone"] is False and data["port_sea_zone_id"] == Z1
         assert data["ship_id"] is None
-        assert data["docked_ships"] == [{"id": SHIP, "name": SHIP_NAME}]
+        assert data["docked_ships"] == [{"id": SHIP, "name": SHIP_NAME, "is_owned": False}]
         nb = _by_id(data)
         assert set(nb) == {LAND, DECK}
         assert (nb[LAND]["passage"], nb[LAND]["ship_id"], nb[LAND]["energy_cost"]) == (None, None, 3)
@@ -456,13 +456,13 @@ class TestClientDetails:
         data = _details(world, PORT_A, character_id=CHAR,
                         user=UserRead(id=OTHER_USER, username="o", role="user", permissions=[]))
         assert set(_by_id(data)) == {LAND}
-        assert data["docked_ships"] == [{"id": SHIP, "name": SHIP_NAME}]
+        assert data["docked_ships"] == [{"id": SHIP, "name": SHIP_NAME, "is_owned": False}]
 
     def test_port_anonymous_does_not_see_board(self, world):
         world.add_pass()
         data = _details(world, PORT_A, character_id=CHAR, user=None)
         assert set(_by_id(data)) == {LAND}
-        assert data["docked_ships"] == [{"id": SHIP, "name": SHIP_NAME}]
+        assert data["docked_ships"] == [{"id": SHIP, "name": SHIP_NAME, "is_owned": False}]
 
     def test_port_without_pass_no_board(self, world):
         data = _details(world, PORT_A, character_id=CHAR)
@@ -522,7 +522,7 @@ class TestSecurity:
         world.ship(name=self.INJECTION)
         world.add_pass()
         data = _details(world, PORT_A, character_id=CHAR)
-        assert data["docked_ships"] == [{"id": SHIP, "name": self.INJECTION}]
+        assert data["docked_ships"] == [{"id": SHIP, "name": self.INJECTION, "is_owned": False}]
         assert _by_id(data)[DECK]["name"] == f"Корабль «{self.INJECTION}»"
         assert world.sql("SELECT COUNT(*) FROM sea_ships")[0][0] == 2
 

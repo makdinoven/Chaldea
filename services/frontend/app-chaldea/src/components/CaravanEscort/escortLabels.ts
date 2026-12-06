@@ -50,6 +50,8 @@ export const seaStageLabel = (
       return `Сошёл в порту ${alight ?? ''}`.trim() + ' — дальше по суше';
     case 'stranded':
       return 'Корабль потерян — караван возвращается';
+    case 'sunk':
+      return 'Корабль затонул — груз пропал';
     default:
       return null;
   }

@@ -1044,6 +1044,8 @@ class TestMigration011:
         heads = [r for r in revs if r not in parents]
         assert len(heads) == 1
         assert "011_battle_sea_raid" in revs
+        # FEAT-217: 012 builds on 011, so 011 is no longer the head.
+        assert heads == ["012_battle_sea_boarding"]
         # Only one migration builds on 010 (no branch).
         assert [r for r, d in revs.items() if d == "010_battle_caravan_raid"] == ["011_battle_sea_raid"]
         assert all(len(r) <= 32 for r in revs)

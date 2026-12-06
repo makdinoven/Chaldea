@@ -2344,6 +2344,22 @@ class SeaShip(Base):
     storm_post_floor_id = Column(BigInteger, nullable=True)         # MAX(posts.id) at the stormy entry (relief)
     # FEAT-215 (054): hold size in caravans per trip (0 = the ship carries no cargo)
     cargo_capacity = Column(Integer, nullable=False, default=2, server_default="2")
+    # FEAT-217 (056): own ships (kind owned, owner = captain), hull / sinking, merchant guards (sea_owned_core)
+    kind = Column(String(10), nullable=False, default="line", server_default="line")     # line | owned
+    owner_character_id = Column(Integer, nullable=True)             # characters.id (owned ships)
+    class_id = Column(BigInteger, nullable=True)                    # sea_ship_classes.id (owned ships)
+    home_port_id = Column(BigInteger, nullable=True)                # owned: port of purchase; line: NULL (= stop 0)
+    hull_max = Column(Integer, nullable=False, default=300, server_default="300")
+    hull = Column(Integer, nullable=False, default=300, server_default="300")
+    guard_count = Column(Integer, nullable=False, default=0, server_default="0")        # line: guard mobs (0..5)
+    npc_sailors = Column(Integer, nullable=False, default=0, server_default="0")        # owned: hired for departure
+    voyage_port_id = Column(BigInteger, nullable=True)              # owned: declared destination of trip_no + 1
+    ticket_price = Column(Integer, nullable=True)                   # owned: ticket price of the declared voyage
+    autopilot = Column(Boolean, nullable=False, default=False, server_default="0")
+    last_order_at = Column(DateTime, nullable=True)
+    sunk_at = Column(DateTime, nullable=True)
+    restore_ready_at = Column(DateTime, nullable=True)              # NULL while sunk = restore not paid (owned)
+    sink_count = Column(Integer, nullable=False, default=0, server_default="0")
 
     __table_args__ = (
         UniqueConstraint("deck_location_id", name="uq_sea_ships_deck"),
@@ -2352,6 +2368,8 @@ class SeaShip(Base):
         Index("ix_sea_ships_sail", "status", "next_zone_at"),
         Index("ix_sea_ships_port", "docked_port_id"),
         Index("ix_sea_ships_zone", "current_zone_id"),
+        Index("ix_sea_ships_owner", "owner_character_id"),
+        Index("ix_sea_ships_kind", "kind", "status"),
     )
 
 
@@ -2397,6 +2415,8 @@ class SeaPass(Base):
     status = Column(String(12), nullable=False)
     created_at = Column(DateTime, nullable=False)
     ended_at = Column(DateTime, nullable=True)
+    # FEAT-217 (056): own-ship ticket fare paid out of `sea_escrow` to the owner (sea_owner_payout op id)
+    payout_op_id = Column(BigInteger, nullable=True)
 
     __table_args__ = (
         Index("ix_sea_passes_ship", "ship_id", "status", "first_trip"),
@@ -2435,6 +2455,29 @@ class SeaSetting(Base):
     raid_chance_mult = Column(Numeric(4, 2), nullable=False, default=1, server_default="1.00")
     raid_hold_max_minutes = Column(Integer, nullable=False, default=120, server_default="120")
     raid_repelled_delay_minutes = Column(Integer, nullable=False, default=5, server_default="5")
+    # FEAT-217 (056): own ships, hull / sinking, boarding, NPC pirates (ranges in sea_core)
+    player_deck_region_id = Column(BigInteger, nullable=True)
+    owner_max_ships = Column(Integer, nullable=False, default=1, server_default="1")
+    npc_sailor_wage = Column(Integer, nullable=False, default=20, server_default="20")
+    owner_idle_minutes = Column(Integer, nullable=False, default=60, server_default="60")
+    autopilot_slow_mult = Column(Numeric(4, 2), nullable=False, default=2, server_default="2.00")
+    hull_storm_pct = Column(Numeric(5, 2), nullable=False, default=5, server_default="5")
+    hull_monster_pct = Column(Numeric(5, 2), nullable=False, default=10, server_default="10")
+    hull_pirate_pct = Column(Numeric(5, 2), nullable=False, default=15, server_default="15")
+    hull_boarding_pct = Column(Numeric(5, 2), nullable=False, default=20, server_default="20")
+    line_hull_max_default = Column(Integer, nullable=False, default=300, server_default="300")
+    sink_ko_minutes = Column(Integer, nullable=False, default=60, server_default="60")
+    restore_pct = Column(Numeric(5, 2), nullable=False, default=30, server_default="30")
+    restore_hours = Column(Integer, nullable=False, default=24, server_default="24")
+    boarding_marks_pct = Column(Numeric(5, 2), nullable=False, default=10, server_default="10")
+    piracy_wanted_points = Column(Integer, nullable=False, default=80, server_default="80")
+    pirate_cargo_loss_pct = Column(Numeric(5, 2), nullable=False, default=50, server_default="50")
+    pirate_marks_pct = Column(Numeric(5, 2), nullable=False, default=10, server_default="10")
+    pirate_skip_harbour_zones = Column(Boolean, nullable=False, default=True, server_default="1")
+    pirate_season_mult_spring = Column(Numeric(4, 2), nullable=False, default=1, server_default="1.00")
+    pirate_season_mult_summer = Column(Numeric(4, 2), nullable=False, default=1.5, server_default="1.50")
+    pirate_season_mult_autumn = Column(Numeric(4, 2), nullable=False, default=1, server_default="1.00")
+    pirate_season_mult_winter = Column(Numeric(4, 2), nullable=False, default=0.5, server_default="0.50")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -2513,12 +2556,128 @@ class SeaRaid(Base):
     # FEAT-215 (054): caravans in the hold when the attack was planned; cargo loss applied (or nothing to apply)
     caravan_ids = Column(JSON, nullable=True)
     cargo_settled_at = Column(DateTime, nullable=True)
+    # FEAT-217 (056): monster | pirate; victim hull damage applied by the ship pass; NPC pirate marks taken
+    kind = Column(String(10), nullable=False, default="monster", server_default="monster")
+    hull_applied_at = Column(DateTime, nullable=True)
+    loot_done = Column(Boolean, nullable=False, default=False, server_default="0")
 
     __table_args__ = (
         UniqueConstraint("attack_key", "group_no", name="uq_sea_raids_group"),
         Index("ix_sea_raids_ship", "ship_id", "status"),
         Index("ix_sea_raids_status", "status", "created_at"),
         Index("ix_sea_raids_battle", "battle_id"),
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# FEAT-217 own ships, boarding, NPC pirates (056). No FKs; see sea_owned_core.
+# ---------------------------------------------------------------------------------------------------------------------
+
+class SeaShipClass(Base):
+    """A ship class sold by the «Владелец порта» (admin-editable, never deleted: ``is_active``). Stats are copied
+    onto the ship at purchase; price / repair price / min crew are read live via ``sea_ships.class_id``."""
+
+    __tablename__ = "sea_ship_classes"
+
+    id = Column(_EconId, primary_key=True, autoincrement=True)
+    code = Column(String(32), nullable=False)
+    name = Column(String(100), nullable=False)
+    price = Column(Integer, nullable=False)
+    hull_max = Column(Integer, nullable=False)
+    capacity = Column(Integer, nullable=False)                      # passenger seats
+    crew_slots = Column(Integer, nullable=False)
+    min_crew = Column(Integer, nullable=False)
+    cargo_capacity = Column(Integer, nullable=False)
+    zone_minutes = Column(Integer, nullable=False)
+    repair_price_per_point = Column(Integer, nullable=False)
+    deck_image_url = Column(String(512), nullable=True)
+    sort_order = Column(Integer, nullable=False, default=0, server_default="0")
+    is_active = Column(Boolean, nullable=False, default=True, server_default="1")
+    created_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("code", name="uq_sea_ship_classes_code"),
+    )
+
+
+class SeaPirateSea(Base):
+    """Per-sea NPC pirate config, keyed by the locations-service ``Regions.id`` of the sea (like sea_storm_seas)."""
+
+    __tablename__ = "sea_pirate_seas"
+
+    region_id = Column(BigInteger, primary_key=True, autoincrement=False)
+    is_enabled = Column(Boolean, nullable=False, default=False, server_default="0")
+    attack_pct = Column(Numeric(5, 2), nullable=False, default=0, server_default="0")   # per effective zone entry
+    mob_template_ids = Column(JSON, nullable=False)                 # 1..10 mob templates (random pick per attack)
+    pack_size = Column(Integer, nullable=False, default=3, server_default="3")
+    updated_at = Column(DateTime, nullable=False)
+
+
+class SeaBoarding(Base):
+    """One attack of a player pirate ship on another ship: status starting | fighting | won | repelled | aborted.
+    ``active_attacker_id`` / ``active_victim_id`` = the ship ids while not final (UNIQUE → one boarding per ship),
+    NULL afterwards."""
+
+    __tablename__ = "sea_boardings"
+
+    id = Column(_EconId, primary_key=True, autoincrement=True)
+    attacker_ship_id = Column(BigInteger, nullable=False)
+    victim_ship_id = Column(BigInteger, nullable=False)
+    active_attacker_id = Column(BigInteger, nullable=True)
+    active_victim_id = Column(BigInteger, nullable=True)
+    zone_id = Column(BigInteger, nullable=False)
+    initiator_character_id = Column(Integer, nullable=False)
+    departure_port_id = Column(BigInteger, nullable=True)           # victim's departure port (crime region)
+    region_id = Column(BigInteger, nullable=True)
+    attacker_ids = Column(JSON, nullable=False)                     # planned players
+    defender_ids = Column(JSON, nullable=False)
+    guard_count = Column(Integer, nullable=False, default=0, server_default="0")
+    caravan_ids = Column(JSON, nullable=True)                       # victim hold snapshot
+    status = Column(String(12), nullable=False)
+    hull_damage = Column(Integer, nullable=False, default=0, server_default="0")
+    hull_applied_at = Column(DateTime, nullable=True)
+    loot_done = Column(Boolean, nullable=False, default=False, server_default="0")
+    law_done = Column(Boolean, nullable=False, default=False, server_default="0")
+    created_at = Column(DateTime, nullable=False)
+    started_at = Column(DateTime, nullable=True)
+    ended_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("active_victim_id", name="uq_sea_boardings_victim"),
+        UniqueConstraint("active_attacker_id", name="uq_sea_boardings_attacker"),
+        Index("ix_sea_boardings_status", "status", "created_at"),
+        Index("ix_sea_boardings_victim", "victim_ship_id", "status"),
+        Index("ix_sea_boardings_attacker", "attacker_ship_id", "status"),
+    )
+
+
+class SeaBoardingGroup(Base):
+    """One battle of a boarding: status starting | fighting | won (attackers) | lost | aborted | expired |
+    free_win."""
+
+    __tablename__ = "sea_boarding_groups"
+
+    id = Column(_EconId, primary_key=True, autoincrement=True)
+    boarding_id = Column(BigInteger, nullable=False)
+    group_no = Column(Integer, nullable=False)
+    attacker_ids = Column(JSON, nullable=False)
+    defender_ids = Column(JSON, nullable=False)
+    guard_mob_ids = Column(JSON, nullable=True)
+    guard_template_id = Column(Integer, nullable=True)
+    placed_attacker_ids = Column(JSON, nullable=True)
+    placed_defender_ids = Column(JSON, nullable=True)
+    battle_id = Column(BigInteger, nullable=True)
+    status = Column(String(10), nullable=False)
+    mobs_despawned = Column(Boolean, nullable=False, default=False, server_default="0")
+    created_at = Column(DateTime, nullable=False)
+    started_at = Column(DateTime, nullable=True)
+    ended_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("boarding_id", "group_no", name="uq_sea_boarding_groups"),
+        Index("ix_sea_boarding_groups_battle", "battle_id"),
+        Index("ix_sea_boarding_groups_status", "status", "created_at"),
     )
 
 

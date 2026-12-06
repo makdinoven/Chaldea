@@ -25,6 +25,7 @@ from datetime import datetime
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import caravan_escort_crud as escort_crud
@@ -81,6 +82,8 @@ def sea_pairs(db: Session) -> Dict[Tuple[int, int], SeaPair]:
     graph = sea_crud.zone_graph(db)
     out: Dict[Tuple[int, int], SeaPair] = {}
     for ship in ships:
+        if sea_crud.is_owned(ship):                     # FEAT-217: the planner never counts on own ships
+            continue
         stops = sea_crud.load_stops(db, ship.id)
         if len(stops) < 2:
             continue
@@ -210,11 +213,13 @@ def _port_name(db: Session, location_id) -> str:
     return (info.name if info is not None and info.name else None) or "—"
 
 
-def charge_freight(db: Session, caravan: "models.EconCaravan", ship_id: Optional[int], now: datetime) -> Optional[int]:
+def charge_freight(db: Session, caravan: "models.EconCaravan", ship_id: Optional[int], now: datetime,
+                   owner_id: Optional[int] = None) -> Optional[int]:
     """§3.7: the reserved freight leaves the escrow at unloading — to the boarding port's region treasury minus the
     country tax (an explicit leg: ``caravan_escrow`` is not a tax source), or wholly to the region / world treasury
     when the port has no country / region. Idempotent (``caravan:c<id>:freight``); F = 0 or already charged →
-    nothing. Returns the op id."""
+    nothing. Returns the op id. FEAT-217: on an own ship (``owner_id``) the whole freight goes to the owner (one leg
+    ``caravan_escrow → owner``, no tax; the owner's row is locked by the caller)."""
     amount = _i(caravan.freight)
     if amount <= 0 or _i(caravan.freight_paid) > 0:
         return None
@@ -222,7 +227,9 @@ def charge_freight(db: Session, caravan: "models.EconCaravan", ship_id: Optional
     region_id, country_id = econ_ledger.resolve_location(db, board)
     escrow = core.AccountRef.caravan_escrow()
     tax = 0
-    if region_id and country_id:
+    if owner_id:
+        legs = [core.Leg(escrow, core.AccountRef.character(int(owner_id)), amount)]
+    elif region_id and country_id:
         tax = min(amount, core.tax_amount(amount, econ_ledger.get_economy_settings(db).country_tax_rate))
         legs = [core.Leg(escrow, core.AccountRef.region(region_id), amount - tax),
                 core.Leg(escrow, core.AccountRef.country(country_id), tax)]
@@ -237,7 +244,7 @@ def charge_freight(db: Session, caravan: "models.EconCaravan", ship_id: Optional
             metadata={"caravan_id": int(caravan.id), "ship_id": int(ship_id) if ship_id else None,
                       "board_port_id": int(board) if board else None,
                       "alight_port_id": int(caravan.sea_alight_port_id) if caravan.sea_alight_port_id else None,
-                      "freight": amount, "tax": tax})
+                      "freight": amount, "tax": tax, "owner_id": int(owner_id) if owner_id else None})
         op_id = result.operation_id
     except econ_ledger.DuplicateOperation as exc:
         op_id = exc.operation_id
@@ -285,14 +292,35 @@ def _raided(db: Session, caravan_id: int) -> bool:
 
 UNLOAD = "unload"
 STRAND = "strand"
+RELEASE = "release"          # FEAT-217: an own ship puts a caravan back on the pier (stage ``waiting`` again)
+
+MSG_RELEASED = "Капитан корабля «{ship}» выгрузил караван обратно на причал «{port}» — ждём другой корабль"
+EV_CARGO_RELEASED = "cargo_released"
+
+
+def _release(caravan: "models.EconCaravan", port_id: int) -> None:
+    """FEAT-217: back to ``waiting`` at the boarding port (the original ``sea_waiting_since`` is kept)."""
+    caravan.sea_stage = caravan_crud.SEA_WAITING
+    caravan.sea_ship_id = None
+    caravan.sea_boarded_at = None
+    caravan.current_location_id = int(port_id)
+    caravan.next_move_at = None
+
+
+def _owner_of(ship: "models.SeaShip") -> Optional[int]:
+    """The owner of an own ship (freight payee, FEAT-217), else None."""
+    if not sea_crud.is_owned(ship):
+        return None
+    return _i(getattr(ship, "owner_character_id", None)) or None
 
 
 def _settle_hold(db: Session, ship: "models.SeaShip", caravans: Sequence["models.EconCaravan"],
-                 decide: Callable, now: datetime, out, deck_id: Optional[int] = None) -> int:
-    """Shared tail of :func:`dock_cargo` / :func:`strand_all`: ``decide(caravan) -> (UNLOAD | STRAND, location)`` or
-    None (stays aboard). Lock order: escorts → characters (one sorted call; with ``deck_id`` the deck players too, so
-    a later put-ashore of the deck only re-locks held rows) → accounts (freight). Returns the number of caravans that
-    left the hold."""
+                 decide: Callable, now: datetime, out, deck_id: Optional[int] = None,
+                 extra_ids: Sequence[int] = ()) -> int:
+    """Shared tail of :func:`dock_cargo` / :func:`strand_all`: ``decide(caravan) -> (UNLOAD | STRAND | RELEASE,
+    location)`` or None (stays aboard). Lock order: escorts → characters (one sorted call; with ``deck_id`` the deck
+    players too, so a later put-ashore of the deck only re-locks held rows; FEAT-217: + ``extra_ids`` and the owner of
+    an own ship, the freight payee) → accounts (freight). Returns the number of caravans that left the hold."""
     todo: List[Tuple["models.EconCaravan", str, int]] = []
     for c in caravans:
         if c.sea_stage != caravan_crud.SEA_ABOARD or _i(c.sea_ship_id) != int(ship.id):
@@ -303,12 +331,24 @@ def _settle_hold(db: Session, ship: "models.SeaShip", caravans: Sequence["models
     if not todo:
         return 0
     escorts = _lock_escorts(db, [c.id for c, _a, _l in todo])
-    chars = {int(ch.id): ch for ch in lock_characters(db, [cid for ids in escorts.values() for cid in ids],
-                                                      deck_id)}
+    owner_id = _owner_of(ship)
+    lock_ids = [cid for ids in escorts.values() for cid in ids] + [int(i) for i in extra_ids if i]
+    if owner_id:
+        lock_ids.append(owner_id)
+    chars = {int(ch.id): ch for ch in lock_characters(db, lock_ids, deck_id)}
+    if owner_id and owner_id not in chars:
+        owner_id = None                                  # the owner is gone: the freight goes the line-ship way
     params = _econ_params(db) if any(a == UNLOAD for _c, a, _l in todo) else None
     unloaded: List["models.EconCaravan"] = []
     for c, action, loc in todo:
         port_name = _port_name(db, loc)
+        if action == RELEASE:
+            _release(c, loc)
+            moved = _move_escorts(chars, escorts.get(int(c.id), []), c, loc)
+            _escort_notices(out, moved, MSG_RELEASED.format(ship=ship.name, port=port_name), c.id,
+                            EV_CARGO_RELEASED)
+            logger.info("sea ship %s: caravan %s released back to the pier %s", ship.id, c.id, loc)
+            continue
         if action == UNLOAD:
             _unload(c, now, params)
             unloaded.append(c)
@@ -322,14 +362,48 @@ def _settle_hold(db: Session, ship: "models.SeaShip", caravans: Sequence["models
             logger.warning("sea ship %s: caravan %s stranded at %s", ship.id, c.id, loc)
     db.flush()
     for c in unloaded:                                   # accounts last (§3.6)
-        charge_freight(db, c, ship.id, now)
+        charge_freight(db, c, ship.id, now, owner_id=owner_id)
         if customs_crud.at_post(c) and not customs_crud.start_inspection(db, c, now, params):
             _land_next(c, now, params)                   # FEAT-216: inspection 0 min — duty only, then as usual
     db.flush()
     return len(todo)
 
 
-def dock_cargo(db: Session, ship: "models.SeaShip", now: datetime, out) -> int:
+def _dock_cargo_owned(db: Session, ship: "models.SeaShip", caravans: Sequence["models.EconCaravan"], port: int,
+                      now: datetime, out, voyage_end: bool, extra_ids: Sequence[int]) -> int:
+    """FEAT-217 §3.7: the hold of a docked own ship. Landing port reached → unload (freight → owner). At the end of a
+    voyage (``voyage_end``) every other caravan is stranded here (the caravan pass cancels it). Between voyages (every
+    pass): the ship is off → strand; a caravan whose landing port is no longer the declared destination, or that has
+    waited aboard longer than ``caravan_sea_wait_hours`` → back on the pier (``waiting``); else it stays aboard."""
+    voyage = _i(getattr(ship, "voyage_port_id", None))
+    wait_hours: Optional[int] = None
+
+    def decide(c):
+        nonlocal wait_hours
+        if _raided(db, c.id):
+            return None
+        alight = _i(c.sea_alight_port_id)
+        if alight and alight == port:
+            return UNLOAD, port
+        if voyage_end or not ship.is_active:
+            return STRAND, port
+        board_port = _i(c.sea_board_port_id) or port
+        if board_port != port:
+            return STRAND, port                          # carried away from its pier and not unloadable here
+        if not voyage or alight != voyage:
+            return RELEASE, port
+        if wait_hours is None:
+            wait_hours = max(0, int(getattr(_econ_params(db), "caravan_sea_wait_hours", 0) or 0))
+        if c.sea_boarded_at is not None and wait_hours > 0 \
+                and (now - c.sea_boarded_at).total_seconds() >= wait_hours * 3600:
+            return RELEASE, port
+        return None
+
+    return _settle_hold(db, ship, caravans, decide, now, out, extra_ids=extra_ids)
+
+
+def dock_cargo(db: Session, ship: "models.SeaShip", now: datetime, out, *, voyage_end: bool = False,
+               extra_ids: Sequence[int] = ()) -> int:
     """§3.5: the hold of a (locked) docked ship. A caravan whose landing port is the docked port is unloaded (not while
     a caravan raid is active — it waits; freight charged); any other caravan is stranded at the docked port when the
     ship is off or its plan no longer carries cargo from here to the landing port. A docked ship without a port (a
@@ -349,6 +423,8 @@ def dock_cargo(db: Session, ship: "models.SeaShip", now: datetime, out) -> int:
             logger.error("sea ship %s: %d caravans aboard and nowhere to land them", ship.id, len(caravans))
             return 0
         return _settle_hold(db, ship, caravans, lambda c: None if _raided(db, c.id) else (STRAND, target), now, out)
+    if sea_crud.is_owned(ship):                          # FEAT-217: no schedule — the owner's voyage decides
+        return _dock_cargo_owned(db, ship, caravans, port, now, out, voyage_end, extra_ids)
     legs: List = []
     planned = False
 
@@ -367,6 +443,66 @@ def dock_cargo(db: Session, ship: "models.SeaShip", now: datetime, out) -> int:
         return None
 
     return _settle_hold(db, ship, caravans, decide, now, out)
+
+
+MSG_CARGO_NOT_WAITING = "Этот караван не ждёт корабль в этом порту"
+MSG_CARGO_WRONG_PORT = "Караван идёт не в порт вашего рейса"
+MSG_CARGO_HELD = "Караван сейчас нельзя погрузить"
+MSG_HOLD_FULL = "Трюм полон"
+MSG_CARGO_NOT_ABOARD = "Этого каравана нет в трюме"
+MSG_CARGO_RAIDED = "На караван напали — выгрузить его сейчас нельзя"
+
+
+def take_owned(db: Session, ship: "models.SeaShip", caravan_id: int, now: datetime, out) -> "models.EconCaravan":
+    """FEAT-217 P12 (no commit): the owner of a (locked) docked own ship with a declared voyage takes a caravan waiting
+    at this port for the voyage's port into the hold. Lock order: passes → caravans (hold ∪ waiting here, asc) →
+    escorts → characters (escorts). Raises ``sea_crud.SeaError``."""
+    port = _i(ship.docked_port_id)
+    sea_crud.active_passes(db, ship.id, lock=True)
+    caravans = _lock_caravans(db, ship, port)
+    c = next((r for r in caravans if int(r.id) == int(caravan_id)), None)
+    if c is None or c.sea_stage != caravan_crud.SEA_WAITING or _i(c.sea_board_port_id) != port:
+        raise sea_crud.SeaError(404, MSG_CARGO_NOT_WAITING)
+    if _i(c.sea_alight_port_id) != _i(getattr(ship, "voyage_port_id", None)):
+        raise sea_crud.SeaError(409, MSG_CARGO_WRONG_PORT)
+    params = _econ_params(db)
+    try:
+        gates = caravan_crud.gate_tables_available(db)
+    except Exception:  # noqa: BLE001 — same tolerance as board()
+        gates = False
+    if caravan_crud.held_by(db, c, now, params, gates) is not None:
+        raise sea_crud.SeaError(409, MSG_CARGO_HELD)
+    hold = [r for r in caravans if r.sea_stage == caravan_crud.SEA_ABOARD and _i(r.sea_ship_id) == int(ship.id)]
+    if len(hold) >= _i(ship.cargo_capacity):
+        raise sea_crud.SeaError(409, MSG_HOLD_FULL)
+    deck = int(ship.deck_location_id)
+    c.sea_stage = caravan_crud.SEA_ABOARD
+    c.sea_ship_id = int(ship.id)
+    c.sea_boarded_at = now
+    c.current_location_id = deck
+    c.next_move_at = None
+    escorts = _lock_escorts(db, [c.id])
+    chars = {int(ch.id): ch for ch in lock_characters(db, escorts.get(int(c.id), []))}
+    moved = _move_escorts(chars, escorts.get(int(c.id), []), c, deck)
+    _escort_notices(out, moved, MSG_BOARDED.format(ship=ship.name, port=_port_name(db, c.sea_alight_port_id)),
+                    c.id, EV_CARGO_BOARDED)
+    db.flush()
+    logger.info("sea ship %s (own): caravan %s taken at %s for %s", ship.id, c.id, port, c.sea_alight_port_id)
+    return c
+
+
+def release_owned(db: Session, ship: "models.SeaShip", caravan_id: int, now: datetime, out) -> None:
+    """FEAT-217 P13 (no commit): the owner of a (locked) docked own ship puts a caravan of the hold back on the pier
+    of this port (only cargo boarded here — it has not sailed yet). Raises ``sea_crud.SeaError``."""
+    port = _i(ship.docked_port_id)
+    sea_crud.active_passes(db, ship.id, lock=True)
+    caravans = _lock_caravans(db, ship)
+    c = next((r for r in caravans if int(r.id) == int(caravan_id)), None)
+    if c is None or _i(c.sea_board_port_id) != port:
+        raise sea_crud.SeaError(404, MSG_CARGO_NOT_ABOARD)
+    if _raided(db, c.id):
+        raise sea_crud.SeaError(409, MSG_CARGO_RAIDED)
+    _settle_hold(db, ship, [c], lambda _c: (RELEASE, port), now, out)
 
 
 def strand_all(db: Session, ship: "models.SeaShip", target: Optional[int], now: datetime, out) -> int:
@@ -391,6 +527,72 @@ def strand_all(db: Session, ship: "models.SeaShip", target: Optional[int], now: 
         return STRAND, int(target)
 
     return _settle_hold(db, ship, caravans, decide, now, out, deck_id=int(ship.deck_location_id))
+
+
+# FEAT-217 §3.7: the hold of a sinking ship — lost like a monster loss (100 %), delivered by the caravan pass with 0 units
+SEA_SUNK = "sunk"                                        # econ_caravans.sea_stage (sea_owned_core.CARAVAN_SEA_STAGE_SUNK)
+EV_CARGO_SUNK = "cargo_sunk"                             # escort WS event (``caravan_escort`` channel), as monsters
+MSG_CARGO_SUNK = "Корабль «{ship}» затонул — груз каравана ушёл на дно, караван высажен в «{port}»"
+
+
+def sink_key(ship_id: int, sink_no: int) -> str:
+    """``econ_caravan_sea_losses.attack_key`` of a sinking (UNIQUE with the caravan = lost once per sinking)."""
+    return f"sink:s{int(ship_id)}:{int(sink_no)}"
+
+
+def lock_hold_to_sink(db: Session, ship: "models.SeaShip") -> Tuple[List["models.EconCaravan"], Dict[int, List[int]]]:
+    """Lock the hold (asc) and the escorts of every caravan that can go down now (call after the passes lock).
+    A caravan under an active caravan raid stays aboard (retried by the next pass, like :func:`strand_all`).
+    ``(caravans, {caravan_id: [escort ids]})``."""
+    caravans = [c for c in _lock_caravans(db, ship)
+                if c.sea_stage == caravan_crud.SEA_ABOARD and _i(c.sea_ship_id) == int(ship.id)
+                and not _raided(db, c.id)]
+    return caravans, _lock_escorts(db, [c.id for c in caravans])
+
+
+def sink_hold(db: Session, ship: "models.SeaShip", caravans: Sequence["models.EconCaravan"],
+              escorts: Dict[int, List[int]], chars: Dict[int, "models.Character"], target: Optional[int],
+              sink_no: int, now: datetime, out, keep_ids: Sequence[int] = ()) -> int:
+    """FEAT-217 §3.7: the caravans of a sunk ship (rows / escorts / characters locked by the caller). Every remaining
+    unit is lost (``sunk_units``, one ``econ_caravan_sea_losses`` row at 100 % — UNIQUE per sinking), stage ``sunk``,
+    the wagon is «at» ``target`` at the end of its route (``arrived_at``) — the caravan pass delivers it with 0 units
+    (seller paid, buyer gets nothing, an uncharged freight back to the buyer). Escorts are moved to ``target`` unless
+    kept on the deck by a battle (``keep_ids``). No money moves here. Returns the number of caravans sunk."""
+    if target is None:
+        if caravans:
+            logger.error("sea ship %s sank: %d caravans aboard and nowhere to land them", ship.id, len(caravans))
+        return 0
+    key = sink_key(ship.id, sink_no)
+    keep = {int(i) for i in keep_ids}
+    port_name = _port_name(db, target)
+    done = 0
+    for c in caravans:
+        units = caravan_crud._remaining_units(c)
+        if units > 0:
+            try:
+                with db.begin_nested():
+                    db.add(models.EconCaravanSeaLoss(
+                        caravan_id=int(c.id), ship_id=int(ship.id), attack_key=key, lost_groups=1, decided_groups=1,
+                        loss_pct=100, units_lost=units, created_at=now))
+                    db.flush()
+                c.sunk_units = caravan_crud._dec3(caravan_crud._dec3(c.sunk_units) + caravan_crud._dec3(units))
+            except IntegrityError:                       # this sinking already took the cargo
+                pass
+        route = [int(x) for x in caravan_crud._json_list(c.route)]
+        c.sea_stage = SEA_SUNK
+        c.current_location_id = int(target)
+        c.route_index = max(0, len(route) - 1)
+        c.arrived_at = now
+        c.next_move_at = None
+        ids = [e for e in escorts.get(int(c.id), []) if int(e) not in keep]
+        _move_escorts(chars, ids, c, int(target))
+        notified = [chars[int(e)] for e in escorts.get(int(c.id), []) if int(e) in chars]
+        _escort_notices(out, notified, MSG_CARGO_SUNK.format(ship=ship.name, port=port_name), c.id, EV_CARGO_SUNK)
+        logger.warning("sea ship %s sank: caravan %s lost %s units, delivered empty at %s", ship.id, c.id, units,
+                       target)
+        done += 1
+    db.flush()
+    return done
 
 
 def raided_aboard(db: Session, ship_id: int) -> bool:
@@ -421,7 +623,8 @@ def board(db: Session, ship: "models.SeaShip", now: datetime, out) -> Boarding:
     waiting = [c for c in caravans if c.sea_stage == caravan_crud.SEA_WAITING]
     boarded: List["models.EconCaravan"] = []
     free = max(0, _i(ship.cargo_capacity) - len(hold))
-    if waiting and free > 0 and port is not None:
+    # FEAT-217: an own ship never boards waiting caravans by itself (the owner takes them explicitly, P12)
+    if waiting and free > 0 and port is not None and not sea_crud.is_owned(ship):
         params = _econ_params(db)
         try:
             gates = caravan_crud.gate_tables_available(db)

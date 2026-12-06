@@ -53,6 +53,7 @@ import models
 import sea_cargo
 import sea_core
 import sea_crud
+import sea_owned_core
 import sea_raid_crud
 import sea_weather
 
@@ -163,7 +164,10 @@ def _minutes_until(when: Optional[datetime], now: datetime) -> int:
 # =====================================================================================================================
 
 def expected_captain_location(db: Session, ship: "models.SeaShip") -> Optional[int]:
-    """Where the Captain must stand: the docked port, or the deck at sea (None = nowhere valid)."""
+    """Where the Captain must stand: the docked port, or the deck at sea (None = nowhere valid; FEAT-217: a sunk
+    ship — he stays where he is until the restore docks the ship)."""
+    if ship.status == sea_owned_core.STATUS_SUNK:
+        return None
     target = ship.docked_port_id if ship.status == sea_core.STATUS_DOCKED else ship.deck_location_id
     if not target:
         return None
@@ -286,7 +290,6 @@ def depart(db: Session, ship: "models.SeaShip", now: datetime, out: ShipOutcome)
         return False
     leg = pl.legs[0]
     k = sea_crud.next_trip(ship)
-    deck = int(ship.deck_location_id)
     port_id = int(ship.docked_port_id) if ship.docked_port_id else None
     locs = sea_crud.location_infos(db, [port_id, leg.to_port])
     port_name, next_name = _name(locs, port_id), _name(locs, leg.to_port)
@@ -295,6 +298,53 @@ def depart(db: Session, ship: "models.SeaShip", now: datetime, out: ShipOutcome)
     passes = sea_crud.active_passes(db, ship.id, lock=True)
     # FEAT-215 §3.5: cargo boards here (caravans → escorts), then ONE sorted characters lock (deck ∪ escorts)
     cargo = sea_cargo.board(db, ship, now, out)
+    sailing_ids = sweep_deck(db, ship, k, port_id, target, fallback, passes, cargo, params, now, out)
+
+    # the ship sails
+    zone_minutes = max(1, _i(ship.zone_minutes))
+    ship.status = sea_core.STATUS_SAILING
+    ship.trip_no = k
+    ship.stop_index = int(leg.from_idx)
+    ship.next_stop_index = int(leg.to_idx)
+    ship.direction = int(leg.direction)
+    ship.next_port_id = int(leg.to_port)
+    ship.leg_path = [int(z) for z in leg.path]
+    ship.leg_pos = 0
+    ship.current_zone_id = int(leg.path[0])
+    ship.next_zone_at = now + timedelta(minutes=zone_minutes)
+    ship.last_port_id = port_id or ship.last_port_id
+    ship.docked_port_id = None
+    ship.departs_at = None
+    ship.blocked_reason = None
+    _clear_storm_state(ship)
+    ship.updated_at = now
+    db.flush()
+    place_captain(db, ship, "departure")
+
+    eta = _minutes_until(now + timedelta(minutes=sea_core.leg_minutes(len(leg.path), zone_minutes)), now)
+    for ch in sailing_ids:
+        out.notices.append(sea_crud.notice(
+            ch.user_id, f"Корабль «{ship.name}» отплыл из «{port_name}». Следующая остановка — «{next_name}», "
+                        f"прибытие ≈ через {eta} мин", ch.id, ship.id, EV_DEPARTED))
+    out.events.append(EV_DEPARTED)
+    logger.info("sea ship %s departed (trip %s) %s -> %s, %d zones, %d aboard, %d put ashore", ship.id, k, port_id,
+                leg.to_port, len(leg.path), len(sailing_ids), len(out.ashore))
+    return True
+
+
+def sweep_deck(db: Session, ship: "models.SeaShip", k: int, port_id: Optional[int], target: Optional[int],
+               fallback: bool, passes: Sequence["models.SeaPass"], cargo: "sea_cargo.Boarding",
+               params: "sea_crud.SeaParams", now: datetime, out: ShipOutcome) -> List["models.Character"]:
+    """The deck sweep of the departure of trip ``k`` (§3.9; the players are locked by ``sea_cargo.board``): who may
+    sail stays, the others go ashore at ``target``; passes covering ``k`` whose holder is not aboard burn / expire.
+    Returns the characters that sail.
+
+    FEAT-217 (own ships, ``ship.kind == 'owned'``): the owner sails without a pass, the crew (open ``sailor`` pass)
+    sails without the post check and keeps its pass when not aboard; a ticket burnt because its holder is missing is
+    paid out to the owner (D7)."""
+    owned = sea_crud.is_owned(ship)
+    owner_id = _i(getattr(ship, "owner_character_id", None)) if owned else 0
+    deck = int(ship.deck_location_id)
     players = cargo.players
     covering: Dict[int, "models.SeaPass"] = {}
     rank = {sea_core.KIND_TICKET: 0, sea_core.KIND_SAILOR: 1, sea_core.KIND_STOWAWAY: 2}
@@ -315,6 +365,9 @@ def depart(db: Session, ship: "models.SeaShip", now: datetime, out: ShipOutcome)
         if cid in cargo.escort_ids:                  # FEAT-215: escorts sail with their cargo, no pass needed
             sailing_ids.append(ch)
             continue
+        if owned and cid == owner_id:                # FEAT-217 T2: the owner is the captain
+            sailing_ids.append(ch)
+            continue
         if in_battle(db, cid):
             logger.info("sea ship %s departure: character %s is in a battle and stays aboard", ship.id, cid)
             sailing_ids.append(ch)
@@ -324,6 +377,9 @@ def depart(db: Session, ship: "models.SeaShip", now: datetime, out: ShipOutcome)
             sailing_ids.append(ch)
             continue
         if p is not None and p.kind == sea_core.KIND_SAILOR:
+            if owned and _i(p.last_trip) >= sea_owned_core.OPEN_TRIP:   # FEAT-217: own ship's crew, no post check
+                sailing_ids.append(ch)
+                continue
             if sailor_worked(db, cid, deck, p.post_floor_id, params.sailor_post_min_chars):
                 sailing_ids.append(ch)
                 continue
@@ -368,12 +424,20 @@ def depart(db: Session, ship: "models.SeaShip", now: datetime, out: ShipOutcome)
         if p.status != sea_core.PASS_ACTIVE:
             continue
         if _i(p.last_trip) < k:                      # stale (should have completed at arrival)
+            if owned and p.kind == sea_core.KIND_TICKET:
+                sea_crud.refund_pass(db, p, now)     # FEAT-217: never leave an own-ship fare in `sea_escrow`
+                continue
             p.status, p.ended_at = sea_core.PASS_COMPLETED, now
             continue
         if not sea_core.covers(p.first_trip, p.last_trip, k) or int(p.character_id) in aboard:
             continue
+        if owned and p.kind == sea_core.KIND_SAILOR and _i(p.last_trip) >= sea_owned_core.OPEN_TRIP:
+            continue                                 # FEAT-217: crew membership stays (he just misses this trip)
         if p.kind == sea_core.KIND_TICKET:
             p.status, p.ended_at = sea_core.PASS_BURNT, now
+            if owned and owner_id:                   # FEAT-217 D7: the fare of a missed ticket goes to the owner
+                import sea_owned  # local: sea_owned imports this module lazily
+                sea_owned.payout_owner_ticket(db, p, owner_id, now)
             user = db.execute(text("SELECT user_id FROM characters WHERE id = :c"),
                               {"c": int(p.character_id)}).first()
             out.notices.append(sea_crud.notice(user[0] if user is not None else None,
@@ -381,37 +445,7 @@ def depart(db: Session, ship: "models.SeaShip", now: datetime, out: ShipOutcome)
                                                p.character_id, ship.id, EV_BURNT, pass_id=int(p.id)))
         else:
             p.status, p.ended_at = sea_core.PASS_EXPIRED, now
-
-    # the ship sails
-    zone_minutes = max(1, _i(ship.zone_minutes))
-    ship.status = sea_core.STATUS_SAILING
-    ship.trip_no = k
-    ship.stop_index = int(leg.from_idx)
-    ship.next_stop_index = int(leg.to_idx)
-    ship.direction = int(leg.direction)
-    ship.next_port_id = int(leg.to_port)
-    ship.leg_path = [int(z) for z in leg.path]
-    ship.leg_pos = 0
-    ship.current_zone_id = int(leg.path[0])
-    ship.next_zone_at = now + timedelta(minutes=zone_minutes)
-    ship.last_port_id = port_id or ship.last_port_id
-    ship.docked_port_id = None
-    ship.departs_at = None
-    ship.blocked_reason = None
-    _clear_storm_state(ship)
-    ship.updated_at = now
-    db.flush()
-    place_captain(db, ship, "departure")
-
-    eta = _minutes_until(now + timedelta(minutes=sea_core.leg_minutes(len(leg.path), zone_minutes)), now)
-    for ch in sailing_ids:
-        out.notices.append(sea_crud.notice(
-            ch.user_id, f"Корабль «{ship_name}» отплыл из «{port_name}». Следующая остановка — «{next_name}», "
-                        f"прибытие ≈ через {eta} мин", ch.id, ship.id, EV_DEPARTED))
-    out.events.append(EV_DEPARTED)
-    logger.info("sea ship %s departed (trip %s) %s -> %s, %d zones, %d aboard, %d put ashore", ship.id, k, port_id,
-                leg.to_port, len(leg.path), len(sailing_ids), len(out.ashore))
-    return True
+    return sailing_ids
 
 
 # =====================================================================================================================
@@ -444,6 +478,8 @@ def _dock(db: Session, ship: "models.SeaShip", stop_idx: int, port_id: int, zone
     ship.next_zone_at = None
     ship.last_port_id = int(port_id)
     ship.departs_at = now + timedelta(minutes=max(1, _i(ship.boarding_minutes))) if ship.is_active else None
+    if not sea_crud.is_owned(ship):                   # FEAT-217 §3.A-2: a line ship is repaired for free in port
+        ship.hull = _i(ship.hull_max)
     if ship.is_active:
         ship.blocked_reason = None
     _clear_storm_state(ship)
@@ -578,13 +614,19 @@ def _zone_effects(db: Session, ship: "models.SeaShip", storm: Optional["sea_weat
                                f"палубе, корабль идёт медленнее", EV_STORM, out, players,
                      zone_id=int(storm.zone_id), storm_ends_at=storm.ends_at.isoformat())
         out.events.append(EV_STORM)
+        # FEAT-217 §3.7: the storm hits the hull in the ship transaction (T5); a wreck stops here (sunk by the caller)
+        ship.hull = sea_owned_core.hull_after(_i(ship.hull), _i(ship.hull_max), params.hull_storm_pct)
+        if ship.hull <= 0:
+            out.events.append("wrecked")
+            logger.info("sea ship %s: the storm in zone %s broke the hull", ship.id, ship.current_zone_id)
+            return True
         if rng.random() * 100 < float(params.storm_drift_pct or 0):
             stop = _drift(db, ship, params, rng, now, out, players)
-    if sea_raid_crud.has_active_raid(db, ship.id):
+    if sea_raid_crud.has_active_fight(db, ship.id):      # FEAT-217: a boarding also blocks a new attack
         return stop
     pick = sea_raid_crud.roll_monster(db, _i(ship.current_zone_id), params, rng)
     if pick is None:
-        return stop
+        return _pirate_effects(db, ship, params, rng, now, out, players) or stop    # FEAT-217 §3.7
     eligible = sea_raid_crud.eligible_players(db, players)
     if not eligible:
         delay = sea_core.clamp(params.raid_repelled_delay_minutes, sea_core.RAID_REPELLED_DELAY_MINUTES_RANGE)
@@ -607,6 +649,52 @@ def _zone_effects(db: Session, ship: "models.SeaShip", storm: Optional["sea_weat
     _deck_notice(db, ship, sea_raid_crud.MSG_RAID.format(ship=ship.name, monster=pick.name), EV_RAID, out, players)
     out.events.append(EV_RAID)
     logger.info("sea ship %s: «%s» attacks in zone %s — %d battle group(s) for %s", ship.id, pick.name,
+                ship.current_zone_id, len(rows), eligible)
+    return True
+
+
+def _pirate_effects(db: Session, ship: "models.SeaShip", params: "sea_crud.SeaParams", rng, now: datetime,
+                    out: ShipOutcome, players: Sequence["models.Character"]) -> bool:
+    """FEAT-217 §3.7 NPC pirates on the effective entry (no monster attacked, no fight aboard): the roll; eligible
+    deck players → battle groups (``kind = 'pirate'``, the ship is held as for monsters); D3 nobody able to fight —
+    guards aboard repel them (+ repelled delay), no guards → a plunder without a battle (cargo + hull follow through
+    the ordinary paths). True = an attack happened (stop the stepping loop)."""
+    pick = sea_raid_crud.roll_pirates(db, ship, params, rng, now)
+    if pick is None:
+        return False
+    eligible = sea_raid_crud.eligible_players(db, players)
+    if not eligible and sea_raid_crud.has_guards(ship):
+        delay = sea_core.clamp(params.raid_repelled_delay_minutes, sea_core.RAID_REPELLED_DELAY_MINUTES_RANGE)
+        ship.next_zone_at = ship.next_zone_at + timedelta(minutes=delay)
+        _deck_notice(db, ship, sea_raid_crud.MSG_PIRATES_GUARDS.format(ship=ship.name, monster=pick.name),
+                     sea_raid_crud.EV_PIRATES_REPELLED, out, players)
+        out.events.append(sea_raid_crud.EV_PIRATES_REPELLED)
+        logger.info("sea ship %s: NPC pirates «%s» in zone %s repelled by the guards (+%s min)", ship.id, pick.name,
+                    ship.current_zone_id, delay)
+        return False
+    cargo = sea_cargo.aboard_ids(db, ship.id)
+    if not eligible:
+        row = sea_raid_crud.plan_plunder(db, ship, pick, now, caravan_ids=cargo)
+        if row is None:
+            return False
+        _deck_notice(db, ship, sea_raid_crud.MSG_PIRATES_PLUNDER.format(ship=ship.name, monster=pick.name),
+                     sea_raid_crud.EV_PIRATES, out, players)
+        out.events.append(sea_raid_crud.EV_PIRATES)
+        logger.info("sea ship %s: NPC pirates «%s» plundered it in zone %s without a fight (raid %s)", ship.id,
+                    pick.name, ship.current_zone_id, row.id)
+        return True
+    rows = sea_raid_crud.plan_raid(db, ship, pick, eligible, now, caravan_ids=cargo,
+                                   kind=sea_owned_core.RAID_KIND_PIRATE)
+    if not rows:
+        return False
+    hold = sea_core.clamp(params.raid_hold_max_minutes, sea_core.RAID_HOLD_MAX_MINUTES_RANGE)
+    if hold > 0:
+        ship.hold_until = now + timedelta(minutes=hold)
+        ship.next_zone_at = ship.next_zone_at + timedelta(minutes=hold)
+    out.raids_planned = True
+    _deck_notice(db, ship, sea_raid_crud.MSG_PIRATES.format(ship=ship.name), sea_raid_crud.EV_PIRATES, out, players)
+    out.events.append(sea_raid_crud.EV_PIRATES)
+    logger.info("sea ship %s: NPC pirates «%s» board in zone %s — %d battle group(s) for %s", ship.id, pick.name,
                 ship.current_zone_id, len(rows), eligible)
     return True
 
@@ -646,9 +734,15 @@ def step(db: Session, ship: "models.SeaShip", now: datetime, out: ShipOutcome) -
     FEAT-214: a stormy zone takes ``storm_extra`` minutes longer; only the effective entry (the ship really is in that
     zone now) applies the storm damage, the drift and the monster roll — a drift or an attack ends the loop."""
     path = ship.leg_path if isinstance(ship.leg_path, list) else []
-    zone_minutes = max(1, _i(ship.zone_minutes))
-    guard = len(path) + 2
+    owned = sea_crud.is_owned(ship)                    # FEAT-217: an own ship (no stops, the owner steers)
     params: Optional[sea_crud.SeaParams] = None
+    if owned:
+        import sea_owned_pass  # local: sea_owned_pass imports this module
+        params = sea_crud.load_params(db)
+        zone_minutes = sea_owned_pass.zone_minutes(ship, params)
+    else:
+        zone_minutes = max(1, _i(ship.zone_minutes))
+    guard = len(path) + 2
     weather = sea_weather.weather_available(db)
     while ship.status == sea_core.STATUS_SAILING and ship.next_zone_at is not None and ship.next_zone_at <= now \
             and guard > 0:
@@ -671,10 +765,15 @@ def step(db: Session, ship: "models.SeaShip", now: datetime, out: ShipOutcome) -
                 params = params or sea_crud.load_params(db)
                 if _zone_effects(db, ship, storm, params, now, out):
                     break
+            if owned and sea_owned_pass.course_done(ship):
+                break                                  # FEAT-217: a plain course ends in its zone (idle)
             continue
+        if owned:
+            sea_owned_pass.end_of_path(db, ship, now, out)
+            return
         arrive(db, ship, now, out)
         return
-    if ship.status == sea_core.STATUS_SAILING and ship.next_zone_at is None:
+    if ship.status == sea_core.STATUS_SAILING and ship.next_zone_at is None and not owned:
         arrive(db, ship, now, out)                     # broken state: no timer at sea → finish the leg
 
 
@@ -723,7 +822,7 @@ def release_hold(db: Session, ship: "models.SeaShip", now: datetime, out: ShipOu
     """The raid hold (§3.6.4): no active raid left → the unused hold is given back (``next_zone_at`` earlier); the
     hold ran out while raids still fight → the ship sails on, the battles go on aboard."""
     try:
-        active = sea_raid_crud.has_active_raid(db, ship.id)
+        active = sea_raid_crud.has_active_fight(db, ship.id)    # FEAT-217: raids and boardings
     except DBAPIError:
         active = False
     if not active:
@@ -798,6 +897,10 @@ def process_ship(db: Session, ship_id: int, now: datetime) -> Optional[ShipOutco
         _collect_landing(db, result, out)
         out.events.append(EV_SAFE_LANDING)
         logger.warning("sea ship %s: %d players kept aboard by a battle landed", ship.id, len(result.ashore))
+    import sea_owned_pass  # local: sea_owned_pass imports this module
+    if deck_ok and EV_SAFE_LANDING not in out.events:
+        # FEAT-217 §3.7 (T5): pending hull of final attacks → sinking; a sunk ship: wreck upkeep + restore when due
+        sea_owned_pass.hull_tick(db, ship, now, out)
     if ship.status == sea_core.STATUS_SAILING and ship.hold_until is not None:
         release_hold(db, ship, now, out)
     # FEAT-215 §3.5: the hold of every docked ship (unload at the landing port / strand when no longer served). When
@@ -805,16 +908,21 @@ def process_ship(db: Session, ship_id: int, now: datetime) -> Optional[ShipOutco
     cargo_moved = 0
     if ship.status == sea_core.STATUS_DOCKED and EV_SAFE_LANDING not in out.events:
         cargo_moved = sea_cargo.dock_cargo(db, ship, now, out)
-    if ship.status == sea_core.STATUS_DOCKED and ship.is_active and deck_ok and ship.departs_at is not None \
+    owned = sea_crud.is_owned(ship)
+    if owned:                                          # FEAT-217 §3.7: own ships — depart / captain check / step
+        sea_owned_pass.owned_tick(db, ship, now, out, deck_ok=deck_ok, cargo_moved=cargo_moved)
+    elif ship.status == sea_core.STATUS_DOCKED and ship.is_active and deck_ok and ship.departs_at is not None \
             and ship.departs_at <= now and not cargo_moved:
         if not postpone_departure(db, ship, now, out):
             depart(db, ship, now, out)
     elif ship.status == sea_core.STATUS_SAILING and (ship.next_zone_at is None or ship.next_zone_at <= now) \
             and not (ship.hold_until is not None and ship.hold_until > now):
         step(db, ship, now, out)
+    if deck_ok:                                        # FEAT-217: the storm of this pass broke the hull
+        sea_owned_pass.sink_if_wrecked(db, ship, now, out)
     if ship.status == sea_core.STATUS_SAILING and ship.storm_post_floor_id is not None:
         sailor_relief(db, ship, now, out)
-    if place_captain(db, ship, "placement"):
+    if not owned and place_captain(db, ship, "placement"):
         out.events.append("captain_moved")
     return out
 
@@ -916,4 +1024,16 @@ def run_pass(factory: Callable[[], Session], now: Optional[datetime] = None, *, 
             stats.update(sea_raid_crud.raid_followups(factory, now))
     except Exception:
         logger.exception("sea pass: raid follow-ups failed")
+    try:                                               # FEAT-217 §3.7: boardings (start / poll / settle / loot / law)
+        import sea_boarding
+        import sea_owned
+        db = factory()
+        try:
+            boardings = sea_owned.owned_available(db)
+        finally:
+            db.close()
+        if boardings:
+            stats.update(sea_boarding.boarding_followups(factory, now))
+    except Exception:
+        logger.exception("sea pass: boarding follow-ups failed")
     return stats

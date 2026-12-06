@@ -46,7 +46,7 @@ battle-service/app/
 ## Хранение данных
 
 ### MySQL (постоянное)
-- **battles** - id, status (pending/in_progress/finished/forfeit), is_paused, `pause_reason`, `paused_by_admin`, `dungeon_session_id` (FEAT-175), `law_encounter_id` (FEAT-198, миграция `009_battle_law_encounter`), `caravan_raid_id` (FEAT-211, миграция `010_battle_caravan_raid`), `sea_raid_id` (FEAT-214, миграция `011_battle_sea_raid`), timestamps
+- **battles** - id, status (pending/in_progress/finished/forfeit), is_paused, `pause_reason`, `paused_by_admin`, `dungeon_session_id` (FEAT-175), `law_encounter_id` (FEAT-198, миграция `009_battle_law_encounter`), `caravan_raid_id` (FEAT-211, миграция `010_battle_caravan_raid`), `sea_raid_id` (FEAT-214, миграция `011_battle_sea_raid`), `sea_boarding_id` (FEAT-217, миграция `012_battle_sea_boarding`), timestamps
 - **battle_participants** - battle_id, character_id, team, `dropped_out_at`, `joined_at` (FEAT-164, миграция `007_participant_joined_at`; ставится при создании боя и при одобрении заявки на вступление, NULL у старых строк)
 - **battle_turns** - battle_id, actor_id, turn_number, attack/defense/support_rank_id, item_id, deadline
 
@@ -311,6 +311,7 @@ battle-service/app/
 | character:8005 | POST `/characters/internal/law/battle-result` | **FEAT-198:** итог боя со стражей (`_notify_law_battle_end`, только бои с `law_encounter_id`), `{battle_id, law_encounter_id, winner_team, aborted}`, `X-Internal-Token`, фоновая задача, 3 попытки при 5xx/сети. У стражника npc-status даёт нокаут вместо смерти — это решает character-service |
 | character:8005 | POST `/characters/internal/caravans/raid-result` | **FEAT-211:** итог налёта на караван (`_notify_caravan_battle_end`, только бои с `caravan_raid_id`), `{battle_id, caravan_raid_id, winner_team, aborted}`, `X-Internal-Token`, фоновая задача, 3 попытки при 5xx/сети. Добычу, преступление и деспаун охраны делает character-service |
 | character:8005 | POST `/characters/internal/sea/raid-result` | **FEAT-214:** итог боя с морскими монстрами на палубе (`_notify_sea_battle_end`, только бои с `sea_raid_id`), `{battle_id, sea_raid_id, winner_team, aborted}`, `X-Internal-Token`, фоновая задача, 3 попытки при 5xx/сети. Строку налёта, уведомления, снятие стоянки корабля и деспаун монстров делает character-service |
+| character:8005 | POST `/characters/internal/sea/boarding-result` | **FEAT-217:** итог абордажного боя (`_notify_sea_boarding_end`, только бои с `sea_boarding_id`), `{battle_id, sea_boarding_group_id, winner_team, aborted}`, `X-Internal-Token`, фоновая задача, 3 попытки при 5xx/сети. Группу абордажа, итог, добычу и урон корпусу считает character-service |
 | party:8014 | POST `/party/internal/xp-bonus` | Отрядный бонус опыта за бой. **FEAT-169:** обязателен `X-Internal-Token`; ошибка глотается в WARNING |
 | party:8014 | GET `/party/internal/active-members` | Состав отряда в локации (групповой PvE/PvP). **FEAT-169:** весь префикс `/party/internal/` закрыт токеном, заголовок обязателен на всех трёх вызовах (`main.py`) |
 | character-attributes:8002 | POST `/attributes/cumulative_stats/increment` | Кумулятивная статистика по итогам боя (`_track_cumulative_stats`). **FEAT-167 задача #17: роут стал internal-only** — обязателен `X-Internal-Token` (`main._internal_token_headers()`, читает env в момент вызова). Вызов fire-and-forget: ошибка логируется и глотается, поэтому потеря заголовка молча остановила бы учёт побед, убийств и разблокировку перков — покрыто тестами в `tests/test_cumulative_stats.py` |
@@ -655,9 +656,9 @@ FEAT-171 объявила приватным.
   `POST /dungeons/internal/battle-callback` `{battle_id, session_id, winner_team, defeated_characters, aborted}`
   (фоновая задача, 3 попытки при 5xx/сетевой ошибке; промах подстрахован опросом).
 * `GET /battles/internal/{id}/result` (X-Internal-Token) — итог после истечения Redis-состояния:
-  `{battle_id, status, winner_team, aborted, dungeon_session_id, law_encounter_id, caravan_raid_id, sea_raid_id}`
-  (победитель — по `battle_history`; `law_encounter_id` — FEAT-198, `caravan_raid_id` — FEAT-211, `sea_raid_id` —
-  FEAT-214, аддитивно).
+  `{battle_id, status, winner_team, aborted, dungeon_session_id, law_encounter_id, caravan_raid_id, sea_raid_id,
+  sea_boarding_id}` (победитель — по `battle_history`; `law_encounter_id` — FEAT-198, `caravan_raid_id` — FEAT-211,
+  `sea_raid_id` — FEAT-214, `sea_boarding_id` — FEAT-217, аддитивно).
 * `_ensure_not_activity_locked` отказывает (409) во всех путях создания боя, PvP-вызовах/нападениях,
   лобби, заявках на вступление и их одобрении; заблокированные соотрядцы тихо исключаются из
   групповых атак (`_filter_available`, party mob/pack attack).
@@ -778,6 +779,39 @@ battle-service только проводит бой и сообщает итог
 * **Вступление в бой:** `POST /battles/{id}/join-request` для боя с `sea_raid_id` — только команда 0 (экипаж);
   команда 1 → 400 «Против морских монстров можно встать только на сторону экипажа». Команда 0 — обычный поток с
   одобрением модератора.
+
+## Абордаж (FEAT-217)
+
+Корабли, строки `sea_boardings` / `sea_boarding_groups`, разбиение на группы, охрану-мобов, добычу, марки и урон
+корпусу ведёт character-service. battle-service проводит **один бой на группу** и сообщает итог — копия схемы
+морского налёта.
+
+* **Миграция `012_battle_sea_boarding`:** `battles.sea_boarding_id` INT NULL + индекс `ix_battles_sea_boarding_id`
+  (= id `sea_boarding_groups`, без FK). `crud.create_battle(..., sea_boarding_id=None)`,
+  `_assemble_battle(..., sea_boarding_id=None)` — метка передаётся только когда задана.
+* **`POST /battles/internal/sea-boarding`** (X-Internal-Token) `SeaBoardingBattleCreate {sea_boarding_group_id ≥ 1,
+  location_id (палуба жертвы = локация боя), attacker_location_id (палуба пирата), attacker_character_ids (1..5),
+  defender_character_ids (0..5), guard_mob_ids (0..5)}` → 201 `SeaBoardingBattleCreated {battle_id, participants,
+  next_actor, deadline_at, attacker_character_ids, defender_character_ids}` (кого реально поставили).
+  * Защитники + охрана > `BATTLE_MAX_TEAM_SIZE` → 400. Охрана — `_ensure_caravan_guards(..., message="Охрана корабля
+    недоступна")` на палубе жертвы (409).
+  * Нападающие молча пропускаются по `_sea_fighter_available(cid, attacker_location_id)`, защитники — по
+    `_sea_fighter_available(cid, location_id)`; дубли и пересечения убираются. Нападающих нет → 409 «Абордажной
+    команде некому идти в бой»; ни защитников, ни охраны → 409 «Палубу некому защищать» (character-service засчитывает
+    группу без боя).
+  * Бой `pve` без гейта поста: команда 0 — нападающие, команда 1 — защитники + охрана (мобы в автобое). Награды и
+    поражение — обычный конец PvE.
+* **Никого не переносят.** Нападающие стоят на своей палубе, а бой привязан к палубе жертвы. Это работает, потому что
+  доступ участника (состояние, ход, WS, логи) проверяется по владению персонажем, а конец боя, награды, смерть NPC,
+  колбэки и автобой локацию участников не читают. Локацию боя проверяют только наблюдение (`/spectate`, WS-наблюдатель,
+  логи наблюдателя), список `/by-location/{id}` и заявки на вступление (для абордажа запрещены). Мелкая разница:
+  групповой бонус опыта (`party-service /internal/xp-bonus`) считает «рядом» соотрядцев на локации боя, поэтому
+  соотрядцы нападающих на палубе пирата бонус-капельку не получают.
+* **Колбэк:** `_finalize_battle` и `_force_finish_battle` (с `aborted=True`) вызывают `_notify_sea_boarding_end` →
+  `POST /characters/internal/sea/boarding-result` `{battle_id, sea_boarding_group_id, winner_team, aborted}`, 3 попытки
+  при 5xx/сети; промах страхует опрос `GET /battles/internal/{id}/result` (поле `sea_boarding_id`).
+* **Вступление в бой:** заявка в бой с `sea_boarding_id` → 400 «К абордажному бою нельзя присоединиться».
+* character-service: `battle_client.create_sea_boarding_battle(...)`.
 
 ## Бой таможни и патруля (FEAT-216)
 

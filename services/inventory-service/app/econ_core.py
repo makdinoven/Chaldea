@@ -30,6 +30,9 @@ This module never touches a database driver. It holds:
     not a tax source) and the faction op types (6 h step, donation, quartermaster sale / refund,
     debt payout; all untaxed, never touching the sources); the faction maths lives in
     character-service (`faction_econ.py`);
+  * FEAT-217 own player ships: the singleton `sea_escrow` account («Билеты в пути», tickets of own ships held until
+    the ship docks; never negative, not a tax source) and the ship op types (purchase / repair / restore / crew wage,
+    taxed into the port treasury; owner fare / payout / refund through `sea_escrow` and boarding loot, untaxed);
   * a small TTL cache for the economy settings row.
 
 World invariant: the sum of all balances (characters.currency_balance plus
@@ -66,11 +69,15 @@ KIND_BANK_DEPOSITS = "bank_deposits"
 KIND_CARAVAN_ESCROW = "caravan_escrow"
 # FEAT-206: a faction's treasury (ref_id = factions.id). Never negative. Not a tax source.
 KIND_FACTION_TREASURY = "faction_treasury"
+# FEAT-217: tickets of own player ships held until the ship docks (paid out to the owner / refunded). Never negative.
+# Not a tax source.
+KIND_SEA_ESCROW = "sea_escrow"
 
 ACCOUNT_KINDS = frozenset({
     KIND_CHARACTER, KIND_REGION_TREASURY, KIND_COUNTRY_TREASURY, KIND_WORLD_TREASURY,
     KIND_AUCTION_ESCROW, KIND_AUCTION_STORAGE, KIND_EMISSION, KIND_ADJUSTMENT,
     KIND_POPULATION_PURSE, KIND_BANK, KIND_BANK_DEPOSITS, KIND_CARAVAN_ESCROW, KIND_FACTION_TREASURY,
+    KIND_SEA_ESCROW,
 })
 
 # Kinds identified by a foreign id (ref_id > 0); every other kind is a singleton (ref_id = 0).
@@ -87,6 +94,7 @@ SINGLETON_NAMES = {
     KIND_EMISSION: "Эмиссия",
     KIND_ADJUSTMENT: "Корректировки",
     KIND_CARAVAN_ESCROW: "Караваны в пути",
+    KIND_SEA_ESCROW: "Билеты в пути",
 }
 
 # Accounts whose balance may go below zero (stage 1: treasuries and money sources).
@@ -189,6 +197,21 @@ FACTION_OP_TYPES = frozenset({
 OP_SEA_FARE = "sea_fare"
 OP_SEA_REFUND = "sea_refund"
 SEA_OP_TYPES = frozenset({OP_SEA_FARE, OP_SEA_REFUND})
+# FEAT-217 own player ships. Taxed like any character payment into a region treasury (region -> country tax leg):
+OP_SHIP_PURCHASE = "ship_purchase"          # buyer -> treasury of the port where the ship is bought
+OP_SHIP_REPAIR = "ship_repair"              # owner -> treasury of the port of the repair
+OP_SHIP_RESTORE = "ship_restore"            # owner -> treasury of the home port (restore after sinking)
+OP_SEA_CREW_WAGE = "sea_crew_wage"          # owner -> departure port treasury (hired NPC sailors of one departure)
+# untaxed, through the singleton `sea_escrow` («Билеты в пути»):
+OP_SEA_OWNER_FARE = "sea_owner_fare"        # passenger -> sea_escrow (ticket of an own ship)
+OP_SEA_OWNER_PAYOUT = "sea_owner_payout"    # sea_escrow -> owner (the passenger reached the destination / missed it)
+OP_SEA_OWNER_REFUND = "sea_owner_refund"    # sea_escrow -> passenger (voyage changed / not reached / ship sunk)
+# untaxed: marks of the losers of a boarding -> winners (players) or -> world treasury (NPC pirates)
+OP_SEA_BOARDING_LOOT = "sea_boarding_loot"
+SHIP_OP_TYPES = frozenset({
+    OP_SHIP_PURCHASE, OP_SHIP_REPAIR, OP_SHIP_RESTORE, OP_SEA_CREW_WAGE,
+    OP_SEA_OWNER_FARE, OP_SEA_OWNER_PAYOUT, OP_SEA_OWNER_REFUND, OP_SEA_BOARDING_LOOT,
+})
 
 BANK_OP_TYPES = frozenset({
     OP_BANK_DEPOSIT, OP_BANK_WITHDRAW, OP_BANK_TRANSFER, OP_BANK_TICK, OP_BANK_CAPITAL,
@@ -204,7 +227,7 @@ OP_TYPES = (frozenset({
     OP_CHARACTER_DELETED, OP_TREASURY_CLOSED, OP_REGION_TICK, OP_MERCHANT_TRADE,
     OP_REGION_EVENT,
 }) | BANK_OP_TYPES | MINT_OP_TYPES | CARAVAN_OP_TYPES | GUILD_OP_TYPES | LAW_OP_TYPES | FACTION_OP_TYPES
-    | SEA_OP_TYPES)
+    | SEA_OP_TYPES | SHIP_OP_TYPES)
 
 # Only these operations may move money out of / into the source accounts.
 SOURCE_OP_TYPES = frozenset({OP_GENESIS, OP_ADMIN_EMISSION, OP_ADMIN_ADJUST}) | MINT_OP_TYPES
@@ -323,6 +346,10 @@ class AccountRef:
     @classmethod
     def caravan_escrow(cls) -> "AccountRef":
         return cls(KIND_CARAVAN_ESCROW, 0)
+
+    @classmethod
+    def sea_escrow(cls) -> "AccountRef":
+        return cls(KIND_SEA_ESCROW, 0)
 
     @classmethod
     def emission(cls) -> "AccountRef":

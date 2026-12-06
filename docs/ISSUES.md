@@ -922,6 +922,13 @@ UPDATE `users`, обнуление `characters.user_id`) объединены в
 
 ## LOW
 
+### Тесты battle-service: `test_approve_join_request` падает, если перед ним запущен `test_caravan_raid_battle.py` / `test_customs_fight.py` / `test_sea_raid_battle.py`
+- **Приоритет:** LOW · **Сервис:** battle-service (только тесты)
+- **Файлы:** `services/battle-service/app/tests/test_join_requests.py::TestAdminJoinRequests::test_approve_join_request`, тесты боёв каравана/таможни/морского налёта
+- **Описание:** при запуске парой (`pytest tests/test_caravan_raid_battle.py tests/test_join_requests.py`) тест падает на `await load_snapshot(...)` — `TypeError: object MagicMock can't be used in 'await' expression`: какой-то из предыдущих файлов оставляет `main.load_snapshot` подменённым синхронным `MagicMock` (или тест вступления полагается на чужое состояние кэша снимка). Полный прогон `tests/` в алфавитном порядке зелёный, поэтому CI не страдает. Воспроизводится и на коде до FEAT-217.
+- **Возможное решение:** в `test_approve_join_request` явно подменять `load_snapshot` / `get_cached_snapshot` через `AsyncMock`, найти утечку патча в файлах налётов.
+- **Обнаружено:** FEAT-217, задача #3 (2026-12-06).
+
 ### Скрытые страны («Моря») попадают в список «Торговля между странами» в админке экономики
 - **Приоритет:** LOW · **Сервис:** character-service (список пар стран для A-«Караваны»), frontend (`EconomyCaravans.tsx`)
 - **Описание:** скрытая страна морей (`Countries.is_hidden = 1`, FEAT-213) показывается в списке пар стран как обычная («Мидденгерд ↔ Моря», «Шинзо ↔ Моря» …). Регионов-участников экономики у неё нет, так что открытая пара ни на что не влияет, но список засоряется и вводит админа в заблуждение. Исключить скрытые страны из списка пар (и из счётчика «Открыто пар: N из M»).

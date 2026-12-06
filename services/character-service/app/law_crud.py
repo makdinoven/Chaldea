@@ -343,6 +343,24 @@ def read_wanted(db: Session, character_id: int, region_id: Optional[int], settin
     return lc.effective_wanted(int(row[0] or 0), row[1], now, settings.decay_per_day)
 
 
+def wanted_in_country(db: Session, character_id: int, country_id: Optional[int], *,
+                      settings: Optional[lc.LawSettings] = None, now: Optional[datetime] = None) -> bool:
+    """FEAT-217: True when the character's effective wanted is > 0 in ANY region of the country (plain read, no
+    lock; ``character_wanted ⋈ Regions``). No country / no rows → False. Used by the docking refusal of own ships."""
+    if not country_id:
+        return False
+    rows = db.execute(text(
+        "SELECT w.value, w.decay_at FROM character_wanted w JOIN Regions r ON r.id = w.region_id "
+        "WHERE w.character_id = :c AND r.country_id = :k AND w.value > 0"),
+        {"c": int(character_id), "k": int(country_id)}).fetchall()
+    if not rows:
+        return False
+    settings = settings if settings is not None else load_settings(db)
+    now = now if now is not None else now_utc()
+    return any(lc.effective_wanted(int(value or 0), decay_at, now, settings.decay_per_day) > 0
+               for value, decay_at in rows)
+
+
 def clear_wanted(db: Session, character_id: int, region_id: int, settings: lc.LawSettings, now: datetime,
                  *, key: Optional[str] = None, action: Optional[str] = None, ref_id: Optional[int] = None,
                  reason: Optional[str] = None, actor_user_id: Optional[int] = None) -> int:

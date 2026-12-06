@@ -109,6 +109,27 @@ RAID_REPELLED_DELAY_MINUTES_RANGE = (0, 120)
 STORM_CHANCE_PER_HOUR_RANGE = (0, 100)
 STORM_RADIUS_RANGE = (0, 5)
 
+# FEAT-217 own ships / hull / pirates — admin ranges of the 22 new ``sea_settings`` columns (features/FEAT-217 §3.4).
+# ``player_deck_region_id`` has no range (a region id of a hidden country, validated against LS by the admin API).
+OWNER_MAX_SHIPS_RANGE = (0, 10)
+NPC_SAILOR_WAGE_RANGE = (0, 100_000)
+OWNER_IDLE_MINUTES_RANGE = (5, 1440)
+AUTOPILOT_SLOW_MULT_RANGE = (1, 10)
+HULL_STORM_PCT_RANGE = (0, 100)
+HULL_MONSTER_PCT_RANGE = (0, 100)
+HULL_PIRATE_PCT_RANGE = (0, 100)
+HULL_BOARDING_PCT_RANGE = (0, 100)
+LINE_HULL_MAX_DEFAULT_RANGE = (1, 100_000)
+SINK_KO_MINUTES_RANGE = (0, 1440)
+RESTORE_PCT_RANGE = (0, 100)
+RESTORE_HOURS_RANGE = (0, 168)
+BOARDING_MARKS_PCT_RANGE = (0, 100)
+PIRACY_WANTED_POINTS_RANGE = (1, 1000)
+PIRATE_CARGO_LOSS_PCT_RANGE = (0, 100)
+PIRATE_MARKS_PCT_RANGE = (0, 100)
+PIRATE_SKIP_HARBOUR_ZONES_RANGE = (0, 1)
+PIRATE_SEASON_MULT_RANGE = (0, 10)
+
 # leg problems (admin preview / blocked reasons)
 LEG_NO_ZONE = "no_zone"            # an end port has no (valid) sea zone
 LEG_NO_PATH = "no_path"            # no zone path between the two ports

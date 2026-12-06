@@ -55,7 +55,11 @@ export interface SeaZoneRef {
 /** `sea_ships.blocked_reason` */
 export type SeaBlockedReason = 'no_path' | 'no_valid_stop' | 'no_deck';
 
-export type SeaShipStatus = 'docked' | 'sailing';
+/** FEAT-217: `sunk` — hull reached 0; restored at the home port (owned: paid, line: free). */
+export type SeaShipStatus = 'docked' | 'sailing' | 'sunk';
+
+/** FEAT-217: `line` — NPC ship on a schedule; `owned` — a player's ship (no route, no NPC captain). */
+export type SeaShipKind = 'line' | 'owned';
 
 /** A1 row / A2–A3 response. */
 export interface SeaShipAdmin {
@@ -96,6 +100,18 @@ export interface SeaShipAdmin {
   legs: SeaLeg[];
   passengers_count: number;
   active_passes: number;
+  // FEAT-217 own ships / hull (optional on an older backend)
+  kind?: SeaShipKind | string;
+  owner_id?: number | null;
+  owner_name?: string | null;
+  class_id?: number | null;
+  hull?: number;
+  hull_max?: number;
+  /** Line ships: guard mobs that defend the deck against player pirates (0..5) */
+  guard_count?: number;
+  sunk_at?: string | null;
+  /** Owned and sunk: null = restore not paid yet */
+  restore_ready_at?: string | null;
   server_now: string;
   created_at: string;
   updated_at: string;
@@ -122,6 +138,12 @@ export interface SeaShipCreate {
   is_loop: boolean;
   is_active: boolean;
   stops: SeaStopInput[];
+  /** FEAT-217: hull of the ship, 1..100 000 */
+  hull_max?: number;
+  /** FEAT-217: current hull, 0..hull_max */
+  hull?: number;
+  /** FEAT-217: guard mobs vs player pirates, 0..5 (line ships) */
+  guard_count?: number;
 }
 
 /** A3: every field optional; `captain_npc_id: null` unbinds the Captain; the deck is immutable. */
@@ -176,6 +198,31 @@ export interface SeaSettings {
   raid_chance_mult: number;
   raid_hold_max_minutes: number;
   raid_repelled_delay_minutes: number;
+  // FEAT-217 own ships, hull and sinking, pirates (§3.4) — optional on an older backend
+  /** Region of a hidden country where decks of bought ships are created; null = sales impossible */
+  player_deck_region_id?: number | null;
+  owner_max_ships?: number;
+  npc_sailor_wage?: number;
+  owner_idle_minutes?: number;
+  autopilot_slow_mult?: number;
+  hull_storm_pct?: number;
+  hull_monster_pct?: number;
+  hull_pirate_pct?: number;
+  hull_boarding_pct?: number;
+  line_hull_max_default?: number;
+  sink_ko_minutes?: number;
+  restore_pct?: number;
+  restore_hours?: number;
+  boarding_marks_pct?: number;
+  piracy_wanted_points?: number;
+  pirate_cargo_loss_pct?: number;
+  pirate_marks_pct?: number;
+  /** 0 / 1 (the backend may send a boolean) */
+  pirate_skip_harbour_zones?: number | boolean;
+  pirate_season_mult_spring?: number;
+  pirate_season_mult_summer?: number;
+  pirate_season_mult_autumn?: number;
+  pirate_season_mult_winter?: number;
 }
 
 // ---------- FEAT-214 weather (GET /admin/sea/weather) ----------
@@ -209,6 +256,8 @@ export type SeaRaidStatus = 'starting' | 'fighting' | 'won' | 'lost' | 'aborted'
 
 export interface SeaRaidAdmin {
   id: number;
+  /** FEAT-217: `monster` | `pirate` (NPC pirates); absent on an older backend = monster */
+  kind?: 'monster' | 'pirate' | string;
   ship_id: number;
   /** null when the ship was deleted */
   ship_name: string | null;
@@ -258,4 +307,76 @@ export interface SeaZone {
   region_name: string | null;
   country_name: string | null;
   neighbor_ids: number[];
+}
+
+// ---------- FEAT-217 ship classes (A1–A3) ----------
+
+export interface SeaShipClass {
+  id: number;
+  code: string;
+  name: string;
+  price: number;
+  hull_max: number;
+  /** Passenger seats */
+  capacity: number;
+  crew_slots: number;
+  min_crew: number;
+  /** Caravans in the hold */
+  cargo_capacity: number;
+  zone_minutes: number;
+  repair_price_per_point: number;
+  deck_image_url: string | null;
+  sort_order: number;
+  is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+/** A2 / A3 body (no delete — deactivate via `is_active`). */
+export type SeaShipClassInput = Omit<SeaShipClass, 'id' | 'created_at' | 'updated_at'>;
+
+// ---------- FEAT-217 NPC pirates and boardings (A4 / A5) ----------
+
+export interface SeaPirateSea {
+  region_id: number;
+  name: string | null;
+  zones_count: number;
+  is_enabled: boolean;
+  /** Attack chance per effective zone entry, 0..100 */
+  attack_pct: number;
+  mob_template_ids: number[];
+  templates: { id: number; name: string | null }[];
+  /** Pirates per battle group, 1..5 */
+  pack_size: number;
+}
+
+export type SeaBoardingStatus = 'starting' | 'fighting' | 'won' | 'repelled' | 'aborted';
+
+/** `battles` per §3.8 A4; items may come as `{battle_id}` (like P14) or bare ids — both are accepted. */
+export type SeaBoardingBattleRef = { battle_id: number | null } | number;
+
+export interface SeaBoardingAdmin {
+  id: number;
+  /** Ship refs (id = sea_ships.id) */
+  attacker: SeaRef;
+  victim: SeaRef;
+  zone: SeaRef;
+  status: SeaBoardingStatus | string;
+  battles: SeaBoardingBattleRef[];
+  created_at: string;
+}
+
+export interface SeaPirates {
+  season: SeaSeason | null;
+  seas: SeaPirateSea[];
+  /** Active and the last 20 boardings */
+  boardings: SeaBoardingAdmin[];
+}
+
+export interface SeaPirateSeaUpdate {
+  is_enabled: boolean;
+  attack_pct: number;
+  /** 1..10 existing templates (may be empty when disabled) */
+  mob_template_ids: number[];
+  pack_size: number;
 }

@@ -57,6 +57,8 @@ interface LocationFormData {
   port_sea_zone_id: number | null;
   /** FEAT-216: customs post — legal foreign caravans are inspected here (never on a ship / sea zone). */
   is_customs: boolean;
+  /** FEAT-217: pirate haven — ports only, never together with customs (the backend refuses both with 400). */
+  is_pirate_haven: boolean;
   [key: string]: unknown;
 }
 
@@ -78,6 +80,7 @@ interface InitialData {
   is_sea_zone?: boolean;
   port_sea_zone_id?: number | null;
   is_customs?: boolean;
+  is_pirate_haven?: boolean;
 }
 
 /** Backend `detail` of a rejected thunk (`rejectWithValue(error.response?.data || error.message)`). */
@@ -130,6 +133,7 @@ const EditLocationForm = ({
     is_sea_zone: initialData?.is_sea_zone ?? false,
     port_sea_zone_id: initialData?.port_sea_zone_id ?? null,
     is_customs: initialData?.is_customs ?? false,
+    is_pirate_haven: initialData?.is_pirate_haven ?? false,
   });
   const [seaZones, setSeaZones] = useState<SeaZone[]>([]);
   const [seaZonesError, setSeaZonesError] = useState<string | null>(null);
@@ -212,6 +216,7 @@ const EditLocationForm = ({
         is_sea_zone: Boolean(currentLocation.is_sea_zone),
         port_sea_zone_id: (currentLocation.port_sea_zone_id as number | null) ?? null,
         is_customs: Boolean(currentLocation.is_customs),
+        is_pirate_haven: Boolean(currentLocation.is_pirate_haven),
       });
       if (currentLocation.map_icon_url && !iconFile) {
         setIconPreview(currentLocation.map_icon_url as string);
@@ -278,6 +283,8 @@ const EditLocationForm = ({
       is_port: checked,
       is_sea_zone: checked ? false : prev.is_sea_zone,
       port_sea_zone_id: checked ? prev.port_sea_zone_id : null,
+      // FEAT-217: only a port can be a pirate haven.
+      is_pirate_haven: checked ? prev.is_pirate_haven : false,
     }));
   };
 
@@ -290,13 +297,20 @@ const EditLocationForm = ({
       port_sea_zone_id: checked ? null : prev.port_sea_zone_id,
       is_starting: checked ? false : prev.is_starting,
       is_customs: checked ? false : prev.is_customs,
+      is_pirate_haven: checked ? false : prev.is_pirate_haven,
     }));
   };
 
   // FEAT-216: a customs post never stands in a sea zone (the backend refuses it with 400).
   const handleIsCustomsChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const checked = e.target.checked;
-    setFormData((prev) => ({ ...prev, is_customs: checked }));
+    setFormData((prev) => ({ ...prev, is_customs: checked, is_pirate_haven: checked ? false : prev.is_pirate_haven }));
+  };
+
+  // FEAT-217: a pirate haven is a port without customs (no docking refusal for wanted captains).
+  const handleIsPirateHavenChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const checked = e.target.checked;
+    setFormData((prev) => ({ ...prev, is_pirate_haven: checked, is_customs: checked ? false : prev.is_customs }));
   };
 
   const handlePortZoneChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
@@ -368,7 +382,9 @@ const EditLocationForm = ({
           formData.is_port && !formData.is_sea_zone
             ? formData.port_sea_zone_id ?? (locationId === 'new' ? null : 0)
             : null,
-        is_customs: Boolean(formData.is_customs) && !formData.is_sea_zone,
+        is_customs: Boolean(formData.is_customs) && !formData.is_sea_zone && !formData.is_pirate_haven,
+        is_pirate_haven:
+          Boolean(formData.is_pirate_haven) && Boolean(formData.is_port) && !formData.is_sea_zone && !formData.is_customs,
       };
 
       const action = locationId !== 'new' ? updateLocation : createLocation;
@@ -605,7 +621,7 @@ const EditLocationForm = ({
                   name="is_customs"
                   checked={Boolean(formData.is_customs)}
                   onChange={handleIsCustomsChange}
-                  disabled={Boolean(formData.is_sea_zone)}
+                  disabled={Boolean(formData.is_sea_zone) || Boolean(formData.is_pirate_haven)}
                   className="w-4 h-4 mt-0.5 flex-shrink-0"
                 />
                 <span>Таможня (пост досмотра караванов)</span>
@@ -616,6 +632,28 @@ const EditLocationForm = ({
                 Нельзя ставить на корабле и в морской зоне.
               </p>
             </div>
+
+            {/* FEAT-217: pirate haven (ports only, not with customs) */}
+            {formData.is_port && (
+              <div>
+                <label className="flex items-start gap-2 text-[#d4e6f3] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    name="is_pirate_haven"
+                    checked={Boolean(formData.is_pirate_haven)}
+                    onChange={handleIsPirateHavenChange}
+                    disabled={Boolean(formData.is_customs)}
+                    className="w-4 h-4 mt-0.5 flex-shrink-0"
+                  />
+                  <span>Пиратская гавань</span>
+                </label>
+                <p className="mt-1 ml-6 text-[#8ab3d5]/70 text-xs">
+                  Порт принимает всех: корабль капитана в розыске здесь не получает отказа в стоянке, таможни нет.
+                  Поставьте сюда Скупщика. Стража на суше работает как обычно. Только для порта и не вместе с
+                  таможней.
+                </p>
+              </div>
+            )}
 
             {(hiddenCountry !== false || formData.is_sea_zone) && (
               <div>

@@ -78,6 +78,25 @@ class SeaRaidBattleCreated(BattleCreated):
     player_character_ids: List[int]
 
 
+class SeaBoardingBattleCreate(BaseModel):
+    """FEAT-217: internal create used by character-service only (one battle group of a boarding).
+    Team 0 = the boarding party standing on the pirate deck (`attacker_location_id`), team 1 =
+    the players on the victim deck (`location_id`, also the battle's location) + guard mobs
+    spawned there. Unavailable players are silently skipped."""
+    sea_boarding_group_id: int = Field(..., ge=1)
+    location_id: int
+    attacker_location_id: int
+    attacker_character_ids: List[int] = Field(..., min_items=1, max_items=5)
+    defender_character_ids: List[int] = Field(default_factory=list, max_items=5)
+    guard_mob_ids: List[int] = Field(default_factory=list, max_items=5)
+
+
+class SeaBoardingBattleCreated(BattleCreated):
+    """FEAT-217: BattleCreated + the players actually placed on each side."""
+    attacker_character_ids: List[int]
+    defender_character_ids: List[int]
+
+
 class BattleCreate(BaseModel):
     players: List[PlayerIn]
     battle_type: Optional[str] = None

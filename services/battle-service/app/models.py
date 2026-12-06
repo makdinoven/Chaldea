@@ -90,6 +90,11 @@ class Battle(Base):
     sea_raid_id: Mapped[int | None] = mapped_column(
         Integer, nullable=True, index=True
     )
+    # FEAT-217: set for boarding battles (character-service `sea_boarding_groups` id);
+    # the outcome is reported to POST /characters/internal/sea/boarding-result.
+    sea_boarding_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, index=True
+    )
 
     participants = relationship(
         "BattleParticipant",

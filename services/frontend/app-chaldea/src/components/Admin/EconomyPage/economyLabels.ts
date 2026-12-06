@@ -51,6 +51,15 @@ export const OP_TYPE_LABELS: Record<string, string> = {
   caravan_seizure: 'Конфискация каравана',
   sea_fare: 'Морской билет',
   sea_refund: 'Возврат за морской билет',
+  // FEAT-217 own ships and boarding
+  ship_purchase: 'Покупка корабля',
+  ship_repair: 'Ремонт корабля',
+  ship_restore: 'Восстановление корабля',
+  sea_crew_wage: 'Плата НПС-матросам',
+  sea_owner_fare: 'Билет на корабль игрока',
+  sea_owner_payout: 'Выплата капитану за билет',
+  sea_owner_refund: 'Возврат билета на корабль игрока',
+  sea_boarding_loot: 'Добыча абордажа',
   guild_order: 'Заказ гильдии',
   faction_tick: 'Жизнь фракции',
   faction_donation: 'Пожертвование фракции',
@@ -103,6 +112,7 @@ export const ACCOUNT_KIND_LABELS: Record<EconAccountKind, string> = {
   bank_deposits: 'Вклады игроков',
   caravan_escrow: 'Караваны в пути',
   faction_treasury: 'Казна фракции',
+  sea_escrow: 'Билеты в пути',
 };
 
 export const accountKindLabel = (kind: string | null | undefined): string =>
@@ -170,6 +180,7 @@ export const ALL_ACCOUNT_KINDS: EconAccountKind[] = [
   'bank_deposits',
   'caravan_escrow',
   'faction_treasury',
+  'sea_escrow',
 ];
 
 /** Op type the journal hides by default: one per simulated region every 6 hours. */

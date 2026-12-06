@@ -57,6 +57,10 @@ all untaxed, no sources) and FACTION_OP_TYPE_NAMES / FACTION_TREASURY_KIND_NAME,
 against econ_core's constants directly. The DDL gains a minimal `factions(id, name)` table (name
 snapshot of a lazily created faction account).
 
+FEAT-217 (own player ships) appends ship ledger CASES (purchase / repair / restore / crew wage taxed into the port
+region; `sea_escrow` = the singleton account of own-ship tickets: fare, payout, refund; boarding loot to winners /
+world; all three untaxed) and SHIP_OP_TYPE_NAMES / SEA_ESCROW_KIND_NAME for a runner to check against econ_core.
+
 Only econ_core is imported here, so this module is identical in every service.
 """
 
@@ -1145,6 +1149,79 @@ CASES += [
         expected_accounts={("region_treasury", 10): -90, ("country_treasury", 1): 0},
         expected_operations=4, expected_postings=6, expected_tax_legs=1,
         expected_leg_counts={"refund": 2},
+    ),
+]
+
+# ---------------------------------------------------------------------------
+# FEAT-217 own player ships: purchase / repair / restore / crew wage are character -> port region treasury (taxed
+# to the country like any payment); tickets of own ships sit in the singleton `sea_escrow` («Билеты в пути») until
+# the ship docks (payout to the owner or refund, untaxed); boarding loot moves marks from the losers to the winners
+# (players) or to the world treasury (NPC pirates), untaxed
+# ---------------------------------------------------------------------------
+
+# a runner checks == SHIP_OP_TYPES, subset of OP_TYPES, disjoint from SOURCE_OP_TYPES and
+# COMMENT_REQUIRED_OP_TYPES
+SHIP_OP_TYPE_NAMES: Tuple[str, ...] = (
+    "ship_purchase", "ship_repair", "ship_restore", "sea_crew_wage",
+    "sea_owner_fare", "sea_owner_payout", "sea_owner_refund", "sea_boarding_loot",
+)
+# a runner checks: in ACCOUNT_KINDS, singleton, not in NEGATIVE_ALLOWED_KINDS / TAX_SOURCE_KINDS / SOURCE_KINDS
+SEA_ESCROW_KIND_NAME = "sea_escrow"
+
+SEA_ESCROW = AccountRef("sea_escrow", 0)
+
+CASES += [
+    # the four port payments are taxed (region -> country leg each) and idempotent per key
+    ContractCase(
+        name="ship_purchase_repair_wage_restore_taxed_idempotent",
+        steps=[_fund((C1, 3000)),
+               Step("ship_purchase", [Leg(C1, R10, 2000)],
+                    {"location_id": 1000, "idempotency_key": "ship:s1:buy", "metadata": {"ship_id": 1}}),
+               Step("ship_purchase", [Leg(C1, R10, 2000)], {"location_id": 1000, "idempotency_key": "ship:s1:buy"},
+                    error="DuplicateOperation"),
+               Step("ship_repair", [Leg(C1, R10, 100)],
+                    {"location_id": 1000, "idempotency_key": "ship:s1:repair:80:0:1000"}),
+               Step("sea_crew_wage", [Leg(C1, R10, 40)], {"location_id": 1000, "idempotency_key": "ship:s1:wage:t1"}),
+               Step("ship_restore", [Leg(C1, R10, 861)], {"location_id": 1000}, error="InsufficientFunds"),
+               Step("ship_restore", [Leg(C1, R10, 600)], {"location_id": 1000, "idempotency_key": "ship:s1:restore:1"}),
+               Step("ship_purchase", [Leg(EMISSION, R10, 5)], {"location_id": 1000}, error="EconomyError")],
+        expected_characters={1: 260},
+        # tax = 200 + 10 + 4 + 60 = 274; R10 = 2740 - 274
+        expected_accounts={("region_treasury", 10): 2466, ("country_treasury", 1): 274},
+        expected_operations=5, expected_postings=9, expected_tax_legs=4,
+    ),
+    # tickets: passenger -> sea_escrow, then escrow -> owner (payout) or -> passenger (refund); untaxed, never
+    # negative, singleton only, never touching the sources
+    ContractCase(
+        name="sea_escrow_owner_fare_payout_refund_never_negative",
+        steps=[_fund((C1, 500), (C3, 100)),
+               Step("sea_owner_fare", [Leg(C1, SEA_ESCROW, 120)], {"idempotency_key": "sea_ofare:p1"}),
+               Step("sea_owner_fare", [Leg(C1, SEA_ESCROW, 120)], {"idempotency_key": "sea_ofare:p1"},
+                    error="DuplicateOperation"),
+               Step("sea_owner_fare", [Leg(C3, SEA_ESCROW, 80)], {"idempotency_key": "sea_ofare:p2"}),
+               Step("sea_owner_payout", [Leg(SEA_ESCROW, C2, 120)], {"idempotency_key": "sea_opay:p1"}),
+               Step("sea_owner_payout", [Leg(SEA_ESCROW, C2, 120)], {"idempotency_key": "sea_opay:p1"},
+                    error="DuplicateOperation"),
+               Step("sea_owner_refund", [Leg(SEA_ESCROW, C3, 81)], error="InsufficientFunds"),
+               Step("sea_owner_fare", [Leg(C1, AccountRef("sea_escrow", 7), 1)], error="EconomyError"),
+               Step("sea_owner_fare", [Leg(EMISSION, SEA_ESCROW, 5)], {"apply_tax": False}, error="EconomyError"),
+               Step("sea_owner_refund", [Leg(SEA_ESCROW, C3, 80)], {"idempotency_key": "sea_orefund:p2"})],
+        expected_characters={1: 380, 2: 120, 3: 100},
+        expected_accounts={("sea_escrow", 0): 0},
+        expected_operations=5, expected_postings=6, expected_tax_legs=0,
+    ),
+    # boarding loot: loser -> winners (players), loser -> world treasury (NPC pirates); untaxed, idempotent
+    ContractCase(
+        name="sea_boarding_loot_to_winners_and_world_untaxed",
+        steps=[_fund((C1, 100), (C2, 50)),
+               Step("sea_boarding_loot", [Leg(C1, C2, 5), Leg(C1, C3, 5)], {"idempotency_key": "boarding:b1:c1"}),
+               Step("sea_boarding_loot", [Leg(C1, C2, 5), Leg(C1, C3, 5)], {"idempotency_key": "boarding:b1:c1"},
+                    error="DuplicateOperation"),
+               Step("sea_boarding_loot", [Leg(C2, WORLD, 5)], {"idempotency_key": "sea_raid:r1:c2"}),
+               Step("sea_boarding_loot", [Leg(C3, WORLD, 6)], error="InsufficientFunds")],
+        expected_characters={1: 90, 2: 50, 3: 5},
+        expected_accounts={("world_treasury", 0): 5},
+        expected_operations=3, expected_postings=5, expected_tax_legs=0,
     ),
 ]
 

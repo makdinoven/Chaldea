@@ -39,6 +39,7 @@ import law_core
 import law_notify
 import models
 import sea_core
+import sea_owned_core
 from economy_crud import EconomyApiError
 
 logger = logging.getLogger("character-service.sea")
@@ -243,13 +244,44 @@ class SeaParams:
     raid_chance_mult: Decimal = Decimal("1.00")
     raid_hold_max_minutes: int = 120
     raid_repelled_delay_minutes: int = 5
+    # FEAT-217 own ships / hull / pirates (056; defaults = the migration defaults, ranges in sea_core)
+    player_deck_region_id: Optional[int] = None
+    owner_max_ships: int = 1
+    npc_sailor_wage: int = 20
+    owner_idle_minutes: int = 60
+    autopilot_slow_mult: Decimal = Decimal("2.00")
+    hull_storm_pct: Decimal = Decimal("5")
+    hull_monster_pct: Decimal = Decimal("10")
+    hull_pirate_pct: Decimal = Decimal("15")
+    hull_boarding_pct: Decimal = Decimal("20")
+    line_hull_max_default: int = 300
+    sink_ko_minutes: int = 60
+    restore_pct: Decimal = Decimal("30")
+    restore_hours: int = 24
+    boarding_marks_pct: Decimal = Decimal("10")
+    piracy_wanted_points: int = 80
+    pirate_cargo_loss_pct: Decimal = Decimal("50")
+    pirate_marks_pct: Decimal = Decimal("10")
+    pirate_skip_harbour_zones: bool = True
+    pirate_season_mult_spring: Decimal = Decimal("1.00")
+    pirate_season_mult_summer: Decimal = Decimal("1.50")
+    pirate_season_mult_autumn: Decimal = Decimal("1.00")
+    pirate_season_mult_winter: Decimal = Decimal("0.50")
 
 
 _PARAM_INTS = ("storm_min_minutes", "storm_max_minutes", "storm_max_moves", "storm_postpone_minutes",
-               "storm_postpone_max_minutes", "raid_hold_max_minutes", "raid_repelled_delay_minutes")
+               "storm_postpone_max_minutes", "raid_hold_max_minutes", "raid_repelled_delay_minutes",
+               # FEAT-217
+               "owner_max_ships", "npc_sailor_wage", "owner_idle_minutes", "line_hull_max_default", "sink_ko_minutes",
+               "restore_hours", "piracy_wanted_points")
 _PARAM_DECIMALS = ("storm_move_pct", "storm_slow_mult", "storm_drift_pct", "storm_hp_pct", "storm_stamina_pct",
                    "storm_sailor_relief_pct", "season_mult_spring", "season_mult_summer", "season_mult_autumn",
-                   "season_mult_winter", "raid_chance_mult")
+                   "season_mult_winter", "raid_chance_mult",
+                   # FEAT-217
+                   "autopilot_slow_mult", "hull_storm_pct", "hull_monster_pct", "hull_pirate_pct", "hull_boarding_pct",
+                   "restore_pct", "boarding_marks_pct", "pirate_cargo_loss_pct", "pirate_marks_pct",
+                   "pirate_season_mult_spring", "pirate_season_mult_summer", "pirate_season_mult_autumn",
+                   "pirate_season_mult_winter")
 
 
 def _dec(value, default: Decimal) -> Decimal:
@@ -266,6 +298,11 @@ def load_params(db: Session) -> SeaParams:
     extra = {name: (int(getattr(row, name)) if getattr(row, name, None) is not None else getattr(defaults, name))
              for name in _PARAM_INTS}
     extra.update({name: _dec(getattr(row, name, None), getattr(defaults, name)) for name in _PARAM_DECIMALS})
+    # FEAT-217: nullable region id (0 / NULL = not set) and the harbour-zones flag (missing → default)
+    deck_region = getattr(row, "player_deck_region_id", None)
+    extra["player_deck_region_id"] = int(deck_region) if deck_region else None
+    skip = getattr(row, "pirate_skip_harbour_zones", None)
+    extra["pirate_skip_harbour_zones"] = defaults.pirate_skip_harbour_zones if skip is None else bool(skip)
     return SeaParams(sailor_post_min_chars=_i(row.sailor_post_min_chars),
                      stowaway_base_pct=float(row.stowaway_base_pct or 0),
                      stowaway_wanted_points=_i(row.stowaway_wanted_points),
@@ -301,13 +338,22 @@ def next_trip(ship: "models.SeaShip") -> int:
     return _i(ship.trip_no) + 1
 
 
+def is_owned(ship: "models.SeaShip") -> bool:
+    """FEAT-217 T7: a player's own ship (no schedule, the owner is the captain)."""
+    return getattr(ship, "kind", None) == sea_owned_core.KIND_OWNED
+
+
 def is_entitled(passes: Iterable["models.SeaPass"], character_id: int, trip: int) -> bool:
     return any(int(p.character_id) == int(character_id)
                and sea_core.entitled(p.kind, p.status, p.first_trip, p.last_trip, trip) for p in passes)
 
 
 def character_entitled(db: Session, ship: "models.SeaShip", character_id: int) -> bool:
-    """An active pass of the character covering the next departure (docked ship, §3.5)."""
+    """An active pass of the character covering the next departure (docked ship, §3.5). FEAT-217 T2: the owner of
+    an own ship is entitled without a pass (his crew holds an open sailor pass, covered by the query below)."""
+    owner = getattr(ship, "owner_character_id", None)
+    if owner is not None and int(owner) == int(character_id):
+        return True
     k = next_trip(ship)
     row = db.query(models.SeaPass.id).filter(
         models.SeaPass.ship_id == int(ship.id), models.SeaPass.character_id == int(character_id),
@@ -382,7 +428,7 @@ def plan(db: Session, ship: "models.SeaShip", count: int, *, params: Optional[Se
     graph = graph or zone_graph(db)
     locs = location_infos(db, [s.port_location_id for s in stops] + [ship.current_zone_id])
     n = len(stops)
-    if n < 2:
+    if n < 2 or ship.status == sea_owned_core.STATUS_SUNK:     # FEAT-217: a sunk ship plans nothing until restored
         return Plan([], sea_core.BLOCKED_NO_VALID_STOP, stops, locs, graph)
     valid = valid_stop_indexes(stops, locs, graph.zone_ids)
     if ship.status == sea_core.STATUS_SAILING and ship.next_stop_index is not None:
@@ -414,6 +460,19 @@ def plan(db: Session, ship: "models.SeaShip", count: int, *, params: Optional[Se
             break
         legs.append(PlannedLeg(t.trip, t.from_idx, t.to_idx, from_port, to_port, path, t.direction))
     return Plan(legs, problem, stops, locs, graph)
+
+
+def owned_plan(db: Session, ship: "models.SeaShip") -> Plan:
+    """FEAT-217 T7: the one-leg «plan» of a docked own ship — docked port → declared voyage port (free cruise: back
+    to the same port). No leg when the ship is not docked in a port. The zone path is left empty (the owner steers)."""
+    port = _i(ship.docked_port_id)
+    graph = ZoneGraph({}, set())
+    if ship.status != sea_core.STATUS_DOCKED or not port:
+        return Plan([], sea_core.BLOCKED_NO_VALID_STOP, [], {}, graph)
+    to_port = _i(getattr(ship, "voyage_port_id", None)) or port
+    locs = location_infos(db, [port, to_port])
+    leg = PlannedLeg(next_trip(ship), 0, 0, port, to_port, [])
+    return Plan([leg], None, [], locs, graph)
 
 
 def first_departure(ship: "models.SeaShip", now: datetime) -> Optional[datetime]:
@@ -458,10 +517,11 @@ def _ref(locs: Dict[int, LocInfo], location_id) -> Optional[dict]:
 
 
 def ship_public(db: Session, ship: "models.SeaShip", stops: Sequence["models.SeaShipStop"],
-                now: Optional[datetime] = None) -> dict:
+                now: Optional[datetime] = None, viewer_id: Optional[int] = None) -> dict:
     now = now or now_utc()
     locs = location_infos(db, [s.port_location_id for s in stops]
-                          + [ship.docked_port_id, ship.next_port_id, ship.current_zone_id])
+                          + [ship.docked_port_id, ship.next_port_id, ship.current_zone_id,
+                             getattr(ship, "voyage_port_id", None)])
     zone = None
     if ship.current_zone_id:
         sea_name = region_names(db, [ship.current_zone_id]).get(int(ship.current_zone_id), (None, None))[0]
@@ -487,6 +547,54 @@ def ship_public(db: Session, ship: "models.SeaShip", stops: Sequence["models.Sea
         "is_loop": bool(ship.is_loop),
         "server_now": now,
         **sea_state_public(db, ship, zone, docked, now),
+        **owned_public(db, ship, locs, docked, viewer_id),
+    }
+
+
+def _owner_name(db: Session, ship: "models.SeaShip") -> Optional[str]:
+    owner = getattr(ship, "owner_character_id", None)
+    if not owner:
+        return None
+    row = db.execute(text("SELECT name FROM characters WHERE id = :c"), {"c": int(owner)}).first()
+    return row[0] if row is not None else None
+
+
+def boarding_state(db: Session, ship: "models.SeaShip") -> Optional[dict]:
+    """FEAT-217 §3.8: the ship's active boarding ``{id, role: attacker|victim, battles: [{battle_id}]}`` or None
+    (also None before migration 056)."""
+    sid = int(ship.id)
+    try:
+        with db.begin_nested():
+            row = (db.query(models.SeaBoarding)
+                   .filter((models.SeaBoarding.active_attacker_id == sid)
+                           | (models.SeaBoarding.active_victim_id == sid)).first())
+            if row is None:
+                return None
+            groups = (db.query(models.SeaBoardingGroup.battle_id)
+                      .filter(models.SeaBoardingGroup.boarding_id == int(row.id),
+                              models.SeaBoardingGroup.status == sea_owned_core.GROUP_FIGHTING,
+                              models.SeaBoardingGroup.battle_id.isnot(None))
+                      .order_by(models.SeaBoardingGroup.group_no).all())
+    except DBAPIError:
+        return None
+    role = "attacker" if row.active_attacker_id is not None and int(row.active_attacker_id) == sid else "victim"
+    return {"id": int(row.id), "role": role, "battles": [{"battle_id": int(g[0])} for g in groups]}
+
+
+def owned_public(db: Session, ship: "models.SeaShip", locs: Dict[int, LocInfo], docked: bool,
+                 viewer_id: Optional[int] = None) -> dict:
+    """FEAT-217 additive fields of ``ShipPublicOut``: kind, owner, hull, the declared voyage, boarding, is_owner."""
+    owned = is_owned(ship)
+    owner = getattr(ship, "owner_character_id", None)
+    voyage = getattr(ship, "voyage_port_id", None) if owned and docked else None
+    return {
+        "kind": getattr(ship, "kind", None) or sea_owned_core.KIND_LINE,
+        "owner_name": _owner_name(db, ship) if owned else None,
+        "hull": _i(getattr(ship, "hull", 0)),
+        "hull_max": _i(getattr(ship, "hull_max", 0)),
+        "voyage_port": _ref(locs, voyage) if voyage else None,
+        "boarding": boarding_state(db, ship),
+        "is_owner": bool(owned and owner is not None and viewer_id is not None and int(owner) == int(viewer_id)),
     }
 
 
@@ -566,7 +674,7 @@ def resolve_captain(db: Session, npc_id: int, character_id: int, user_id: int) -
             or activity_lock.lock_for_character(npc)["reason"] == activity_lock.REASON_UNCONSCIOUS:
         raise SeaError(404, MSG_CAPTAIN_NOT_FOUND)
     ship = db.query(models.SeaShip).filter(models.SeaShip.captain_npc_id == int(npc.id)).first()
-    if ship is None:
+    if ship is None or is_owned(ship):          # FEAT-217 T7: own ships have no NPC captain / schedule
         raise SeaError(404, MSG_CAPTAIN_NO_SHIP)
     if character.current_location_id is None or int(character.current_location_id) != int(npc.current_location_id):
         raise SeaError(400, MSG_NOT_AT_CAPTAIN)
@@ -805,11 +913,14 @@ def sneak(db: Session, character_id: int, user_id: int, ship_id: int, now: Optio
         raise SeaError(404, MSG_SHIP_NOT_FOUND)
     passes = active_passes(db, ship.id, lock=True)
     character = _lock_character(db, character_id)
-    stops = load_stops(db, ship.id)
-    pl = plan(db, ship, 1, stops=stops)
+    if is_owned(ship):                  # FEAT-217 T7: no schedule — the declared voyage (or a free cruise)
+        pl = owned_plan(db, ship)
+    else:
+        stops = load_stops(db, ship.id)
+        pl = plan(db, ship, 1, stops=stops)
     k = next_trip(ship)
-    ok, reason = _stowaway_state(ship, character, pl.legs, _has_open_pass(passes, character_id, k),
-                                 _lock_text(character))
+    has_pass = _has_open_pass(passes, character_id, k) or character_entitled(db, ship, character_id)         if is_owned(ship) else _has_open_pass(passes, character_id, k)
+    ok, reason = _stowaway_state(ship, character, pl.legs, has_pass, _lock_text(character))
     if not ok:
         status = 400 if reason == MSG_NOT_IN_PORT else 409
         raise SeaError(status, reason)
@@ -857,7 +968,7 @@ def deck_view(db: Session, location_id: int, character_id: int, user_id: int,
     passengers = db.query(models.Character.id).filter(
         models.Character.current_location_id == int(ship.deck_location_id),
         models.Character.is_npc.is_(False), models.Character.escort_caravan_id.is_(None)).count()
-    return {"ship": ship_public(db, ship, stops, now), "ships_nearby": nearby, "passengers_count": int(passengers),
+    return {"ship": ship_public(db, ship, stops, now, viewer_id=int(character_id)), "ships_nearby": nearby, "passengers_count": int(passengers),
             "my_passes": my_passes(db, ship, character_id),
             "sailor_post_min_chars": int(load_params(db).sailor_post_min_chars),
             "cargo": deck_cargo(db, ship)}
@@ -923,6 +1034,7 @@ def move_refusal(db: Session, character: "models.Character", current_location_id
         return None
     if new in by_deck:
         ship = by_deck[new]
+        # FEAT-217: a sunk ship's status is ``sunk`` (not docked) → «уже отплыл»; the owner is entitled (T2)
         if ship.status != sea_core.STATUS_DOCKED or not ship.docked_port_id or cur != int(ship.docked_port_id):
             return MSG_SHIP_GONE
         if not ship.is_active:
@@ -1014,11 +1126,14 @@ def refund_pass(db: Session, row: "models.SeaPass", now: Optional[datetime] = No
             "WHERE p.operation_id = :op ORDER BY p.id"), {"op": int(row.fare_op_id)}).fetchall()
         legs = [econ_ledger.Leg(econ_ledger.AccountRef(r[2], int(r[3])), econ_ledger.AccountRef(r[0], int(r[1])),
                                 int(r[4]), core.LEG_REFUND) for r in postings if _i(r[4]) > 0]
+        # FEAT-217 §3.5: an own ship's ticket was paid into `sea_escrow` → `sea_owner_refund` (escrow → passenger)
+        owner_ticket = any(r[2] == core.KIND_SEA_ESCROW for r in postings)
         if legs:
-            key = f"sea_refund:{int(row.id)}"
+            key = f"sea_orefund:p{int(row.id)}" if owner_ticket else f"sea_refund:{int(row.id)}"
             try:
                 result = econ_ledger.post_operation(
-                    db, op_type=core.OP_SEA_REFUND, legs=legs, source_service=SOURCE_SERVICE,
+                    db, op_type=core.OP_SEA_OWNER_REFUND if owner_ticket else core.OP_SEA_REFUND, legs=legs,
+                    source_service=SOURCE_SERVICE,
                     location_id=int(row.from_port_id), idempotency_key=key, apply_tax=False,
                     metadata={"ship_id": int(row.ship_id), "pass_id": int(row.id),
                               "fare_op_id": int(row.fare_op_id)})
@@ -1038,6 +1153,9 @@ def refund_not_started(db: Session, ship: "models.SeaShip", now: Optional[dateti
     notices: List[law_notify.Notice] = []
     for row in active_passes(db, ship.id, lock=True):
         if _i(row.first_trip) <= _i(ship.trip_no):
+            continue
+        # FEAT-217: the open crew pass of an own ship is a membership, not a ride — it is never «refunded»
+        if row.kind == sea_core.KIND_SAILOR and _i(row.last_trip) >= sea_owned_core.OPEN_TRIP:
             continue
         moved = refund_pass(db, row, now)
         if row.kind == sea_core.KIND_TICKET:

@@ -151,6 +151,9 @@ class Location(Base):
     )
     # FEAT-216: a customs post («Таможня») — caravans crossing into this country stop here.
     is_customs = Column(Boolean, nullable=False, default=False, server_default="0")
+    # FEAT-217: a pirate haven («Пиратская гавань») — ports only, never a customs post;
+    # wanted captains are not refused here (character-service reads it by raw SQL).
+    is_pirate_haven = Column(Boolean, nullable=False, default=False, server_default="0")
 
     __table_args__ = (
         Index('ix_locations_is_starting', 'is_starting'),
@@ -158,6 +161,7 @@ class Location(Base):
         Index('ix_locations_is_sea_zone', 'is_sea_zone'),
         Index('ix_locations_port_sea_zone', 'port_sea_zone_id'),
         Index('ix_locations_is_customs', 'is_customs'),
+        Index('ix_locations_is_pirate_haven', 'is_pirate_haven'),
     )
 
     # ЯВНО указываем, какие колонке использовать в ForeignKey для district:

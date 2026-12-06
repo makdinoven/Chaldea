@@ -786,6 +786,7 @@ async def create_location(location: schemas.LocationCreate, db: AsyncSession = D
             "is_sea_zone": bool(getattr(db_location, 'is_sea_zone', False)),
             "port_sea_zone_id": getattr(db_location, 'port_sea_zone_id', None),
             "is_customs": bool(getattr(db_location, 'is_customs', False)),
+            "is_pirate_haven": bool(getattr(db_location, 'is_pirate_haven', False)),
             "parent_id": db_location.parent_id,
             "description": db_location.description,
             "marker_type": db_location.marker_type,
@@ -816,6 +817,7 @@ async def update_location_route(location_id: int, body: schemas.LocationUpdate, 
             "is_sea_zone": bool(getattr(db_location, 'is_sea_zone', False)),
             "port_sea_zone_id": getattr(db_location, 'port_sea_zone_id', None),
             "is_customs": bool(getattr(db_location, 'is_customs', False)),
+            "is_pirate_haven": bool(getattr(db_location, 'is_pirate_haven', False)),
             "parent_id": db_location.parent_id,
             "description": db_location.description or "",
             "marker_type": db_location.marker_type,
@@ -4417,6 +4419,19 @@ async def admin_list_sea_zones(
     current_user=Depends(require_permission("locations:read")),
 ):
     return await crud.list_sea_zones(session)
+
+
+@sea_router.post("/internal/ship-decks", response_model=schemas.ShipDeckOut, status_code=201)
+async def internal_create_ship_deck(
+    body: schemas.ShipDeckCreate,
+    session: AsyncSession = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+):
+    """FEAT-217 §3.8 L1: a deck for a player's ship — a new location in the player-deck region, or an orphan
+    deck (``location_id``) renamed and re-imaged. Called by character-service before its purchase transaction."""
+    deck = await crud.create_or_rename_ship_deck(
+        session, body.region_id, body.name, body.image_url, body.location_id)
+    return {"location_id": int(deck.id), "name": deck.name}
 
 
 # --------------------------------------------------------------------

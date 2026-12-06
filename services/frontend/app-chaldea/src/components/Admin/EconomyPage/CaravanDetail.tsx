@@ -38,6 +38,8 @@ const FIGHT_KIND_LABEL: Record<string, string> = {
   raid: 'налёт',
   customs: 'досмотр таможни',
   patrol: 'стража',
+  /** FEAT-217: player pirates boarded the ship carrying the caravan. */
+  boarding: 'абордаж',
 };
 
 const FIGHT_WON_LABEL: Record<string, string> = {
@@ -103,6 +105,8 @@ export const seaStageText = (c: CaravanRow): string | null => {
       return `сошёл в порту ${alight}, едет дальше по суше`;
     case 'stranded':
       return 'застрял: корабль потерян, ждёт отмены';
+    case 'sunk':
+      return `груз затонул вместе с кораблём${ship ? ` «${ship}»` : ''}`;
     default:
       return `по морю: ${board} → ${alight}`;
   }
@@ -114,6 +118,7 @@ const SEA_STAGE_CLS: Record<string, string> = {
   aboard: 'text-site-blue',
   landed: 'text-stat-energy',
   stranded: 'text-site-red',
+  sunk: 'text-site-red',
 };
 
 export const seaStageCls = (stage: string | null | undefined): string =>

@@ -67,6 +67,24 @@ class ShipPublicOut(BaseModel):
     storm: Optional[StormRefOut] = None
     departure_postponed: bool = False     # docked and the departure is postponed by a storm
     raid: Optional[RaidStateOut] = None
+    # FEAT-217 (additive): own ships, hull, boarding
+    kind: str = "line"                    # line | owned
+    owner_name: Optional[str] = None
+    hull: int = 0
+    hull_max: int = 0
+    voyage_port: Optional[LocationRefOut] = None   # own ship, docked: declared destination of the next trip
+    boarding: Optional["BoardingStateOut"] = None
+    is_owner: bool = False                # the viewing character owns this ship
+
+
+class BoardingStateOut(BaseModel):
+    """FEAT-217 §3.8: the ship's active boarding (attacker or victim) with its fighting battles."""
+    id: int
+    role: str                             # attacker | victim
+    battles: List[RaidBattleRefOut]
+
+
+ShipPublicOut.update_forward_refs()
 
 
 class PassOut(BaseModel):

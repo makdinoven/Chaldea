@@ -13,6 +13,8 @@ export const CRIME_TYPE_LABELS: Record<string, string> = {
   stowaway: 'Безбилетный проезд',
   /** FEAT-216: escort of a contraband caravan seized by customs or a patrol. */
   smuggling: 'Контрабанда',
+  /** FEAT-217: boarding a ship (law of the victim's departure port). */
+  piracy: 'Пиратство',
 };
 
 export const CRIME_STATUS_LABELS: Record<string, string> = {
