@@ -246,3 +246,17 @@ def stub_law_notify_send(monkeypatch):
     stub = MagicMock(name="law_notify._send")
     monkeypatch.setattr(_law_notify, "_send", stub)
     return stub
+
+
+# ---------------------------------------------------------------------------
+# FEAT-218 R10: the visit_location hook never posts to locations-service from tests.
+# `location_arrivals` is the list of event batches that would have been posted (one list per commit).
+# ---------------------------------------------------------------------------
+import location_events as _location_events  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def location_arrivals(monkeypatch):
+    sent = []
+    monkeypatch.setattr(_location_events, "_dispatch", sent.append)
+    return sent

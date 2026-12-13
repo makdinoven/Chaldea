@@ -349,7 +349,7 @@ D7 намеренно **не** проверяет владельца: строк
 | POST | `/locations/{id}/move_and_post` | Перемещение + создание поста |
 | GET | `/locations/admin/moderation/gate-requests` | Очередь заявок на ретро-гейты (`moderation:read`, FEAT-159 — см. «Редактирование поста») |
 | PUT | `/locations/admin/moderation/gate-requests/{id}/review` | Одобрить / отклонить заявку (`moderation:review`, FEAT-159) |
-| POST | `/locations/npcs/{npc_id}/dialogue/{node_id}/choose` | Выбор реплики в диалоге НПС. FEAT-169: добавлен `Depends(get_current_user_via_http)` — **только JWT, проверки владения намеренно нет**: в теле (`DialogueChooseRequest = {option_id}`) вообще нет `character_id`, а обработчик только ходит по дереву диалога и ничего не выдаёт (квест берётся отдельным `POST /locations/quests/{id}/accept`). Добавлять `character_id` ради проверки владения — ломать контракт и править фронт без выигрыша в защите. **FEAT-198:** в теле появилось **необязательное** `character_id` (обратно совместимо): если передано — проверяется владение и блокировка активности (тюрьма, встреча со стражей, подземелье и т.д. → 409); без него поведение прежнее |
+| POST | `/locations/npcs/{npc_id}/dialogue/{node_id}/choose` | Выбор реплики в диалоге НПС. FEAT-169: добавлен `Depends(get_current_user_via_http)` — **только JWT, проверки владения намеренно нет**: в теле (`DialogueChooseRequest = {option_id}`) вообще нет `character_id`, а обработчик только ходит по дереву диалога и ничего не выдаёт (квест берётся отдельным `POST /locations/quests/{id}/accept`). Добавлять `character_id` ради проверки владения — ломать контракт и править фронт без выигрыша в защите. **FEAT-198:** в теле появилось **необязательное** `character_id` (обратно совместимо): если передано — проверяется владение и блокировка активности (тюрьма, встреча со стражей, подземелье и т.д. → 409); без него поведение прежнее **FEAT-218:** узел (и следующий узел) должен принадлежать **активному** дереву этого НПС, иначе 404 |
 
 ### Персональные чтения по `character_id` (FEAT-171, фикс по ревью)
 
@@ -374,7 +374,9 @@ character-attributes-service, inventory-service и skills-service:
 | GET | `/locations/npcs/{npc_id}/quests` | `player_status` — это прогресс конкретного персонажа. Гейт владельца |
 | GET | `/locations/quests/active` | Журнал заданий и прогресс целей. Гейт владельца |
 | GET | `/locations/action-gate/status` | Открытые гейты персонажа на локации (какие посты-намерения он уже написал). Раньше маршрут был помечен «Public (FEAT-145 v2)» — теперь гейт владельца |
-| GET | `/locations/npcs/{npc_id}/dialogue` | Без `character_id` дерево диалога публично. С `character_id` проверка гейта отвечает «есть ли у этого персонажа пост-намерение» — гейт владельца |
+| GET | `/locations/npcs/{npc_id}/dialogue` | Без `character_id` дерево диалога публично. С `character_id` проверка гейта отвечает «есть ли у этого персонажа пост-намерение» — гейт владельца. **FEAT-218:** для своего персонажа ответ содержит `deliveries[]` (доставки по заданиям этому НПС) |
+| POST | `/locations/npcs/{npc_id}/dialogue/{node_id}/action` | FEAT-218. Выполняет действие реплики на сервере (см. «Ремонт квестов — действия диалога») |
+| POST | `/locations/npcs/{npc_id}/deliver` | FEAT-218. Передать НПС предметы цели «Доставить» `{character_id, progress_id}` |
 
 Внутренних вызывающих у этих пяти маршрутов нет: battle-service, dungeon-service,
 inventory-service и character-attributes-service ходят исключительно в `/locations/*/internal/*`
@@ -414,7 +416,8 @@ inventory-service и character-attributes-service ходят исключите�
 | POST | `/locations/internal/character-left-location` | FEAT-162. Общая очистка при уходе персонажа из локации: `expire_action_gates` + `expire_gate_requests` (пропускаются при `from_location_id = null`), затем best-effort `leave-on-move` в battle-service. Защищён `X-Internal-Token` (пустой env -> 503). Идемпотентен: повторный вызов возвращает нули |
 | GET | `/locations/quests/internal/check-completed` | FEAT-170. Завершил ли персонаж квест X. Вызывающий — `perk_evaluator._fetch_quest_completed` в character-attributes-service (ошибку глотает и возвращает `False`, то есть без заголовка перки молча перестали бы открываться) |
 | GET | `/locations/quests/internal/completed-count` | FEAT-170. Количество завершённых квестов персонажа. Вызывающих нет ни в одном сервисе, ни на фронтенде — маршрут **закрыт, но не удалён** (§3.9: удаление не даёт выигрыша в безопасности после закрытия токеном) |
-| POST | `/locations/quests/internal/auto-progress` | FEAT-170. Продвигает подходящие цели квестов по игровому событию; завершение цели выплачивает награду. Вызывающие: battle-service (на каждого побеждённого врага) и inventory-service (событие `collect`). Оба глотают ошибку на WARNING |
+| POST | `/locations/quests/internal/auto-progress` | FEAT-170. Продвигает подходящие цели квестов по игровому событию; завершение цели выплачивает награду. Вызывающие: battle-service (на каждого побеждённого врага) и inventory-service (событие `collect`). Оба глотают ошибку на WARNING **FEAT-218:** одиночный маршрут оставлен для совместимости; battle-service и character-service ходят в пачечный `…/auto-progress/batch` (см. «Ремонт квестов — движок, админка, сдача»), события `collect` / `deliver` / `custom` игнорируются |
+| POST | `/locations/quests/internal/auto-progress/batch` | FEAT-218. `{source_key?: ≤128, events: [1..500]}` → `{duplicate, updated}`; одна транзакция, `source_key` пишется в `quest_event_receipts` первым — повтор = `duplicate: true`, ничего не меняется |
 | POST | `/locations/internal/gathering-status` | FEAT-170. Кто из переданных персонажей сейчас собирает ресурсы. Вызывающий — battle-service (три места: два старта группового боя и `_drop_busy`). Ошибку глотает в пустое множество, то есть без заголовка сборщиков затягивало бы в бой |
 | GET | `/locations/internal/action-gate` | FEAT-170. Открыт ли у персонажа гейт на действие. Вызывающих нет — игровой двойник `GET /locations/action-gate/status` закрыт гейтом владельца (FEAT-171, фикс по ревью). **Закрыт, но не удалён** (§3.9) |
 | POST | `/locations/internal/action-gate/consume` | FEAT-170. Сжигает один подходящий открытый гейт перед действием. **Вызывающие падают ЗАКРЫТО:** боевой и PvP-гейт battle-service (`main.py:905`, `:1245`) и вход в подземелье dungeon-service (`http_clients.py:84`) при любой ошибке возвращают `False`, то есть отказывают игроку в атаке, PvP и входе в подземелье. Все три шлют заголовок (волна 1 FEAT-170) — проверено перед закрытием маршрута |
@@ -576,6 +579,8 @@ dungeon-service; CI `econ-contract-copies`). Правила вызывающих
 | Покупка у НПС | `npc_shop_buy` | обычный торговец: персонаж → регион локации НПС; **живой** (FEAT-183): персонаж → НПС (`main`) + НПС → регион (`trade_tax`, ставка региона) | остаток списывается условно **в той же транзакции до оплаты**; коммит до HTTP в inventory; при сбое — остаток назад + компенсирующая `npc_shop_buy_refund` = зеркало всех ног покупки (`crud.reverse_operation`, без нового налога); если кассы НПС уже не хватает — возврат из казны места (`metadata.fallback = true`) |
 | Продажа НПС | `npc_shop_sell` | обычный: регион локации НПС → персонаж; **живой**: НПС → персонаж (касса) | после удаления предмета по HTTP; при сбое зачисления предмет возвращается внутренней выдачей (см. «Торговцы НПС») |
 | Сдача квеста | `quest_reward`, ключ `quest_reward:cq:<id>` | регион локации квестодателя (иначе игрока) → персонаж | сначала условное `active → completed` (`complete_quest_record` → bool), потом проводка и опыт, **один коммит**; повторная/параллельная сдача ничего не платит |
+| Золото в диалоге (FEAT-218) | `npc_dialogue_gift`, ключ `dialogue_gift:<character_id>:<claim_key>` | регион локации НПС → персонаж, без налога (как `quest_reward`; казна может уйти в минус) | вместе с отметкой о получении (claim), один коммит — один подарок на персонажа и узел |
+| Лечение у НПС (FEAT-218) | `npc_heal`, ключ `npc_heal:<uuid4>` | персонаж → регион локации НПС, налог 10 % стране (как `teleport`) | сначала лечение в character-attributes, потом списание (возвратной операции нет) |
 | Покупка дома/участка | `house_purchase` | персонаж → регион участка (`house_plots.region_id`) | вместе с домом |
 | Стройка/слой/клетка/улучшение | `house_build` | персонаж → регион участка | вместе с материалами и комнатой |
 | Налог на дом | `house_tax` | персонаж → регион участка | вместе с `tax_paid_through` |
@@ -1465,3 +1470,165 @@ RBAC: новых разрешений нет — моря и порты реда
   передана). Отказы: регион не найден / локация не найдена → 404; страна региона не скрытая → 400; локация в другом
   регионе, порт / морская зона, есть `LocationNeighbors` или стрелки, уже палуба корабля → 409. Колонка
   `Locations.image_url` — VARCHAR(255): более длинная ссылка не роняет запрос, а отбрасывается (WARNING).
+
+## Ремонт квестов — схема и разовый ремонт (FEAT-218, миграции 063/064)
+
+- **Миграция `063_quest_rework_schema`** (revises `062_pirate_havens`), каждый шаг сначала проверяет схему:
+  - `quest_objectives.target_npc_id` INT NULL — кому сдаётся цель `deliver` (NULL = квестодатель).
+  - `character_quests.active_slot` — хранимая вычисляемая колонка (`1` при `status = 'active'`, иначе NULL) и
+    `UNIQUE uq_character_quest_active (character_id, quest_id, active_slot)` вместо `uq_character_quest`: история
+    выполнений хранится строками, активная строка на пару персонаж/квест — максимум одна (NULL не конфликтуют).
+    Перед снятием старого ключа гарантируется индекс с `quest_id` первым столбцом (FK на `quests`).
+  - `quest_reward_grants` (выдача предметов-наград: pending / granted / failed / failed_permanent, FK на
+    `character_quests` CASCADE), `quest_event_receipts` (`source_key` PK — повтор пачки событий ничего не делает),
+    `dialogue_node_claims` (`UNIQUE (character_id, claim_key)` — «один раз на персонажа»).
+  - `dialogue_nodes.claim_key` CHAR(36) NOT NULL + индекс — стабильный ключ узла (UUID проставлен существующим строкам;
+    в ORM — питоновский default `uuid4`). Оба `claim_key` — `ascii` / `ascii_bin`, чтобы JOIN между таблицами не падал
+    на смешении collation.
+  - Откат: таблицы и колонки удаляются, `uq_character_quest` возвращается **с потерей истории** — по каждой паре
+    персонаж/квест остаётся только самая новая строка.
+- **Миграция `064_quest_progress_repair`** (данные, идемпотентно, переносимый SQL, счётчики пишутся в лог деплоя):
+  `kill` → `kill_mob` (моб задан) / `kill_mob_any`; цели активных квестов, замёрзшие на N-1 (`is_completed = 1` и
+  `current_count < target_count`), засчитываются (`current_count = target_count`, решение Q2); активным квестам
+  дописываются недостающие строки прогресса (0 / не выполнено). Откат — без действий (чинили баг).
+
+## Ремонт квестов — движок, админка, сдача (FEAT-218, задачи #3–#5)
+
+**Движок прогресса.** Единственная запись прогресса — `crud.SQL_ADVANCE_PROGRESS`: `is_completed` присваивается
+**раньше** `current_count` (MySQL считает SET слева направо — в обратном порядке счётчик застревал на N-1), вместо
+`LEAST` — `CASE` (переносимо на SQLite), `WHERE ... AND is_completed = 0`. Им пользуются `auto_progress_quests`,
+`update_quest_progress` и пачка. Сопоставление (`_quest_event_types` / `_objective_matches`): `kill_mob` →
+kill_mob / kill_mob_any / defeat_any (+ kill_mob_tier при `meta.tier`, тир 1/2/3 = normal/elite/boss), `defeat_npc` →
+defeat_npc / defeat_any, остальные — сами в себя; `collect`, `deliver`, `custom` и неизвестные (в т.ч. старый `kill`)
+игнорируются. `increment` 1…1 000 000.
+- `POST /locations/quests/internal/auto-progress/batch` (`crud.process_quest_event_batch`): квитанция
+  `quest_event_receipts(source_key)` вставляется первой (параллельный дубль ждёт PK и получает IntegrityError → no-op).
+  Вызывающие: battle-service (`battle:{id}`), character-service (хук смены локации, `visit_location`, без ключа).
+- `visit_location` больше **не** шлётся из `move_and_post` / `quick_move` — приход в локацию сообщает character-service
+  (любой способ перемещения, один раз после коммита).
+- `talk_to`: `GET /locations/npcs/{npc_id}/dialogue?character_id=` после гейта «Диалог с НПС» и тира репутации, только
+  если персонаж принадлежит вызывающему (админ, читающий чужой диалог, прогресс не двигает). Без `character_id` — нет.
+- **«Собрать» — живой счёт**: `held_item_counts` = `SUM(character_inventory.quantity)` (только сумка). Журнал отдаёт для
+  collect `current_count = min(held, target)`, `is_completed = held >= target`; у collect и deliver — поле `held`.
+  Хранимая строка прогресса collect не используется.
+- Журнал, список заданий НПС и ответ сдачи: `reward_items = [{item_id, quantity, item_name, item_image}]`
+  (один `SELECT ... FROM items WHERE id IN (...)`; сбой чтения только логируется — без имён).
+- **Валидация целей** (422): белый список типов (`kill` удалён), цель обязательна для kill_mob, kill_mob_tier (1–3),
+  collect, deliver, talk_to, complete_quest, write_post_in_location, write_chars_in_location; необязательна для
+  defeat_npc, visit_location; у остальных должна быть пустой; `target_npc_id` — только у deliver; `target_count`
+  1…100 000 (схема `QuestObjectiveCreate`). Существование цели проверяет `crud.validate_quest_objective_targets`
+  (`mob_templates`, НПС в `characters`, `items`, `Locations`, `quests`, не сам квест) — ответ в формате Pydantic:
+  `detail[0].loc = ["body", "objectives", i, поле]`.
+
+**Админка и жизненный цикл.**
+- `PUT /locations/admin/quests/{id}` больше не удаляет цели: `_sync_quest_objectives` сопоставляет по `id` (чужой или
+  повторный id = новая цель; payload вообще без id при существующих целях — попарно по порядку по
+  `(objective_type, target_id)`). Сменились тип / цель / НПС-получатель → прогресс этой цели у активных квестов
+  обнуляется; изменился только `target_count` → счётчик обрезается, `is_completed` пересчитывается; описание и порядок —
+  без последствий; новая цель → строки 0 / не выполнено всем активным держателям; пропавшая цель удаляется вместе с
+  прогрессом. `objectives` отсутствует / null → цели не трогаются. История (не активные квесты) не меняется.
+- `accept_quest` ничего не удаляет: активная строка есть → 400 «Квест уже принят» (гонка ловится на
+  `uq_character_quest_active` → тот же 400); обычный выполненный → «Квест уже выполнен»; ежедневный выполнен в текущих
+  сутках UTC (с 00:00 UTC = 03:00 МСК, `crud.quest_day_start`) → «Задание уже выполнено сегодня, приходите после 03:00
+  МСК»; повторяемый / ежедневный вчера / только отменённые → новая строка.
+- `GET /locations/npcs/{npc_id}/quests`: `player_status` active > completed (не повторяемый, либо ежедневный сегодня —
+  тогда `available_again_at`, UTC с `+00:00`) > available. Повторяемый выполненный — снова `available`.
+- Особые цели (право `quests:progress`, миграция user-service `0036`):
+  `GET /locations/admin/quests/{quest_id}/progress?search=&page=&page_size≤100` → `{total, items: [{character_quest_id,
+  character_id, character_name, accepted_at, objectives: [{progress_id, objective_id, description, objective_type,
+  current_count, target_count, is_completed}]}]}` (только активные; поиск по имени);
+  `POST /locations/admin/quests/progress/{progress_id}` `{completed}` → обновлённая цель в той же форме; только
+  `custom` (иначе 400) и только у активного квеста (иначе 404); аудит — `logger.info` с id админа.
+
+**Сдача и награды** (`POST /locations/quests/{id}/complete`):
+1. владение + блокировка активности; `check_quest_completable` (сохранённые цели + живой счёт collect; требования
+   на один предмет суммируются) — не хватает целей → 400 «Не все задачи выполнены», не хватает предметов → 400
+   «Не хватает предметов: <название> (N из M)»;
+2. множитель опыта (как раньше);
+3. collect-предметы забираются через `POST /inventory/internal/characters/{cid}/items/take`, ключ
+   `quest_collect:{character_id}:{cq_id}:{accepted_at YYYYMMDDHHMMSS}` (всё или ничего; повтор не забирает второй раз); 409 с нехваткой → 400, прочие сбои → 502
+   «Не удалось забрать предметы, попробуйте ещё раз» (квест остаётся активным);
+   перед забором коммитится метка с тем же ключом в `quest_event_receipts`: если после забора сдача
+   упала, следующая сдача пропускает локальную проверку сумки (она уже пуста) и повторяет take тем же ключом —
+   inventory отвечает повтором, второй раз ничего не забирается, квест не блокируется навсегда;
+4. условное `active → completed`, золото, опыт и строки `quest_reward_grants` (`pending`) — один коммит;
+5. каждая строка выдаётся `POST /inventory/internal/characters/{cid}/items` с `operation_key =
+   "quest_reward:grant:{grant_key}"` (UUID строки) → `granted`; 404 → `failed_permanent` («Предмет больше не существует»), иначе `failed`,
+   `attempts++`, `last_error` = HTTP-статус / тип исключения;
+6. репутация / слава / фракция / статистика / событие `complete_quest` — без изменений.
+Ответ: + `pending_rewards` (невыданные строки этой сдачи); при них `message` = «Квест выполнен, но часть наград не
+выдана — повторите выдачу в журнале».
+- `GET /locations/quests/rewards/pending?character_id=` (приватно, `require_private_access`) → `[{grant_id,
+  character_quest_id, quest_id, quest_title, item_id, item_name, item_image, quantity, status, attempts}]`
+  (pending / failed / failed_permanent).
+- `POST /locations/quests/rewards/retry` `{character_id}` (JWT, владение, блокировка активности; лимит nginx
+  `npc_action_limit`) → `{granted: [grant_id], still_pending: [...]}`; повторяются pending и failed с тем же ключом —
+  дублей нет и при параллельных повторах.
+- Тесты: `tests/test_quest_rework_core.py`.
+
+## Ремонт квестов — действия диалога и доставка (FEAT-218, задача #9)
+
+**Сохранение дерева** (`POST/PUT /locations/admin/dialogues`):
+- `DialogueNodeCreate` — белый список `action_type` (`give_quest, open_shop, heal, teleport, give_item, give_gold,
+  give_xp, start_battle, train_skill`; пусто = без действия) и нормализация `action_data`
+  (`schemas.normalize_dialogue_action`, лишние ключи отбрасываются): `give_quest {quest_id}`, `teleport {location_id}`,
+  `start_battle {mob_template_id}`, `train_skill {skill_id}`, `give_item {item_id, quantity 1..100 = 1}`,
+  `give_gold` / `give_xp {amount 1..100 000}`, `heal {price 0..1 000 000 = 0, amount > 0 | null = до полного}`,
+  `open_shop {}`. Ошибка формы — 422 Pydantic (`loc = body.nodes.i.__root__`).
+- `crud.validate_dialogue_action_targets` — цели существуют (квест **этого** НПС, `Locations`, `mob_templates`,
+  `skills`, `items`); 422 `detail[0].loc = ["body", "nodes", i, "action_data"]`.
+- Узлы по-прежнему пересоздаются при каждом сохранении (id меняются), но узел, присланный с `id` (только id этого же
+  дерева, каждый — один раз), получает `claim_key` старой строки; новые узлы — новый UUID. Поэтому разовый подарок,
+  полученный до правки дерева, остаётся полученным. Узел без `id` — новый подарок.
+
+**`choose` и действие** — узел обязан принадлежать активному дереву `npc_id` (`crud.get_dialogue_node(..., npc_id=)`),
+иначе 404.
+
+`POST /locations/npcs/{npc_id}/dialogue/{node_id}/action` `{character_id}` → `{action_type, success, message,
+quest_id, location_id, battle_id, skill_id, item: {item_id, item_name, quantity}, gold, xp, healed, price_paid,
+new_balance}` (заполнены только поля действия). Проверки по порядку: JWT → владение (403) → блокировка активности (409)
+→ узел в активном дереве НПС (404) → у узла есть корректное действие (400 «Действие реплики настроено неверно…») →
+гейт «Диалог с НПС» + тир репутации НПС (403) → не в бою (409). Лимит nginx `npc_action_limit`. HTTP к соседям — без
+открытой транзакции (сессия откатывается перед вызовом).
+
+| Действие | Что делает |
+|---|---|
+| `open_shop` | ничего на сервере (фронт открывает магазин НПС, у магазина свои проверки) |
+| `give_quest` | квест должен принадлежать этому НПС (иначе 400) → `crud.accept_quest` (те же правила, что `/accept`) |
+| `teleport` | `POST /characters/internal/{cid}/npc-teleport {location_id, npc_id}`; отказы character-service (400/403/409) — как есть, 404 → 400, прочее → 502 |
+| `train_skill` | навык уже есть (`character_skills`) → 409 «Вы уже владеете этим навыком»; иначе `POST /skills/internal/assign_multiple` (`SKILLS_SERVICE_URL`, по умолчанию `http://skills-service:8003`) |
+| `give_item` | claim `pending` (коммит) → `POST /inventory/internal/characters/{cid}/items` с `operation_key = dialogue_gift:{character_id}:{claim_key}` → claim `done`. Сбой → 502, claim остаётся `pending`, повторный клик повторяет ту же выдачу (без дублей); 404 предмета → 400 |
+| `give_gold` | claim `done` + `pay_character(op npc_dialogue_gift, локация НПС → казна региона, ключ dialogue_gift:{character_id}:{claim_key})` — один коммит |
+| `give_xp` | claim `done` + `add_experience` (без множителя книг) — один коммит |
+| `heal` | полное HP → 400 «Вы полностью здоровы»; цена > баланса → 400 «Не хватает …»; `POST /attributes/{cid}/recover {health_recovery: amount или max_health}`; затем, если цена > 0, `charge_character(op npc_heal, ключ npc_heal:{uuid4})`. Лечение раньше списания намеренно (возвратной операции нет): худшая гонка — одно бесплатное лечение, пишется WARNING |
+| `start_battle` | персонаж должен стоять в локации НПС (400). Claim `start_battle` (`status = active`, `ref_id` = вызванный моб): живой моб в локации НПС переиспользуется (проигравший может повторить), моб в чужом бою → 409, мёртвый/исчезнувший → новый через `POST /characters/internal/mobs/spawn`. Параллельный спавн закрыт CAS на `ref_id` (маркер `0`, протухает через 60 с). Затем `POST /battles/internal/dialogue-battle` → `battle_id`, `location_id` = локация НПС. Оставшийся в живых моб — обычный моб локации |
+
+Подарки (`give_item / give_gold / give_xp`) — **один раз на персонажа и узел**: `dialogue_node_claims UNIQUE(character_id,
+claim_key)`; повтор → 409 «Вы уже получили это». Если админ сменил действие узла с боя на подарок, строка боя
+переиспользуется под подарок.
+
+**Доставка (R7).** `GET /locations/npcs/{npc_id}/dialogue?character_id=` (свой персонаж) отдаёт `deliveries[]` —
+незавершённые цели `deliver` активных квестов, получатель которых этот НПС (`target_npc_id`, NULL = квестодатель):
+`{progress_id, objective_id, quest_id, quest_title, description, item_id, item_name, item_image, held, required}`
+(`held` — сколько в сумке). `POST /locations/npcs/{npc_id}/deliver` `{character_id, progress_id}`: владение (403) →
+блокировка (409) → гейт + тир (403) → цель своя, активная, `deliver`, этому НПС (404; уже сдана → 409) → забор
+`items/take` с ключом `quest_deliver:{character_id}:{progress_id}:{accepted_at}` (`target_count` штук; нехватка → 400 «Не хватает предметов:
+… (N из M)», повтор ничего не забирает второй раз) → условное `is_completed = 1, current_count = target_count` →
+`{objective_id, quest_id, current_count, target_count, is_completed, message}`.
+- Тесты: `tests/test_dialogue_actions.py`.
+
+**Ревью FEAT-218 — правки:**
+- Ключи идемпотентности больше не строятся из одних AUTO_INCREMENT id (книга и `item_operation_receipts` переживают
+  наши таблицы, после пересоздания id начинаются заново и совпали бы со старыми ключами): подарки диалога —
+  `dialogue_gift:{character_id}:{claim_key}`; награды — `quest_reward:grant:{grant_key}`, где `grant_key` — UUID
+  строки (`quest_reward_grants.grant_key` CHAR(36) ascii, UNIQUE `uq_quest_reward_grants_grant_key`, добавлен в
+  миграцию 063 идемпотентным шагом с заполнением `UUID()`); «Собрать» и «Доставить» — id + персонаж + время принятия
+  квеста (`crud.collect_take_key` / `crud.deliver_take_key`). Ключ золота за квест `quest_reward:cq:{id}` (FEAT-181)
+  не менялся — он старше этой фичи.
+- `GET /admin/quests/{id}/progress`: у «Собрать» счёт из сумки (`held`, `current_count = min(held, target)`).
+- Лечение в диалоге сначала просит character-attributes `POST /attributes/internal/settle-regen` (сбой → 502,
+  ничего не списано), затем проверяет «Вы полностью здоровы».
+- `POST /npcs/{id}/deliver`: в бою → 409 «Действие недоступно во время боя», предметы не забираются.
+- `POST /locations/quests/rewards/{grant_id}/dismiss` `{character_id}` (JWT, владелец) → `{grant_id, status:
+  "dismissed"}`; только для `failed_permanent` (pending / failed → 409 «Эту награду ещё можно получить — повторите
+  выдачу», чужая / нет → 404); скрытые строки в `GET /quests/rewards/pending` не попадают.

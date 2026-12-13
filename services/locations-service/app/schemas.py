@@ -1,5 +1,5 @@
 import json
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, validator, root_validator, conint, constr, conlist
 from typing import Optional, List, Literal, Dict, Any
 from datetime import datetime
 
@@ -1030,13 +1030,94 @@ class DialogueOptionCreate(BaseModel):
     sort_order: int = 0
     condition: Optional[dict] = None
 
+# FEAT-218 R14: actions a dialogue node may carry, and the bounds of their `action_data`
+DIALOGUE_ACTION_TYPES = (
+    "give_quest", "open_shop", "heal", "teleport", "give_item", "give_gold", "give_xp",
+    "start_battle", "train_skill",
+)
+DIALOGUE_GIFT_ACTIONS = frozenset({"give_item", "give_gold", "give_xp"})  # once per character per node
+DIALOGUE_ITEM_QUANTITY_MAX = 100
+DIALOGUE_AMOUNT_MAX = 100000          # give_gold / give_xp
+DIALOGUE_HEAL_PRICE_MAX = 1000000
+DIALOGUE_HEAL_AMOUNT_MAX = 1000000
+_ID_MAX = 2_147_483_647
+
+
+def _action_int(data: dict, key: str, lo: int, hi: int, message: str,
+                required: bool = True, default=None):
+    value = data.get(key, default)
+    if value is None:
+        if required:
+            raise ValueError(message)
+        return None
+    # JSON numbers only: a bool is an int in Python, a float like 2.0 is accepted as 2
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(message)
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(message)
+        value = int(value)
+    if not lo <= value <= hi:
+        raise ValueError(message)
+    return value
+
+
+def normalize_dialogue_action(action_type: Optional[str], action_data: Optional[dict]):
+    """FEAT-218 R14: `(action_type, action_data)` in canonical form, or ValueError (Russian).
+
+    Shared by the tree save (422) and the action executor (400 for a legacy node saved before the
+    validation existed). Unknown keys are dropped."""
+    if action_type in (None, ""):
+        return None, None
+    if action_type not in DIALOGUE_ACTION_TYPES:
+        raise ValueError("Неизвестный тип действия")
+    data = action_data if isinstance(action_data, dict) else {}
+    if action_type == "open_shop":
+        return action_type, {}
+    if action_type == "give_quest":
+        return action_type, {"quest_id": _action_int(data, "quest_id", 1, _ID_MAX, "Выберите квест")}
+    if action_type == "teleport":
+        return action_type, {"location_id": _action_int(data, "location_id", 1, _ID_MAX,
+                                                        "Выберите локацию телепорта")}
+    if action_type == "start_battle":
+        return action_type, {"mob_template_id": _action_int(data, "mob_template_id", 1, _ID_MAX,
+                                                            "Выберите моба")}
+    if action_type == "train_skill":
+        return action_type, {"skill_id": _action_int(data, "skill_id", 1, _ID_MAX, "Выберите навык")}
+    if action_type == "give_item":
+        return action_type, {
+            "item_id": _action_int(data, "item_id", 1, _ID_MAX, "Выберите предмет"),
+            "quantity": _action_int(data, "quantity", 1, DIALOGUE_ITEM_QUANTITY_MAX,
+                                    f"Количество — от 1 до {DIALOGUE_ITEM_QUANTITY_MAX}", default=1),
+        }
+    if action_type in ("give_gold", "give_xp"):
+        what = "Сумма" if action_type == "give_gold" else "Опыт"
+        return action_type, {"amount": _action_int(data, "amount", 1, DIALOGUE_AMOUNT_MAX,
+                                                   f"{what} — от 1 до {DIALOGUE_AMOUNT_MAX}")}
+    # heal: price 0 = free; amount None = to full health
+    return action_type, {
+        "price": _action_int(data, "price", 0, DIALOGUE_HEAL_PRICE_MAX,
+                             f"Цена лечения — от 0 до {DIALOGUE_HEAL_PRICE_MAX}", default=0),
+        "amount": _action_int(data, "amount", 1, DIALOGUE_HEAL_AMOUNT_MAX,
+                              "Сколько лечит — целое число больше 0 или пусто (полностью)", required=False),
+    }
+
+
 class DialogueNodeCreate(BaseModel):
+    # FEAT-218 R14: id of an existing node of this tree — its `claim_key` (one-off gifts) survives the re-save
+    id: Optional[int] = None
     npc_text: str
     is_root: bool = False
     sort_order: int = 0
     action_type: Optional[str] = None
     action_data: Optional[dict] = None
     options: List[DialogueOptionCreate] = []
+
+    @root_validator(skip_on_failure=True)
+    def _action_shape(cls, values):
+        values["action_type"], values["action_data"] = normalize_dialogue_action(
+            values.get("action_type"), values.get("action_data"))
+        return values
 
 class DialogueTreeCreate(BaseModel):
     npc_id: int
@@ -1101,6 +1182,20 @@ class DialogueOptionResponse(BaseModel):
     text: str
     next_node_id: Optional[int] = None
 
+class DeliveryOffer(BaseModel):
+    """FEAT-218 R7: an active `deliver` objective of the caller's character that this NPC takes."""
+    progress_id: int
+    objective_id: int
+    quest_id: int
+    quest_title: Optional[str] = None
+    description: Optional[str] = None
+    item_id: int
+    item_name: Optional[str] = None
+    item_image: Optional[str] = None
+    held: int = 0
+    required: int
+
+
 class DialogueNodeResponse(BaseModel):
     id: int
     npc_text: str
@@ -1108,6 +1203,49 @@ class DialogueNodeResponse(BaseModel):
     action_data: Optional[dict] = None
     options: List[DialogueOptionResponse] = []
     is_end: bool = False
+    # FEAT-218 R7: filled only by GET dialogue for the caller's own character
+    deliveries: List[DeliveryOffer] = []
+
+
+class DialogueActionRequest(BaseModel):
+    character_id: int
+
+
+class DialogueActionItem(BaseModel):
+    item_id: int
+    item_name: Optional[str] = None
+    quantity: int
+
+
+class DialogueActionResponse(BaseModel):
+    """FEAT-218 R14: result of `POST /npcs/{npc}/dialogue/{node}/action`; only the action's own fields are set."""
+    action_type: str
+    success: bool = True
+    message: str
+    quest_id: Optional[int] = None
+    location_id: Optional[int] = None
+    battle_id: Optional[int] = None
+    skill_id: Optional[int] = None
+    item: Optional[DialogueActionItem] = None
+    gold: Optional[int] = None
+    xp: Optional[int] = None
+    healed: Optional[int] = None
+    price_paid: Optional[int] = None
+    new_balance: Optional[int] = None
+
+
+class DeliverRequest(BaseModel):
+    character_id: int
+    progress_id: int
+
+
+class DeliverResponse(BaseModel):
+    objective_id: int
+    quest_id: int
+    current_count: int
+    target_count: int
+    is_completed: bool
+    message: str
 
 class DialogueChooseRequest(BaseModel):
     option_id: int
@@ -1343,12 +1481,58 @@ def validate_faction_points_rewards(value):
 # -------------------------------
 #   QUEST SCHEMAS (Admin)
 # -------------------------------
+# FEAT-218 R9: objective types an admin may save (`kill` is gone — migration 064 mapped the old rows)
+QUEST_OBJECTIVE_TYPES = (
+    "kill_mob", "kill_mob_any", "kill_mob_tier", "defeat_npc", "defeat_any", "collect", "talk_to",
+    "visit_location", "write_posts", "write_post_in_location", "write_chars", "write_chars_in_location",
+    "complete_quest", "deliver", "custom",
+)
+# target_id is required for these ...
+QUEST_OBJECTIVE_TARGET_REQUIRED = frozenset({
+    "kill_mob", "kill_mob_tier", "collect", "deliver", "talk_to", "complete_quest",
+    "write_post_in_location", "write_chars_in_location",
+})
+# ... optional (NULL = any) for these, and must be NULL for every other type
+QUEST_OBJECTIVE_TARGET_OPTIONAL = frozenset({"defeat_npc", "visit_location"})
+QUEST_OBJECTIVE_TIER_MIN = 1   # kill_mob_tier: 1 normal, 2 elite, 3 boss
+QUEST_OBJECTIVE_TIER_MAX = 3
+QUEST_OBJECTIVE_COUNT_MAX = 100000
+QUEST_PROGRESS_INCREMENT_MAX = 1000000
+QUEST_EVENT_BATCH_MAX = 500
+QUEST_SOURCE_KEY_MAX_LENGTH = 128
+
+
 class QuestObjectiveCreate(BaseModel):
+    # FEAT-218 R4: the id of an existing objective of this quest — kept on save so player progress survives
+    id: Optional[int] = None
     description: str
-    objective_type: str  # 'kill', 'collect', 'talk_to', 'visit_location', 'deliver', 'custom'
+    objective_type: str
     target_id: Optional[int] = None
-    target_count: int = 1
+    # FEAT-218 R7: `deliver` only — NPC who takes the item (NULL = the quest giver)
+    target_npc_id: Optional[int] = None
+    target_count: conint(ge=1, le=QUEST_OBJECTIVE_COUNT_MAX) = 1
     sort_order: int = 0
+
+    @validator("objective_type")
+    def _known_type(cls, value):
+        if value not in QUEST_OBJECTIVE_TYPES:
+            raise ValueError("Неизвестный тип задачи")
+        return value
+
+    @root_validator(skip_on_failure=True)
+    def _target_shape(cls, values):
+        otype = values.get("objective_type")
+        target_id = values.get("target_id")
+        if otype in QUEST_OBJECTIVE_TARGET_REQUIRED:
+            if target_id is None:
+                raise ValueError("Для этого типа задачи нужно указать цель")
+        elif otype not in QUEST_OBJECTIVE_TARGET_OPTIONAL and target_id is not None:
+            raise ValueError("Для этого типа задачи цель не указывается")
+        if otype == "kill_mob_tier" and not (QUEST_OBJECTIVE_TIER_MIN <= target_id <= QUEST_OBJECTIVE_TIER_MAX):
+            raise ValueError("Тир моба: 1 — обычный, 2 — элитный, 3 — босс")
+        if values.get("target_npc_id") is not None and otype != "deliver":
+            raise ValueError("НПС-получатель задаётся только для задачи «Доставить»")
+        return values
 
 class QuestObjectiveRead(BaseModel):
     id: int
@@ -1356,6 +1540,7 @@ class QuestObjectiveRead(BaseModel):
     description: str
     objective_type: str
     target_id: Optional[int] = None
+    target_npc_id: Optional[int] = None
     target_count: int = 1
     sort_order: int = 0
 
@@ -1467,19 +1652,98 @@ class QuestProgressUpdateRequest(BaseModel):
 
 class QuestAutoProgressRequest(BaseModel):
     character_id: int
-    event_type: str  # kill_mob, kill_mob_any, visit_location, write_posts, collect, etc.
-    increment: int = 1
-    target_id: Optional[int] = None  # mob_template_id, location_id, item_id, npc_id, etc.
+    event_type: str  # kill_mob, kill_mob_any, visit_location, write_posts, ... (collect/deliver/custom ignored)
+    increment: conint(ge=1, le=QUEST_PROGRESS_INCREMENT_MAX) = 1
+    target_id: Optional[int] = None  # mob_template_id, location_id, npc_id, quest_id, etc.
     meta: Optional[dict] = None  # additional data (e.g. {"tier": "boss"})
+
+
+class QuestProgressBatchRequest(BaseModel):
+    """FEAT-218: many quest events in one transaction; a repeated `source_key` is a no-op."""
+    source_key: Optional[constr(min_length=1, max_length=QUEST_SOURCE_KEY_MAX_LENGTH)] = None
+    events: conlist(QuestAutoProgressRequest, min_items=1, max_items=QUEST_EVENT_BATCH_MAX)
+
+
+class QuestProgressBatchResponse(BaseModel):
+    duplicate: bool = False
+    updated: int = 0
+
 
 class ObjectiveProgressRead(BaseModel):
     objective_id: int
     description: str
     objective_type: str
     target_id: Optional[int] = None
+    target_npc_id: Optional[int] = None
     target_count: int = 1
     current_count: int = 0
     is_completed: bool = False
+    # FEAT-218: collect / deliver — how many of the item the character holds in the bag now
+    held: Optional[int] = None
+
+
+class QuestRewardItemRead(BaseModel):
+    item_id: int
+    quantity: int = 1
+    item_name: Optional[str] = None
+    item_image: Optional[str] = None
+
+
+class RewardGrantRead(BaseModel):
+    """FEAT-218 R13: a reward item of a completed quest that has not reached the inventory yet."""
+    grant_id: int
+    character_quest_id: int
+    quest_id: int
+    quest_title: Optional[str] = None
+    item_id: int
+    item_name: Optional[str] = None
+    item_image: Optional[str] = None
+    quantity: int
+    status: str  # pending | failed | failed_permanent (dismissed ones are not listed)
+    attempts: int = 0
+
+
+class RewardRetryRequest(BaseModel):
+    character_id: int
+
+
+class RewardDismissResponse(BaseModel):
+    grant_id: int
+    status: str
+
+
+class RewardRetryResponse(BaseModel):
+    granted: List[int] = []
+    still_pending: List[RewardGrantRead] = []
+
+
+class AdminProgressObjectiveRead(BaseModel):
+    progress_id: int
+    objective_id: int
+    description: str
+    objective_type: str
+    current_count: int
+    target_count: int
+    is_completed: bool
+    # `collect`: the live bag count (current_count / is_completed are derived from it)
+    held: Optional[int] = None
+
+
+class AdminQuestHolderRead(BaseModel):
+    character_quest_id: int
+    character_id: int
+    character_name: Optional[str] = None
+    accepted_at: Optional[datetime] = None
+    objectives: List[AdminProgressObjectiveRead] = []
+
+
+class AdminQuestProgressPage(BaseModel):
+    total: int
+    items: List[AdminQuestHolderRead] = []
+
+
+class AdminProgressToggleRequest(BaseModel):
+    completed: bool
 
 class ActiveQuestRead(BaseModel):
     id: int
@@ -1492,7 +1756,7 @@ class ActiveQuestRead(BaseModel):
     accepted_at: Optional[datetime] = None
     reward_currency: int = 0
     reward_exp: int = 0
-    reward_items: Optional[List[dict]] = None
+    reward_items: Optional[List[QuestRewardItemRead]] = None
     objectives: List[ObjectiveProgressRead] = []
 
     class Config:
@@ -1503,8 +1767,10 @@ class QuestCompleteResponse(BaseModel):
     message: str
     reward_currency: int = 0
     reward_exp: int = 0
-    reward_items: Optional[List[dict]] = None
+    reward_items: Optional[List[QuestRewardItemRead]] = None
     new_balance: Optional[int] = None
+    # FEAT-218 R13: reward items not delivered yet (retry from the journal)
+    pending_rewards: List[RewardGrantRead] = []
 
 class QuestAvailableRead(BaseModel):
     id: int
@@ -1517,6 +1783,8 @@ class QuestAvailableRead(BaseModel):
     reward_items: Optional[List[dict]] = None
     objectives: List[QuestObjectiveRead] = []
     player_status: str = 'available'  # available, active, completed
+    # FEAT-218 R11: a daily quest done today — when it can be taken again (UTC)
+    available_again_at: Optional[datetime] = None
     min_reputation_tier: Optional[str] = None
     min_fame_tier: Optional[str] = None
     # FEAT-205: faction_id / min_faction_rank_id / faction_points_rewards are deliberately NOT exposed here

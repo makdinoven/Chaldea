@@ -1902,3 +1902,233 @@ class TestFactionEconomyPermission:
                          role_id=3, role_str="moderator")
         # 10 (see TestFactionPermissions) + factions:economy = 11
         assert len(get_effective_permissions(db, mod)) == 11
+
+
+# ---------------------------------------------------------------------------
+# 16. FEAT-218: quests:progress permission (migration 0036)
+# ---------------------------------------------------------------------------
+#
+# Seeded explicitly (CLAUDE.md §10.13): TestAdminAutoPermissions never reads
+# the migration tree, so the new `permissions` row is not covered by it.
+
+QUEST_PROGRESS_PERMISSIONS = [
+    ("quests", "progress"),
+]
+
+# Mirrors ROLE_ACTIONS from migration 0036. Admin (4) gets it automatically;
+# editor (2) gets nothing (FEAT-218 R8).
+QUEST_PROGRESS_ROLE_ACTIONS = {
+    3: ["progress"],  # Moderator
+}
+
+
+def _seed_quest_progress_permission(db):
+    """Seed quests:progress and its role grants (mirrors 0036)."""
+    perm_objects = []
+    for module, action in QUEST_PROGRESS_PERMISSIONS:
+        perm = models.Permission(module=module, action=action,
+                                 description=f"Quests: {action}")
+        db.add(perm)
+        perm_objects.append(perm)
+    db.flush()
+
+    for perm in perm_objects:
+        for role_id, actions in QUEST_PROGRESS_ROLE_ACTIONS.items():
+            if perm.action in actions:
+                db.add(models.RolePermission(role_id=role_id, permission_id=perm.id))
+    db.commit()
+    return perm_objects
+
+
+@pytest.fixture()
+def rbac_db_with_quest_progress(rbac_db):
+    """Base RBAC seed + quests:progress (0036)."""
+    _seed_quest_progress_permission(rbac_db)
+    return rbac_db
+
+
+def _load_migration_0036():
+    import importlib.util
+    from pathlib import Path
+    path = (Path(__file__).resolve().parents[1] / "alembic" / "versions"
+            / "0036_quest_progress_perm.py")
+    spec = importlib.util.spec_from_file_location("mig_0036", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    return mig
+
+
+class _SqliteBind:
+    """Connection proxy: MySQL's LAST_INSERT_ID() -> SQLite's last_insert_rowid()."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, stmt, *args, **kwargs):
+        import sqlalchemy as sa
+        sql = str(stmt)
+        if "LAST_INSERT_ID()" in sql:
+            stmt = sa.text(sql.replace("LAST_INSERT_ID()", "last_insert_rowid()"))
+        return self._conn.execute(stmt, *args, **kwargs)
+
+
+def _run_0036(mig, db, func_name):
+    """Execute the migration's real upgrade()/downgrade() on the SQLite test session."""
+    from types import SimpleNamespace
+    import sqlalchemy as sa
+    conn = db.connection()
+    original_op = mig.op
+    mig.op = SimpleNamespace(get_bind=lambda: _SqliteBind(conn),
+                             execute=lambda sql: conn.execute(sa.text(sql)))
+    try:
+        getattr(mig, func_name)()
+        db.commit()
+    finally:
+        mig.op = original_op
+
+
+def _quest_progress_rows(db):
+    perms = db.query(models.Permission).filter(
+        models.Permission.module == "quests",
+        models.Permission.action == "progress",
+    ).all()
+    ids = [p.id for p in perms]
+    grants = db.query(models.RolePermission).filter(
+        models.RolePermission.permission_id.in_(ids)).all() if ids else []
+    return perms, sorted(g.role_id for g in grants)
+
+
+class TestQuestProgressPermission:
+    """FEAT-218: quests:progress (manual completion of `custom` objectives)."""
+
+    def test_seed_mirrors_the_migration(self):
+        """Migration 0036 lists exactly quests:progress, moderator only."""
+        mig = _load_migration_0036()
+        assert [(m, a) for m, a, _ in mig.PERMISSIONS] == QUEST_PROGRESS_PERMISSIONS
+        assert mig.ROLE_ACTIONS == QUEST_PROGRESS_ROLE_ACTIONS
+        assert mig.revision == "0036" and mig.down_revision == "0035"
+        assert len(mig.revision) <= 32  # alembic_version column limit
+
+    def test_quests_module_has_one(self, rbac_db_with_quest_progress):
+        db = rbac_db_with_quest_progress
+        assert db.query(models.Permission).filter(
+            models.Permission.module == "quests").count() == 1
+
+    def test_admin_gets_it(self, rbac_db_with_quest_progress):
+        db = rbac_db_with_quest_progress
+        admin = _make_user(db, id=840, username="qpadmin", email="qpadmin@test.com",
+                           role_id=4, role_str="admin")
+        perms = get_effective_permissions(db, admin)
+        assert "quests:progress" in perms
+        # 8 base + 1 quests:progress = 9
+        assert len(perms) == 9
+
+    def test_moderator_gets_it(self, rbac_db_with_quest_progress):
+        db = rbac_db_with_quest_progress
+        mod = _make_user(db, id=841, username="qpmod", email="qpmod@test.com",
+                         role_id=3, role_str="moderator")
+        perms = get_effective_permissions(db, mod)
+        assert "quests:progress" in perms
+        # 4 base items:* + 1 quests:progress = 5
+        assert len(perms) == 5
+
+    def test_editor_and_user_do_not(self, rbac_db_with_quest_progress):
+        db = rbac_db_with_quest_progress
+        editor = _make_user(db, id=842, username="qpeditor", email="qpeditor@test.com",
+                            role_id=2, role_str="editor")
+        user = _make_user(db, id=843, username="qpuser", email="qpuser@test.com",
+                          role_id=1, role_str="user")
+        assert "quests:progress" not in get_effective_permissions(db, editor)
+        assert len(get_effective_permissions(db, editor)) == 2  # base *:read
+        assert get_effective_permissions(db, user) == []
+
+    def test_require_permission_matrix(self, rbac_db_with_quest_progress):
+        db = rbac_db_with_quest_progress
+        admin = _make_user(db, id=844, username="qpadmin2", email="qpadmin2@test.com",
+                           role_id=4, role_str="admin")
+        mod = _make_user(db, id=845, username="qpmod2", email="qpmod2@test.com",
+                         role_id=3, role_str="moderator")
+        editor = _make_user(db, id=846, username="qpeditor2", email="qpeditor2@test.com",
+                            role_id=2, role_str="editor")
+        user = _make_user(db, id=847, username="qpuser2", email="qpuser2@test.com",
+                          role_id=1, role_str="user")
+        require_permission(db, admin, "quests:progress")
+        require_permission(db, mod, "quests:progress")
+        for blocked in (editor, user):
+            with pytest.raises(HTTPException) as exc_info:
+                require_permission(db, blocked, "quests:progress")
+            assert exc_info.value.status_code == 403
+
+    def test_can_be_granted_and_revoked_per_person(self, rbac_db_with_quest_progress):
+        db = rbac_db_with_quest_progress
+        perm = db.query(models.Permission).filter(
+            models.Permission.module == "quests",
+            models.Permission.action == "progress",
+        ).one()
+        mod = _make_user(db, id=848, username="qpmod3", email="qpmod3@test.com",
+                         role_id=3, role_str="moderator")
+        editor = _make_user(db, id=849, username="qpeditor3", email="qpeditor3@test.com",
+                            role_id=2, role_str="editor")
+        db.add(models.UserPermission(user_id=mod.id, permission_id=perm.id, granted=False))
+        db.add(models.UserPermission(user_id=editor.id, permission_id=perm.id, granted=True))
+        db.commit()
+        assert "quests:progress" not in get_effective_permissions(db, mod)
+        assert "quests:progress" in get_effective_permissions(db, editor)
+
+    def test_with_faction_economy(self, rbac_db_with_quest_progress):
+        """Combined with other module seeds: counts grow by exactly the module sizes."""
+        db = rbac_db_with_quest_progress
+        _seed_faction_permissions(db)
+        _seed_faction_economy_permission(db)
+        admin = _make_user(db, id=850, username="qpadmin3", email="qpadmin3@test.com",
+                           role_id=4, role_str="admin")
+        # 8 base + 5 factions + 1 factions:economy + 1 quests:progress = 15
+        assert len(get_effective_permissions(db, admin)) == 15
+        mod = _make_user(db, id=851, username="qpmod4", email="qpmod4@test.com",
+                         role_id=3, role_str="moderator")
+        # 8 (see TestFactionEconomyPermission) + quests:progress = 9
+        assert len(get_effective_permissions(db, mod)) == 9
+
+    # -- the real migration code, executed on SQLite --------------------------
+
+    def test_migration_upgrade_is_idempotent(self, rbac_db):
+        mig = _load_migration_0036()
+        _run_0036(mig, rbac_db, "upgrade")
+        _run_0036(mig, rbac_db, "upgrade")
+        perms, role_ids = _quest_progress_rows(rbac_db)
+        assert len(perms) == 1
+        assert perms[0].description == "Задания: отметка особых целей игроков"
+        assert role_ids == [3]  # moderator only; admin is automatic
+        admin = _make_user(rbac_db, id=852, username="qpadmin4", email="qpadmin4@test.com",
+                           role_id=4, role_str="admin")
+        assert "quests:progress" in get_effective_permissions(rbac_db, admin)
+
+    def test_migration_repairs_a_missing_grant(self, rbac_db):
+        """A half-applied state (row present, moderator grant missing) is completed, not duplicated."""
+        rbac_db.add(models.Permission(module="quests", action="progress", description="pre-existing"))
+        rbac_db.commit()
+        mig = _load_migration_0036()
+        _run_0036(mig, rbac_db, "upgrade")
+        perms, role_ids = _quest_progress_rows(rbac_db)
+        assert len(perms) == 1 and perms[0].description == "pre-existing"
+        assert role_ids == [3]
+
+    def test_migration_downgrade_then_upgrade(self, rbac_db):
+        mig = _load_migration_0036()
+        _run_0036(mig, rbac_db, "upgrade")
+        perm = _quest_progress_rows(rbac_db)[0][0]
+        user = _make_user(rbac_db, id=853, username="qpuser3", email="qpuser3@test.com",
+                          role_id=1, role_str="user")
+        rbac_db.add(models.UserPermission(user_id=user.id, permission_id=perm.id, granted=True))
+        rbac_db.commit()
+
+        _run_0036(mig, rbac_db, "downgrade")
+        assert _quest_progress_rows(rbac_db) == ([], [])
+        assert rbac_db.query(models.UserPermission).filter(
+            models.UserPermission.user_id == user.id).count() == 0
+        # the base seed is untouched
+        assert rbac_db.query(models.Permission).count() == 8
+
+        _run_0036(mig, rbac_db, "upgrade")
+        perms, role_ids = _quest_progress_rows(rbac_db)
+        assert len(perms) == 1 and role_ids == [3]

@@ -20,6 +20,14 @@ class DungeonBattleCreate(BaseModel):
     players: List[PlayerIn]
 
 
+class DialogueBattleCreate(BaseModel):
+    """FEAT-218 R14: internal create used by locations-service only — the NPC
+    dialogue action `start_battle`. The dialogue gate replaces the combat post."""
+    character_id: int
+    mob_character_id: int
+    location_id: int
+
+
 class GuardBattleCreate(BaseModel):
     """FEAT-198: internal create used by character-service only (law encounter fight)."""
     law_encounter_id: int

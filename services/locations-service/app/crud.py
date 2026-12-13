@@ -5,6 +5,7 @@ import random
 import re
 import math
 import time
+import uuid
 import httpx
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
@@ -4369,6 +4370,8 @@ async def review_gate_request(
 # -------------------------------
 async def create_dialogue_tree(session: AsyncSession, data: dict) -> DialogueTree:
     """Create a dialogue tree with nodes and options, resolving index-based links."""
+    nodes_data = data.get("nodes", [])
+    await validate_dialogue_action_targets(session, data["npc_id"], nodes_data)
     tree = DialogueTree(
         npc_id=data["npc_id"],
         title=data["title"],
@@ -4377,7 +4380,6 @@ async def create_dialogue_tree(session: AsyncSession, data: dict) -> DialogueTre
     session.add(tree)
     await session.flush()  # get tree.id
 
-    nodes_data = data.get("nodes", [])
     db_nodes = []
     for node_data in nodes_data:
         node = DialogueNode(
@@ -4387,6 +4389,7 @@ async def create_dialogue_tree(session: AsyncSession, data: dict) -> DialogueTre
             sort_order=node_data.get("sort_order", 0),
             action_type=node_data.get("action_type"),
             action_data=node_data.get("action_data"),
+            claim_key=new_claim_key(),
         )
         session.add(node)
         db_nodes.append(node)
@@ -4453,15 +4456,23 @@ async def update_dialogue_tree(session: AsyncSession, tree_id: int, data: dict) 
         tree.is_active = data["is_active"]
 
     if data.get("nodes") is not None:
+        nodes_data = data["nodes"]
+        await validate_dialogue_action_targets(session, tree.npc_id, nodes_data)
+        # FEAT-218 R14: the nodes are re-created below, so their ids change; the `claim_key` of a node the
+        # editor sent back by `id` (only ids of THIS tree, each used once) moves to its new row — a one-off
+        # gift already taken stays taken after the admin edits the tree.
+        old_keys = dict((await session.execute(
+            text("SELECT id, claim_key FROM dialogue_nodes WHERE tree_id = :t"), {"t": tree_id},
+        )).fetchall())
         # Delete existing nodes (cascade deletes options too)
         await session.execute(
             delete(DialogueNode).where(DialogueNode.tree_id == tree_id)
         )
         await session.flush()
 
-        nodes_data = data["nodes"]
         db_nodes = []
         for node_data in nodes_data:
+            kept = old_keys.pop(node_data.get("id"), None) if node_data.get("id") is not None else None
             node = DialogueNode(
                 tree_id=tree.id,
                 npc_text=node_data["npc_text"],
@@ -4469,6 +4480,7 @@ async def update_dialogue_tree(session: AsyncSession, tree_id: int, data: dict) 
                 sort_order=node_data.get("sort_order", 0),
                 action_type=node_data.get("action_type"),
                 action_data=node_data.get("action_data"),
+                claim_key=kept or new_claim_key(),
             )
             session.add(node)
             db_nodes.append(node)
@@ -4558,13 +4570,22 @@ async def get_active_dialogue_for_npc(session: AsyncSession, npc_id: int) -> Opt
     return _build_node_response(root)
 
 
-async def get_dialogue_node(session: AsyncSession, node_id: int) -> Optional[DialogueNode]:
-    """Get a single dialogue node with its options."""
-    result = await session.execute(
+async def get_dialogue_node(
+    session: AsyncSession, node_id: int, npc_id: Optional[int] = None,
+) -> Optional[DialogueNode]:
+    """Get a single dialogue node with its options.
+
+    FEAT-218 R14: with `npc_id` the node must belong to an ACTIVE tree of that NPC (else None) — a player
+    route never walks / triggers a node of another NPC or of a switched-off tree."""
+    stmt = (
         select(DialogueNode)
         .options(selectinload(DialogueNode.options))
         .where(DialogueNode.id == node_id)
     )
+    if npc_id is not None:
+        stmt = stmt.join(DialogueTree, DialogueTree.id == DialogueNode.tree_id).where(
+            DialogueTree.npc_id == npc_id, DialogueTree.is_active == True)  # noqa: E712
+    result = await session.execute(stmt)
     return result.scalars().first()
 
 
@@ -4588,6 +4609,216 @@ def _build_node_response(node: DialogueNode) -> dict:
         "options": options,
         "is_end": is_end,
     }
+
+
+def new_claim_key() -> str:
+    """FEAT-218: stable identity of a dialogue node (survives tree re-saves)."""
+    return str(uuid.uuid4())
+
+
+def _node_422(index: int, message: str) -> HTTPException:
+    """A 422 shaped like Pydantic's, so the dialogue editor can say which node is wrong."""
+    return HTTPException(status_code=422, detail=[{
+        "loc": ["body", "nodes", index, "action_data"], "msg": message, "type": "value_error",
+    }])
+
+
+async def validate_dialogue_action_targets(session: AsyncSession, npc_id: int, nodes: List[dict]) -> None:
+    """FEAT-218 R14: the targets of every node action exist (shape is checked by the schema). 422."""
+    for idx, node in enumerate(nodes or []):
+        action, data = node.get("action_type"), node.get("action_data") or {}
+        if action == "give_quest":
+            if not await _row_exists(session, "SELECT id FROM quests WHERE id = :id AND npc_id = :npc",
+                                     {"id": data["quest_id"], "npc": npc_id}):
+                raise _node_422(idx, "Квест не найден у этого НПС")
+        elif action == "teleport":
+            if not await _row_exists(session, "SELECT id FROM Locations WHERE id = :id", {"id": data["location_id"]}):
+                raise _node_422(idx, "Локация не найдена")
+        elif action == "start_battle":
+            if not await _row_exists(session, "SELECT id FROM mob_templates WHERE id = :id",
+                                     {"id": data["mob_template_id"]}):
+                raise _node_422(idx, "Шаблон моба не найден")
+        elif action == "train_skill":
+            if not await _row_exists(session, "SELECT id FROM skills WHERE id = :id", {"id": data["skill_id"]}):
+                raise _node_422(idx, "Навык не найден")
+        elif action == "give_item":
+            if not await _row_exists(session, "SELECT id FROM items WHERE id = :id", {"id": data["item_id"]}):
+                raise _node_422(idx, "Предмет не найден")
+
+
+# -------------------------------
+#   DIALOGUE ACTIONS / DELIVERIES (FEAT-218 R7 / R14)
+# -------------------------------
+CLAIM_PENDING = "pending"
+CLAIM_DONE = "done"
+CLAIM_ACTIVE = "active"            # start_battle: `ref_id` = the summoned mob's character id
+CLAIM_SPAWNING_REF = 0             # start_battle: a spawn is in flight (compare-and-swap marker)
+CLAIM_SPAWN_STALE_SECONDS = 60     # a marker older than this (crashed request) may be taken over
+MSG_GIFT_ALREADY_TAKEN = "Вы уже получили это"
+
+
+async def get_dialogue_claim(session: AsyncSession, character_id: int, claim_key: str, lock: bool = False):
+    stmt = select(models.DialogueNodeClaim).where(
+        models.DialogueNodeClaim.character_id == character_id,
+        models.DialogueNodeClaim.claim_key == claim_key,
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    return (await session.execute(stmt)).scalars().first()
+
+
+async def take_gift_claim(session: AsyncSession, character_id: int, claim_key: str, node_id: int,
+                          action_type: str) -> Tuple[int, str]:
+    """A one-off gift claim of (character, node). Returns (claim_id, status) — status `pending` only for a
+    `give_item` claim whose grant did not finish (the caller retries it with the same operation key).
+    New claims: `pending` for give_item, `done` for gold / xp (posted in the same commit by the caller).
+    Already taken -> 409 «Вы уже получили это». No commit (flushes)."""
+    status = CLAIM_PENDING if action_type == "give_item" else CLAIM_DONE
+    claim = await get_dialogue_claim(session, character_id, claim_key, lock=True)
+    if claim is None:
+        claim = models.DialogueNodeClaim(character_id=character_id, claim_key=claim_key, node_id=node_id,
+                                         action_type=action_type, status=status, updated_at=_utcnow())
+        session.add(claim)
+        try:
+            await session.flush()
+        except IntegrityError:
+            await session.rollback()   # a concurrent click took it first
+            raise HTTPException(status_code=409, detail=MSG_GIFT_ALREADY_TAKEN)
+        return int(claim.id), status
+    if claim.action_type == "start_battle":
+        # the admin turned a fight node into a gift: the row was only a mob reference, the gift is new
+        claim.action_type, claim.status, claim.node_id, claim.updated_at = action_type, status, node_id, _utcnow()
+        await session.flush()
+        return int(claim.id), status
+    if claim.status == CLAIM_PENDING and claim.action_type == "give_item" and action_type == "give_item":
+        return int(claim.id), CLAIM_PENDING
+    raise HTTPException(status_code=409, detail=MSG_GIFT_ALREADY_TAKEN)
+
+
+async def finish_gift_claim(session: AsyncSession, claim_id: int) -> None:
+    """give_item delivered: pending -> done. No commit."""
+    await session.execute(
+        text("UPDATE dialogue_node_claims SET status = :done, updated_at = :now WHERE id = :id"),
+        {"done": CLAIM_DONE, "now": _utcnow(), "id": claim_id},
+    )
+
+
+async def battle_claim(session: AsyncSession, character_id: int, claim_key: str, node_id: int):
+    """The claim row of a start_battle node (created on first use, status `active`). Commits a new row.
+    Returns (claim_id, ref_id, updated_at)."""
+    claim = await get_dialogue_claim(session, character_id, claim_key)
+    if claim is None:
+        session.add(models.DialogueNodeClaim(character_id=character_id, claim_key=claim_key, node_id=node_id,
+                                             action_type="start_battle", status=CLAIM_ACTIVE))
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+        claim = await get_dialogue_claim(session, character_id, claim_key)
+    return int(claim.id), (None if claim.ref_id is None else int(claim.ref_id)), claim.updated_at
+
+
+async def summoned_mob_state(session: AsyncSession, mob_character_id: Optional[int]) -> Optional[Tuple[str, int]]:
+    """(status, location_id) of the newest `active_mobs` row of a summoned mob, None when gone."""
+    if not mob_character_id:
+        return None
+    row = (await session.execute(
+        text("SELECT status, location_id FROM active_mobs WHERE character_id = :c ORDER BY id DESC LIMIT 1"),
+        {"c": mob_character_id},
+    )).first()
+    return None if row is None else (str(row[0]), int(row[1]) if row[1] is not None else None)
+
+
+async def lock_battle_spawn(session: AsyncSession, claim_id: int, seen_ref: Optional[int]) -> bool:
+    """Compare-and-swap the claim's `ref_id` from what we saw (NULL / a dead mob / a stale marker) to the
+    «spawning» marker. True = this request spawns; False = another one is spawning right now. Commits."""
+    now = _utcnow()
+    result = await session.execute(
+        text("UPDATE dialogue_node_claims SET ref_id = :marker, updated_at = :now "
+             "WHERE id = :id AND (ref_id IS NULL OR ref_id = :seen "
+             "OR (ref_id = :marker AND (updated_at IS NULL OR updated_at < :stale)))"),
+        {"marker": CLAIM_SPAWNING_REF, "now": now, "id": claim_id,
+         "seen": -1 if seen_ref is None else seen_ref,
+         "stale": now - timedelta(seconds=CLAIM_SPAWN_STALE_SECONDS)},
+    )
+    await session.commit()
+    return result.rowcount == 1
+
+
+async def set_battle_claim_ref(session: AsyncSession, claim_id: int, mob_character_id: Optional[int]) -> None:
+    """Store the summoned mob (or clear the marker after a failed spawn). Commits."""
+    await session.execute(
+        text("UPDATE dialogue_node_claims SET ref_id = :ref, updated_at = :now WHERE id = :id"),
+        {"ref": mob_character_id, "now": _utcnow(), "id": claim_id},
+    )
+    await session.commit()
+
+
+async def character_health(session: AsyncSession, character_id: int) -> Optional[Tuple[int, int]]:
+    row = (await session.execute(
+        text("SELECT current_health, max_health FROM character_attributes WHERE character_id = :c"),
+        {"c": character_id},
+    )).first()
+    return None if row is None else (int(row[0] or 0), int(row[1] or 0))
+
+
+async def character_balance(session: AsyncSession, character_id: int) -> Optional[int]:
+    return await _character_balance(session, character_id)
+
+
+_DELIVERY_SQL = """
+    SELECT cqp.id, qo.id, q.id, q.title, qo.description, qo.target_id, qo.target_count, cqp.is_completed,
+           cq.accepted_at
+    FROM character_quests cq
+    JOIN quests q ON q.id = cq.quest_id
+    JOIN quest_objectives qo ON qo.quest_id = cq.quest_id
+    JOIN character_quest_progress cqp ON cqp.character_quest_id = cq.id AND cqp.objective_id = qo.id
+    WHERE cq.character_id = :cid AND cq.status = 'active' AND qo.objective_type = 'deliver'
+      AND COALESCE(qo.target_npc_id, q.npc_id) = :npc
+"""
+
+
+async def get_npc_deliveries(session: AsyncSession, character_id: int, npc_id: int) -> List[dict]:
+    """FEAT-218 R7: the character's open `deliver` objectives this NPC takes (the recipient is
+    `target_npc_id`, NULL = the quest giver), with the item name / image and how many are in the bag."""
+    rows = (await session.execute(
+        text(_DELIVERY_SQL + " AND cqp.is_completed = 0 ORDER BY q.id, qo.sort_order, qo.id"),
+        {"cid": character_id, "npc": npc_id},
+    )).fetchall()
+    if not rows:
+        return []
+    item_ids = [int(r[5]) for r in rows if r[5] is not None]
+    held = await held_item_counts(session, character_id, item_ids)
+    infos = await get_item_infos(session, item_ids)
+    return [{
+        "progress_id": int(r[0]), "objective_id": int(r[1]), "quest_id": int(r[2]), "quest_title": r[3],
+        "description": r[4], "item_id": int(r[5]),
+        "item_name": infos.get(int(r[5]), (None, None))[0], "item_image": infos.get(int(r[5]), (None, None))[1],
+        "held": held.get(int(r[5]), 0), "required": int(r[6]),
+    } for r in rows if r[5] is not None]
+
+
+async def get_delivery(session: AsyncSession, character_id: int, npc_id: int, progress_id: int) -> Optional[dict]:
+    """One `deliver` objective of the character's ACTIVE quest that this NPC takes (done or not)."""
+    row = (await session.execute(
+        text(_DELIVERY_SQL + " AND cqp.id = :pid"), {"cid": character_id, "npc": npc_id, "pid": progress_id},
+    )).first()
+    if row is None or row[5] is None:
+        return None
+    return {"progress_id": int(row[0]), "objective_id": int(row[1]), "quest_id": int(row[2]),
+            "item_id": int(row[5]), "target_count": int(row[6]), "is_completed": bool(row[7]),
+            "accepted_at": row[8]}
+
+
+async def complete_delivery(session: AsyncSession, progress_id: int, target_count: int) -> bool:
+    """Conditional `deliver` completion (a concurrent second one finds it done). Commits."""
+    result = await session.execute(
+        text("UPDATE character_quest_progress SET is_completed = 1, current_count = :target "
+             "WHERE id = :pid AND is_completed = 0"),
+        {"pid": progress_id, "target": target_count},
+    )
+    await session.commit()
+    return result.rowcount == 1
 
 
 # -------------------------------
@@ -5539,11 +5770,209 @@ async def validate_quest_faction_fields(session: AsyncSession, faction_id: Optio
             raise HTTPException(status_code=422, detail="Звание не найдено или принадлежит другой фракции")
 
 
+QUEST_TYPE_DAILY = "daily"
+QUEST_STATUS_ACTIVE = "active"
+QUEST_STATUS_COMPLETED = "completed"
+
+MSG_QUEST_ALREADY_ACCEPTED = "Квест уже принят"
+MSG_QUEST_ALREADY_DONE = "Квест уже выполнен"
+MSG_DAILY_DONE_TODAY = "Задание уже выполнено сегодня, приходите после 03:00 МСК"
+
+# FEAT-218 R5: objectives counted live from the bag (their stored progress row is never advanced)
+LIVE_OBJECTIVE_TYPES = frozenset({"collect"})
+# objectives whose item is shown as `held` in the journal
+HELD_OBJECTIVE_TYPES = frozenset({"collect", "deliver"})
+# FEAT-218 R5/R7/R8: events of these types never advance anything (collect is live, deliver is
+# handed over at the NPC, custom is ticked by a moderator)
+QUEST_EVENTS_IGNORED = frozenset({"collect", "deliver", "custom"})
+# events that advance exactly their own objective type
+QUEST_DIRECT_EVENTS = frozenset({
+    "visit_location", "write_posts", "write_post_in_location", "write_chars",
+    "write_chars_in_location", "talk_to", "complete_quest", "kill_mob_any", "defeat_any",
+})
+# objective types whose `target_id` must match the event's (NULL target = any)
+QUEST_TARGETED_TYPES = frozenset({
+    "kill_mob", "defeat_npc", "visit_location", "write_post_in_location",
+    "write_chars_in_location", "talk_to", "complete_quest",
+})
+MOB_TIER_CODES = {"normal": 1, "elite": 2, "boss": 3}
+
+# FEAT-218 R1: THE progress write — every path that advances an objective uses it.
+# `is_completed` is assigned FIRST on purpose: MySQL evaluates a single-table SET left to right, so
+# with `current_count` first the CASE saw the already-raised count and a 2/3 -> 3/3 step left
+# `is_completed = 0` forever (the "stuck at N-1" bug). In this order MySQL and SQLite (which uses
+# the old values) agree. The CASE instead of LEAST() keeps it portable. `is_completed = 0` in the
+# WHERE makes a finished objective immutable.
+SQL_ADVANCE_PROGRESS = text("""
+    UPDATE character_quest_progress
+    SET is_completed  = CASE WHEN current_count + :inc >= :target THEN 1 ELSE 0 END,
+        current_count = CASE WHEN current_count + :inc >= :target THEN :target
+                             ELSE current_count + :inc END
+    WHERE id = :pid AND is_completed = 0
+""")
+
+REWARD_GRANT_PENDING = "pending"
+REWARD_GRANT_GRANTED = "granted"
+REWARD_GRANT_FAILED = "failed"
+REWARD_GRANT_FAILED_PERMANENT = "failed_permanent"
+REWARD_GRANT_DISMISSED = "dismissed"   # a failed_permanent grant the player acknowledged (hidden)
+REWARD_GRANT_OPEN_STATUSES = (REWARD_GRANT_PENDING, REWARD_GRANT_FAILED, REWARD_GRANT_FAILED_PERMANENT)
+REWARD_GRANT_RETRYABLE_STATUSES = (REWARD_GRANT_PENDING, REWARD_GRANT_FAILED)
+REWARD_GRANT_ERROR_MAX = 255
+
+ADMIN_PROGRESS_PAGE_SIZE_MAX = 100
+
+
+def _utcnow() -> datetime:
+    """Naive UTC now (all containers and MySQL run in UTC). A seam for tests."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def quest_day_start(now: Optional[datetime] = None) -> datetime:
+    """FEAT-218 R11: start of the current quest day — 00:00 UTC (03:00 МСК), naive UTC."""
+    now = now or _utcnow()
+    return now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def next_quest_day_start(now: Optional[datetime] = None) -> datetime:
+    """When a daily quest done today can be taken again — timezone-aware UTC (serialised with +00:00)."""
+    return (quest_day_start(now) + timedelta(days=1)).replace(tzinfo=timezone.utc)
+
+
+def _as_datetime(value) -> Optional[datetime]:
+    """MySQL gives datetime, SQLite a string."""
+    if value is None or isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _in_params(prefix: str, values) -> Tuple[str, dict]:
+    """`:p0, :p1, ...` placeholders + params for a dynamic IN list (bound params only)."""
+    values = list(values)
+    return (", ".join(f":{prefix}{i}" for i in range(len(values))),
+            {f"{prefix}{i}": v for i, v in enumerate(values)})
+
+
+def parse_reward_items(raw) -> List[dict]:
+    """quests.reward_items (JSON list / JSON string / None) -> [{item_id, quantity}] (bad entries dropped)."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return []
+    result = []
+    for entry in raw or []:
+        if not isinstance(entry, dict) or not entry.get("item_id"):
+            continue
+        try:
+            result.append({"item_id": int(entry["item_id"]), "quantity": int(entry.get("quantity") or 1)})
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+async def get_item_infos(session: AsyncSession, item_ids) -> Dict[int, Tuple[Optional[str], Optional[str]]]:
+    """{item_id: (name, image)} from the shared `items` table, one query. A failed read only costs the
+    names (logged) — it never breaks the journal or a completion."""
+    ids = sorted({int(i) for i in item_ids if i is not None})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("it", ids)
+    try:
+        rows = (await session.execute(
+            text(f"SELECT id, name, image FROM items WHERE id IN ({placeholders})"), params,
+        )).fetchall()
+    except Exception:
+        logger.warning("Quest reward item names could not be read", exc_info=True)
+        return {}
+    return {int(r[0]): (r[1], r[2]) for r in rows}
+
+
+def _enrich_reward_list(items: List[dict], infos: Dict[int, Tuple[Optional[str], Optional[str]]]) -> List[dict]:
+    return [
+        {**ri, "item_name": infos.get(ri["item_id"], (None, None))[0],
+         "item_image": infos.get(ri["item_id"], (None, None))[1]}
+        for ri in items
+    ]
+
+
+async def enrich_reward_items(session: AsyncSession, raw) -> List[dict]:
+    """FEAT-218 R13: reward items with `item_name` / `item_image`."""
+    items = parse_reward_items(raw)
+    return _enrich_reward_list(items, await get_item_infos(session, [ri["item_id"] for ri in items]))
+
+
+async def held_item_counts(session: AsyncSession, character_id: int, item_ids) -> Dict[int, int]:
+    """FEAT-218 R5: how many of each item the character holds in the BAG (`character_inventory` only —
+    equipped items, the camp backpack, the house and the auction do not count). One grouped query."""
+    ids = sorted({int(i) for i in item_ids if i is not None})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("hi", ids)
+    params["cid"] = character_id
+    rows = (await session.execute(
+        text(f"""
+            SELECT item_id, COALESCE(SUM(quantity), 0) FROM character_inventory
+            WHERE character_id = :cid AND item_id IN ({placeholders})
+            GROUP BY item_id
+        """),
+        params,
+    )).fetchall()
+    return {int(r[0]): int(r[1] or 0) for r in rows}
+
+
+def _objective_422(index: int, field: str, message: str) -> HTTPException:
+    """A 422 shaped like Pydantic's, so the admin editor can say which objective is wrong."""
+    return HTTPException(status_code=422, detail=[{
+        "loc": ["body", "objectives", index, field], "msg": message, "type": "value_error",
+    }])
+
+
+async def _row_exists(session: AsyncSession, sql: str, params: dict) -> bool:
+    return (await session.execute(text(sql), params)).first() is not None
+
+
+async def validate_quest_objective_targets(
+    session: AsyncSession, objectives: List[dict], quest_id: Optional[int] = None,
+) -> None:
+    """FEAT-218 R9: the target of every objective exists (shape is checked by the schema). 422."""
+    for idx, obj in enumerate(objectives):
+        otype = obj.get("objective_type")
+        target = obj.get("target_id")
+        if target is not None:
+            if otype == "kill_mob":
+                if not await _row_exists(session, "SELECT id FROM mob_templates WHERE id = :id", {"id": target}):
+                    raise _objective_422(idx, "target_id", "Шаблон моба не найден")
+            elif otype in ("defeat_npc", "talk_to"):
+                if not await _row_exists(
+                        session, "SELECT id FROM characters WHERE id = :id AND is_npc = 1", {"id": target}):
+                    raise _objective_422(idx, "target_id", "НПС не найден")
+            elif otype in ("collect", "deliver"):
+                if not await _row_exists(session, "SELECT id FROM items WHERE id = :id", {"id": target}):
+                    raise _objective_422(idx, "target_id", "Предмет не найден")
+            elif otype in ("visit_location", "write_post_in_location", "write_chars_in_location"):
+                if not await _row_exists(session, "SELECT id FROM Locations WHERE id = :id", {"id": target}):
+                    raise _objective_422(idx, "target_id", "Локация не найдена")
+            elif otype == "complete_quest":
+                if quest_id is not None and int(target) == int(quest_id):
+                    raise _objective_422(idx, "target_id", "Задача не может ссылаться на этот же квест")
+                if not await _row_exists(session, "SELECT id FROM quests WHERE id = :id", {"id": target}):
+                    raise _objective_422(idx, "target_id", "Квест не найден")
+        npc = obj.get("target_npc_id")
+        if npc is not None and not await _row_exists(
+                session, "SELECT id FROM characters WHERE id = :id AND is_npc = 1", {"id": npc}):
+            raise _objective_422(idx, "target_npc_id", "НПС-получатель не найден")
+
+
 async def create_quest(session: AsyncSession, data: dict) -> Quest:
     """Create a quest with objectives."""
     objectives_data = data.pop("objectives", [])
     await validate_quest_faction_fields(
         session, data.get("faction_id"), data.get("min_faction_rank_id"), data.get("faction_points_rewards"))
+    await validate_quest_objective_targets(session, objectives_data)
     quest = Quest(
         npc_id=data["npc_id"],
         title=data["title"],
@@ -5571,6 +6000,7 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
             description=obj_data["description"],
             objective_type=obj_data["objective_type"],
             target_id=obj_data.get("target_id"),
+            target_npc_id=obj_data.get("target_npc_id"),
             target_count=obj_data.get("target_count", 1),
             sort_order=obj_data.get("sort_order", 0),
         )
@@ -5614,8 +6044,124 @@ async def get_quest_by_id(session: AsyncSession, quest_id: int) -> Optional[Ques
     return result.scalars().first()
 
 
+# progress rows of ACTIVE quests only — finished quests keep their history as it was
+_ACTIVE_PROGRESS_OF_OBJECTIVE = (
+    "objective_id = :oid AND character_quest_id IN "
+    "(SELECT id FROM character_quests WHERE status = 'active')"
+)
+
+
+def _match_objectives(existing: List[QuestObjective], payload: List[dict]) -> Dict[int, QuestObjective]:
+    """FEAT-218 R4: payload index -> existing objective it updates.
+
+    By `id` (an id of another quest or a repeated id = a new objective). A legacy payload without any
+    id (stale admin page) while the quest has objectives is matched pairwise in order by
+    (objective_type, target_id) — never a blanket delete."""
+    matched: Dict[int, QuestObjective] = {}
+    if existing and all(p.get("id") is None for p in payload):
+        free = list(existing)
+        for idx, p in enumerate(payload):
+            for obj in free:
+                if obj.objective_type == p["objective_type"] and obj.target_id == p.get("target_id"):
+                    matched[idx] = obj
+                    free.remove(obj)
+                    break
+        return matched
+    by_id = {obj.id: obj for obj in existing}
+    used = set()
+    for idx, p in enumerate(payload):
+        oid = p.get("id")
+        if oid is not None and oid in by_id and oid not in used:
+            matched[idx] = by_id[oid]
+            used.add(oid)
+    return matched
+
+
+async def _sync_quest_objectives(session: AsyncSession, quest: Quest, payload: List[dict]) -> None:
+    """FEAT-218 R4: diff the objectives instead of delete + insert, so saving a quest keeps progress.
+
+    * matched, goal changed (type / target / recipient NPC) -> that objective's active progress resets;
+    * matched, only target_count changed -> count clamped, is_completed recomputed;
+    * description / sort_order -> no progress change;
+    * unmatched payload item -> new objective + a 0-progress row for every active holder;
+    * existing objective missing from the payload -> deleted with its progress rows."""
+    existing = sorted(quest.objectives, key=lambda o: (o.sort_order, o.id))
+    matched = _match_objectives(existing, payload)
+    kept_ids = {obj.id for obj in matched.values()}
+
+    removed = [obj for obj in existing if obj.id not in kept_ids]
+    if removed:
+        await session.execute(
+            delete(CharacterQuestProgress).where(
+                CharacterQuestProgress.objective_id.in_([obj.id for obj in removed]))
+        )
+        for obj in removed:
+            quest.objectives.remove(obj)  # delete-orphan
+
+    added: List[QuestObjective] = []
+    resets: List[int] = []
+    clamps: List[Tuple[int, int]] = []
+    for idx, p in enumerate(payload):
+        obj = matched.get(idx)
+        target_count = p.get("target_count", 1)
+        if obj is None:
+            obj = QuestObjective(
+                quest_id=quest.id,
+                description=p["description"],
+                objective_type=p["objective_type"],
+                target_id=p.get("target_id"),
+                target_npc_id=p.get("target_npc_id"),
+                target_count=target_count,
+                sort_order=p.get("sort_order", 0),
+            )
+            quest.objectives.append(obj)
+            added.append(obj)
+            continue
+        goal_changed = (obj.objective_type != p["objective_type"]
+                        or obj.target_id != p.get("target_id")
+                        or obj.target_npc_id != p.get("target_npc_id"))
+        if goal_changed:
+            resets.append(obj.id)
+        elif obj.target_count != target_count:
+            clamps.append((obj.id, target_count))
+        obj.description = p["description"]
+        obj.objective_type = p["objective_type"]
+        obj.target_id = p.get("target_id")
+        obj.target_npc_id = p.get("target_npc_id")
+        obj.target_count = target_count
+        obj.sort_order = p.get("sort_order", 0)
+
+    await session.flush()
+
+    for oid in resets:
+        await session.execute(
+            text(f"UPDATE character_quest_progress SET is_completed = 0, current_count = 0 "
+                 f"WHERE {_ACTIVE_PROGRESS_OF_OBJECTIVE}"),
+            {"oid": oid},
+        )
+    for oid, target_count in clamps:
+        # is_completed first (see SQL_ADVANCE_PROGRESS): it must see the old count
+        await session.execute(
+            text(f"""
+                UPDATE character_quest_progress
+                SET is_completed  = CASE WHEN current_count >= :t THEN 1 ELSE 0 END,
+                    current_count = CASE WHEN current_count > :t THEN :t ELSE current_count END
+                WHERE {_ACTIVE_PROGRESS_OF_OBJECTIVE}
+            """),
+            {"oid": oid, "t": target_count},
+        )
+    for obj in added:
+        await session.execute(
+            text("""
+                INSERT INTO character_quest_progress (character_quest_id, objective_id, current_count, is_completed)
+                SELECT id, :oid, 0, 0 FROM character_quests WHERE quest_id = :qid AND status = 'active'
+            """),
+            {"oid": obj.id, "qid": quest.id},
+        )
+
+
 async def update_quest(session: AsyncSession, quest_id: int, data: dict) -> Optional[Quest]:
-    """Update a quest. If objectives are provided, replace them entirely."""
+    """Update a quest. Objectives (when given) are diffed by id — player progress survives (FEAT-218 R4)."""
     result = await session.execute(
         select(Quest)
         .options(selectinload(Quest.objectives))
@@ -5637,6 +6183,9 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict) -> Opti
     if (data.get("quest_type") == QUEST_TYPE_REPEATABLE and quest.quest_type != QUEST_TYPE_REPEATABLE
             and await faction_read.quest_referenced(session, quest_id)):
         raise HTTPException(status_code=409, detail=faction_read.MSG_QUEST_IN_USE)
+    objectives_payload = data.get("objectives")
+    if objectives_payload is not None:
+        await validate_quest_objective_targets(session, objectives_payload, quest_id)
 
     if "title" in data and data["title"] is not None:
         quest.title = data["title"]
@@ -5672,29 +6221,17 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict) -> Opti
     if "faction_points_rewards" in data:
         quest.faction_points_rewards = data["faction_points_rewards"] or None
 
-    # Replace objectives if provided
-    if "objectives" in data and data["objectives"] is not None:
-        # Delete old objectives
-        await session.execute(
-            delete(QuestObjective).where(QuestObjective.quest_id == quest_id)
-        )
-        for obj_data in data["objectives"]:
-            objective = QuestObjective(
-                quest_id=quest_id,
-                description=obj_data["description"],
-                objective_type=obj_data["objective_type"],
-                target_id=obj_data.get("target_id"),
-                target_count=obj_data.get("target_count", 1),
-                sort_order=obj_data.get("sort_order", 0),
-            )
-            session.add(objective)
+    # FEAT-218 R4: objectives absent / null -> untouched; otherwise diffed (progress kept)
+    if objectives_payload is not None:
+        await _sync_quest_objectives(session, quest, objectives_payload)
 
     await session.commit()
-    # Re-fetch with objectives
+    # Re-fetch with objectives (populate_existing: the identity map holds the pre-save collection)
     result = await session.execute(
         select(Quest)
         .options(selectinload(Quest.objectives))
         .where(Quest.id == quest_id)
+        .execution_options(populate_existing=True)
     )
     return result.scalars().first()
 
@@ -5718,14 +6255,37 @@ async def delete_quest(session: AsyncSession, quest_id: int) -> bool:
 # -------------------------------
 #   QUESTS (Player)
 # -------------------------------
+async def _last_completions(session: AsyncSession, character_id: int, quest_id: Optional[int] = None
+                            ) -> Dict[int, Optional[datetime]]:
+    """{quest_id: latest completed_at} of the character's completed rows (history is kept, FEAT-218 R12)."""
+    sql = ("SELECT quest_id, MAX(completed_at) FROM character_quests "
+           "WHERE character_id = :cid AND status = 'completed'")
+    params: dict = {"cid": character_id}
+    if quest_id is not None:
+        sql += " AND quest_id = :qid"
+        params["qid"] = quest_id
+    sql += " GROUP BY quest_id"
+    rows = (await session.execute(text(sql), params)).fetchall()
+    return {int(r[0]): _as_datetime(r[1]) for r in rows}
+
+
+def _completed_blocks(quest_type: str, last_completed: Optional[datetime], day_start: datetime) -> bool:
+    """FEAT-218 R11/R12: does a past completion keep the quest closed?
+    repeatable -> never; daily -> only when done in the current UTC day; anything else -> always."""
+    if quest_type == QUEST_TYPE_REPEATABLE:
+        return False
+    if quest_type == QUEST_TYPE_DAILY:
+        # a row without completed_at (legacy) counts as "long ago"
+        return last_completed is not None and last_completed >= day_start
+    return True
+
+
 async def get_available_quests_for_npc(
     session: AsyncSession, npc_id: int, character_id: int
-) -> List[Quest]:
+) -> List[dict]:
     """
-    Get quests from an NPC that are:
-    - active
-    - character meets min_level
-    - character hasn't already accepted (unless repeatable and completed)
+    Quests of an NPC for a character with `player_status`:
+    active > completed (non-repeatable, or a daily done today — with `available_again_at`) > available.
     """
     # Get character level
     char_result = await session.execute(
@@ -5744,16 +6304,9 @@ async def get_available_quests_for_npc(
         {"cid": character_id},
     )
     active_quest_ids = {row[0] for row in active_result.fetchall()}
-
-    # Get IDs of quests this character has completed (for non-repeatable)
-    completed_result = await session.execute(
-        text("""
-            SELECT quest_id FROM character_quests
-            WHERE character_id = :cid AND status = 'completed'
-        """),
-        {"cid": character_id},
-    )
-    completed_quest_ids = {row[0] for row in completed_result.fetchall()}
+    last_completed = await _last_completions(session, character_id)
+    now = _utcnow()
+    day_start = quest_day_start(now)
 
     # Get all active quests for this NPC
     stmt = (
@@ -5775,13 +6328,19 @@ async def get_available_quests_for_npc(
     # FEAT-205 §3.9: faction quests — read only when some quest of the list has a faction
     faction_gates = await faction_read.quest_faction_gates(
         session, character_id, [(q.faction_id, q.min_faction_rank_id) for q in all_quests])
+    reward_lists = {q.id: parse_reward_items(q.reward_items) for q in all_quests}
+    item_infos = await get_item_infos(
+        session, [ri["item_id"] for items in reward_lists.values() for ri in items])
 
     available = []
     for q in all_quests:
+        available_again_at = None
         if q.id in active_quest_ids:
             status = 'active'
-        elif q.id in completed_quest_ids:
+        elif q.id in last_completed and _completed_blocks(q.quest_type, last_completed[q.id], day_start):
             status = 'completed'
+            if q.quest_type == QUEST_TYPE_DAILY:
+                available_again_at = next_quest_day_start(now)
         else:
             status = 'available'
         faction_gate = faction_gates.gate(q.faction_id, q.min_faction_rank_id)
@@ -5795,12 +6354,13 @@ async def get_available_quests_for_npc(
             "min_level": q.min_level,
             "reward_currency": q.reward_currency,
             "reward_exp": q.reward_exp,
-            "reward_items": q.reward_items,
+            "reward_items": _enrich_reward_list(reward_lists[q.id], item_infos),
             "objectives": [
                 {"id": o.id, "description": o.description, "objective_type": o.objective_type, "target_count": o.target_count, "sort_order": o.sort_order}
                 for o in sorted(q.objectives, key=lambda x: x.sort_order)
             ],
             "player_status": status,
+            "available_again_at": available_again_at,
             "min_reputation_tier": q.min_reputation_tier,
             "min_fame_tier": q.min_fame_tier,
             # FEAT-205: no faction fields for players (secret factions' ids/points must not leak)
@@ -5816,7 +6376,11 @@ async def get_available_quests_for_npc(
 async def accept_quest(
     session: AsyncSession, quest_id: int, character_id: int
 ) -> CharacterQuest:
-    """Accept a quest. Creates character_quest and progress entries."""
+    """Accept a quest. Creates character_quest and progress entries.
+
+    FEAT-218 R11/R12: old rows are never deleted (history of repeatables / dailies). At most one ACTIVE
+    row per character and quest is enforced by `uq_character_quest_active` — a concurrent second accept
+    hits the IntegrityError and gets the same 400 as a sequential one."""
     # Verify quest exists and is active
     quest = await get_quest_by_id(session, quest_id)
     if not quest or not quest.is_active:
@@ -5853,53 +6417,93 @@ async def accept_quest(
     if locked:
         raise HTTPException(status_code=reputation_read.GATE_STATUS, detail=locked)
 
-    # Check if already has this quest active
-    existing = await session.execute(
-        text("""
-            SELECT id, status FROM character_quests
-            WHERE character_id = :cid AND quest_id = :qid
-        """),
+    active = (await session.execute(
+        text("SELECT id FROM character_quests "
+             "WHERE character_id = :cid AND quest_id = :qid AND status = 'active' LIMIT 1"),
         {"cid": character_id, "qid": quest_id},
-    )
-    existing_row = existing.fetchone()
-    if existing_row:
-        if existing_row[1] == 'active':
-            raise HTTPException(status_code=400, detail="Квест уже принят")
-        if existing_row[1] == 'completed' and quest.quest_type != 'repeatable':
-            raise HTTPException(status_code=400, detail="Квест уже выполнен")
-        # For repeatable quests that were completed or abandoned, delete old entry
-        await session.execute(
-            text("DELETE FROM character_quests WHERE id = :id"),
-            {"id": existing_row[0]},
-        )
-        await session.flush()
+    )).first()
+    if active:
+        raise HTTPException(status_code=400, detail=MSG_QUEST_ALREADY_ACCEPTED)
+    last = await _last_completions(session, character_id, quest_id)
+    if quest_id in last and _completed_blocks(quest.quest_type, last[quest_id], quest_day_start()):
+        detail = MSG_DAILY_DONE_TODAY if quest.quest_type == QUEST_TYPE_DAILY else MSG_QUEST_ALREADY_DONE
+        raise HTTPException(status_code=400, detail=detail)
 
-    # Create character_quest
+    objective_ids = [objective.id for objective in quest.objectives]
     cq = CharacterQuest(
         character_id=character_id,
         quest_id=quest_id,
         status='active',
     )
     session.add(cq)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(status_code=400, detail=MSG_QUEST_ALREADY_ACCEPTED)
 
     # Create progress entries for each objective
-    for objective in quest.objectives:
-        progress = CharacterQuestProgress(
+    for objective_id in objective_ids:
+        session.add(CharacterQuestProgress(
             character_quest_id=cq.id,
-            objective_id=objective.id,
+            objective_id=objective_id,
             current_count=0,
             is_completed=False,
-        )
-        session.add(progress)
+        ))
 
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(status_code=400, detail=MSG_QUEST_ALREADY_ACCEPTED)
     await session.refresh(cq)
     return cq
 
 
+async def _objective_rows(session: AsyncSession, where: str, params: dict) -> list:
+    """Objectives of character quests with their progress (a missing progress row reads as 0 / not done).
+    Columns: cq_id, objective_id, progress_id, current_count, is_completed, description, objective_type,
+    target_id, target_count, target_npc_id."""
+    return (await session.execute(
+        text(f"""
+            SELECT cq.id, qo.id, cqp.id, cqp.current_count, cqp.is_completed,
+                   qo.description, qo.objective_type, qo.target_id, qo.target_count, qo.target_npc_id
+            FROM character_quests cq
+            JOIN quest_objectives qo ON qo.quest_id = cq.quest_id
+            LEFT JOIN character_quest_progress cqp
+                   ON cqp.character_quest_id = cq.id AND cqp.objective_id = qo.id
+            WHERE {where}
+            ORDER BY qo.sort_order ASC, qo.id ASC
+        """),
+        params,
+    )).fetchall()
+
+
+def _objective_state(row, held: Dict[int, int]) -> dict:
+    """One objective as the player sees it: stored progress, or the live bag count for `collect`."""
+    otype, target_id, target_count = row[6], row[7], int(row[8])
+    current, done = int(row[3] or 0), bool(row[4])
+    held_now = None
+    if otype in HELD_OBJECTIVE_TYPES and target_id is not None:
+        held_now = held.get(int(target_id), 0)
+    if otype in LIVE_OBJECTIVE_TYPES:
+        current, done = min(held_now or 0, target_count), (held_now or 0) >= target_count
+    return {
+        "objective_id": row[1],
+        "progress_id": row[2],
+        "description": row[5],
+        "objective_type": otype,
+        "target_id": target_id,
+        "target_npc_id": row[9],
+        "target_count": target_count,
+        "current_count": current,
+        "is_completed": done,
+        "held": held_now,
+    }
+
+
 async def get_active_quests(session: AsyncSession, character_id: int) -> List[dict]:
-    """Get all active quests for a character with progress details."""
+    """Get all active quests for a character with progress details (collect counted live from the bag)."""
     result = await session.execute(
         text("""
             SELECT cq.id, cq.quest_id, cq.status, cq.accepted_at,
@@ -5908,66 +6512,42 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
             FROM character_quests cq
             JOIN quests q ON cq.quest_id = q.id
             WHERE cq.character_id = :cid AND cq.status = 'active'
-            ORDER BY cq.accepted_at DESC
+            ORDER BY cq.accepted_at DESC, cq.id DESC
         """),
         {"cid": character_id},
     )
     rows = result.fetchall()
+    if not rows:
+        return []
 
-    quests = []
-    for row in rows:
-        cq_id = row[0]
-        # Get progress for this character_quest
-        prog_result = await session.execute(
-            text("""
-                SELECT cqp.objective_id, cqp.current_count, cqp.is_completed,
-                       qo.description, qo.objective_type, qo.target_id, qo.target_count
-                FROM character_quest_progress cqp
-                JOIN quest_objectives qo ON cqp.objective_id = qo.id
-                WHERE cqp.character_quest_id = :cqid
-                ORDER BY qo.sort_order ASC
-            """),
-            {"cqid": cq_id},
-        )
-        prog_rows = prog_result.fetchall()
+    objective_rows = await _objective_rows(
+        session, "cq.character_id = :cid AND cq.status = 'active'", {"cid": character_id})
+    held = await held_item_counts(session, character_id, [
+        r[7] for r in objective_rows if r[6] in HELD_OBJECTIVE_TYPES])
+    by_cq: Dict[int, List[dict]] = {}
+    for r in objective_rows:
+        state = _objective_state(r, held)
+        state.pop("progress_id")
+        by_cq.setdefault(r[0], []).append(state)
 
-        import json
-        reward_items_raw = row[10]
-        if isinstance(reward_items_raw, str):
-            try:
-                reward_items_raw = json.loads(reward_items_raw)
-            except (json.JSONDecodeError, TypeError):
-                reward_items_raw = None
+    reward_lists = {row[0]: parse_reward_items(row[10]) for row in rows}
+    item_infos = await get_item_infos(
+        session, [ri["item_id"] for items in reward_lists.values() for ri in items])
 
-        objectives = [
-            {
-                "objective_id": p[0],
-                "description": p[3],
-                "objective_type": p[4],
-                "target_id": p[5],
-                "target_count": p[6],
-                "current_count": p[1],
-                "is_completed": bool(p[2]),
-            }
-            for p in prog_rows
-        ]
-
-        quests.append({
-            "id": cq_id,
-            "quest_id": row[1],
-            "status": row[2],
-            "accepted_at": row[3],
-            "title": row[4],
-            "description": row[5],
-            "quest_type": row[6],
-            "npc_id": row[7],
-            "reward_currency": row[8],
-            "reward_exp": row[9],
-            "reward_items": reward_items_raw,
-            "objectives": objectives,
-        })
-
-    return quests
+    return [{
+        "id": row[0],
+        "quest_id": row[1],
+        "status": row[2],
+        "accepted_at": row[3],
+        "title": row[4],
+        "description": row[5],
+        "quest_type": row[6],
+        "npc_id": row[7],
+        "reward_currency": row[8],
+        "reward_exp": row[9],
+        "reward_items": _enrich_reward_list(reward_lists[row[0]], item_infos),
+        "objectives": by_cq.get(row[0], []),
+    } for row in rows]
 
 
 async def update_quest_progress(
@@ -5978,54 +6558,32 @@ async def update_quest_progress(
     increment: int = 1,
 ) -> Optional[dict]:
     """
-    Update progress on a quest objective.
+    Update progress on a quest objective (internal route).
     Returns updated progress info or None if not found.
     """
-    # Find the character_quest
-    cq_result = await session.execute(
+    row = (await session.execute(
         text("""
-            SELECT cq.id FROM character_quests cq
+            SELECT cqp.id, qo.target_count
+            FROM character_quests cq
+            JOIN character_quest_progress cqp ON cqp.character_quest_id = cq.id
+            JOIN quest_objectives qo ON qo.id = cqp.objective_id
             WHERE cq.character_id = :cid AND cq.quest_id = :qid AND cq.status = 'active'
+              AND cqp.objective_id = :oid
         """),
-        {"cid": character_id, "qid": quest_id},
-    )
-    cq_row = cq_result.fetchone()
-    if not cq_row:
+        {"cid": character_id, "qid": quest_id, "oid": objective_id},
+    )).first()
+    if not row:
         return None
-    cq_id = cq_row[0]
+    progress_id, target_count = row[0], int(row[1])
 
-    # Get objective target_count
-    obj_result = await session.execute(
-        text("SELECT target_count FROM quest_objectives WHERE id = :oid"),
-        {"oid": objective_id},
-    )
-    obj_row = obj_result.fetchone()
-    if not obj_row:
-        return None
-    target_count = obj_row[0]
-
-    # Update progress
-    await session.execute(
-        text("""
-            UPDATE character_quest_progress
-            SET current_count = LEAST(current_count + :inc, :target),
-                is_completed = CASE WHEN current_count + :inc >= :target THEN 1 ELSE 0 END
-            WHERE character_quest_id = :cqid AND objective_id = :oid
-        """),
-        {"inc": increment, "target": target_count, "cqid": cq_id, "oid": objective_id},
-    )
+    await session.execute(SQL_ADVANCE_PROGRESS,
+                          {"inc": increment, "target": target_count, "pid": progress_id})
     await session.commit()
 
-    # Fetch updated progress
-    prog_result = await session.execute(
-        text("""
-            SELECT current_count, is_completed
-            FROM character_quest_progress
-            WHERE character_quest_id = :cqid AND objective_id = :oid
-        """),
-        {"cqid": cq_id, "oid": objective_id},
-    )
-    prog_row = prog_result.fetchone()
+    prog_row = (await session.execute(
+        text("SELECT current_count, is_completed FROM character_quest_progress WHERE id = :pid"),
+        {"pid": progress_id},
+    )).first()
     if not prog_row:
         return None
 
@@ -6039,35 +6597,91 @@ async def update_quest_progress(
 
 async def check_quest_completable(session: AsyncSession, character_id: int, quest_id: int) -> Optional[dict]:
     """
-    Check if all objectives are completed for a quest.
-    Returns dict with character_quest info or None.
+    Can the character's active quest be turned in?
+
+    FEAT-218: stored objectives must be completed; `collect` is counted live from the bag (one requirement
+    per item — two collect objectives on the same item need both amounts). Returns None without an active
+    quest, else {character_quest_id, all_completed, collect_items: [{item_id, quantity}],
+    shortages: [{item_id, required, held}]} — `all_completed` is False when anything is missing;
+    `shortages` lists the bag items that are short (only meaningful when the stored objectives are done).
     """
-    cq_result = await session.execute(
+    cq_row = (await session.execute(
         text("""
-            SELECT cq.id FROM character_quests cq
+            SELECT cq.id, cq.accepted_at FROM character_quests cq
             WHERE cq.character_id = :cid AND cq.quest_id = :qid AND cq.status = 'active'
         """),
         {"cid": character_id, "qid": quest_id},
-    )
-    cq_row = cq_result.fetchone()
+    )).first()
     if not cq_row:
         return None
     cq_id = cq_row[0]
 
-    # Check if all objectives are completed
-    incomplete = await session.execute(
-        text("""
-            SELECT COUNT(*) FROM character_quest_progress
-            WHERE character_quest_id = :cqid AND is_completed = 0
-        """),
-        {"cqid": cq_id},
-    )
-    incomplete_count = incomplete.fetchone()[0]
-
+    rows = await _objective_rows(session, "cq.id = :cqid", {"cqid": cq_id})
+    stored_done = all(bool(r[4]) for r in rows if r[6] not in LIVE_OBJECTIVE_TYPES)
+    required: Dict[int, int] = {}
+    for r in rows:
+        if r[6] in LIVE_OBJECTIVE_TYPES and r[7] is not None:
+            required[int(r[7])] = required.get(int(r[7]), 0) + int(r[8])
+    held = await held_item_counts(session, character_id, required.keys())
+    shortages = [
+        {"item_id": item_id, "required": need, "held": held.get(item_id, 0)}
+        for item_id, need in required.items() if held.get(item_id, 0) < need
+    ]
     return {
         "character_quest_id": cq_id,
-        "all_completed": incomplete_count == 0,
+        "accepted_at": cq_row[1],
+        "all_completed": stored_done and not shortages,
+        "stored_completed": stored_done,
+        "collect_items": [{"item_id": item_id, "quantity": need} for item_id, need in required.items()],
+        "shortages": shortages,
     }
+
+
+# FEAT-218 review: operation / idempotency keys must not rest on AUTO_INCREMENT ids alone — the ledger and
+# inventory's item_operation_receipts outlive our tables, and after a rebuild the ids restart and would
+# collide with old keys (an old receipt would "replay" a grant that never happened). Every key below is built
+# from a UUID or from the id plus the row's own acceptance time and character.
+def _stamp(value) -> str:
+    """accepted_at (datetime from MySQL, string from SQLite) -> 'YYYYMMDDHHMMSS'."""
+    if isinstance(value, datetime):
+        return value.strftime("%Y%m%d%H%M%S")
+    return re.sub(r"\D", "", str(value or ""))[:14] or "0"
+
+
+def collect_take_key(character_id: int, character_quest_id: int, accepted_at) -> str:
+    """Operation key of the collect take of one character quest (inventory-service replays it)."""
+    return f"quest_collect:{int(character_id)}:{int(character_quest_id)}:{_stamp(accepted_at)}"
+
+
+def deliver_take_key(character_id: int, progress_id: int, accepted_at) -> str:
+    """Operation key of the item take of one `deliver` objective."""
+    return f"quest_deliver:{int(character_id)}:{int(progress_id)}:{_stamp(accepted_at)}"
+
+
+def reward_grant_op_key(grant_key: str) -> str:
+    """Inventory operation key of one reward grant row (its UUID `grant_key`)."""
+    return f"quest_reward:grant:{grant_key}"
+
+
+def dialogue_gift_key(character_id: int, claim_key: str) -> str:
+    """Ledger / inventory key of a dialogue gift: the node's stable claim_key (UUID) per character."""
+    return f"dialogue_gift:{int(character_id)}:{claim_key}"
+
+
+async def collect_take_started(session: AsyncSession, take_key: str) -> bool:
+    """Was this collect take already sent? (marker in `quest_event_receipts`)"""
+    return (await session.execute(
+        text("SELECT 1 FROM quest_event_receipts WHERE source_key = :k"), {"k": take_key},
+    )).first() is not None
+
+
+async def mark_collect_take_started(session: AsyncSession, take_key: str) -> None:
+    """Commit the "take sent" marker BEFORE the HTTP take. If the turn-in then fails after inventory took the
+    items, the next turn-in skips the local bag pre-check (the bag is already empty) and lets the take replay
+    with the same key — no double take, and the quest is not locked forever."""
+    insert = "INSERT IGNORE" if session.bind.dialect.name == "mysql" else "INSERT OR IGNORE"
+    await session.execute(text(f"{insert} INTO quest_event_receipts (source_key) VALUES (:k)"), {"k": take_key})
+    await session.commit()
 
 
 async def complete_quest_record(session: AsyncSession, character_quest_id: int) -> bool:
@@ -6087,6 +6701,81 @@ async def complete_quest_record(session: AsyncSession, character_quest_id: int) 
     return result.rowcount > 0
 
 
+def _quest_event_types(event_type: str, meta: dict) -> List[str]:
+    """FEAT-218 R2: the objective types one event advances. One `kill_mob` per defeated mob fans out to
+    kill_mob / kill_mob_any / defeat_any (+ kill_mob_tier with a tier); `defeat_npc` to defeat_npc /
+    defeat_any. collect / deliver / custom events are ignored (R5/R7/R8)."""
+    if event_type in QUEST_EVENTS_IGNORED:
+        return []
+    if event_type == "kill_mob":
+        types = ["kill_mob", "kill_mob_any", "defeat_any"]
+        if meta.get("tier"):
+            types.append("kill_mob_tier")
+        return types
+    if event_type == "defeat_npc":
+        return ["defeat_npc", "defeat_any"]
+    if event_type in QUEST_DIRECT_EVENTS:
+        return [event_type]
+    return []
+
+
+def _objective_matches(objective_type: str, obj_target_id, target_id, meta: dict) -> bool:
+    if objective_type == "kill_mob_tier":
+        return obj_target_id is None or MOB_TIER_CODES.get(meta.get("tier")) == obj_target_id
+    if objective_type in QUEST_TARGETED_TYPES:
+        return obj_target_id is None or target_id == obj_target_id
+    return True  # kill_mob_any, defeat_any, write_posts, write_chars — no target
+
+
+async def _advance_matching_objectives(
+    session: AsyncSession,
+    character_id: int,
+    event_type: str,
+    increment: int = 1,
+    target_id: int | None = None,
+    meta: dict | None = None,
+) -> list[dict]:
+    """Advance every matching unfinished objective of the character's active quests. No commit."""
+    meta = meta or {}
+    matching_types = _quest_event_types(event_type, meta)
+    if not matching_types or increment is None or increment < 1:
+        return []
+
+    placeholders, params = _in_params("ot", matching_types)
+    params["cid"] = character_id
+    rows = (await session.execute(
+        text(f"""
+            SELECT cqp.id, qo.id, qo.objective_type, qo.target_id, qo.target_count, cqp.current_count
+            FROM character_quest_progress cqp
+            JOIN character_quests cq ON cq.id = cqp.character_quest_id
+            JOIN quest_objectives qo ON qo.id = cqp.objective_id
+            WHERE cq.character_id = :cid
+              AND cq.status = 'active'
+              AND cqp.is_completed = 0
+              AND qo.objective_type IN ({placeholders})
+        """),
+        params,
+    )).fetchall()
+
+    updated = []
+    for progress_id, objective_id, objective_type, obj_target_id, obj_target_count, current_count in rows:
+        if not _objective_matches(objective_type, obj_target_id, target_id, meta):
+            continue
+        result = await session.execute(
+            SQL_ADVANCE_PROGRESS, {"inc": increment, "target": obj_target_count, "pid": progress_id})
+        if result.rowcount == 0:
+            continue  # finished concurrently
+        new_count = min(int(current_count) + increment, int(obj_target_count))
+        updated.append({
+            "objective_id": objective_id,
+            "objective_type": objective_type,
+            "current_count": new_count,
+            "target_count": obj_target_count,
+            "is_completed": new_count >= obj_target_count,
+        })
+    return updated
+
+
 async def auto_progress_quests(
     session: AsyncSession,
     character_id: int,
@@ -6096,142 +6785,49 @@ async def auto_progress_quests(
     meta: dict | None = None,
 ) -> list[dict]:
     """
-    Automatically update quest progress for a character based on a game event.
+    Advance quest objectives of a character for one game event and commit.
 
-    Finds all active quest objectives matching the event_type (as objective_type)
-    and optionally target_id, then increments their progress.
-
-    Event types map directly to objective_type values:
-      - kill_mob          (target_id = mob_template_id)
-      - kill_mob_any      (no target_id)
-      - kill_mob_tier     (meta.tier = 'normal'/'elite'/'boss')
-      - defeat_npc        (target_id = character_id of NPC)
-      - defeat_any        (no target_id)
-      - visit_location    (target_id = location_id)
-      - write_posts       (no target_id)
-      - write_post_in_location (target_id = location_id)
-      - write_chars       (increment = char_count)
-      - write_chars_in_location (target_id = location_id, increment = char_count)
-      - talk_to           (target_id = npc_id)
-      - collect           (target_id = item_id)
-      - complete_quest    (target_id = quest_id)
+    Events: kill_mob (target_id = mob_template_id, meta.tier), defeat_npc (NPC character id),
+    defeat_any, kill_mob_any (legacy), visit_location / write_post_in_location /
+    write_chars_in_location (location id), write_posts, write_chars (increment = char count),
+    talk_to (npc id), complete_quest (quest id). collect / deliver / custom are ignored.
 
     Returns list of updated objectives.
     """
-    meta = meta or {}
-
-    # Build query to find matching active objectives
-    # Join: character_quests (active) -> quest_objectives (by type) -> character_quest_progress (not completed)
-    base_query = """
-        SELECT cqp.id AS progress_id,
-               cqp.character_quest_id,
-               qo.id AS objective_id,
-               qo.objective_type,
-               qo.target_id,
-               qo.target_count,
-               cqp.current_count
-        FROM character_quest_progress cqp
-        JOIN character_quests cq ON cq.id = cqp.character_quest_id
-        JOIN quest_objectives qo ON qo.id = cqp.objective_id
-        WHERE cq.character_id = :cid
-          AND cq.status = 'active'
-          AND cqp.is_completed = 0
-    """
-    params: dict = {"cid": character_id}
-
-    # Determine which objective_types to match
-    # Some events can match multiple objective_types
-    matching_types: list[str] = []
-
-    if event_type == "kill_mob":
-        matching_types = ["kill_mob", "kill_mob_any", "defeat_any"]
-        # Also check kill_mob_tier if we have tier info
-        if meta.get("tier"):
-            matching_types.append("kill_mob_tier")
-    elif event_type == "defeat_npc":
-        matching_types = ["defeat_npc", "defeat_any"]
-    elif event_type in (
-        "visit_location", "write_posts", "write_post_in_location",
-        "write_chars", "write_chars_in_location", "talk_to",
-        "collect", "complete_quest", "kill_mob_any", "defeat_any",
-    ):
-        matching_types = [event_type]
-    else:
-        return []
-
-    # Filter by objective_type
-    type_placeholders = ", ".join(f":ot{i}" for i in range(len(matching_types)))
-    base_query += f" AND qo.objective_type IN ({type_placeholders})"
-    for i, t in enumerate(matching_types):
-        params[f"ot{i}"] = t
-
-    rows = (await session.execute(text(base_query), params)).fetchall()
-
-    if not rows:
-        return []
-
-    updated = []
-
-    for row in rows:
-        progress_id = row[0]
-        objective_type = row[3]
-        obj_target_id = row[4]
-        obj_target_count = row[5]
-        current_count = row[6]
-        objective_id = row[2]
-
-        # Check target_id matching for types that require it
-        if objective_type == "kill_mob":
-            if obj_target_id is not None and target_id != obj_target_id:
-                continue
-        elif objective_type == "kill_mob_tier":
-            # target_id in DB stores tier as int mapping or string;
-            # we compare meta.tier with target_id
-            tier = meta.get("tier")
-            tier_map = {"normal": 1, "elite": 2, "boss": 3}
-            if obj_target_id is not None and tier_map.get(tier) != obj_target_id:
-                continue
-        elif objective_type == "defeat_npc":
-            if obj_target_id is not None and target_id != obj_target_id:
-                continue
-        elif objective_type in ("visit_location", "write_post_in_location", "write_chars_in_location"):
-            if obj_target_id is not None and target_id != obj_target_id:
-                continue
-        elif objective_type == "talk_to":
-            if obj_target_id is not None and target_id != obj_target_id:
-                continue
-        elif objective_type == "collect":
-            if obj_target_id is not None and target_id != obj_target_id:
-                continue
-        elif objective_type == "complete_quest":
-            if obj_target_id is not None and target_id != obj_target_id:
-                continue
-        # kill_mob_any, defeat_any, write_posts, write_chars — no target check
-
-        # Update progress
-        await session.execute(
-            text("""
-                UPDATE character_quest_progress
-                SET current_count = LEAST(current_count + :inc, :target),
-                    is_completed = CASE WHEN current_count + :inc >= :target THEN 1 ELSE 0 END
-                WHERE id = :pid
-            """),
-            {"inc": increment, "target": obj_target_count, "pid": progress_id},
-        )
-
-        new_count = min(current_count + increment, obj_target_count)
-        updated.append({
-            "objective_id": objective_id,
-            "objective_type": objective_type,
-            "current_count": new_count,
-            "target_count": obj_target_count,
-            "is_completed": new_count >= obj_target_count,
-        })
-
+    updated = await _advance_matching_objectives(
+        session, character_id, event_type, increment, target_id, meta)
     if updated:
         await session.commit()
-
     return updated
+
+
+def _event_field(event, name, default=None):
+    return event.get(name, default) if isinstance(event, dict) else getattr(event, name, default)
+
+
+async def process_quest_event_batch(session: AsyncSession, source_key: Optional[str], events) -> dict:
+    """FEAT-218: many quest events in ONE transaction. With a `source_key` (e.g. "battle:123") the
+    receipt row is written first — a replay (or a concurrent duplicate, which waits on the PK) finds it
+    and changes nothing: {"duplicate": True, "updated": 0}."""
+    if source_key:
+        session.add(models.QuestEventReceipt(source_key=source_key))
+        try:
+            await session.flush()
+        except IntegrityError:
+            await session.rollback()
+            return {"duplicate": True, "updated": 0}
+    updated = 0
+    for event in events:
+        updated += len(await _advance_matching_objectives(
+            session,
+            int(_event_field(event, "character_id")),
+            _event_field(event, "event_type"),
+            int(_event_field(event, "increment", 1) or 1),
+            _event_field(event, "target_id"),
+            _event_field(event, "meta"),
+        ))
+    await session.commit()
+    return {"duplicate": False, "updated": updated}
 
 
 async def abandon_quest(session: AsyncSession, character_id: int, quest_id: int) -> bool:
@@ -6246,6 +6842,196 @@ async def abandon_quest(session: AsyncSession, character_id: int, quest_id: int)
     )
     await session.commit()
     return result.rowcount > 0
+
+
+# -------------------------------
+#   QUESTS — custom objectives ticked by a moderator (FEAT-218 R8)
+# -------------------------------
+async def get_quest_progress_holders(
+    session: AsyncSession, quest_id: int, search: Optional[str], page: int, page_size: int,
+) -> dict:
+    """Characters holding the quest ACTIVE with their objectives (paginated, search by name)."""
+    where = "cq.quest_id = :qid AND cq.status = 'active'"
+    params: dict = {"qid": quest_id}
+    if search and search.strip():
+        where += " AND c.name LIKE :search"
+        params["search"] = f"%{search.strip()}%"
+    total = (await session.execute(
+        text(f"SELECT COUNT(*) FROM character_quests cq LEFT JOIN characters c ON c.id = cq.character_id "
+             f"WHERE {where}"),
+        params,
+    )).scalar() or 0
+    holders = (await session.execute(
+        text(f"""
+            SELECT cq.id, cq.character_id, c.name, cq.accepted_at
+            FROM character_quests cq LEFT JOIN characters c ON c.id = cq.character_id
+            WHERE {where}
+            ORDER BY cq.accepted_at DESC, cq.id DESC
+            LIMIT :limit OFFSET :offset
+        """),
+        {**params, "limit": page_size, "offset": (page - 1) * page_size},
+    )).fetchall()
+    items = []
+    if holders:
+        placeholders, cq_params = _in_params("cq", [h[0] for h in holders])
+        rows = (await session.execute(
+            text(f"""
+                SELECT cqp.character_quest_id, cqp.id, qo.id, qo.description, qo.objective_type,
+                       cqp.current_count, qo.target_count, cqp.is_completed, qo.target_id
+                FROM character_quest_progress cqp
+                JOIN quest_objectives qo ON qo.id = cqp.objective_id
+                WHERE cqp.character_quest_id IN ({placeholders})
+                ORDER BY qo.sort_order ASC, qo.id ASC
+            """),
+            cq_params,
+        )).fetchall()
+        # `collect` is live: the admin sees the bag count, like the player's journal
+        char_of_cq = {h[0]: h[1] for h in holders}
+        bag = await _held_by_character(
+            session, set(char_of_cq.values()),
+            {r[8] for r in rows if r[4] in LIVE_OBJECTIVE_TYPES and r[8] is not None})
+        by_cq: Dict[int, list] = {}
+        for r in rows:
+            current, target, done, held = int(r[5]), int(r[6]), bool(r[7]), None
+            if r[4] in LIVE_OBJECTIVE_TYPES and r[8] is not None:
+                held = bag.get((char_of_cq[r[0]], int(r[8])), 0)
+                current, done = min(held, target), held >= target
+            by_cq.setdefault(r[0], []).append({
+                "progress_id": r[1], "objective_id": r[2], "description": r[3], "objective_type": r[4],
+                "current_count": current, "target_count": target, "is_completed": done, "held": held,
+            })
+        items = [{
+            "character_quest_id": h[0], "character_id": h[1], "character_name": h[2], "accepted_at": h[3],
+            "objectives": by_cq.get(h[0], []),
+        } for h in holders]
+    return {"total": int(total), "items": items}
+
+
+async def _held_by_character(session: AsyncSession, character_ids, item_ids) -> Dict[Tuple[int, int], int]:
+    """{(character_id, item_id): quantity in the bag} for several characters at once (one grouped query)."""
+    if not character_ids or not item_ids:
+        return {}
+    c_ph, params = _in_params("hc", sorted(character_ids))
+    i_ph, i_params = _in_params("hi", sorted(int(i) for i in item_ids))
+    params.update(i_params)
+    rows = (await session.execute(
+        text(f"""
+            SELECT character_id, item_id, COALESCE(SUM(quantity), 0) FROM character_inventory
+            WHERE character_id IN ({c_ph}) AND item_id IN ({i_ph})
+            GROUP BY character_id, item_id
+        """),
+        params,
+    )).fetchall()
+    return {(int(r[0]), int(r[1])): int(r[2] or 0) for r in rows}
+
+
+async def set_custom_objective_progress(session: AsyncSession, progress_id: int, completed: bool) -> dict:
+    """Tick / untick a `custom` objective of an ACTIVE quest. 404 (no such progress / quest not active),
+    400 (not a custom objective). Commits; returns the objective as the admin panel shows it."""
+    row = (await session.execute(
+        text("""
+            SELECT cqp.id, qo.id, qo.description, qo.objective_type, qo.target_count, cq.status
+            FROM character_quest_progress cqp
+            JOIN quest_objectives qo ON qo.id = cqp.objective_id
+            JOIN character_quests cq ON cq.id = cqp.character_quest_id
+            WHERE cqp.id = :pid
+        """),
+        {"pid": progress_id},
+    )).first()
+    if not row or row[5] != QUEST_STATUS_ACTIVE:
+        raise HTTPException(status_code=404, detail="Активный квест с этой задачей не найден")
+    if row[3] != "custom":
+        raise HTTPException(status_code=400, detail="Вручную отмечаются только задачи «Особое»")
+    target_count = int(row[4])
+    current = target_count if completed else 0
+    await session.execute(
+        text("UPDATE character_quest_progress SET is_completed = :done, current_count = :cnt WHERE id = :pid"),
+        {"done": 1 if completed else 0, "cnt": current, "pid": progress_id},
+    )
+    await session.commit()
+    return {
+        "progress_id": row[0], "objective_id": row[1], "description": row[2], "objective_type": row[3],
+        "current_count": current, "target_count": target_count, "is_completed": bool(completed),
+    }
+
+
+# -------------------------------
+#   QUESTS — reward item grants (FEAT-218 R13)
+# -------------------------------
+async def create_reward_grants(session: AsyncSession, character_quest_id: int, character_id: int,
+                               quest_id: int, reward_items) -> None:
+    """`pending` grant rows for a completion — the caller commits them together with the completion."""
+    for ri in parse_reward_items(reward_items):
+        session.add(models.QuestRewardGrant(
+            character_quest_id=character_quest_id, character_id=character_id, quest_id=quest_id,
+            item_id=ri["item_id"], quantity=ri["quantity"], status=REWARD_GRANT_PENDING, attempts=0,
+        ))
+
+
+async def list_reward_grants(
+    session: AsyncSession, character_id: int, statuses=REWARD_GRANT_OPEN_STATUSES,
+    character_quest_id: Optional[int] = None,
+) -> List[dict]:
+    """Grant rows of a character (by status, optionally of one completion), with quest title and item info."""
+    placeholders, params = _in_params("st", statuses)
+    params["cid"] = character_id
+    where = f"g.character_id = :cid AND g.status IN ({placeholders})"
+    if character_quest_id is not None:
+        where += " AND g.character_quest_id = :cqid"
+        params["cqid"] = character_quest_id
+    rows = (await session.execute(
+        text(f"""
+            SELECT g.id, g.character_quest_id, g.quest_id, q.title, g.item_id, g.quantity, g.status, g.attempts,
+                   g.grant_key
+            FROM quest_reward_grants g LEFT JOIN quests q ON q.id = g.quest_id
+            WHERE {where}
+            ORDER BY g.id ASC
+        """),
+        params,
+    )).fetchall()
+    infos = await get_item_infos(session, [r[4] for r in rows])
+    return [{
+        "grant_id": r[0], "character_quest_id": r[1], "quest_id": r[2], "quest_title": r[3],
+        "item_id": r[4], "item_name": infos.get(int(r[4]), (None, None))[0],
+        "item_image": infos.get(int(r[4]), (None, None))[1],
+        "quantity": int(r[5]), "status": r[6], "attempts": int(r[7] or 0), "grant_key": r[8],
+    } for r in rows]
+
+
+async def dismiss_reward_grant(session: AsyncSession, character_id: int, grant_id: int) -> None:
+    """Hide a `failed_permanent` grant of this character from the journal. 404 / 409. Commits."""
+    row = (await session.execute(
+        text("SELECT status FROM quest_reward_grants WHERE id = :id AND character_id = :cid"),
+        {"id": grant_id, "cid": character_id},
+    )).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Награда не найдена")
+    if row[0] == REWARD_GRANT_DISMISSED:
+        return
+    if row[0] != REWARD_GRANT_FAILED_PERMANENT:
+        raise HTTPException(status_code=409, detail="Эту награду ещё можно получить — повторите выдачу")
+    await session.execute(
+        text("UPDATE quest_reward_grants SET status = :st WHERE id = :id AND status = :old"),
+        {"st": REWARD_GRANT_DISMISSED, "id": grant_id, "old": REWARD_GRANT_FAILED_PERMANENT},
+    )
+    await session.commit()
+
+
+async def mark_reward_grant(session: AsyncSession, grant_id: int, status: str,
+                            error: Optional[str] = None) -> None:
+    """Record the outcome of one delivery attempt (no commit). A granted row is never touched again."""
+    if status == REWARD_GRANT_GRANTED:
+        await session.execute(
+            text("UPDATE quest_reward_grants SET status = :st, attempts = attempts + 1, last_error = NULL, "
+                 "granted_at = :now WHERE id = :id AND status <> 'granted'"),
+            {"st": status, "now": _utcnow(), "id": grant_id},
+        )
+        return
+    await session.execute(
+        text("UPDATE quest_reward_grants SET status = :st, attempts = attempts + 1, last_error = :err "
+             "WHERE id = :id AND status <> 'granted'"),
+        {"st": status, "err": (error or "")[:REWARD_GRANT_ERROR_MAX] or None, "id": grant_id},
+    )
 
 
 async def add_experience(

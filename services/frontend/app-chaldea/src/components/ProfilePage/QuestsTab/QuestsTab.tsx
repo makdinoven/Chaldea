@@ -8,6 +8,7 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 import { BookOpen, Scroll } from 'lucide-react';
 import { BASE_URL } from '../../../api/api';
+import { apiErrorMessage } from '../../../api/errors';
 import PanelShell, { PANEL_DESKTOP_HEIGHT_CLASS } from '../PanelShell';
 import FilterChips, { type FilterChipItem } from '../shared/FilterChips';
 import EmptyState from '../shared/EmptyState';
@@ -18,7 +19,14 @@ import PanelScrollArea from '../shared/PanelScrollArea';
 import PanelToolbar from '../shared/PanelToolbar';
 import QuestJournalList from './QuestJournalList';
 import QuestDetail from './QuestDetail';
-import { type ActiveQuest, isQuestComplete } from './questModel';
+import PendingRewardsBanner from './PendingRewardsBanner';
+import {
+  type ActiveQuest,
+  type PendingRewardGrant,
+  type QuestCompleteResult,
+  type RewardRetryResult,
+  isQuestComplete,
+} from './questModel';
 
 interface QuestsTabProps {
   characterId: number;
@@ -48,6 +56,10 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [completing, setCompleting] = useState(false);
   const [abandoning, setAbandoning] = useState(false);
+  // FEAT-218 (R13): reward items that did not reach the bag
+  const [pendingRewards, setPendingRewards] = useState<PendingRewardGrant[]>([]);
+  const [retrying, setRetrying] = useState(false);
+  const [dismissingId, setDismissingId] = useState<number | null>(null);
 
   const fetchQuests = useCallback(async () => {
     try {
@@ -56,17 +68,33 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
       });
       setQuests(res.data);
       setError(null);
-    } catch {
-      setError('Не удалось загрузить активные задания');
-      toast.error('Не удалось загрузить активные задания');
+    } catch (err) {
+      const message = apiErrorMessage(err, 'Не удалось загрузить активные задания');
+      setError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
+    }
+  }, [characterId]);
+
+  const fetchPendingRewards = useCallback(async () => {
+    try {
+      const res = await axios.get<PendingRewardGrant[]>(`${BASE_URL}/locations/quests/rewards/pending`, {
+        params: { character_id: characterId },
+      });
+      setPendingRewards(Array.isArray(res.data) ? res.data : []);
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Не удалось проверить невыданные награды'));
     }
   }, [characterId]);
 
   useEffect(() => {
     fetchQuests();
   }, [fetchQuests]);
+
+  useEffect(() => {
+    fetchPendingRewards();
+  }, [fetchPendingRewards]);
 
   const filteredQuests = useMemo(
     () =>
@@ -84,18 +112,25 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
   const handleComplete = async (quest: ActiveQuest) => {
     setCompleting(true);
     try {
-      await axios.post(`${BASE_URL}/locations/quests/${quest.quest_id}/complete`, {
+      const res = await axios.post<QuestCompleteResult>(`${BASE_URL}/locations/quests/${quest.quest_id}/complete`, {
         character_id: characterId,
       });
-      toast.success('Задание выполнено! Награда получена');
+      const pending = res.data?.pending_rewards ?? [];
+      if (pending.length > 0) {
+        // FEAT-218: the quest is done but some items did not arrive — say so and offer the retry.
+        toast.error(
+          res.data?.message || 'Квест выполнен, но часть наград не выдана — повторите выдачу в журнале',
+          { duration: 8000 },
+        );
+      } else {
+        toast.success(res.data?.message || 'Задание выполнено! Награда получена');
+      }
       setSelectedId(null);
-      await fetchQuests();
+      await Promise.all([fetchQuests(), fetchPendingRewards()]);
     } catch (err) {
-      const message =
-        axios.isAxiosError(err) && err.response?.data?.detail
-          ? err.response.data.detail
-          : 'Не удалось сдать задание';
-      toast.error(message);
+      // 400 «Не хватает предметов: … (N из M)» and the like come as is
+      toast.error(apiErrorMessage(err, 'Не удалось сдать задание'));
+      await fetchQuests();
     } finally {
       setCompleting(false);
     }
@@ -112,13 +147,44 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
       setSelectedId(null);
       await fetchQuests();
     } catch (err) {
-      const message =
-        axios.isAxiosError(err) && err.response?.data?.detail
-          ? err.response.data.detail
-          : 'Не удалось отказаться от задания';
-      toast.error(message);
+      toast.error(apiErrorMessage(err, 'Не удалось отказаться от задания'));
     } finally {
       setAbandoning(false);
+    }
+  };
+
+  const handleDismissReward = async (grantId: number) => {
+    setDismissingId(grantId);
+    try {
+      await axios.post(`${BASE_URL}/locations/quests/rewards/${grantId}/dismiss`, { character_id: characterId });
+      setPendingRewards((prev) => prev.filter((g) => g.grant_id !== grantId));
+      toast.success('Награда скрыта');
+    } catch (err) {
+      // 409 «Эту награду ещё можно получить — повторите выдачу», 403/404 — as the server says
+      toast.error(apiErrorMessage(err, 'Не удалось скрыть награду'));
+    } finally {
+      setDismissingId(null);
+    }
+  };
+
+  const handleRetryRewards = async () => {
+    setRetrying(true);
+    try {
+      const res = await axios.post<RewardRetryResult>(`${BASE_URL}/locations/quests/rewards/retry`, {
+        character_id: characterId,
+      });
+      const granted = res.data?.granted?.length ?? 0;
+      const still = res.data?.still_pending ?? [];
+      setPendingRewards(still);
+      const retryableLeft = still.some((g) => g.status !== 'failed_permanent');
+      if (granted > 0 && !retryableLeft) toast.success('Награды выданы');
+      else if (granted > 0) toast.error('Выдана только часть наград — попробуйте ещё раз позже');
+      else if (retryableLeft) toast.error('Не удалось выдать награды — попробуйте позже');
+      else toast.error('Эти предметы больше не существуют — выдать их нельзя');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Не удалось повторить выдачу наград'));
+    } finally {
+      setRetrying(false);
     }
   };
 
@@ -174,6 +240,14 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
       transition={{ duration: 0.3, ease: 'easeOut' }}
       className="grid grid-cols-1 lg:grid-cols-[392px_1fr] gap-5 items-start"
     >
+      <PendingRewardsBanner
+        grants={pendingRewards}
+        retrying={retrying}
+        onRetry={handleRetryRewards}
+        onDismiss={handleDismissReward}
+        dismissingId={dismissingId}
+      />
+
       {/* Journal panel: filters in the toolbar, list in the scroll area */}
       <PanelShell
         title="Задания"

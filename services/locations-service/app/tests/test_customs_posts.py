@@ -34,8 +34,9 @@ ADMIN = UserRead(id=1, username="admin", role="admin",
 
 VERSIONS_DIR = Path(__file__).resolve().parent.parent / "alembic" / "versions"
 CUSTOMS_REVISION = "061_customs_posts"
-# FEAT-217: the pirate-haven migration is the head now (it revises 061).
-HEAD_REVISION = "062_pirate_havens"
+# FEAT-217: the pirate-haven migration revises 061; FEAT-218 quest repair (063 -> 064) is the head now.
+HAVEN_REVISION = "062_pirate_havens"
+HEAD_REVISION = "064_quest_progress_repair"
 PREV_REVISION = "060_sea_zones"
 MAX_REVISION_LEN = 32  # MySQL alembic_version.version_num is VARCHAR(32)
 
@@ -320,7 +321,7 @@ class TestMigration:
         parents = {d for _, downs in revs.values() for d in downs}
         heads = [r for r in revs if r not in parents]
         assert heads == [HEAD_REVISION]
-        assert revs[HEAD_REVISION][1] == [CUSTOMS_REVISION]
+        assert revs[HAVEN_REVISION][1] == [CUSTOMS_REVISION]
 
     def test_upgrade_and_downgrade_touch_column_and_index(self):
         src = (VERSIONS_DIR / f"{CUSTOMS_REVISION}.py").read_text(encoding="utf-8")

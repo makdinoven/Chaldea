@@ -35,7 +35,12 @@ character-service answers `duplicate=true` and adds **neither XP nor gold**. Del
 
 ## Mission progress
 `kill_mobs` (cumulative stats delta vs snapshot), `write_posts`, `level_up` (delta vs snapshot), `visit_locations`,
-`earn_gold`, `spend_gold`; `quest_complete`, `dungeon_run`, `resource_gather` are stubs (always 0).
+`earn_gold`, `spend_gold`, `quest_complete`; `dungeon_run`, `resource_gather` are stubs (always 0).
+
+**Quest missions (FEAT-218):** `quest_complete` = `COUNT(*)` of `character_quests` rows (locations-service table,
+read by raw SQL like `posts`) with `character_id` ∈ the user's characters, `status='completed'` and
+`completed_at >= season.start_date`. Since locations-service migration 063 completed rows are never deleted and a
+repeatable / daily quest keeps one completed row per completion, so every repeat counts; active/abandoned rows don't.
 
 **Gold missions (FEAT-181):** read the ledger, not `gold_transactions` (frozen):
 - `earn_gold` = `SUM(econ_postings.amount)` where `to_account_id` is an `econ_accounts` row with

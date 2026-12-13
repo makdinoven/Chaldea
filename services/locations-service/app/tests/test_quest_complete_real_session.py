@@ -53,7 +53,9 @@ import crud  # noqa: E402
 import econ_contract_cases  # noqa: E402
 import main  # noqa: E402
 import schemas  # noqa: E402
-from models import CharacterQuest, CharacterQuestProgress, Quest, QuestObjective  # noqa: E402
+from models import (  # noqa: E402
+    CharacterQuest, CharacterQuestProgress, Quest, QuestObjective, QuestRewardGrant,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +127,8 @@ async def session():
         await conn.run_sync(QuestObjective.__table__.create)
         await conn.run_sync(CharacterQuest.__table__.create)
         await conn.run_sync(CharacterQuestProgress.__table__.create)
+        # FEAT-218 R13: reward items go through pending grant rows
+        await conn.run_sync(QuestRewardGrant.__table__.create)
         for ddl in _CROSS_SERVICE_DDL:
             await conn.execute(text(ddl))
         # FEAT-181 ledger + world hierarchy (CREATE IF NOT EXISTS: `characters` above wins)
@@ -329,7 +333,9 @@ class TestXpOnlyQuest:
 
         result, ctx = await _complete(session)
 
-        assert result["reward_items"] == [{"item_id": 7, "quantity": 2}]
+        # FEAT-218: enriched with name / image (no `items` table here -> None)
+        assert result["reward_items"] == [{"item_id": 7, "quantity": 2, "item_name": None, "item_image": None}]
+        assert result["pending_rewards"] == []
         assert result["reward_currency"] == 0
         assert result["new_balance"] is None
         assert await _read_quest_status(session) == "completed"
@@ -337,6 +343,7 @@ class TestXpOnlyQuest:
         # (FEAT-199: the quest-fame call to character-service is a separate POST).
         inventory_posts = [c for c in ctx.client.post.await_args_list if "/inventory/" in str(c.args[0])]
         assert len(inventory_posts) == 1
+        assert inventory_posts[0].kwargs["json"]["operation_key"].startswith("quest_reward:grant:")
 
 
 # ═══════════════════════════════════════════════════════════════════════════

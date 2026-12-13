@@ -15,7 +15,7 @@ export interface Option {
   sub?: string;
 }
 
-export type Kind = 'item' | 'mob' | 'location' | 'npc' | 'quest' | 'district';
+export type Kind = 'item' | 'mob' | 'location' | 'npc' | 'quest' | 'district' | 'skill';
 
 const TIER_LABELS: Record<string, string> = { normal: 'обычный', elite: 'элитный', boss: 'босс' };
 const SEARCH_LIMIT = 20;
@@ -24,6 +24,7 @@ const BULK_MAX = 100;
 // Names already looked up, for every picker on the page.
 const known: Record<Kind, Map<number, Option>> = {
   item: new Map(), mob: new Map(), location: new Map(), npc: new Map(), quest: new Map(), district: new Map(),
+  skill: new Map(),
 };
 const remember = (kind: Kind, options: Option[]) => options.forEach((o) => known[kind].set(o.id, o));
 
@@ -64,6 +65,18 @@ const npcOption = (n: NpcRow): Option => ({
   id: n.id,
   label: n.name,
   sub: [`#${n.id}`, `ур. ${n.level}`, n.npc_role].filter(Boolean).join(' · '),
+});
+interface SkillRow {
+  id: number;
+  name: string;
+  skill_type?: string;
+  is_mob_skill?: boolean;
+}
+// FEAT-218: skills for the dialogue action «Обучение навыку».
+const skillOption = (sk: SkillRow): Option => ({
+  id: sk.id,
+  label: sk.name,
+  sub: [`#${sk.id}`, sk.skill_type, sk.is_mob_skill ? 'навык моба' : null].filter(Boolean).join(' · '),
 });
 const questOption = (q: QuestRow): Option => ({ id: q.id, label: q.title, sub: `#${q.id} · НПС #${q.npc_id}` });
 
@@ -149,6 +162,16 @@ const search: Record<Kind, (q: string) => Promise<Option[]>> = {
       .filter((o) => String(o.id) === needle || o.label.toLowerCase().includes(needle))
       .slice(0, SEARCH_LIMIT);
   },
+  skill: async (q) => {
+    const byName = axios
+      .get<SkillRow[]>('/skills/admin/skills/', { params: { q, mob: false } })
+      .then(({ data }) => (Array.isArray(data) ? data : []).slice(0, SEARCH_LIMIT).map(skillOption));
+    const byId = isId(q)
+      ? axios.get<SkillRow>(`/skills/admin/skills/${q.trim()}`).then(({ data }) => [skillOption(data)]).catch(() => [])
+      : Promise.resolve([] as Option[]);
+    const [ids, names] = await Promise.all([byId, byName]);
+    return [...ids, ...names.filter((o) => !ids.some((i) => i.id === o.id))];
+  },
   district: async (q) => {
     const needle = q.trim().toLowerCase();
     return (await allDistricts())
@@ -182,6 +205,10 @@ const lookup: Record<Kind, (ids: number[]) => Promise<Option[]>> = {
     )).filter((o): o is Option => o !== null),
   quest: async (ids) => (await allQuests()).filter((o) => ids.includes(o.id)),
   district: async (ids) => (await allDistricts()).filter((o) => ids.includes(o.id)),
+  skill: async (ids) =>
+    (await Promise.all(
+      ids.map((id) => axios.get<SkillRow>(`/skills/admin/skills/${id}`).then(({ data }) => skillOption(data)).catch(() => null)),
+    )).filter((o): o is Option => o !== null),
 };
 
 /** The names of these ids; unknown ones read "#id" until (or unless) they are found. */
@@ -216,6 +243,7 @@ const PLACEHOLDERS: Record<Kind, string> = {
   npc: 'НПС: имя или id',
   quest: 'Квест: название или id',
   district: 'Район: название или id',
+  skill: 'Навык: название или id',
 };
 
 /** A search box with a list of what it found; picking one hands its id over. */

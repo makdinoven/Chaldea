@@ -63,6 +63,17 @@ class Post(Base):
     created_at = Column(DateTime, nullable=False, server_default=func.now())
 
 
+# FEAT-218: quest history mirror (owned by locations-service, migration 063).
+class CharacterQuestMirror(Base):
+    __tablename__ = "character_quests"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    character_id = Column(Integer, nullable=False)
+    quest_id = Column(Integer, nullable=False)
+    status = Column(String(20), nullable=False, default="active")
+    accepted_at = Column(DateTime, nullable=False, server_default=func.now())
+    completed_at = Column(DateTime, nullable=True)
+
+
 # FEAT-181: world-economy ledger mirrors (owned by character-service, migration 027).
 class EconAccount(Base):
     __tablename__ = "econ_accounts"

@@ -4357,3 +4357,175 @@ def award_gathering(
         "rank_up": rank_up,
         "new_rank_bonuses": new_rank_bonuses_payload,
     }
+
+
+# =============================================================================
+# FEAT-218 — exactly-once internal grants / takes (`item_operation_receipts`)
+# =============================================================================
+
+RECEIPT_KIND_GRANT = "grant"
+RECEIPT_KIND_TAKE = "take"
+
+
+class OperationKeyConflict(Exception):
+    """The key was already used for another kind of operation or another character."""
+
+
+class TakeShortage(Exception):
+    """Not enough items in the bag; nothing was taken."""
+
+    def __init__(self, shortages: List[Dict[str, int]], message: str):
+        super().__init__(message)
+        self.shortages = shortages
+        self.message = message
+
+
+def _get_receipt(db: Session, operation_key: str):
+    return db.query(models.ItemOperationReceipt).filter(
+        models.ItemOperationReceipt.operation_key == operation_key
+    ).first()
+
+
+def _check_receipt_matches(receipt, kind: str, character_id: int) -> None:
+    if receipt.kind != kind or receipt.character_id != character_id:
+        logger.warning(
+            "operation_key reused: stored kind=%s char=%s, requested kind=%s char=%s",
+            receipt.kind, receipt.character_id, kind, character_id,
+        )
+        raise OperationKeyConflict()
+
+
+def claim_operation_key(
+    db: Session, operation_key: str, kind: str, character_id: int, payload: Any = None,
+):
+    """Insert the receipt inside the caller's open transaction.
+
+    Returns None when the key is new (receipt added and flushed — the caller
+    goes on and commits everything together), or the existing receipt when the
+    key was already used (the caller's transaction is rolled back; nothing must
+    be changed). A concurrent request with the same key blocks on the primary
+    key until the first one commits, then lands here as a replay.
+    Raises OperationKeyConflict when the key belongs to another kind/character.
+    """
+    existing = _get_receipt(db, operation_key)
+    if existing is None:
+        db.add(models.ItemOperationReceipt(
+            operation_key=operation_key,
+            kind=kind,
+            character_id=character_id,
+            payload=payload,
+        ))
+        try:
+            db.flush()
+            return None
+        except IntegrityError:
+            db.rollback()
+            existing = _get_receipt(db, operation_key)
+            if existing is None:  # pragma: no cover — PK violation without a row
+                raise
+    else:
+        db.rollback()
+    _check_receipt_matches(existing, kind, character_id)
+    return existing
+
+
+def _is_plain_stack(row: "models.CharacterInventory", item: "models.Items") -> bool:
+    """No sharpening, no gems, full durability, identified."""
+    if row.is_identified is False:
+        return False
+    if row.enhancement_points_spent:
+        return False
+    if row.enhancement_bonuses and row.enhancement_bonuses.strip() not in ("", "{}", "null"):
+        return False
+    if row.socketed_gems:
+        try:
+            gems = json.loads(row.socketed_gems)
+        except (TypeError, ValueError):
+            return False
+        if isinstance(gems, list) and any(g is not None for g in gems):
+            return False
+    if row.current_durability is not None:
+        max_durability = item.max_durability or 0
+        if max_durability > 0 and row.current_durability < max_durability:
+            return False
+    return True
+
+
+def take_items_from_bag(
+    db: Session, character_id: int, operation_key: str, lines: List[Dict[str, int]],
+) -> Tuple[List[Dict[str, int]], bool]:
+    """All-or-nothing take from `character_inventory` (the bag only).
+
+    `lines` = [{item_id, quantity}] (repeated item ids are summed). Rows are
+    locked FOR UPDATE; plain stacks go first, then the rest, smallest stacks
+    first within each group. The receipt is written in the same transaction.
+
+    Returns (taken, replayed). A replay returns the originally taken lines and
+    changes nothing. Raises TakeShortage (nothing taken, nothing stored) or
+    OperationKeyConflict.
+    """
+    required: Dict[int, int] = {}
+    for line in lines:
+        required[line["item_id"]] = required.get(line["item_id"], 0) + line["quantity"]
+    taken = [{"item_id": item_id, "quantity": qty} for item_id, qty in required.items()]
+
+    existing = claim_operation_key(
+        db, operation_key, RECEIPT_KIND_TAKE, character_id, payload={"items": taken},
+    )
+    if existing is not None:
+        return list((existing.payload or {}).get("items") or []), True
+
+    item_ids = list(required.keys())
+    rows = db.query(models.CharacterInventory).filter(
+        models.CharacterInventory.character_id == character_id,
+        models.CharacterInventory.item_id.in_(item_ids),
+    ).with_for_update().all()
+    items = {
+        item.id: item
+        for item in db.query(models.Items).filter(models.Items.id.in_(item_ids)).all()
+    }
+
+    by_item: Dict[int, List[models.CharacterInventory]] = {item_id: [] for item_id in item_ids}
+    for row in rows:
+        by_item[row.item_id].append(row)
+
+    shortages = []
+    for item_id, need in required.items():
+        held = sum(row.quantity or 0 for row in by_item[item_id])
+        if held < need:
+            shortages.append({"item_id": item_id, "required": need, "held": held})
+    if shortages:
+        db.rollback()
+        parts = []
+        for s in shortages:
+            item = items.get(s["item_id"])
+            name = item.name if item is not None else f"предмет #{s['item_id']}"
+            parts.append(f"{name} ({s['held']} из {s['required']})")
+        raise TakeShortage(shortages, "Не хватает предметов: " + ", ".join(parts))
+
+    for item_id, need in required.items():
+        item = items.get(item_id)
+        ordered = sorted(
+            by_item[item_id],
+            key=lambda r: (
+                0 if item is not None and _is_plain_stack(r, item) else 1,
+                r.quantity or 0,
+                r.id,
+            ),
+        )
+        remaining = need
+        for row in ordered:
+            if remaining == 0:
+                break
+            portion = min(row.quantity or 0, remaining)
+            if portion <= 0:
+                continue
+            remaining -= portion
+            if row.quantity - portion <= 0:
+                db.delete(row)
+            else:
+                row.quantity -= portion
+                db.add(row)
+
+    db.commit()
+    return taken, False

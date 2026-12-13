@@ -61,6 +61,10 @@ FEAT-217 (own player ships) appends ship ledger CASES (purchase / repair / resto
 region; `sea_escrow` = the singleton account of own-ship tickets: fare, payout, refund; boarding loot to winners /
 world; all three untaxed) and SHIP_OP_TYPE_NAMES / SEA_ESCROW_KIND_NAME for a runner to check against econ_core.
 
+FEAT-218 (NPC dialogue actions) appends `npc_dialogue_gift` (NPC region treasury -> character, untaxed, once per
+claim key) and `npc_heal` (character -> NPC region treasury, taxed to the country) CASES and
+NPC_DIALOGUE_OP_TYPE_NAMES for a runner to check against econ_core.NPC_DIALOGUE_OP_TYPES.
+
 Only econ_core is imported here, so this module is identical in every service.
 """
 
@@ -1222,6 +1226,55 @@ CASES += [
         expected_characters={1: 90, 2: 50, 3: 5},
         expected_accounts={("world_treasury", 0): 5},
         expected_operations=3, expected_postings=5, expected_tax_legs=0,
+    ),
+]
+
+# ---------------------------------------------------------------------------
+# FEAT-218 NPC dialogue actions: a gold gift from the NPC's region treasury to the character (untaxed, like
+# quest_reward; the treasury may go negative; once per claim key) and a paid heal, character -> the NPC's region
+# treasury (taxed to the country like the teleport fare)
+# ---------------------------------------------------------------------------
+
+# a runner checks == NPC_DIALOGUE_OP_TYPES, subset of OP_TYPES, disjoint from SOURCE_OP_TYPES and
+# COMMENT_REQUIRED_OP_TYPES
+NPC_DIALOGUE_OP_TYPE_NAMES: Tuple[str, ...] = ("npc_dialogue_gift", "npc_heal")
+
+CASES += [
+    # gift: region treasury -> character, untaxed, the treasury may go negative, one claim posts once
+    ContractCase(
+        name="npc_dialogue_gift_from_region_untaxed_once_per_claim",
+        steps=[Step("npc_dialogue_gift", [Leg(R20, C2, 75)],
+                    {"location_id": 1001, "idempotency_key": "dialogue_gift:1"}),
+               Step("npc_dialogue_gift", [Leg(R20, C2, 75)],
+                    {"location_id": 1001, "idempotency_key": "dialogue_gift:1"}, error="DuplicateOperation"),
+               Step("npc_dialogue_gift", [Leg(R20, C2, 25)],
+                    {"location_id": 1001, "idempotency_key": "dialogue_gift:2"})],
+        expected_characters={2: 100},
+        expected_accounts={("region_treasury", 20): -100},
+        expected_operations=2, expected_postings=2, expected_tax_legs=0,
+    ),
+    # heal: character -> region treasury, 10 % tax to the country; not enough gold moves nothing
+    ContractCase(
+        name="npc_heal_to_region_taxed_insufficient_moves_nothing",
+        steps=[_fund((C1, 300)),
+               Step("npc_heal", [Leg(C1, R10, 250)], {"location_id": 1000, "idempotency_key": "npc_heal:a"}),
+               Step("npc_heal", [Leg(C1, R10, 51)], {"location_id": 1000, "idempotency_key": "npc_heal:b"},
+                    error="InsufficientFunds"),
+               Step("npc_heal", [Leg(C1, R10, 250)], {"location_id": 1000, "idempotency_key": "npc_heal:a"},
+                    error="DuplicateOperation")],
+        expected_characters={1: 50},
+        # tax = floor(250 * 0.1) = 25
+        expected_accounts={("region_treasury", 10): 225, ("country_treasury", 1): 25},
+        expected_operations=2, expected_postings=3, expected_tax_legs=1,
+    ),
+    # dialogue ops may never touch the money sources
+    ContractCase(
+        name="npc_dialogue_ops_never_touch_sources",
+        steps=[_fund((C1, 50)),
+               Step("npc_dialogue_gift", [Leg(EMISSION, C1, 5)], error="EconomyError"),
+               Step("npc_heal", [Leg(C1, ADJUSTMENT, 5)], error="EconomyError")],
+        expected_characters={1: 50},
+        expected_operations=1, expected_postings=1,
     ),
 ]
 

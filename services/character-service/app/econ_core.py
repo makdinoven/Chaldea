@@ -212,6 +212,10 @@ SHIP_OP_TYPES = frozenset({
     OP_SHIP_PURCHASE, OP_SHIP_REPAIR, OP_SHIP_RESTORE, OP_SEA_CREW_WAGE,
     OP_SEA_OWNER_FARE, OP_SEA_OWNER_PAYOUT, OP_SEA_OWNER_REFUND, OP_SEA_BOARDING_LOOT,
 })
+# FEAT-218 NPC dialogue actions (never touch the sources):
+OP_NPC_DIALOGUE_GIFT = "npc_dialogue_gift"  # NPC region treasury -> character (untaxed, like quest_reward)
+OP_NPC_HEAL = "npc_heal"                    # character -> NPC region treasury (taxed like the teleport)
+NPC_DIALOGUE_OP_TYPES = frozenset({OP_NPC_DIALOGUE_GIFT, OP_NPC_HEAL})
 
 BANK_OP_TYPES = frozenset({
     OP_BANK_DEPOSIT, OP_BANK_WITHDRAW, OP_BANK_TRANSFER, OP_BANK_TICK, OP_BANK_CAPITAL,
@@ -227,7 +231,7 @@ OP_TYPES = (frozenset({
     OP_CHARACTER_DELETED, OP_TREASURY_CLOSED, OP_REGION_TICK, OP_MERCHANT_TRADE,
     OP_REGION_EVENT,
 }) | BANK_OP_TYPES | MINT_OP_TYPES | CARAVAN_OP_TYPES | GUILD_OP_TYPES | LAW_OP_TYPES | FACTION_OP_TYPES
-    | SEA_OP_TYPES | SHIP_OP_TYPES)
+    | SEA_OP_TYPES | SHIP_OP_TYPES | NPC_DIALOGUE_OP_TYPES)
 
 # Only these operations may move money out of / into the source accounts.
 SOURCE_OP_TYPES = frozenset({OP_GENESIS, OP_ADMIN_EMISSION, OP_ADMIN_ADJUST}) | MINT_OP_TYPES

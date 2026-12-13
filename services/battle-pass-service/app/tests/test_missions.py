@@ -34,10 +34,10 @@ class TestGetMyMissions:
         assert resp.status_code == 404
         assert resp.json()["detail"] == "Нет активного сезона"
 
-    async def test_stub_missions_return_zero_progress(
+    async def test_quest_complete_zero_without_completions(
         self, client, db_session, season_with_missions, test_character,
     ):
-        """quest_complete is a stub type - should always return 0 progress."""
+        """quest_complete (FEAT-218) is 0 when the character completed no quests."""
         resp = await client.get("/battle-pass/me/missions")
         assert resp.status_code == 200
         data = resp.json()

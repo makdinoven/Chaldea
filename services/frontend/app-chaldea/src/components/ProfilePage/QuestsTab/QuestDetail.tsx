@@ -10,10 +10,22 @@ import LoadingState from '../shared/LoadingState';
 import ProgressBar from '../shared/ProgressBar';
 import {
   type ActiveQuest,
+  type QuestObjective,
+  BAG_COUNTED_TYPES,
   QUEST_TYPE_BADGES,
   QUEST_TYPE_LABELS,
+  isObjectiveDone,
   isQuestComplete,
+  rewardItemName,
 } from './questModel';
+
+/** FEAT-218: the counter of one objective — collect counts what is in the bag right now. */
+const objectiveCounter = (obj: QuestObjective): string => {
+  if (BAG_COUNTED_TYPES.has(obj.objective_type) && obj.held != null) {
+    return `в сумке: ${obj.held} из ${obj.target_count}`;
+  }
+  return `${obj.current_count}/${obj.target_count}`;
+};
 
 interface QuestDetailProps {
   quest: ActiveQuest;
@@ -36,6 +48,8 @@ const QuestDetail = ({
   const busy = completing || abandoning;
   const hasRewards =
     quest.reward_currency > 0 || quest.reward_exp > 0 || (quest.reward_items?.length ?? 0) > 0;
+  // FEAT-218 (R5): collect items leave the bag on turn-in
+  const takesItems = quest.objectives.some((o) => BAG_COUNTED_TYPES.has(o.objective_type));
 
   return (
     <motion.div
@@ -77,7 +91,10 @@ const QuestDetail = ({
           <div className="flex flex-col gap-3.5">
             <SectionHeader title="Задачи" />
             {quest.objectives.map((obj) => {
-              const done = obj.current_count >= obj.target_count;
+              const done = isObjectiveDone(obj);
+              const barValue = BAG_COUNTED_TYPES.has(obj.objective_type) && obj.held != null
+                ? Math.min(obj.held, obj.target_count)
+                : obj.current_count;
               return (
                 <div key={obj.objective_id} className="flex flex-col gap-1.5 min-w-0">
                   <div className="flex items-center justify-between gap-2.5">
@@ -102,11 +119,16 @@ const QuestDetail = ({
                         done ? 'text-stat-energy' : 'text-white/50'
                       }`}
                     >
-                      {obj.current_count}/{obj.target_count}
+                      {objectiveCounter(obj)}
                     </span>
                   </div>
+                  {obj.objective_type === 'deliver' && !done && obj.held != null && (
+                    <span className="text-[11px] text-white/50 pl-[21px]">
+                      Отнесите НПС — в сумке: {obj.held} из {obj.target_count}
+                    </span>
+                  )}
                   <ProgressBar
-                    value={obj.current_count}
+                    value={done ? Math.max(obj.target_count, 1) : barValue}
                     max={Math.max(obj.target_count, 1)}
                     variant={done ? 'energy' : 'mana'}
                   />
@@ -146,11 +168,11 @@ const QuestDetail = ({
                     size={32}
                     shape="circle"
                     src={ri.item_image}
-                    alt={ri.item_name}
+                    alt={rewardItemName(ri)}
                     fallback={<span className="text-[9px] text-white/30">?</span>}
                   />
-                  <span className="text-xs text-white/85">
-                    {ri.item_name}{' '}
+                  <span className="text-xs text-white/85 break-words">
+                    {rewardItemName(ri)}{' '}
                     <span className="font-mono tabular-nums font-medium text-white">
                       ×{ri.quantity}
                     </span>
@@ -161,8 +183,15 @@ const QuestDetail = ({
           </div>
         )}
 
+        {/* FEAT-218: what the turn-in takes */}
+        {complete && takesItems && (
+          <p className="text-xs leading-snug text-gold-light/80 mt-auto pt-4">
+            При сдаче предметы для задач «Собрать» будут забраны из сумки.
+          </p>
+        )}
+
         {/* Actions */}
-        <div className="flex flex-col sm:flex-row gap-2.5 mt-auto pt-4">
+        <div className={`flex flex-col sm:flex-row gap-2.5 ${complete && takesItems ? 'pt-1' : 'mt-auto pt-4'}`}>
           {complete && (
             <button
               type="button"

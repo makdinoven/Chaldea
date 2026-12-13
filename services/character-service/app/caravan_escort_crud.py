@@ -40,6 +40,7 @@ import econ_caravan
 import econ_core as core
 import economy_caravan_crud as caravan_crud
 import law_notify
+import location_events
 import models
 from economy_crud import EconomyApiError
 
@@ -728,10 +729,17 @@ def move_escorts(db: Session, caravan: "models.EconCaravan") -> int:
     ids = sorted({int(r.character_id) for r in rows})
     _lock_characters(db, ids)
     ph, params = core.in_params("c", ids)
+    loc, car = int(caravan.current_location_id), int(caravan.id)
+    # FEAT-218 R10: the raw write bypasses the ORM location hook — note the players that really arrive.
+    arriving = [int(r[0]) for r in db.execute(text(
+        f"SELECT id FROM characters WHERE id IN ({ph}) AND escort_caravan_id = :car AND is_npc = 0 "
+        "AND (current_location_id IS NULL OR current_location_id <> :loc)"),
+        {**params, "loc": loc, "car": car}).fetchall()]
     result = db.execute(text(
         f"UPDATE characters SET current_location_id = :loc, house_room_id = NULL WHERE id IN ({ph}) "
         "AND escort_caravan_id = :car"),
-        {**params, "loc": int(caravan.current_location_id), "car": int(caravan.id)})
+        {**params, "loc": loc, "car": car})
+    location_events.note_arrivals(db, arriving, loc)
     return int(result.rowcount or 0)
 
 

@@ -399,3 +399,21 @@ def test_ship_op_types_and_sea_escrow_kind():
     assert econ_core.AccountRef.sea_escrow() == econ_core.AccountRef(kind, 0)
     assert cc.SEA_ESCROW == econ_core.AccountRef.sea_escrow()
     assert not econ_core.AccountRef.sea_escrow().allow_negative
+
+
+# --------------------------------------------------------------------------------------------- FEAT-218 NPC dialogue
+
+def test_npc_dialogue_op_types():
+    assert frozenset(cc.NPC_DIALOGUE_OP_TYPE_NAMES) == econ_core.NPC_DIALOGUE_OP_TYPES
+    assert len(cc.NPC_DIALOGUE_OP_TYPE_NAMES) == 2
+    assert econ_core.OP_NPC_DIALOGUE_GIFT == "npc_dialogue_gift" and econ_core.OP_NPC_HEAL == "npc_heal"
+    assert econ_core.NPC_DIALOGUE_OP_TYPES <= econ_core.OP_TYPES
+    assert not (econ_core.NPC_DIALOGUE_OP_TYPES & econ_core.SOURCE_OP_TYPES)
+    assert not (econ_core.NPC_DIALOGUE_OP_TYPES & econ_core.COMMENT_REQUIRED_OP_TYPES)
+    for group in (econ_core.BANK_OP_TYPES, econ_core.MINT_OP_TYPES, econ_core.CARAVAN_OP_TYPES,
+                  econ_core.GUILD_OP_TYPES, econ_core.LAW_OP_TYPES, econ_core.FACTION_OP_TYPES,
+                  econ_core.SEA_OP_TYPES, econ_core.SHIP_OP_TYPES):
+        assert not (econ_core.NPC_DIALOGUE_OP_TYPES & group)
+    # every new op is exercised by at least one contract case
+    used = {step.op_type for case in cc.CASES for step in case.steps}
+    assert econ_core.NPC_DIALOGUE_OP_TYPES <= used

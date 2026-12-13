@@ -922,6 +922,12 @@ UPDATE `users`, обнуление `characters.user_id`) объединены в
 
 ## LOW
 
+### Ключ выдачи денег за квест строится на AUTO_INCREMENT id (locations-service)
+- **Где:** `services/locations-service/app/main.py`, `complete_quest` — ключ идемпотентности `quest_reward:cq:{cq_id}` (FEAT-181).
+- **Проблема:** журнал экономики переживает таблицу `character_quests`; если её пересоздать (откат миграции 063 и т.п.), id начнутся заново и совпадут со старыми ключами — выплата будет молча считаться уже сделанной.
+- **При обычной выкатке не проявляется.** В FEAT-218 остальные ключи квестов переведены на стабильные (UUID / character_id + claim_key / accepted_at); этот оставлен, чтобы не менять формат уже выплаченных ключей.
+- **Фикс:** ключ по стабильному значению (например, character_id + quest_id + accepted_at).
+
 ### Тесты battle-service: `test_approve_join_request` падает, если перед ним запущен `test_caravan_raid_battle.py` / `test_customs_fight.py` / `test_sea_raid_battle.py`
 - **Приоритет:** LOW · **Сервис:** battle-service (только тесты)
 - **Файлы:** `services/battle-service/app/tests/test_join_requests.py::TestAdminJoinRequests::test_approve_join_request`, тесты боёв каравана/таможни/морского налёта

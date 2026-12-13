@@ -1,9 +1,12 @@
 # models.py
 
+import uuid
+
 from sqlalchemy import (
     Column, Integer, String, ForeignKey, Text, Boolean, Enum, BigInteger, TIMESTAMP,
-    func, Float, JSON, text, UniqueConstraint, Index, DateTime
+    func, Float, JSON, text, UniqueConstraint, Index, DateTime, CHAR, Computed, SmallInteger
 )
+from sqlalchemy.dialects import mysql
 from sqlalchemy.dialects.mysql import MEDIUMTEXT, TINYINT
 from sqlalchemy.orm import relationship
 from sqlalchemy.ext.declarative import declarative_base
@@ -462,6 +465,11 @@ class GameTimeConfig(Base):
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), nullable=False)
 
 
+# FEAT-218: dialogue claim keys are ASCII UUIDs; one fixed collation on every claim_key column
+# keeps JOINs between dialogue_nodes and dialogue_node_claims legal (migration 063).
+CLAIM_KEY_TYPE = CHAR(36).with_variant(mysql.CHAR(36, charset='ascii', collation='ascii_bin'), 'mysql')
+
+
 class DialogueTree(Base):
     __tablename__ = 'dialogue_trees'
 
@@ -484,6 +492,9 @@ class DialogueNode(Base):
     sort_order = Column(Integer, nullable=False, default=0)
     action_type = Column(String(50), nullable=True)
     action_data = Column(JSON, nullable=True)
+    # FEAT-218: stable identity of a node across tree re-saves (the editor re-creates nodes);
+    # `dialogue_node_claims` keys "once per character" gifts on it (migration 063).
+    claim_key = Column(CLAIM_KEY_TYPE, nullable=False, index=True, default=lambda: str(uuid.uuid4()))
 
     tree = relationship("DialogueTree", back_populates="nodes")
     options = relationship("DialogueOption", back_populates="node",
@@ -556,6 +567,8 @@ class QuestObjective(Base):
     target_id = Column(Integer, nullable=True)
     target_count = Column(Integer, nullable=False, default=1, server_default=text("1"))
     sort_order = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    # FEAT-218: `deliver` objective — NPC who takes the item (NULL = the quest giver `quests.npc_id`)
+    target_npc_id = Column(Integer, nullable=True)
 
     quest = relationship("Quest", back_populates="objectives")
 
@@ -569,12 +582,20 @@ class CharacterQuest(Base):
     status = Column(String(20), nullable=False, default='active', server_default=text("'active'"))
     accepted_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
     completed_at = Column(TIMESTAMP, nullable=True)
+    # FEAT-218: every accept keeps its row (history of repeatables / dailies). The stored generated
+    # column is 1 for the active row and NULL otherwise, so the unique key below allows at most one
+    # active row per character and quest while NULLs (completed / abandoned history) never collide.
+    active_slot = Column(
+        SmallInteger().with_variant(TINYINT(), "mysql"),
+        Computed("CASE WHEN status = 'active' THEN 1 ELSE NULL END", persisted=True),
+        nullable=True,
+    )
 
     quest = relationship("Quest")
     progress = relationship("CharacterQuestProgress", back_populates="character_quest", cascade="all, delete-orphan")
 
     __table_args__ = (
-        UniqueConstraint('character_id', 'quest_id', name='uq_character_quest'),
+        UniqueConstraint('character_id', 'quest_id', 'active_slot', name='uq_character_quest_active'),
     )
 
 
@@ -589,6 +610,66 @@ class CharacterQuestProgress(Base):
 
     character_quest = relationship("CharacterQuest", back_populates="progress")
     objective = relationship("QuestObjective")
+
+
+class QuestRewardGrant(Base):
+    """FEAT-218: one reward item of one quest completion and its delivery state.
+
+    Written as `pending` in the completion commit, then granted through inventory-service with
+    `operation_key = "quest_reward:grant:{grant_key}"` (exactly-once); status pending | granted | failed |
+    failed_permanent. A failed grant is retried from the quest journal.
+    """
+    __tablename__ = 'quest_reward_grants'
+    __table_args__ = (
+        Index('ix_qrg_character_status', 'character_id', 'status'),
+        Index('uq_quest_reward_grants_grant_key', 'grant_key', unique=True),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    character_quest_id = Column(
+        BigInteger, ForeignKey('character_quests.id', ondelete='CASCADE'), nullable=False, index=True
+    )
+    character_id = Column(Integer, nullable=False)
+    quest_id = Column(BigInteger, nullable=False)
+    item_id = Column(Integer, nullable=False)
+    quantity = Column(Integer, nullable=False)
+    status = Column(String(20), nullable=False, default='pending', server_default=text("'pending'"))
+    attempts = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    last_error = Column(String(255), nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
+    granted_at = Column(TIMESTAMP, nullable=True)
+    # stable UUID: the inventory operation key is `quest_reward:grant:{grant_key}` (ids restart after a rebuild)
+    grant_key = Column(CLAIM_KEY_TYPE, nullable=False, default=lambda: str(uuid.uuid4()))
+
+
+class QuestEventReceipt(Base):
+    """FEAT-218: processed `source_key` of a quest-progress batch (e.g. "battle:123") — a replay is a no-op."""
+    __tablename__ = 'quest_event_receipts'
+
+    source_key = Column(String(128), primary_key=True)
+    created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
+
+
+class DialogueNodeClaim(Base):
+    """FEAT-218: a character's claim of a dialogue node action ("once per character" gifts).
+
+    Keyed by the node's stable `claim_key` (node ids change on every tree save). status pending | done
+    (start_battle: active, `ref_id` = the spawned mob character id).
+    """
+    __tablename__ = 'dialogue_node_claims'
+    __table_args__ = (
+        UniqueConstraint('character_id', 'claim_key', name='uq_dialogue_claim'),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    character_id = Column(Integer, nullable=False)
+    claim_key = Column(CLAIM_KEY_TYPE, nullable=False)
+    node_id = Column(BigInteger, nullable=True)  # informational only (ids change on tree save)
+    action_type = Column(String(30), nullable=False)
+    status = Column(String(20), nullable=False)
+    ref_id = Column(BigInteger, nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
+    updated_at = Column(TIMESTAMP, nullable=True)
 
 
 class DialogueOption(Base):

@@ -13,14 +13,23 @@ import { useFactionOptions } from '../Admin/FactionsPage/adminShared';
 import { useDirtyReport, useOpenSnapshotDirty } from '../Admin/ExpandableList/useDirtyReport';
 import { FACTION_LIMITS, adminGetFaction, type FactionRankAdmin } from '../../api/factions';
 import { apiErrorMessage } from '../../api/errors';
+import { useAppSelector } from '../../redux/store';
+import { selectPermissions } from '../../redux/slices/userSlice';
+import { hasPermission } from '../../utils/permissions';
+import QuestProgressPanel from './QuestProgressPanel';
+import { adminSaveErrorMessage, describeListLoc } from './validationErrors';
 
 /* ── Types ── */
 
 interface QuestObjectiveForm {
+  /** FEAT-218: id of a saved objective — sent back so players keep their progress on save */
+  id: number | null;
   description: string;
   objective_type: string;
   target_count: number;
   target_id: number | null;
+  /** FEAT-218: `deliver` — who takes the item (null = the quest giver) */
+  target_npc_id: number | null;
 }
 
 interface QuestRewardItemForm {
@@ -112,8 +121,8 @@ const QUEST_TYPES = [
   { value: 'repeatable', label: 'Повторяемый' },
 ];
 
+// FEAT-218: the untracked «Убить» (`kill`) is gone — old rows were migrated to kill_mob / kill_mob_any.
 const OBJECTIVE_TYPES = [
-  { value: 'kill', label: 'Убить' },
   { value: 'kill_mob', label: 'Убить моба (конкретного)' },
   { value: 'kill_mob_any', label: 'Убить любого моба' },
   { value: 'kill_mob_tier', label: 'Убить моба тира' },
@@ -130,6 +139,52 @@ const OBJECTIVE_TYPES = [
   { value: 'deliver', label: 'Доставить' },
   { value: 'custom', label: 'Особое' },
 ];
+
+const DEFAULT_OBJECTIVE_TYPE = 'kill_mob';
+const TARGET_COUNT_MAX = 100_000;
+
+/** FEAT-218: how the server counts each objective type — shown under the row. */
+const OBJECTIVE_HINTS: Record<string, string> = {
+  kill_mob: 'Победа над этим мобом в любом бою (локация, подземелье, море, караван). Засчитывается всем игрокам победившей стороны, и павшим тоже.',
+  kill_mob_any: 'Любой моб в любом бою с мобами. Засчитывается всей победившей стороне.',
+  kill_mob_tier: 'Любой моб выбранного тира. Засчитывается всей победившей стороне.',
+  defeat_npc: 'Победа над НПС (не мобом) в бою. Без цели — любой НПС.',
+  defeat_any: 'Любой побеждённый противник: моб, НПС или игрок в PvP. Один противник — +1.',
+  collect: 'Считаются предметы в сумке (надетое, рюкзак, дом и аукцион не в счёт). При сдаче предметы забираются.',
+  talk_to: 'Засчитывается, когда игрок открыл диалог с этим НПС (после поста «Диалог с НПС»).',
+  visit_location: 'Любой способ попасть в локацию: переход, быстрый переход, корабль, караван, группа, телепорт. Без цели — любая локация.',
+  write_posts: 'Любой пост игрока, в любой локации и в доме.',
+  write_post_in_location: 'Посты в выбранной локации.',
+  write_chars: 'Сумма символов во всех постах.',
+  write_chars_in_location: 'Сумма символов в постах в выбранной локации.',
+  complete_quest: 'Сдача выбранного квеста, пока этот квест уже взят (заранее выполненное не засчитывается).',
+  deliver: 'Игрок приносит предметы НПС: в диалоге с ним кнопка «Передать» забирает их из сумки.',
+  custom: 'Без трекера: отмечает модератор в панели «Игроки с заданием» ниже.',
+};
+
+/** Types whose target the server requires (FEAT-218 §3.1 R9). */
+const TARGET_REQUIRED = new Set([
+  'kill_mob',
+  'kill_mob_tier',
+  'collect',
+  'deliver',
+  'talk_to',
+  'complete_quest',
+  'write_post_in_location',
+  'write_chars_in_location',
+]);
+
+/** Why this objective cannot be saved yet (Russian), or null. */
+const objectiveProblem = (obj: QuestObjectiveForm): string | null => {
+  if (!OBJECTIVE_TYPES.some((t) => t.value === obj.objective_type)) return 'выберите тип задачи';
+  if (TARGET_REQUIRED.has(obj.objective_type) && !obj.target_id) {
+    return obj.objective_type === 'kill_mob_tier' ? 'выберите тир' : 'выберите цель';
+  }
+  if (!Number.isInteger(obj.target_count) || obj.target_count < 1 || obj.target_count > TARGET_COUNT_MAX) {
+    return `количество — от 1 до ${TARGET_COUNT_MAX.toLocaleString('ru-RU')}`;
+  }
+  return null;
+};
 
 type TargetKind = 'mob' | 'npc' | 'location' | 'quest' | 'item';
 
@@ -148,6 +203,7 @@ const targetKind = (objectiveType: string): TargetKind | null => {
     case 'complete_quest':
       return 'quest';
     case 'collect':
+    case 'deliver':
       return 'item';
     default:
       return null;
@@ -158,6 +214,8 @@ const targetKind = (objectiveType: string): TargetKind | null => {
 
 const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange }: QuestEditorProps) => {
   const { forms } = useCurrency();
+  const permissions = useAppSelector(selectPermissions);
+  const canMarkProgress = hasPermission(permissions, 'quests:progress');
   const fameTiers = useFameTierOptions();
   // FEAT-205: faction fields (the list needs factions:read; without it the block explains why it is empty).
   const { factions, error: factionsError } = useFactionOptions();
@@ -252,6 +310,21 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
     try {
       const res = await axios.get(`${BASE_URL}/locations/admin/quests/${questId}`);
       const q = res.data;
+      // FEAT-218: the admin quest stores reward items as ids only — names come from the item catalogue.
+      const rewardIds: number[] = (q.reward_items || [])
+        .filter((ri: { item_id: number; item_name?: string }) => !ri.item_name)
+        .map((ri: { item_id: number }) => ri.item_id);
+      const rewardNames = new Map<number, string>();
+      if (rewardIds.length) {
+        try {
+          const names = await axios.get<{ id: number; name: string }[]>(`${BASE_URL}/inventory/items/bulk`, {
+            params: { ids: [...new Set(rewardIds)].join(',') },
+          });
+          (Array.isArray(names.data) ? names.data : []).forEach((it) => rewardNames.set(it.id, it.name));
+        } catch (e) {
+          toast.error(apiErrorMessage(e, 'Не удалось загрузить названия предметов-наград'));
+        }
+      }
       setForm({
         title: q.title || '',
         description: q.description || '',
@@ -261,15 +334,26 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
         reward_exp: q.reward_exp || 0,
         reward_items: (q.reward_items || []).map((ri: { item_id: number; item_name: string; quantity: number }) => ({
           item_id: ri.item_id,
-          item_name: ri.item_name || `Предмет #${ri.item_id}`,
+          item_name: ri.item_name || rewardNames.get(ri.item_id) || `Предмет #${ri.item_id}`,
           quantity: ri.quantity || 1,
         })),
-        objectives: (q.objectives || []).map((obj: { description: string; objective_type: string; target_count: number; target_id?: number | null }) => ({
-          description: obj.description || '',
-          objective_type: obj.objective_type || 'custom',
-          target_count: obj.target_count || 1,
-          target_id: obj.target_id ?? null,
-        })),
+        objectives: (q.objectives || []).map(
+          (obj: {
+            id?: number;
+            description: string;
+            objective_type: string;
+            target_count: number;
+            target_id?: number | null;
+            target_npc_id?: number | null;
+          }) => ({
+            id: obj.id ?? null,
+            description: obj.description || '',
+            objective_type: obj.objective_type || 'custom',
+            target_count: obj.target_count || 1,
+            target_id: obj.target_id ?? null,
+            target_npc_id: obj.target_npc_id ?? null,
+          }),
+        ),
         is_active: q.is_active !== false,
         reputation_reward: q.reputation_reward == null ? '' : String(q.reputation_reward),
         min_reputation_tier: q.min_reputation_tier ?? null,
@@ -285,8 +369,8 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
       setEditingId(questId);
       setEditorOpen(true);
       setOpenSeq((n) => n + 1);
-    } catch {
-      toast.error('Не удалось загрузить данные квеста');
+    } catch (e) {
+      toast.error(apiErrorMessage(e, 'Не удалось загрузить данные квеста'));
     }
   };
 
@@ -333,10 +417,20 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
     }));
   };
 
+  const setObjectiveTargetNpc = (index: number, id: number | null) => {
+    setForm((prev) => ({
+      ...prev,
+      objectives: prev.objectives.map((obj, i) => (i === index ? { ...obj, target_npc_id: id } : obj)),
+    }));
+  };
+
   const addObjective = () => {
     setForm((prev) => ({
       ...prev,
-      objectives: [...prev.objectives, { description: '', objective_type: 'kill', target_count: 1, target_id: null }],
+      objectives: [
+        ...prev.objectives,
+        { id: null, description: '', objective_type: DEFAULT_OBJECTIVE_TYPE, target_count: 1, target_id: null, target_npc_id: null },
+      ],
     }));
   };
 
@@ -355,7 +449,7 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
           ? obj
           // a new type means a different kind of target: the old id would point at the wrong thing
           : field === 'objective_type' && value !== obj.objective_type
-            ? { ...obj, objective_type: String(value), target_id: null }
+            ? { ...obj, objective_type: String(value), target_id: null, target_npc_id: null }
             : { ...obj, [field]: value },
       ),
     }));
@@ -415,6 +509,14 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
       return;
     }
 
+    for (let i = 0; i < form.objectives.length; i += 1) {
+      const problem = objectiveProblem(form.objectives[i]);
+      if (problem) {
+        toast.error(`Задача ${i + 1}: ${problem}`);
+        return;
+      }
+    }
+
     const factionPoints: { faction_id: number; points: number }[] = [];
     for (const row of form.faction_points_rewards) {
       if (row.faction_id == null) {
@@ -444,11 +546,15 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
       reward_items: form.reward_items
         .filter((ri) => ri.item_id !== null)
         .map((ri) => ({ item_id: ri.item_id, quantity: ri.quantity })),
-      objectives: form.objectives.map((obj) => ({
+      objectives: form.objectives.map((obj, idx) => ({
+        // FEAT-218: a saved objective keeps its id → the server keeps the players' progress
+        ...(obj.id ? { id: obj.id } : {}),
         description: obj.description,
         objective_type: obj.objective_type,
         target_count: obj.target_count,
         target_id: obj.target_id,
+        target_npc_id: obj.objective_type === 'deliver' ? obj.target_npc_id : null,
+        sort_order: idx,
       })),
       is_active: form.is_active,
       reputation_reward: reputationReward,
@@ -473,8 +579,8 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
       setEditingId(null);
       fetchQuests();
     } catch (err) {
-      // 422 validation comes as a list — apiErrorMessage handles both shapes.
-      toast.error(apiErrorMessage(err, 'Не удалось сохранить квест'));
+      // 422 validation comes as a list — each message is prefixed with the objective it is about.
+      toast.error(adminSaveErrorMessage(err, 'Не удалось сохранить квест', describeListLoc('objectives', 'Задача')));
     } finally {
       setSaving(false);
     }
@@ -827,77 +933,115 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
               Задачи ({form.objectives.length})
             </span>
 
-            {form.objectives.map((obj, idx) => (
-              <div
-                key={idx}
-                className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-white/[0.03] rounded-card p-3"
-              >
-                {/* Description */}
-                <input
-                  value={obj.description}
-                  onChange={(e) => updateObjective(idx, 'description', e.target.value)}
-                  className="input-underline !text-sm flex-1"
-                  placeholder="Описание задачи..."
-                />
-
-                {/* Type */}
-                <select
-                  value={obj.objective_type}
-                  onChange={(e) => updateObjective(idx, 'objective_type', e.target.value)}
-                  className="input-underline !text-sm max-w-[160px]"
-                >
-                  {OBJECTIVE_TYPES.map((t) => (
-                    <option key={t.value} value={t.value} className="bg-site-dark text-white">{t.label}</option>
-                  ))}
-                </select>
-
-                {/* Target (contextual by type): searched by name or id */}
-                {obj.objective_type === 'kill_mob_tier' && (
-                  <select
-                    value={obj.target_id ?? ''}
-                    onChange={(e) => setObjectiveTarget(idx, e.target.value ? Number(e.target.value) : null)}
-                    className="input-underline !text-sm sm:max-w-[160px]"
-                  >
-                    <option value="" className="bg-site-dark text-white">— Тир —</option>
-                    <option value={1} className="bg-site-dark text-white">Обычный (normal)</option>
-                    <option value={2} className="bg-site-dark text-white">Элитный (elite)</option>
-                    <option value={3} className="bg-site-dark text-white">Босс (boss)</option>
-                  </select>
-                )}
-
-                {targetKind(obj.objective_type) && (
-                  <div className="w-full sm:w-[220px] sm:shrink-0 min-w-0">
-                    <EntityPicker
-                      key={obj.objective_type}
-                      kind={targetKind(obj.objective_type)!}
-                      value={obj.target_id}
-                      onChange={(id) => setObjectiveTarget(idx, id)}
+            {form.objectives.map((obj, idx) => {
+              const knownType = OBJECTIVE_TYPES.some((t) => t.value === obj.objective_type);
+              const kind = targetKind(obj.objective_type);
+              return (
+                <div key={obj.id ?? `new-${idx}`} className="flex flex-col gap-2 bg-white/[0.03] rounded-card p-3">
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    {/* Description */}
+                    <input
+                      value={obj.description}
+                      onChange={(e) => updateObjective(idx, 'description', e.target.value)}
+                      className="input-underline !text-sm flex-1 min-w-0"
+                      placeholder="Описание задачи..."
                     />
+
+                    {/* Type */}
+                    <select
+                      value={obj.objective_type}
+                      onChange={(e) => updateObjective(idx, 'objective_type', e.target.value)}
+                      className="input-underline !text-sm sm:max-w-[200px]"
+                    >
+                      {!knownType && (
+                        <option value={obj.objective_type} className="bg-site-dark text-white">
+                          {obj.objective_type} (устаревший тип — выберите другой)
+                        </option>
+                      )}
+                      {OBJECTIVE_TYPES.map((t) => (
+                        <option key={t.value} value={t.value} className="bg-site-dark text-white">{t.label}</option>
+                      ))}
+                    </select>
+
+                    {/* Target (contextual by type): searched by name or id */}
+                    {obj.objective_type === 'kill_mob_tier' && (
+                      <select
+                        value={obj.target_id ?? ''}
+                        onChange={(e) => setObjectiveTarget(idx, e.target.value ? Number(e.target.value) : null)}
+                        className="input-underline !text-sm sm:max-w-[160px]"
+                      >
+                        <option value="" className="bg-site-dark text-white">— Тир —</option>
+                        <option value={1} className="bg-site-dark text-white">Обычный (normal)</option>
+                        <option value={2} className="bg-site-dark text-white">Элитный (elite)</option>
+                        <option value={3} className="bg-site-dark text-white">Босс (boss)</option>
+                      </select>
+                    )}
+
+                    {kind && (
+                      <div className="w-full sm:w-[220px] sm:shrink-0 min-w-0">
+                        <EntityPicker
+                          key={obj.objective_type}
+                          kind={kind}
+                          value={obj.target_id}
+                          onChange={(id) => setObjectiveTarget(idx, id)}
+                        />
+                      </div>
+                    )}
+
+                    {/* Target count */}
+                    <input
+                      type="number"
+                      value={obj.target_count}
+                      onChange={(e) =>
+                        updateObjective(idx, 'target_count', Math.min(TARGET_COUNT_MAX, Number(e.target.value) || 1))
+                      }
+                      min={1}
+                      max={TARGET_COUNT_MAX}
+                      className="input-underline !text-sm sm:max-w-[80px]"
+                      title="Количество"
+                    />
+
+                    {/* Remove */}
+                    <button
+                      onClick={() => removeObjective(idx)}
+                      className="text-site-red hover:text-white transition-colors p-1 shrink-0 self-end sm:self-center"
+                      title="Удалить задачу"
+                    >
+                      <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                      </svg>
+                    </button>
                   </div>
-                )}
 
-                {/* Target count */}
-                <input
-                  type="number"
-                  value={obj.target_count}
-                  onChange={(e) => updateObjective(idx, 'target_count', Number(e.target.value) || 1)}
-                  min={1}
-                  className="input-underline !text-sm max-w-[80px]"
-                  title="Количество"
-                />
+                  {/* FEAT-218: deliver — who takes the item */}
+                  {obj.objective_type === 'deliver' && (
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em] shrink-0">
+                        Кому доставить
+                      </span>
+                      <div className="w-full sm:w-[260px] min-w-0">
+                        <EntityPicker
+                          kind="npc"
+                          value={obj.target_npc_id}
+                          onChange={(id) => setObjectiveTargetNpc(idx, id)}
+                        />
+                      </div>
+                      {!obj.target_npc_id && (
+                        <span className="text-white/55 text-xs">По умолчанию — квестодатель ({npcName})</span>
+                      )}
+                    </div>
+                  )}
 
-                {/* Remove */}
-                <button
-                  onClick={() => removeObjective(idx)}
-                  className="text-site-red hover:text-white transition-colors p-1 shrink-0 self-center"
-                  title="Удалить задачу"
-                >
-                  <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                  </svg>
-                </button>
-              </div>
-            ))}
+                  {/* FEAT-218: how this type is counted */}
+                  {OBJECTIVE_HINTS[obj.objective_type] && (
+                    <span className="text-white/55 text-xs leading-snug">
+                      {OBJECTIVE_HINTS[obj.objective_type]}
+                      {obj.id && ' Смена типа или цели обнуляет прогресс этой задачи у игроков.'}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
 
             <button
               onClick={addObjective}
@@ -906,6 +1050,9 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
               + Добавить задачу
             </button>
           </div>
+
+          {/* FEAT-218: custom objectives are ticked by a moderator */}
+          {editingId && canMarkProgress && <QuestProgressPanel questId={editingId} />}
 
           {/* ── Reward items ── */}
           <div className="flex flex-col gap-3">

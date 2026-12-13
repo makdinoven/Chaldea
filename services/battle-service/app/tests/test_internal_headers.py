@@ -687,7 +687,8 @@ def _stub_assemble_battle(monkeypatch):
 
 
 class TestQuestAutoProgress:
-    """`POST /locations/quests/internal/auto-progress` (`main.py:725`, URL built
+    """`POST /locations/quests/internal/auto-progress/batch` (FEAT-218; was the
+    single-event route, `main.py:725`, URL built
     at `:702`) — gated by FEAT-170 task #8. Swallowed with a `logger.warning`:
     a dropped header means quest objectives silently stop ticking after a kill.
     """
@@ -710,17 +711,18 @@ class TestQuestAutoProgress:
 
         quests = _only(calls, "/locations/quests/internal/auto-progress")
         assert quests, "квестовый auto-progress не ушёл после победы над мобом"
+        # FEAT-218: one batch call, one `kill_mob` event per defeated mob.
+        assert len(quests) == 1
         for verb, url, kwargs in quests:
             assert verb == "POST"
             assert url.startswith(main.settings.LOCATIONS_SERVICE_URL), url
+            assert url.endswith("/locations/quests/internal/auto-progress/batch"), url
             assert kwargs["headers"]["X-Internal-Token"] == TOKEN, (
                 "battle-service dropped X-Internal-Token on quest auto-progress "
                 "— locations-service answers 401 and quest objectives stop "
                 "ticking with only a WARNING"
             )
-        assert {c[2]["json"]["event_type"] for c in quests} == {
-            "defeat_any", "kill_mob", "kill_mob_any",
-        }
+        assert [e["event_type"] for e in quests[0][2]["json"]["events"]] == ["kill_mob"]
 
     @pytest.mark.asyncio
     async def test_token_is_read_at_call_time(self, monkeypatch):

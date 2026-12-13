@@ -18,6 +18,7 @@ import equipment_rules
 import house_workshop
 from database import SessionLocal, engine
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from config import settings
 from rabbitmq_consumer import start_consumer
 from sqlalchemy import text
@@ -647,16 +648,35 @@ def _get_character_inventory_core(
     return query.all()
 
 
-def _add_item_to_inventory_core(character_id: int, item_data: schemas.InventoryItem, db: Session):
+def _add_item_to_inventory_core(
+    character_id: int,
+    item_data: schemas.InventoryItem,
+    db: Session,
+    operation_key: Optional[str] = None,
+):
     """Положить предмет в инвентарь персонажа с учётом максимального стека.
 
     Общее тело для админского (`POST /inventory/{cid}/items`) и внутреннего
     (`POST /inventory/internal/characters/{cid}/items`) роутов — FEAT-167 §3.2.
+
+    FEAT-218: with `operation_key` (internal route only) the receipt and the
+    item rows are committed in one transaction; a key that was already used
+    adds nothing and returns `[]`.
     """
     db_item = db.query(models.Items).filter(models.Items.id == item_data.item_id).first()
     if not db_item:
         raise HTTPException(status_code=404, detail="Предмет не найден")
 
+    if operation_key is not None:
+        try:
+            existing = crud.claim_operation_key(
+                db, operation_key, crud.RECEIPT_KIND_GRANT, character_id,
+                payload={"items": [{"item_id": item_data.item_id, "quantity": item_data.quantity}]},
+            )
+        except crud.OperationKeyConflict:
+            raise HTTPException(status_code=409, detail="Ключ операции уже использован для другой операции")
+        if existing is not None:
+            return []
 
     remaining = item_data.quantity
     inventory_items = []
@@ -694,18 +714,8 @@ def _add_item_to_inventory_core(character_id: int, item_data: schemas.InventoryI
     for item in inventory_items:
         db.refresh(item)
 
-    # Quest auto-progress: collect (non-fatal)
-    try:
-        url = f"{settings.LOCATIONS_SERVICE_URL}/locations/quests/internal/auto-progress"
-        httpx.post(url, json={
-            "character_id": character_id,
-            "event_type": "collect",
-            "increment": item_data.quantity,
-            "target_id": item_data.item_id,
-        }, headers=_internal_token_headers(), timeout=5.0)
-    except Exception as e:
-        logger.warning(f"Quest auto-progress (collect) error for char {character_id}: {e}")
-
+    # FEAT-218: no `collect` quest event here any more — locations-service
+    # counts the items held in the bag at read / turn-in time.
     return inventory_items
 
 
@@ -719,8 +729,50 @@ def add_item_to_inventory_internal(
     """Выдача предмета персонажу для межсервисных вызовов (FEAT-167 §3.2.2).
 
     Только service-to-service: требует заголовок `X-Internal-Token`.
+
+    FEAT-218: optional `operation_key` makes the grant exactly-once — a repeat
+    with the same key returns 200 and `[]` (nothing added).
     """
-    return _add_item_to_inventory_core(character_id, item_data, db)
+    return _add_item_to_inventory_core(
+        character_id, item_data, db, operation_key=item_data.operation_key,
+    )
+
+
+@router.post(
+    "/internal/characters/{character_id}/items/take",
+    response_model=schemas.InventoryTakeResponse,
+    responses={409: {"description": "Не хватает предметов (`shortages`) или ключ операции занят"}},
+)
+def take_items_internal(
+    character_id: int,
+    req: schemas.InventoryTakeRequest,
+    db: Session = Depends(get_db),
+    _internal=Depends(verify_internal_token),
+):
+    """Забрать предметы из сумки персонажа «всё или ничего» (FEAT-218).
+
+    Только service-to-service: требует `X-Internal-Token`. Используется
+    locations-service при сдаче квеста «Собрать» и при доставке НПС.
+    Считается только сумка (`character_inventory`): надетое, рюкзак, дом и
+    аукцион не трогаются. Сначала берутся «чистые» стаки (без заточки, камней,
+    с полной прочностью), затем остальные, меньшие стаки первыми.
+    Повтор с тем же `operation_key` ничего не забирает и возвращает
+    `replayed: true` с тем, что было забрано в первый раз.
+    Нехватка → 409 `{detail, shortages: [{item_id, required, held}]}`.
+    """
+    try:
+        taken, replayed = crud.take_items_from_bag(
+            db, character_id, req.operation_key,
+            [{"item_id": line.item_id, "quantity": line.quantity} for line in req.items],
+        )
+    except crud.TakeShortage as exc:
+        return JSONResponse(
+            status_code=409,
+            content={"detail": exc.message, "shortages": exc.shortages},
+        )
+    except crud.OperationKeyConflict:
+        raise HTTPException(status_code=409, detail="Ключ операции уже использован для другой операции")
+    return {"taken": taken, "replayed": replayed}
 
 
 @router.post("/{character_id}/items", response_model=List[schemas.CharacterInventory])

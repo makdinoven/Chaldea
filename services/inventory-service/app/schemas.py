@@ -1,6 +1,6 @@
 import re
 
-from pydantic import BaseModel, root_validator, validator, constr, StrictInt
+from pydantic import BaseModel, root_validator, validator, constr, conint, conlist, StrictInt
 from typing import List, Optional, Any, Dict
 from enum import Enum
 from datetime import datetime
@@ -1063,12 +1063,53 @@ class InventoryResponse(BaseModel):
     character_id: int
     items: List[ItemResponse]
 
+# FEAT-218: caller idempotency key of an internal item grant / take.
+OPERATION_KEY_MAX_LENGTH = 128
+# Bounds of one take request (quest turn-in / delivery — a handful of lines).
+TAKE_MAX_LINES = 50
+TAKE_MAX_QUANTITY = 1_000_000
+
+
 class InventoryItem(BaseModel):
     """
     Схема для добавления предметов в инвентарь (при создании?).
+
+    `operation_key` (FEAT-218) is honoured only by the internal route
+    `POST /inventory/internal/characters/{cid}/items`: the grant is recorded in
+    `item_operation_receipts`, a repeat with the same key adds nothing. The
+    admin route ignores it.
     """
     item_id: int
     quantity: int
+    operation_key: Optional[constr(min_length=1, max_length=OPERATION_KEY_MAX_LENGTH)] = None
+
+
+class InventoryTakeLine(BaseModel):
+    item_id: int
+    quantity: conint(ge=1, le=TAKE_MAX_QUANTITY)
+
+
+class InventoryTakeRequest(BaseModel):
+    """FEAT-218: all-or-nothing take of items from the bag (quest turn-in, delivery)."""
+    operation_key: constr(min_length=1, max_length=OPERATION_KEY_MAX_LENGTH)
+    items: conlist(InventoryTakeLine, min_items=1, max_items=TAKE_MAX_LINES)
+
+
+class InventoryTakenLine(BaseModel):
+    item_id: int
+    quantity: int
+
+
+class InventoryTakeResponse(BaseModel):
+    taken: List[InventoryTakenLine]
+    # True when the operation_key was already used: nothing was taken this time.
+    replayed: bool = False
+
+
+class InventoryTakeShortage(BaseModel):
+    item_id: int
+    required: int
+    held: int
 
 class CharacterInventoryBase(BaseModel):
     """

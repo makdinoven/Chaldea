@@ -22,6 +22,9 @@ export const OP_TYPE_LABELS: Record<string, string> = {
   npc_shop_buy_refund: 'Возврат покупки у НПС',
   npc_shop_sell: 'Продажа НПС',
   quest_reward: 'Награда за задание',
+  // FEAT-218: dialogue actions
+  npc_dialogue_gift: 'Подарок НПС в диалоге',
+  npc_heal: 'Лечение у НПС',
   house_purchase: 'Покупка дома',
   house_build: 'Строительство дома',
   house_tax: 'Налог на дом',

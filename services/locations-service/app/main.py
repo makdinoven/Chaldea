@@ -1,5 +1,6 @@
 import os
 import math
+import uuid
 import logging
 from datetime import datetime, timezone
 from typing import List, NamedTuple, Optional
@@ -1054,7 +1055,11 @@ def _validate_intent_post(char_count: int, gate_list: list) -> None:
         )
 
 
-async def _require_npc_gate(session, character_id: int, npc_id: int) -> None:
+MSG_NPC_GATE = "Нужен пост-намерение «Диалог с НПС» с этим персонажем"
+MSG_NPC_DIALOGUE_GATE = "Нужен пост-намерение «Диалог с НПС» с этим персонажем, чтобы заговорить"
+
+
+async def _require_npc_gate(session, character_id: int, npc_id: int, message: str = MSG_NPC_GATE) -> None:
     """FEAT-145: interacting with an NPC (dialogue / shop) needs an npc_dialogue
     post naming THAT NPC."""
     npc_row = (await session.execute(
@@ -1064,10 +1069,7 @@ async def _require_npc_gate(session, character_id: int, npc_id: int) -> None:
     if npc_loc is not None and not await crud.check_action_gate(
         session, character_id, int(npc_loc), "npc_dialogue", npc_id
     ):
-        raise HTTPException(
-            status_code=403,
-            detail="Нужен пост-намерение «Диалог с НПС» с этим персонажем",
-        )
+        raise HTTPException(status_code=403, detail=message)
     # FEAT-197 D8: the NPC's reputation tier gate (region of the NPC) — 403 «Нужна репутация: X»
     await reputation_read.require_npc_tier(session, character_id, npc_id)
 
@@ -1738,12 +1740,8 @@ async def move_and_post(
         move_set_max if move_set_max else None,
     )
 
-    # Quest auto-progress: visit_location, write_posts, write_chars, etc.
-    if current_location is not None and int(current_location) != destination_location_id:
-        background_tasks.add_task(
-            _auto_progress_quest, session, movement.character_id,
-            "visit_location", 1, destination_location_id,
-        )
+    # Quest auto-progress: write_posts, write_chars, etc. FEAT-218 R10: `visit_location` is no longer
+    # emitted here — character-service reports every location change once, after its commit.
     # Post-related quest progress
     plain_text = crud.strip_html_tags(movement.content)
     move_char_count = len(plain_text)
@@ -1995,12 +1993,8 @@ async def quick_move(
         move_set_max if move_set_max else None,
     )
 
-    # 11. Quest auto-progress: visit_location + total_transitions (NOT write_posts)
-    if current_location is not None and int(current_location) != destination_location_id:
-        background_tasks.add_task(
-            _auto_progress_quest, session, body.character_id,
-            "visit_location", 1, destination_location_id,
-        )
+    # 11. Quest auto-progress: FEAT-218 R10 — `visit_location` comes from character-service's
+    # location-change hook (one event per real arrival), not from here (NOT write_posts either).
 
     return _post_response(new_post, law_arrival)
 
@@ -2812,7 +2806,20 @@ async def get_npc_dialogue(
             )
         # FEAT-197 D8: the NPC's reputation tier gate
         await reputation_read.require_npc_tier(session, character_id, npc_id)
+        # FEAT-218 R6: opening the dialogue counts for `talk_to` — only the owner's own read (an admin
+        # looking at someone's dialogue must not progress their quest), after the gate and tier checks.
+        if current_user is not None and await _owns_character(session, character_id, current_user.id):
+            await _auto_progress_quest(session, character_id, "talk_to", 1, npc_id)
+            # FEAT-218 R7: items this NPC is waiting for (own character only)
+            node_data["deliveries"] = await crud.get_npc_deliveries(session, character_id, npc_id)
     return node_data
+
+
+async def _owns_character(session: AsyncSession, character_id: int, user_id: int) -> bool:
+    row = (await session.execute(
+        text("SELECT user_id FROM characters WHERE id = :cid"), {"cid": character_id},
+    )).first()
+    return row is not None and row[0] == user_id
 
 
 @router.get("/npcs/{npc_id}/dialogue-quest-ids")
@@ -2846,8 +2853,8 @@ async def choose_dialogue_option(
     if body.character_id is not None:
         await verify_character_ownership(session, body.character_id, current_user.id)
         await check_not_activity_locked(session, body.character_id)
-    # Verify the option belongs to this node
-    node = await crud.get_dialogue_node(session, node_id)
+    # Verify the option belongs to this node; FEAT-218: the node belongs to an active tree of THIS NPC
+    node = await crud.get_dialogue_node(session, node_id, npc_id=npc_id)
     if not node:
         raise HTTPException(status_code=404, detail="Узел диалога не найден")
 
@@ -2872,11 +2879,348 @@ async def choose_dialogue_option(
             "is_end": True,
         }
 
-    next_node = await crud.get_dialogue_node(session, selected.next_node_id)
+    next_node = await crud.get_dialogue_node(session, selected.next_node_id, npc_id=npc_id)
     if not next_node:
         raise HTTPException(status_code=404, detail="Следующий узел диалога не найден")
 
     return crud._build_node_response(next_node)
+
+
+# --------------------------------------------------------------------
+# DIALOGUE ACTIONS & DELIVERIES (FEAT-218 R7 / R14)
+# --------------------------------------------------------------------
+DIALOGUE_ACTION_TIMEOUT = 10.0
+MSG_NODE_NOT_FOUND = "Узел диалога не найден"
+MSG_ACTION_MISCONFIGURED = "Действие реплики настроено неверно — сообщите администрации"
+MSG_ACTION_RETRY = "Не удалось выполнить действие, попробуйте ещё раз"
+MSG_ITEM_GIFT_RETRY = "Не удалось выдать предмет, попробуйте ещё раз"
+
+
+def _downstream_refusal(resp, fallback: str) -> HTTPException:
+    """A refusal of another service reaches the player as is (its detail is Russian); 404 = the action
+    points at something gone (400); anything else = 502 with `fallback` (retryable)."""
+    detail = None
+    try:
+        body = resp.json()
+        detail = body.get("detail") if isinstance(body, dict) else None
+    except Exception:
+        detail = None
+    if resp.status_code in (400, 403, 409) and isinstance(detail, str):
+        return HTTPException(status_code=resp.status_code, detail=detail)
+    if resp.status_code == 404:
+        return HTTPException(status_code=400, detail=detail if isinstance(detail, str) else MSG_ACTION_MISCONFIGURED)
+    logger.warning("Dialogue action downstream failure: status %s", resp.status_code)
+    return HTTPException(status_code=502, detail=fallback)
+
+
+async def _internal_post(url: str, payload: dict, fallback: str):
+    """POST to another service's internal route; a network error -> 502 `fallback`."""
+    try:
+        async with httpx.AsyncClient(timeout=DIALOGUE_ACTION_TIMEOUT) as client:
+            return await client.post(url, json=payload, headers=_internal_token_headers())
+    except httpx.HTTPError as exc:
+        logger.warning("Dialogue action call failed (%s): %s", url.split("/", 3)[-1], type(exc).__name__)
+        raise HTTPException(status_code=502, detail=fallback)
+
+
+async def _action_give_quest(session, character_id: int, npc_id: int, data: dict) -> dict:
+    quest_id = data["quest_id"]
+    if (await session.execute(text("SELECT id FROM quests WHERE id = :q AND npc_id = :n"),
+                              {"q": quest_id, "n": npc_id})).first() is None:
+        raise HTTPException(status_code=400, detail=MSG_ACTION_MISCONFIGURED)
+    await crud.accept_quest(session, quest_id, character_id)
+    return {"message": "Квест принят", "quest_id": quest_id}
+
+
+async def _action_teleport(session, character_id: int, npc_id: int, data: dict) -> dict:
+    await session.rollback()   # no transaction held across the HTTP call
+    resp = await _internal_post(
+        f"{settings.CHARACTER_SERVICE_URL}/characters/internal/{character_id}/npc-teleport",
+        {"location_id": data["location_id"], "npc_id": npc_id}, "Не удалось выполнить телепорт, попробуйте ещё раз")
+    if resp.status_code != 200:
+        raise _downstream_refusal(resp, "Не удалось выполнить телепорт, попробуйте ещё раз")
+    body = resp.json()
+    name = body.get("location_name")
+    return {"message": f"Вы прибыли в локацию «{name}»" if name else "Вы прибыли на место",
+            "location_id": int(body.get("location_id") or data["location_id"])}
+
+
+async def _action_train_skill(session, character_id: int, data: dict) -> dict:
+    skill_id = data["skill_id"]
+    skill = (await session.execute(text("SELECT name FROM skills WHERE id = :s"), {"s": skill_id})).first()
+    if skill is None:
+        raise HTTPException(status_code=400, detail=MSG_ACTION_MISCONFIGURED)
+    if (await session.execute(
+            text("SELECT id FROM character_skills WHERE character_id = :c AND skill_id = :s LIMIT 1"),
+            {"c": character_id, "s": skill_id})).first() is not None:
+        raise HTTPException(status_code=409, detail="Вы уже владеете этим навыком")
+    await session.rollback()
+    resp = await _internal_post(
+        f"{settings.SKILLS_SERVICE_URL}/skills/internal/assign_multiple",
+        {"character_id": character_id, "skills": [{"skill_id": skill_id}]}, MSG_ACTION_RETRY)
+    if resp.status_code != 200:
+        raise _downstream_refusal(resp, MSG_ACTION_RETRY)
+    return {"message": f"Вы изучили навык «{skill[0]}»", "skill_id": skill_id}
+
+
+def _gift_meta(npc_id: int, node_id: int, claim_key: str) -> dict:
+    return {"npc_id": npc_id, "node_id": node_id, "claim_key": claim_key}
+
+
+async def _action_give_item(session, character_id: int, node_id: int, claim_key: str, data: dict) -> dict:
+    """Claim `pending` (commit) -> inventory add keyed `dialogue_gift:{character}:{claim_key}` -> claim `done`. A failure
+    leaves the claim pending: the next click retries the SAME grant (the key makes it exactly-once)."""
+    item_id, quantity = data["item_id"], data["quantity"]
+    claim_id, _status = await crud.take_gift_claim(session, character_id, claim_key, node_id, "give_item")
+    await session.commit()
+    resp = await _internal_post(
+        f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/characters/{character_id}/items",
+        {"item_id": item_id, "quantity": quantity,
+         "operation_key": crud.dialogue_gift_key(character_id, claim_key)},
+        MSG_ITEM_GIFT_RETRY)
+    if resp.status_code == 404:
+        raise HTTPException(status_code=400, detail="Этот предмет больше не существует")
+    if resp.status_code != 200:
+        logger.warning("Dialogue item gift (claim %s) failed: status %s", claim_id, resp.status_code)
+        raise HTTPException(status_code=502, detail=MSG_ITEM_GIFT_RETRY)
+    await crud.finish_gift_claim(session, claim_id)
+    await session.commit()
+    name = (await crud.get_item_infos(session, [item_id])).get(item_id, (None, None))[0]
+    label = name or f"предмет #{item_id}"
+    return {"message": f"Вы получили: {label}" + (f" ×{quantity}" if quantity > 1 else ""),
+            "item": {"item_id": item_id, "item_name": name, "quantity": quantity}}
+
+
+async def _action_give_gold(session, character_id: int, npc_id: int, npc_loc, node_id: int, claim_key: str,
+                            data: dict) -> dict:
+    """Claim + ledger payment from the NPC's region treasury in ONE commit (key `dialogue_gift:{character}:{claim_key}`)."""
+    amount = data["amount"]
+    claim_id, _status = await crud.take_gift_claim(session, character_id, claim_key, node_id, "give_gold")
+    try:
+        new_balance = await crud.pay_character(
+            session, character_id, amount, op_type=econ_core.OP_NPC_DIALOGUE_GIFT, location_id=npc_loc,
+            metadata=_gift_meta(npc_id, node_id, claim_key),
+            idempotency_key=crud.dialogue_gift_key(character_id, claim_key),
+        )
+    except econ_ledger.DuplicateOperation:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail=crud.MSG_GIFT_ALREADY_TAKEN)
+    await session.commit()
+    return {"message": f"Вы получили {await crud.format_gold(session, amount)}", "gold": amount,
+            "new_balance": new_balance}
+
+
+async def _action_give_xp(session, character_id: int, node_id: int, claim_key: str, data: dict) -> dict:
+    """Claim + experience in one commit (`add_experience` commits). No XP-book multiplier."""
+    amount = data["amount"]
+    await crud.take_gift_claim(session, character_id, claim_key, node_id, "give_xp")
+    awarded = await crud.add_experience(session, character_id, amount)
+    return {"message": f"Вы получили {awarded} опыта", "xp": awarded}
+
+
+async def _settle_regen_for_heal(character_id: int) -> None:
+    """character-attributes settles regeneration up to now (internal). A failure -> 502, nothing charged."""
+    try:
+        async with httpx.AsyncClient(timeout=DIALOGUE_ACTION_TIMEOUT) as client:
+            resp = await client.post(
+                f"{settings.ATTRIBUTES_SERVICE_URL}/attributes/internal/settle-regen",
+                json={"character_ids": [character_id]}, headers=_internal_token_headers(),
+            )
+    except httpx.HTTPError as exc:
+        logger.warning("Regen settle before heal failed for %s: %s", character_id, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Не удалось вылечить, попробуйте ещё раз")
+    if resp.status_code != 200:
+        logger.warning("Regen settle before heal failed for %s: status %s", character_id, resp.status_code)
+        raise HTTPException(status_code=502, detail="Не удалось вылечить, попробуйте ещё раз")
+
+
+async def _action_heal(session, character_id: int, npc_id: int, npc_loc, data: dict) -> dict:
+    """Heal (character-attributes recover), then — if the node has a price — charge `npc_heal` into the
+    NPC's region treasury. Heal-then-charge is deliberate (there is no refund op): the worst race is one
+    free heal, logged as a warning."""
+    price, amount = data["price"], data["amount"]
+    # Stored current_health lags behind the lazy regeneration: settle it first, so a character that has
+    # regenerated to full is not healed (and charged) for nothing.
+    await _settle_regen_for_heal(character_id)
+    health = await crud.character_health(session, character_id)
+    if health is None:
+        raise HTTPException(status_code=404, detail="Персонаж не найден")
+    current, maximum = health
+    if current >= maximum:
+        raise HTTPException(status_code=400, detail="Вы полностью здоровы")
+    if price > 0:
+        balance = await crud.character_balance(session, character_id)
+        if balance is None or balance < price:
+            raise HTTPException(status_code=400, detail=await crud.not_enough_gold_message(session))
+    restore = amount if amount is not None else maximum
+    healed = min(restore, maximum - current)
+    await session.rollback()
+    try:
+        async with httpx.AsyncClient(timeout=DIALOGUE_ACTION_TIMEOUT) as client:
+            resp = await client.post(
+                f"{settings.ATTRIBUTES_SERVICE_URL}/attributes/{character_id}/recover",
+                json={"health_recovery": restore}, headers=_internal_token_headers(),
+            )
+    except httpx.HTTPError as exc:
+        logger.warning("Dialogue heal of character %s failed: %s", character_id, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Не удалось вылечить, попробуйте ещё раз")
+    if resp.status_code != 200:
+        logger.warning("Dialogue heal of character %s failed: status %s", character_id, resp.status_code)
+        raise HTTPException(status_code=502, detail="Не удалось вылечить, попробуйте ещё раз")
+    price_paid, new_balance = 0, None
+    if price > 0:
+        new_balance = await crud.charge_character(
+            session, character_id, price, op_type=econ_core.OP_NPC_HEAL, location_id=npc_loc,
+            metadata={"npc_id": npc_id, "healed": healed}, idempotency_key=f"npc_heal:{uuid.uuid4()}",
+        )
+        if new_balance is None:
+            await session.rollback()
+            logger.warning("NPC %s healed character %s for free: the gold was gone at charge time",
+                           npc_id, character_id)
+        else:
+            await session.commit()
+            price_paid = price
+    message = f"Вы исцелены (+{healed} HP)"
+    if price_paid:
+        message += f" за {await crud.format_gold(session, price_paid)}"
+    return {"message": message, "healed": healed, "price_paid": price_paid, "new_balance": new_balance}
+
+
+async def _action_start_battle(session, character_id: int, npc_loc, node_id: int, claim_key: str,
+                               data: dict) -> dict:
+    """One live summoned mob per (character, node): a live one is re-used (a lost fight may be retried), a
+    dead / gone one is replaced. Spawn = character-service, fight = battle-service; no transaction is held
+    across either call. A mob left alive stays an ordinary mob of the location."""
+    if npc_loc is None:
+        raise HTTPException(status_code=400, detail="НПС сейчас не находится в локации")
+    char_loc = await crud.get_character_location(session, character_id)
+    if char_loc is None or int(char_loc) != int(npc_loc):
+        raise HTTPException(status_code=400, detail="Вы должны находиться рядом с НПС, чтобы начать бой")
+    claim_id, ref, _updated = await crud.battle_claim(session, character_id, claim_key, node_id)
+    mob_id = None
+    seen = ref if ref not in (None, crud.CLAIM_SPAWNING_REF) else None
+    state = await crud.summoned_mob_state(session, seen)
+    if state is not None and state[0] == "alive" and state[1] == int(npc_loc):
+        mob_id = seen
+    elif state is not None and state[0] == "in_battle":
+        raise HTTPException(status_code=409, detail="Вызванный противник уже сражается — дождитесь окончания боя")
+    if mob_id is None:
+        if not await crud.lock_battle_spawn(session, claim_id, seen):
+            raise HTTPException(status_code=409, detail="Противник уже призывается — подождите немного")
+        resp = None
+        try:
+            resp = await _internal_post(
+                f"{settings.CHARACTER_SERVICE_URL}/characters/internal/mobs/spawn",
+                {"mob_template_id": data["mob_template_id"], "location_id": int(npc_loc), "spawn_type": "dialogue"},
+                MSG_ACTION_RETRY)
+        finally:
+            if resp is None or resp.status_code not in (200, 201):
+                await crud.set_battle_claim_ref(session, claim_id, None)
+        if resp.status_code not in (200, 201):
+            raise _downstream_refusal(resp, MSG_ACTION_RETRY)
+        mob_id = int(resp.json()["mob_character_id"])
+        await crud.set_battle_claim_ref(session, claim_id, mob_id)
+    await session.rollback()
+    resp = await _internal_post(
+        f"{settings.BATTLE_SERVICE_URL}/battles/internal/dialogue-battle",
+        {"character_id": character_id, "mob_character_id": mob_id, "location_id": int(npc_loc)},
+        "Не удалось начать бой, попробуйте ещё раз")
+    if resp.status_code not in (200, 201):
+        raise _downstream_refusal(resp, "Не удалось начать бой, попробуйте ещё раз")
+    return {"message": "Бой начался!", "battle_id": int(resp.json()["battle_id"]), "location_id": int(npc_loc)}
+
+
+@router.post("/npcs/{npc_id}/dialogue/{node_id}/action", response_model=schemas.DialogueActionResponse)
+async def run_dialogue_action(
+    npc_id: int,
+    node_id: int,
+    body: schemas.DialogueActionRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-218 R14: execute the action of a dialogue node on the server.
+
+    Checks, in order: JWT -> ownership (403) -> activity lock (409) -> the node belongs to an ACTIVE tree
+    of this NPC (404) -> it has a valid action (400) -> `npc_dialogue` gate + NPC reputation tier (403) ->
+    not in a battle (409). One-off gifts (item / gold / xp) are claimed once per character per node
+    (`dialogue_node_claims`, keyed by the node's `claim_key`, which survives tree re-saves).
+    `open_shop` has no server effect (the shop routes keep their own checks)."""
+    character_id = body.character_id
+    await verify_character_ownership(session, character_id, current_user.id)
+    await check_not_activity_locked(session, character_id)
+    node = await crud.get_dialogue_node(session, node_id, npc_id=npc_id)
+    if not node:
+        raise HTTPException(status_code=404, detail=MSG_NODE_NOT_FOUND)
+    if not node.action_type:
+        raise HTTPException(status_code=400, detail="У этой реплики нет действия")
+    try:
+        action, data = schemas.normalize_dialogue_action(node.action_type, node.action_data)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=MSG_ACTION_MISCONFIGURED)
+    claim_key = str(node.claim_key)
+    await _require_npc_gate(session, character_id, npc_id, MSG_NPC_DIALOGUE_GATE)
+    try:
+        await check_not_in_battle(session, character_id, "Действие недоступно во время боя")
+    except HTTPException as exc:
+        raise HTTPException(status_code=409, detail=exc.detail)
+    npc_loc = await crud.get_npc_location(session, npc_id)
+
+    if action == "open_shop":
+        result = {"message": "Откройте магазин НПС"}
+    elif action == "give_quest":
+        result = await _action_give_quest(session, character_id, npc_id, data)
+    elif action == "teleport":
+        result = await _action_teleport(session, character_id, npc_id, data)
+    elif action == "train_skill":
+        result = await _action_train_skill(session, character_id, data)
+    elif action == "give_item":
+        result = await _action_give_item(session, character_id, node_id, claim_key, data)
+    elif action == "give_gold":
+        result = await _action_give_gold(session, character_id, npc_id, npc_loc, node_id, claim_key, data)
+    elif action == "give_xp":
+        result = await _action_give_xp(session, character_id, node_id, claim_key, data)
+    elif action == "heal":
+        result = await _action_heal(session, character_id, npc_id, npc_loc, data)
+    else:  # start_battle
+        result = await _action_start_battle(session, character_id, npc_loc, node_id, claim_key, data)
+    return {"action_type": action, "success": True, **result}
+
+
+@router.post("/npcs/{npc_id}/deliver", response_model=schemas.DeliverResponse)
+async def deliver_to_npc(
+    npc_id: int,
+    body: schemas.DeliverRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-218 R7: hand the items of a `deliver` objective to this NPC.
+
+    Ownership (403) -> activity lock (409) -> `npc_dialogue` gate + tier (403) -> the progress row is an
+    open `deliver` objective of the caller's ACTIVE quest whose recipient is this NPC (404; already done
+    -> 409). Items are taken all-or-nothing by inventory-service with a stable key (`crud.deliver_take_key`; a
+    replay takes nothing again; short -> 400 with the item name), then the objective is completed."""
+    character_id = body.character_id
+    await verify_character_ownership(session, character_id, current_user.id)
+    await check_not_activity_locked(session, character_id)
+    await _require_npc_gate(session, character_id, npc_id, MSG_NPC_DIALOGUE_GATE)
+    try:
+        await check_not_in_battle(session, character_id, "Действие недоступно во время боя")
+    except HTTPException as exc:
+        raise HTTPException(status_code=409, detail=exc.detail)
+    delivery = await crud.get_delivery(session, character_id, npc_id, body.progress_id)
+    if delivery is None:
+        raise HTTPException(status_code=404, detail="Задание на доставку этому НПС не найдено")
+    if delivery["is_completed"]:
+        raise HTTPException(status_code=409, detail="Предмет уже передан")
+    await session.rollback()
+    await _take_items_from_bag(
+        session, character_id, crud.deliver_take_key(character_id, body.progress_id, delivery["accepted_at"]),
+        [{"item_id": delivery["item_id"], "quantity": delivery["target_count"]}])
+    if not await crud.complete_delivery(session, body.progress_id, delivery["target_count"]):
+        raise HTTPException(status_code=409, detail="Предмет уже передан")
+    return {"objective_id": delivery["objective_id"], "quest_id": delivery["quest_id"],
+            "current_count": delivery["target_count"], "target_count": delivery["target_count"],
+            "is_completed": True, "message": "Предмет передан"}
 
 
 # --------------------------------------------------------------------
@@ -3608,6 +3952,35 @@ async def get_quest_admin(
     return quest
 
 
+@router.get("/admin/quests/{quest_id}/progress", response_model=schemas.AdminQuestProgressPage)
+async def get_quest_progress_admin(
+    quest_id: int,
+    search: Optional[str] = Query(None, max_length=100),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=crud.ADMIN_PROGRESS_PAGE_SIZE_MAX),
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission("quests:progress")),
+):
+    """FEAT-218 R8: characters holding the quest (active) with their objectives — for ticking «Особое»."""
+    if await crud.get_quest_by_id(session, quest_id) is None:
+        raise HTTPException(status_code=404, detail="Квест не найден")
+    return await crud.get_quest_progress_holders(session, quest_id, search, page, page_size)
+
+
+@router.post("/admin/quests/progress/{progress_id}", response_model=schemas.AdminProgressObjectiveRead)
+async def set_quest_custom_progress_admin(
+    progress_id: int,
+    body: schemas.AdminProgressToggleRequest,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission("quests:progress")),
+):
+    """FEAT-218 R8: mark a `custom` objective of an active quest done / not done (moderator decision)."""
+    result = await crud.set_custom_objective_progress(session, progress_id, body.completed)
+    logger.info("Quest custom objective progress %s set to %s by user %s",
+                progress_id, body.completed, admin.id)
+    return result
+
+
 @router.put("/admin/quests/{quest_id}", response_model=schemas.QuestRead)
 async def update_quest_admin(
     quest_id: int,
@@ -3615,7 +3988,7 @@ async def update_quest_admin(
     session: AsyncSession = Depends(get_db),
     admin: UserRead = Depends(get_admin_user),
 ):
-    """Update a quest. If objectives are provided, they replace existing ones."""
+    """Update a quest. Objectives (when provided) are diffed by id — player progress is kept (FEAT-218 R4)."""
     data = body.dict(exclude_unset=True)
     if "objectives" in data and data["objectives"] is not None:
         data["objectives"] = [obj.dict() for obj in body.objectives]
@@ -3825,6 +4198,90 @@ async def _apply_quest_faction(character_id: int, quest_id: int, character_quest
     return False
 
 
+QUEST_TAKE_TIMEOUT = 10.0
+QUEST_GRANT_TIMEOUT = 5.0
+MSG_REWARDS_PARTIAL = "Квест выполнен, но часть наград не выдана — повторите выдачу в журнале"
+
+
+async def _shortage_message(session: AsyncSession, shortages: list) -> str:
+    """«Не хватает предметов: Шкура волка (2 из 5), …» with item names from the shared table."""
+    infos = await crud.get_item_infos(session, [s.get("item_id") for s in shortages])
+    parts = []
+    for s in shortages:
+        item_id = int(s.get("item_id") or 0)
+        name = infos.get(item_id, (None, None))[0] or f"предмет #{item_id}"
+        parts.append(f"{name} ({int(s.get('held') or 0)} из {int(s.get('required') or 0)})")
+    return "Не хватает предметов: " + ", ".join(parts)
+
+
+async def _take_items_from_bag(session: AsyncSession, character_id: int, operation_key: str,
+                               items: list) -> None:
+    """FEAT-218: all-or-nothing take through inventory-service (exactly once per `operation_key` — a
+    replay after a crash takes nothing again). Shortage -> 400 with the item names; any other failure
+    -> 502 (nothing changed on our side, the player may simply retry)."""
+    try:
+        async with httpx.AsyncClient(timeout=QUEST_TAKE_TIMEOUT) as client:
+            resp = await client.post(
+                f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/characters/{character_id}/items/take",
+                json={"operation_key": operation_key, "items": items},
+                headers=_internal_token_headers(),
+            )
+    except httpx.HTTPError as exc:
+        logger.warning("Quest item take failed for character %s (%s): %s",
+                       character_id, operation_key, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Не удалось забрать предметы, попробуйте ещё раз")
+    if resp.status_code == 200:
+        return
+    shortages = None
+    if resp.status_code == 409:
+        try:
+            shortages = resp.json().get("shortages")
+        except Exception:
+            shortages = None
+    if shortages:
+        raise HTTPException(status_code=400, detail=await _shortage_message(session, shortages))
+    logger.warning("Quest item take refused for character %s (%s): status %s",
+                   character_id, operation_key, resp.status_code)
+    raise HTTPException(status_code=502, detail="Не удалось забрать предметы, попробуйте ещё раз")
+
+
+async def _deliver_reward_grants(session: AsyncSession, character_id: int, grants: list) -> List[int]:
+    """FEAT-218 R13: hand each grant row to inventory-service with `operation_key =
+    "quest_reward:grant:{grant_key}"` (UUID of the row; exactly once even if we lose the answer or two
+    retries race), then record
+    the outcome: granted / failed (retryable) / failed_permanent (the item no longer exists). Commits.
+    Returns the ids that are granted now. Never raises for a downstream failure."""
+    granted: List[int] = []
+    if not grants:
+        return granted
+    async with httpx.AsyncClient(timeout=QUEST_GRANT_TIMEOUT) as client:
+        for grant in grants:
+            grant_id = int(grant["grant_id"])
+            status, error = crud.REWARD_GRANT_FAILED, None
+            try:
+                resp = await client.post(
+                    f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/characters/{character_id}/items",
+                    json={"item_id": int(grant["item_id"]), "quantity": int(grant["quantity"]),
+                          "operation_key": crud.reward_grant_op_key(grant["grant_key"])},
+                    headers=_internal_token_headers(),
+                )
+                if resp.status_code == 200:
+                    status = crud.REWARD_GRANT_GRANTED
+                elif resp.status_code == 404:
+                    status, error = crud.REWARD_GRANT_FAILED_PERMANENT, "Предмет больше не существует"
+                else:
+                    error = f"HTTP {resp.status_code}"
+            except httpx.HTTPError as exc:
+                error = type(exc).__name__
+            if status == crud.REWARD_GRANT_GRANTED:
+                granted.append(grant_id)
+            else:
+                logger.warning("Quest reward grant %s for character %s failed: %s", grant_id, character_id, error)
+            await crud.mark_reward_grant(session, grant_id, status, error)
+    await session.commit()
+    return granted
+
+
 @router.post("/quests/{quest_id}/complete", response_model=schemas.QuestCompleteResponse)
 async def complete_quest(
     quest_id: int,
@@ -3834,8 +4291,11 @@ async def complete_quest(
     current_user: UserRead = Depends(get_current_user_via_http),
 ):
     """
-    Attempt to complete a quest. Checks all objectives are done.
-    Awards rewards: currency (direct SQL), exp (direct SQL), items (inventory-service).
+    Attempt to complete a quest. Checks all objectives are done (collect: live, from the bag).
+
+    FEAT-218 flow: completable check -> XP multiplier -> collect items taken (all-or-nothing, key
+    `crud.collect_take_key`) -> conditional completion + gold + XP + `pending` reward grants in one commit
+    -> each grant delivered with its own operation key (failures stay retryable from the journal).
     """
     await verify_character_ownership(session, body.character_id, current_user.id)
     await check_not_activity_locked(session, body.character_id)
@@ -3844,8 +4304,13 @@ async def complete_quest(
     check = await crud.check_quest_completable(session, body.character_id, quest_id)
     if not check:
         raise HTTPException(status_code=404, detail="Активный квест не найден")
-    if not check["all_completed"]:
+    if not check.get("stored_completed", check["all_completed"]):
         raise HTTPException(status_code=400, detail="Не все задачи выполнены")
+    # The local bag pre-check is only a fast path while no take has been sent: after a take that was not
+    # followed by a completion (crash / error after it) the bag is empty, and the replayable take decides.
+    take_key = crud.collect_take_key(body.character_id, check["character_quest_id"], check.get("accepted_at"))
+    if check.get("shortages") and not await crud.collect_take_started(session, take_key):
+        raise HTTPException(status_code=400, detail=await _shortage_message(session, check["shortages"]))
 
     # Get quest for rewards
     quest = await crud.get_quest_by_id(session, quest_id)
@@ -3870,6 +4335,12 @@ async def complete_quest(
         xp_multiplier = await crud.get_character_xp_multiplier(
             body.character_id, crud.XP_SOURCE_QUEST,
         )
+
+    # FEAT-218 R5: the collected items are taken BEFORE the completion. Keyed per character quest: a
+    # concurrent / repeated turn-in replays the same take (nothing taken twice), a shortage changes nothing.
+    if check.get("collect_items"):
+        await crud.mark_collect_take_started(session, take_key)
+        await _take_items_from_bag(session, body.character_id, take_key, check["collect_items"])
 
     # FEAT-181: conditional completion FIRST (status 'active' -> 'completed'); a
     # concurrent second completion finds no active row and gets nothing. The gold
@@ -3910,34 +4381,22 @@ async def complete_quest(
             session, body.character_id, quest.reward_exp,
             xp_multiplier=xp_multiplier,
         )
+    # FEAT-218 R13: reward items are recorded as `pending` grants in the same commit
+    reward_items = quest.reward_items
+    has_reward_items = bool(crud.parse_reward_items(reward_items))
+    if has_reward_items:
+        await crud.create_reward_grants(session, cq_id, body.character_id, quest_id, reward_items)
     await session.commit()
 
-    # Award items via inventory-service (after the commit: no transaction across HTTP)
-    if quest.reward_items:
-        for reward_item in quest.reward_items:
-            item_id = reward_item.get("item_id")
-            quantity = reward_item.get("quantity", 1)
-            if not item_id:
-                continue
-            try:
-                async with httpx.AsyncClient(timeout=5.0) as client:
-                    # FEAT-167: internal-only route + internal token
-                    add_url = (
-                        f"{settings.INVENTORY_SERVICE_URL}"
-                        f"/inventory/internal/characters/{body.character_id}/items"
-                    )
-                    add_resp = await client.post(
-                        add_url,
-                        json={"item_id": item_id, "quantity": quantity},
-                        headers=_internal_token_headers(),
-                    )
-                    if add_resp.status_code != 200:
-                        logger.warning(
-                            f"Failed to add reward item {item_id} for quest {quest_id}: "
-                            f"{add_resp.status_code}"
-                        )
-            except httpx.HTTPError as e:
-                logger.warning(f"Inventory service error for quest reward: {e}")
+    # Award items via inventory-service (after the commit: no transaction across HTTP), exactly once
+    # per grant; a failure stays pending/failed and is retried from the journal
+    pending_rewards = []
+    if has_reward_items:
+        open_grants = await crud.list_reward_grants(
+            session, body.character_id, crud.REWARD_GRANT_RETRYABLE_STATUSES, character_quest_id=cq_id)
+        await _deliver_reward_grants(session, body.character_id, open_grants)
+        pending_rewards = await crud.list_reward_grants(
+            session, body.character_id, crud.REWARD_GRANT_OPEN_STATUSES, character_quest_id=cq_id)
 
     # FEAT-197: reputation in the quest giver's region (after the commit; never fails the completion)
     if rep_region_id:
@@ -3968,12 +4427,53 @@ async def complete_quest(
 
     return {
         "success": True,
-        "message": "Квест выполнен! Награды получены.",
+        "message": MSG_REWARDS_PARTIAL if pending_rewards else "Квест выполнен! Награды получены.",
         "reward_currency": quest.reward_currency,
         "reward_exp": awarded_exp,
-        "reward_items": quest.reward_items,
+        "reward_items": await crud.enrich_reward_items(session, reward_items) if reward_items else reward_items,
         "new_balance": new_balance,
+        "pending_rewards": pending_rewards,
     }
+
+
+@router.get("/quests/rewards/pending", response_model=List[schemas.RewardGrantRead])
+async def get_pending_quest_rewards(
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-218 R13: quest reward items not delivered yet (pending / failed / failed_permanent). Private."""
+    await visibility.require_private_access(session, character_id, current_user)
+    return await crud.list_reward_grants(session, character_id)
+
+
+@router.post("/quests/rewards/retry", response_model=schemas.RewardRetryResponse)
+async def retry_quest_rewards(
+    body: schemas.RewardRetryRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-218 R13: re-send every pending / failed reward item. The same operation key per grant ->
+    no duplicates, even with concurrent retries; items that no longer exist stay `failed_permanent`."""
+    await verify_character_ownership(session, body.character_id, current_user.id)
+    await check_not_activity_locked(session, body.character_id)
+    grants = await crud.list_reward_grants(session, body.character_id, crud.REWARD_GRANT_RETRYABLE_STATUSES)
+    granted = await _deliver_reward_grants(session, body.character_id, grants)
+    return {"granted": granted, "still_pending": await crud.list_reward_grants(session, body.character_id)}
+
+
+@router.post("/quests/rewards/{grant_id}/dismiss", response_model=schemas.RewardDismissResponse)
+async def dismiss_quest_reward(
+    grant_id: int,
+    body: schemas.RewardRetryRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-218: hide a reward that can never be delivered (`failed_permanent` — the item no longer exists)
+    from the journal banner. Owner only; a still deliverable grant (pending / failed) -> 409."""
+    await verify_character_ownership(session, body.character_id, current_user.id)
+    await crud.dismiss_reward_grant(session, body.character_id, grant_id)
+    return {"grant_id": grant_id, "status": crud.REWARD_GRANT_DISMISSED}
 
 
 @router.post("/quests/{quest_id}/abandon")
@@ -4068,7 +4568,8 @@ async def auto_progress_quests_internal(
     when game events happen. Automatically finds and updates matching quest
     objectives for the character; completing an objective pays the reward.
 
-    Callers: battle-service (per defeated enemy), inventory-service (collect).
+    Single-event route, kept for compatibility; battle-service and character-service use the batch
+    route below. `collect` / `deliver` / `custom` events are ignored (FEAT-218).
     """
     updated = await crud.auto_progress_quests(
         session,
@@ -4079,6 +4580,23 @@ async def auto_progress_quests_internal(
         meta=body.meta,
     )
     return {"updated_objectives": updated}
+
+
+@router.post(
+    "/quests/internal/auto-progress/batch",
+    response_model=schemas.QuestProgressBatchResponse,
+    dependencies=[Depends(verify_internal_token)],
+)
+async def auto_progress_quests_batch_internal(
+    body: schemas.QuestProgressBatchRequest,
+    session: AsyncSession = Depends(get_db),
+):
+    """FEAT-218: many quest events (1..500) in one transaction (`X-Internal-Token`).
+
+    Callers: battle-service (`source_key = "battle:{id}"` — a replayed battle end counts nothing twice),
+    character-service location hook (`visit_location`, no key). A repeated `source_key` -> `duplicate: true`.
+    """
+    return await crud.process_quest_event_batch(session, body.source_key, body.events)
 
 
 # --------------------------------------------------------------------

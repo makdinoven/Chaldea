@@ -19,7 +19,7 @@ from models import (
 logger = logging.getLogger(__name__)
 
 # Stub mission types that always return 0 progress
-STUB_MISSION_TYPES = {"quest_complete", "dungeon_run", "resource_gather"}
+STUB_MISSION_TYPES = {"dungeon_run", "resource_gather"}
 
 
 def _internal_token_headers() -> dict:
@@ -311,6 +311,8 @@ async def compute_mission_progress(
         return await _progress_earn_gold(db, char_ids, season.start_date)
     elif mtype == "spend_gold":
         return await _progress_spend_gold(db, char_ids, season.start_date)
+    elif mtype == "quest_complete":
+        return await _progress_quest_complete(db, char_ids, season.start_date)
 
     return 0
 
@@ -351,6 +353,34 @@ async def _progress_write_posts(
             f"SELECT COUNT(*) FROM posts "
             f"WHERE character_id IN ({placeholders}) "
             f"AND created_at >= :season_start"
+        ),
+        params,
+    )
+    row = result.fetchone()
+    return row[0] if row else 0
+
+
+async def _progress_quest_complete(
+    db: AsyncSession, char_ids: List[int], season_start: datetime,
+) -> int:
+    """COUNT completed ``character_quests`` rows since season_start (FEAT-218).
+
+    ``character_quests`` is owned by locations-service. Since its migration 063
+    completed rows are never deleted and a repeatable / daily quest keeps one
+    completed row per completion, so every repeat counts as a separate
+    completion. Abandoned / active rows are ignored.
+    """
+    if not char_ids:
+        return 0
+    placeholders = ", ".join([f":cid_{i}" for i in range(len(char_ids))])
+    params: Dict[str, Any] = {f"cid_{i}": cid for i, cid in enumerate(char_ids)}
+    params["season_start"] = season_start
+    result = await db.execute(
+        text(
+            f"SELECT COUNT(*) FROM character_quests "
+            f"WHERE character_id IN ({placeholders}) "
+            f"AND status = 'completed' "
+            f"AND completed_at >= :season_start"
         ),
         params,
     )

@@ -11,7 +11,7 @@ from sqlalchemy import text, select
 
 from crud import create_battle, write_turn, get_logs_for_turn, finish_battle, get_battle, get_active_battle_for_character
 from schemas import (
-    BattleCreated, BattleCreate, DungeonBattleCreate, GuardBattleCreate, ActionResponse, ActionRequest, LogResponse,
+    BattleCreated, BattleCreate, DungeonBattleCreate, DialogueBattleCreate, GuardBattleCreate, ActionResponse, ActionRequest, LogResponse,
     BattleRewards, BattleRewardItem, PartyMobAttack, MobAttack,
     PackAttack, PartyPackAttack,
     CaravanRaidBattleCreate, CaravanRaidBattleCreated, CustomsFightCreate,
@@ -700,60 +700,153 @@ async def _pay_skill_costs(state: dict, pid: int, ranks: list[dict]) -> dict:
     return spend
 
 
+async def _resolve_defeated_enemies(
+    battle_state: dict,
+    winner_team: int | None,
+    db_session: AsyncSession,
+) -> list[dict]:
+    """Classify every defeated enemy of the winning team (FEAT-218 R3).
+
+    Returns ``[{character_id, is_npc, level, mob_template_id, tier}, ...]`` for
+    each participant with ``hp <= 0`` outside ``winner_team``; empty on a draw.
+
+    Must run BEFORE the ``_notify_*_battle_end`` callbacks: sea raids, caravan
+    raids and boarding battles make character-service despawn their mobs (the
+    ``active_mobs`` rows are deleted), after which a mob is indistinguishable
+    from a plain NPC and its kill would never count for ``kill_mob*`` quests.
+    A failed lookup degrades to "not an NPC" for that enemy only.
+    """
+    defeated: list[dict] = []
+    if winner_team is None:
+        return defeated
+    for pdata in battle_state["participants"].values():
+        if pdata["hp"] > 0 or pdata["team"] == winner_team:
+            continue
+        enemy_char_id = pdata["character_id"]
+        enemy_info = {
+            "character_id": enemy_char_id, "is_npc": False, "level": 0,
+            "mob_template_id": None, "tier": None,
+        }
+        try:
+            row = await db_session.execute(
+                text("SELECT is_npc, level FROM characters WHERE id = :cid"),
+                {"cid": enemy_char_id},
+            )
+            r = row.fetchone()
+            if r and r[0]:
+                enemy_info["is_npc"] = True
+                enemy_info["level"] = r[1] or 0
+                # A mob = an NPC with an active_mobs row (still present here).
+                mob_row = await db_session.execute(
+                    text("""
+                        SELECT am.mob_template_id, mt.tier
+                        FROM active_mobs am
+                        JOIN mob_templates mt ON mt.id = am.mob_template_id
+                        WHERE am.character_id = :cid
+                        LIMIT 1
+                    """),
+                    {"cid": enemy_char_id},
+                )
+                mr = mob_row.fetchone()
+                if mr:
+                    enemy_info["mob_template_id"] = mr[0]
+                    enemy_info["tier"] = mr[1]
+        except Exception as e:
+            logger.warning(f"[QUEST] Не удалось определить побеждённого {enemy_char_id}: {e}")
+        defeated.append(enemy_info)
+    return defeated
+
+
+def _quest_event_for_enemy(char_id: int, enemy: dict) -> dict:
+    """Exactly ONE quest event per defeated enemy (FEAT-218 R2). The
+    locations-service matcher fans it out: ``kill_mob`` -> kill_mob /
+    kill_mob_any / kill_mob_tier / defeat_any; ``defeat_npc`` -> defeat_npc /
+    defeat_any; ``defeat_any`` (a player) -> defeat_any. Sending the fan-out
+    targets as separate events counted them twice."""
+    if enemy.get("mob_template_id") is not None:
+        return {
+            "event_type": "kill_mob",
+            "character_id": char_id,
+            "target_id": enemy["mob_template_id"],
+            "meta": {"tier": enemy.get("tier")},
+        }
+    if enemy.get("is_npc"):
+        return {
+            "event_type": "defeat_npc",
+            "character_id": char_id,
+            "target_id": enemy["character_id"],
+        }
+    return {"event_type": "defeat_any", "character_id": char_id}
+
+
+QUEST_BATCH_MAX_EVENTS = 500  # locations-service batch route limit (FEAT-218 §3.2)
+
+
+async def _send_quest_events(events: list[dict], battle_id: int | None) -> None:
+    """All quest events of one battle in one batch call (FEAT-218 R3).
+
+    ``source_key = "battle:{id}"`` makes a replayed battle end a no-op in
+    locations-service. Failures are logged at WARNING with the status code and
+    never break the battle end. Above the route limit the events are split and
+    every further chunk gets its own key suffix (``battle:{id}:2`` ...)."""
+    if not events:
+        return
+    url = f"{settings.LOCATIONS_SERVICE_URL}/locations/quests/internal/auto-progress/batch"
+    for idx in range(0, len(events), QUEST_BATCH_MAX_EVENTS):
+        chunk = events[idx:idx + QUEST_BATCH_MAX_EVENTS]
+        part = idx // QUEST_BATCH_MAX_EVENTS
+        source_key = None
+        if battle_id is not None:
+            source_key = f"battle:{battle_id}" if part == 0 else f"battle:{battle_id}:{part + 1}"
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(
+                    url,
+                    json={"source_key": source_key, "events": chunk},
+                    headers=_internal_token_headers(),
+                )
+            if resp.status_code != 200:
+                logger.warning(
+                    f"[QUEST] Прогресс заданий за бой {battle_id} не принят: "
+                    f"status={resp.status_code}, событий={len(chunk)}"
+                )
+        except Exception as e:
+            logger.warning(
+                f"[QUEST] Прогресс заданий за бой {battle_id} не отправлен "
+                f"(событий={len(chunk)}): {e}"
+            )
+
+
 async def _track_cumulative_stats(
     battle_state: dict,
     winner_team: int | None,
     battle_type: str,
     turn_number: int,
     db_session: AsyncSession,
+    defeated_enemies: list[dict] | None = None,
+    battle_id: int | None = None,
 ) -> None:
     """
     Best-effort POST of cumulative battle stats to character-attributes-service
-    for each player participant after a battle ends (FEAT-078).
+    for each player participant after a battle ends (FEAT-078), plus the quest
+    auto-progress batch (FEAT-218).
+
+    `defeated_enemies` should come from `_resolve_defeated_enemies` called
+    before the despawning `_notify_*` callbacks; when omitted it is resolved
+    here (mobs already despawned then count as plain NPCs).
 
     Never raises — all errors are logged and swallowed so the battle end flow
     is not disrupted.
     """
     is_pvp = battle_type in ("pvp_training", "pvp_death")
 
-    # Collect defeated enemy info (for pve_kills / pve_points + quest auto-progress)
-    defeated_npc_count = 0
-    defeated_npc_level_sum = 0  # sum of levels of defeated NPC/mob enemies → pve_points
-    defeated_enemies: list[dict] = []  # [{character_id, is_npc, mob_template_id, tier}, ...]
-    if winner_team is not None:
-        for pid_str, pdata in battle_state["participants"].items():
-            if pdata["hp"] <= 0 and pdata["team"] != winner_team:
-                enemy_char_id = pdata["character_id"]
-                enemy_info = {"character_id": enemy_char_id, "is_npc": False, "mob_template_id": None, "tier": None}
-                try:
-                    row = await db_session.execute(
-                        text("SELECT is_npc, level FROM characters WHERE id = :cid"),
-                        {"cid": enemy_char_id},
-                    )
-                    r = row.fetchone()
-                    if r and r[0]:
-                        enemy_info["is_npc"] = True
-                        defeated_npc_count += 1
-                        # PvE points are level-weighted: a lvl-25 mob is worth 25.
-                        defeated_npc_level_sum += (r[1] or 0)
-                        # Check if this NPC is a mob (has active_mobs entry)
-                        mob_row = await db_session.execute(
-                            text("""
-                                SELECT am.mob_template_id, mt.tier
-                                FROM active_mobs am
-                                JOIN mob_templates mt ON mt.id = am.mob_template_id
-                                WHERE am.character_id = :cid
-                                LIMIT 1
-                            """),
-                            {"cid": enemy_char_id},
-                        )
-                        mr = mob_row.fetchone()
-                        if mr:
-                            enemy_info["mob_template_id"] = mr[0]
-                            enemy_info["tier"] = mr[1]
-                except Exception:
-                    pass
-                defeated_enemies.append(enemy_info)
+    if defeated_enemies is None:
+        defeated_enemies = await _resolve_defeated_enemies(battle_state, winner_team, db_session)
+    # pve_kills / pve_points: NPC / mob enemies only (points are level-weighted:
+    # a lvl-25 mob is worth 25).
+    defeated_npc_count = sum(1 for e in defeated_enemies if e.get("is_npc"))
+    defeated_npc_level_sum = sum((e.get("level") or 0) for e in defeated_enemies if e.get("is_npc"))
+    quest_events: list[dict] = []
 
     url = f"{settings.CHAR_ATTRS_SERVICE_URL}/attributes/cumulative_stats/increment"
 
@@ -858,43 +951,13 @@ async def _track_cumulative_stats(
                 f"[CUMULATIVE] Не удалось отправить статистику для персонажа {char_id}: {e}"
             )
 
-        # --- Quest auto-progress for winners ---
-        if is_winner and defeated_enemies:
-            quest_url = f"{settings.LOCATIONS_SERVICE_URL}/locations/quests/internal/auto-progress"
+        # --- Quest credit (FEAT-218 R3): every player of the winning team,
+        # alive or fallen; cumulative stats above keep the alive-only rule.
+        if winner_team is not None and pdata["team"] == winner_team:
             for enemy in defeated_enemies:
-                events: list[dict] = []
+                quest_events.append(_quest_event_for_enemy(char_id, enemy))
 
-                # defeat_any — always
-                events.append({"event_type": "defeat_any", "character_id": char_id})
-
-                if enemy["mob_template_id"] is not None:
-                    # It's a mob
-                    events.append({
-                        "event_type": "kill_mob",
-                        "character_id": char_id,
-                        "target_id": enemy["mob_template_id"],
-                        "meta": {"tier": enemy["tier"]},
-                    })
-                    events.append({
-                        "event_type": "kill_mob_any",
-                        "character_id": char_id,
-                    })
-                elif enemy["is_npc"]:
-                    # It's an NPC (not a mob)
-                    events.append({
-                        "event_type": "defeat_npc",
-                        "character_id": char_id,
-                        "target_id": enemy["character_id"],
-                    })
-
-                for evt in events:
-                    try:
-                        async with httpx.AsyncClient(timeout=5.0) as client:
-                            await client.post(
-                                quest_url, json=evt, headers=_internal_token_headers()
-                            )
-                    except Exception as e:
-                        logger.warning(f"[QUEST] Auto-progress error for char {char_id}: {e}")
+    await _send_quest_events(quest_events, battle_id)
 
 
 async def _ensure_not_activity_locked(
@@ -1721,6 +1784,49 @@ async def internal_create_dungeon_battle(
     battle_obj, participant_objs, first_actor_pid, deadline = await _assemble_battle(
         db, player_ids, teams, "pve", location_id,
         dungeon_session_id=body.dungeon_session_id,
+    )
+    return BattleCreated(
+        battle_id=battle_obj.id,
+        participants=[p.id for p in participant_objs],
+        next_actor=first_actor_pid,
+        deadline_at=deadline,
+    )
+
+
+@router.post(
+    "/internal/dialogue-battle",
+    response_model=BattleCreated,
+    status_code=201,
+    dependencies=[Depends(verify_internal_token)],
+)
+async def internal_create_dialogue_battle(
+    body: DialogueBattleCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    """FEAT-218 R14: a fight started by an NPC dialogue action (locations-service only).
+
+    Same checks as `POST /battles/mob-attack` except the combat-post gate — the
+    caller already verified the dialogue gate and owns the character check:
+    the character stands on `location_id`, the mob is an available NPC there,
+    neither side is in a battle, the character is not activity-locked.
+    Team 0 = the character, team 1 = the mob; an ordinary PvE battle.
+    """
+    attacker = await _get_character_info(db, body.character_id)
+    if not attacker:
+        raise HTTPException(404, "Персонаж не найден")
+    if not attacker["user_id"]:
+        raise HTTPException(400, "Бой из диалога доступен только персонажу игрока")
+    if attacker["current_location_id"] != body.location_id:
+        raise HTTPException(400, "Персонаж находится в другой локации")
+    await _validate_location_mob(db, body.mob_character_id, body.location_id)
+    if await get_active_battle_for_character(db, body.character_id):
+        raise HTTPException(409, "Персонаж уже в бою")
+    await _ensure_not_activity_locked(db, body.character_id)
+    if await get_active_battle_for_character(db, body.mob_character_id):
+        raise HTTPException(409, "Этот моб уже в бою")
+
+    battle_obj, participant_objs, first_actor_pid, deadline = await _assemble_battle(
+        db, [body.character_id, body.mob_character_id], [0, 1], "pve", body.location_id
     )
     return BattleCreated(
         battle_id=battle_obj.id,
@@ -3513,6 +3619,11 @@ async def _finalize_battle(
                 except Exception as e:
                     logger.error(f"NPC death: ошибка проверки NPC {defeated_char_id}: {e}")
 
+    # FEAT-218 R3: classify the defeated enemies NOW — the caravan / sea / boarding
+    # callbacks below make character-service despawn their mobs (active_mobs rows
+    # deleted), after which a mob looks like a plain NPC and never counts as kill_mob.
+    defeated_enemies = await _resolve_defeated_enemies(battle_state, winner_team, db_session)
+
     # FEAT-198: a guard battle reports its outcome to character-service AFTER the NPC-death loop
     # (the guard KO, reputation and wanted have already been applied through npc-status).
     await _notify_law_battle_end(db_session, battle_id, winner_team)
@@ -3594,6 +3705,8 @@ async def _finalize_battle(
         battle_type=bh_battle_type,
         turn_number=turn_number,
         db_session=db_session,
+        defeated_enemies=defeated_enemies,
+        battle_id=battle_id,
     )
 
     # Save log via Celery

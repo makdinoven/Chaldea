@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Enum, Boolean, DECIMAL, Text, ForeignKey, Float, DateTime, UniqueConstraint, Index, CheckConstraint, BigInteger
+from sqlalchemy import Column, Integer, String, Enum, Boolean, DECIMAL, Text, ForeignKey, Float, DateTime, UniqueConstraint, Index, CheckConstraint, BigInteger, JSON
 from sqlalchemy.orm import relationship
 from database import Base
 from datetime import datetime
@@ -687,3 +687,23 @@ class CharacterGatheringSkill(Base):
 
     skill = relationship("GatheringSkill", back_populates="character_progress")
 
+
+
+class ItemOperationReceipt(Base):
+    """FEAT-218: exactly-once receipt of an internal item grant / take.
+
+    The caller's `operation_key` is the primary key: the receipt is inserted in
+    the same transaction as the item rows, so a replayed request (lost
+    response, retry, concurrent double click) finds the key and changes
+    nothing. `payload` keeps what the operation did, for the replay answer.
+    """
+    __tablename__ = "item_operation_receipts"
+    __table_args__ = (
+        Index('ix_ior_character', 'character_id'),
+    )
+
+    operation_key = Column(String(128), primary_key=True)
+    kind = Column(String(10), nullable=False)  # grant | take
+    character_id = Column(Integer, nullable=False)
+    payload = Column(JSON, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)

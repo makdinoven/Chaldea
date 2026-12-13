@@ -30,7 +30,8 @@ inventory-service/app/
 | POST | `/inventory/` | Создать инвентарь + слоты экипировки для персонажа. **FEAT-167 (задача #18): только межсервисный вызов**, требует `X-Internal-Token` (fail-closed: пустой `INTERNAL_SERVICE_TOKEN` → 503 «Internal service token не настроен», неверный/отсутствующий заголовок → 401 «Недействительный internal token»). Единственный вызывающий — character-service `crud.send_inventory_request` (стартовый набор при создании персонажа). До FEAT-167 роут не имел ни одной зависимости: анонимный запрос через gateway доходил до обработчика (422 по схеме, а не 401) и позволял создавать инвентарь и слоты экипировки для произвольного `character_id`. Nginx вторым слоем — точный блок `location = /inventory/` с `limit_except GET HEAD`; остальные роуты `/inventory/` не затронуты |
 | GET | `/inventory/{id}/items` | Предметы в инвентаре. **FEAT-171 (I1): приватно** — `get_optional_user` + `require_private_access`: владелец, admin/moderator с `characters:read` и НПС (`user_id IS NULL`). Чужому/гостю → 403 «Эти данные доступны только владельцу персонажа», несуществующему персонажу → 404 «Персонаж не найден» (проверяется первой). Админский редактор персонажей проходит по ветке admin |
 | POST | `/inventory/{id}/items` | Админская выдача предмета (с учётом стаков). FEAT-167: JWT + разрешение `items:update` |
-| POST | `/inventory/internal/characters/{id}/items` | FEAT-167: та же выдача для межсервисных вызовов, только `X-Internal-Token` (fail-closed: пустой env → 503, неверный заголовок → 401) |
+| POST | `/inventory/internal/characters/{id}/items` | FEAT-167: та же выдача для межсервисных вызовов, только `X-Internal-Token` (fail-closed: пустой env → 503, неверный заголовок → 401). **FEAT-218:** необязательный `operation_key` (≤128) — выдача ровно один раз, см. «Квитанции операций» |
+| POST | `/inventory/internal/characters/{id}/items/take` | **FEAT-218:** забрать предметы из сумки «всё или ничего» (сдача квеста «Собрать», доставка НПС), только `X-Internal-Token`. См. «Квитанции операций» |
 | DELETE | `/inventory/{id}/items/{item_id}?quantity=N` | Убрать предмет |
 
 ### Экипировка
@@ -313,6 +314,32 @@ FEAT-171 §3.4 D9).
   Передача между игроками разрешена. `misc` не входит ни в одну группу товаров (off-market) — автоскупка торговцев,
   заказы гильдии и пожертвования фракции и так отказывают; продать можно только скупщику (locations-service, роль `fence`).
 
+## Квитанции операций: выдача и изъятие ровно один раз (FEAT-218, миграция 038)
+
+- **Миграция `038_item_op_receipts`** (revises `037_stolen_bales`): таблица `item_operation_receipts`
+  (`operation_key VARCHAR(128)` PK, `kind VARCHAR(10)` = `grant`|`take`, `character_id INT` без FK, `payload JSON NULL`,
+  `created_at`, индекс `ix_ior_character`). Модель `models.ItemOperationReceipt`. Создаётся, только если таблицы нет;
+  откат — `DROP TABLE` (это лишь журнал дедупликации, больше его никто не читает).
+- **Выдача с ключом** — `POST /inventory/internal/characters/{cid}/items` `{item_id, quantity, operation_key?}`:
+  квитанция вставляется в той же транзакции, что и стопки (`crud.claim_operation_key` → flush → общий commit).
+  Повтор с тем же ключом → 200 и `[]`, ничего не добавлено; параллельный повтор ждёт PK-блокировки первого и тоже
+  становится повтором. Несуществующий предмет → 404 до записи квитанции. Ключ, занятый под другую операцию или
+  другого персонажа → 409 «Ключ операции уже использован для другой операции». Без ключа — прежнее поведение.
+  **Админский** `POST /inventory/{cid}/items` ключ игнорирует (всегда обычная выдача).
+  Ключи вызывающих (locations-service): `quest_reward:grant:{grant_id}`, `dialogue_gift:{claim_id}`.
+- **Изъятие** — `POST /inventory/internal/characters/{cid}/items/take`
+  `{operation_key (1..128), items: [{item_id, quantity 1..1000000}] (1..50 строк)}` → 200 `{taken: [{item_id, quantity}], replayed}`.
+  Логика в `crud.take_items_from_bag`: повторяющиеся `item_id` суммируются; квитанция вставляется первой; строки
+  `character_inventory` блокируются `FOR UPDATE`; считается **только сумка** (надетое и быстрые слоты, походный рюкзак,
+  кладовая дома, хранилище аукциона не считаются и не трогаются). Если чего-то не хватает — откат, ничего не забрано,
+  квитанции нет (тот же ключ можно повторить позже) → 409 `{"detail": "Не хватает предметов: <название> (N из M)",
+  "shortages": [{item_id, required, held}]}`. Порядок списания: сначала «чистые» стопки (опознаны, без заточки,
+  без камней, полная прочность), потом остальные, внутри группы — меньшие стопки первыми; опустевшие строки удаляются.
+  Повтор с тем же ключом → 200, `replayed: true`, `taken` — то, что забрали в первый раз, ничего не списывается.
+  Ключ от выдачи / другого персонажа → 409. Ключи вызывающих: `quest_collect:cq:{cq_id}`, `quest_deliver:cqp:{progress_id}`.
+- Событие `collect` в locations-service из `_add_item_to_inventory_core` удалено (см. «HTTP (исходящие)»).
+- Тесты: `tests/test_item_op_receipts.py`.
+
 ## Походный рюкзак (FEAT-178, миграция 028)
 
 Плащ с `items.is_backpack = true`, надетый в слот `cloak` (`backpack.py`). Вместимость в стопках по редкости:
@@ -484,7 +511,7 @@ workshop), `furniture_sleep_bonus`, `furniture_storage_stacks`, `furniture_xp_bo
 - `character-attributes-service:8002` -> POST `/attributes/cumulative_stats/increment` (накопительные характеристики для перков)
 - `character-attributes-service:8002` -> POST `/attributes/internal/{id}/reconcile-perks` (после equip/unequip, sync и async варианты; FEAT-169: с `X-Internal-Token`)
 - `character-service:8005` -> POST `/characters/internal/evaluate-titles` (после equip/unequip)
-- `locations-service:8006` -> POST `/locations/quests/internal/auto-progress` (событие `collect` при добавлении предметов в инвентарь, `main.py`; FEAT-170: с `X-Internal-Token` из `_internal_token_headers()`, env читается в момент вызова). Ошибка проглатывается (WARNING) — забытый заголовок остановит прогресс заданий молча
+- ~~`locations-service:8006` -> POST `/locations/quests/internal/auto-progress` (событие `collect`)~~ — **удалено в FEAT-218**: цель «Собрать» теперь считает предметы, лежащие в сумке (locations-service читает `character_inventory` сам), выдача предмета никаких квестовых событий не шлёт
 
 ### ⚠️ Правило: никаких блокирующих HTTP-вызовов в `async def` (ревью #5 FEAT-168)
 

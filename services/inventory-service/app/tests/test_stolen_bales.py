@@ -94,7 +94,8 @@ class TestMigration037Shape:
         assert len(m.revision) <= 32
         assert os.path.exists(os.path.join(_VERSIONS_DIR, "036_item_admin_ready.py"))
 
-    def test_037_is_the_only_head(self):
+    def test_037_is_in_the_single_chain(self):
+        """037 stays in the linear chain (FEAT-218 added 038 on top of it)."""
         revisions, parents = set(), []
         for name in os.listdir(_VERSIONS_DIR):
             if not name.endswith(".py"):
@@ -106,7 +107,8 @@ class TestMigration037Shape:
             revisions.add(module.revision)
             if module.down_revision:
                 parents.append(module.down_revision)
-        assert revisions - set(parents) == {"037_stolen_bales"}
+        assert len(revisions - set(parents)) == 1, "ветвление в дереве миграций"
+        assert "037_stolen_bales" in parents, "у 037 должен быть потомок (038)"
 
     def test_twelve_bales_one_per_goods_group(self):
         m = _load_037()

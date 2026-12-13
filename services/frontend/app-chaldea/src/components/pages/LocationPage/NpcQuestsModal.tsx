@@ -10,8 +10,8 @@ import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 
 interface QuestRewardItem {
   item_id: number;
-  item_name: string;
-  item_image: string | null;
+  item_name?: string | null;
+  item_image?: string | null;
   quantity: number;
 }
 
@@ -29,6 +29,8 @@ interface Quest {
   /* FEAT-197: minimum region reputation tier (code) and why the quest cannot be taken now. */
   min_reputation_tier?: string | null;
   locked_reason?: string | null;
+  /** FEAT-218 (R11): a daily quest done today — when it can be taken again (UTC midnight) */
+  available_again_at?: string | null;
 }
 
 interface NpcQuestsModalProps {
@@ -42,6 +44,15 @@ const QUEST_TYPE_LABELS: Record<string, string> = {
   standard: 'Обычный',
   daily: 'Ежедневный',
   repeatable: 'Повторяемый',
+};
+
+/** The server's naive datetimes are UTC: without a zone suffix the browser would read them as local. */
+const parseServerTime = (iso: string): Date => new Date(/([zZ]|[+-]\d\d:?\d\d)$/.test(iso) ? iso : `${iso}Z`);
+
+const formatAvailableAgain = (iso: string): string | null => {
+  const d = parseServerTime(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
 };
 
 /* ── Component ── */
@@ -72,6 +83,8 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
 
         if (dqRes.status === 'fulfilled') {
           setDialogueQuestIds(new Set(dqRes.value.data));
+        } else {
+          toast.error(apiErrorMessage(dqRes.reason, 'Не удалось узнать, какие задания выдаются в диалоге'));
         }
       } finally {
         setLoading(false);
@@ -191,7 +204,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                     ) : (
                       <span className="w-5 h-5 rounded-full bg-white/10 flex items-center justify-center text-[8px] text-white/30">?</span>
                     )}
-                    <span className="text-white/80">{ri.item_name} x{ri.quantity}</span>
+                    <span className="text-white/80">{ri.item_name || `Предмет #${ri.item_id}`} x{ri.quantity}</span>
                   </span>
                 ))}
               </div>
@@ -217,11 +230,19 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                   Задание принято
                 </div>
               ) : quest.player_status === 'completed' ? (
-                <div className="w-full px-4 py-2.5 rounded-card border border-green-500/50 bg-green-900/10 text-green-400 text-sm font-medium uppercase tracking-wide flex items-center justify-center gap-2">
-                  <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                  </svg>
-                  Задание выполнено
+                <div className="w-full px-4 py-2.5 rounded-card border border-stat-energy/50 bg-stat-energy/10 text-stat-energy text-sm font-medium tracking-wide flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 text-center">
+                  <span className="flex items-center gap-2 uppercase">
+                    <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                    Задание выполнено
+                  </span>
+                  {/* FEAT-218: a daily quest returns after the UTC day ends */}
+                  {quest.available_again_at && formatAvailableAgain(quest.available_again_at) && (
+                    <span className="text-xs text-white/60 normal-case">
+                      доступно снова {formatAvailableAgain(quest.available_again_at)}
+                    </span>
+                  )}
                 </div>
               ) : dialogueQuestIds.has(quest.id) ? (
                 <button

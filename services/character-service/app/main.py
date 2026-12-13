@@ -21,6 +21,7 @@ import faction_territory
 import caravan_escort_crud
 import caravan_escort_public
 import sea_crud
+import location_events  # noqa: F401  FEAT-218 R10: registers the visit_location hook
 from database import SessionLocal, engine
 from config import settings
 from producer import (
@@ -1128,6 +1129,76 @@ async def internal_home_teleport(
     except SQLAlchemyError as e:
         db.rollback()
         logger.error(f"Ошибка при телепорте домой персонажа {character_id}: {e}")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
+    return schemas.HomeTeleportResponse(
+        character_id=character_id, from_location_id=from_location_id, location_id=data.location_id,
+        location_name=to_location_name, gathering_cancelled=gathering_cancelled,
+    )
+
+
+@router.post("/internal/{character_id}/npc-teleport", response_model=schemas.HomeTeleportResponse)
+async def internal_npc_teleport(
+    character_id: int,
+    data: schemas.NpcTeleportRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+):
+    """FEAT-218 R14: locations-service executes an NPC dialogue `teleport` action (it checked the node, the
+    dialogue gate and the NPC tier). Mirror of the home teleport: 409 in battle, a dungeon run, jail or another
+    activity lock, onto a ship's deck / into a sea zone, or into a closed faction territory; 400 when already
+    there; same cleanup (`_prepare_move`) and an `npc_teleport` journal row. Free. Lives under
+    /characters/internal/ (nginx answers 403 from outside) + X-Internal-Token."""
+    character = db.query(models.Character).filter(models.Character.id == character_id).first()
+    if not character:
+        raise HTTPException(status_code=404, detail="Персонаж не найден")
+    if character.is_npc:
+        raise HTTPException(status_code=400, detail="Телепорт доступен только персонажам игроков")
+    to_location_name = crud._get_location_name(db, data.location_id)
+    if to_location_name is None:
+        raise HTTPException(status_code=404, detail="Локация назначения не найдена")
+    sea_refusal = sea_crud.teleport_target_refusal(db, data.location_id)
+    if sea_refusal:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=sea_refusal)
+    from_location_id = character.current_location_id
+    if from_location_id is not None and int(from_location_id) == int(data.location_id):
+        raise HTTPException(status_code=400, detail="Персонаж уже в этой локации")
+    lock_text = activity_lock.lock_message(activity_lock.lock_for_character(character))
+    if lock_text:
+        raise HTTPException(status_code=409, detail=lock_text)
+    # FEAT-207: a closed faction territory refuses the player, whatever the way in.
+    territory_refusal = faction_territory.location_refusal(db, character, data.location_id)
+    if territory_refusal:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=territory_refusal)
+    from_location_name = crud._get_location_name(db, from_location_id)
+    npc_name = None
+    if data.npc_id is not None:
+        npc_name = db.execute(
+            text("SELECT name FROM characters WHERE id = :id AND is_npc = 1"), {"id": int(data.npc_id)}
+        ).scalar()
+
+    gathering_cancelled = await _prepare_move(db, character_id, from_location_id, "npc_teleport")
+    try:
+        crud.apply_admin_move(
+            db,
+            character_id=character_id,
+            from_location_id=from_location_id,
+            from_location_name=from_location_name,
+            to_location_id=data.location_id,
+            to_location_name=to_location_name,
+            gathering_cancelled=gathering_cancelled,
+            event_type="npc_teleport",
+            description=(
+                f"Перенесён НПС{f' «{npc_name}»' if npc_name else ''}: "
+                f"«{from_location_name or '—'}» → «{to_location_name or '—'}»"
+            ),
+        )
+    except HTTPException:
+        raise
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error(f"Ошибка при телепорте НПС персонажа {character_id}: {e}")
         raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
     return schemas.HomeTeleportResponse(
         character_id=character_id, from_location_id=from_location_id, location_id=data.location_id,
@@ -3865,6 +3936,43 @@ def internal_try_spawn(
     except Exception as e:
         logger.error(f"Ошибка при попытке спавна моба на локации {data.location_id}: {e}")
         return {"spawned": False}
+
+
+# FEAT-218 R14: `active_mobs.spawn_type` is an ENUM('random','manual','dungeon') — a dialogue mob is stored as a
+# visible location mob like an admin spawn (no schema change); the dialogue claim keeps its character id.
+DIALOGUE_SPAWN_DB_TYPE = "manual"
+
+
+@router.post("/internal/mobs/spawn", response_model=schemas.InternalMobSpawnResponse, status_code=201)
+def internal_spawn_mob(
+    data: schemas.InternalMobSpawnRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+):
+    """FEAT-218 R14: locations-service spawns the mob of an NPC dialogue `start_battle` action at the NPC's
+    location (it decided that no live dialogue mob of this character/node exists). Returns the mob's character id
+    for `POST /battles/internal/dialogue-battle`. Lives under /characters/internal/ + X-Internal-Token."""
+    template = db.query(models.MobTemplate).filter(models.MobTemplate.id == data.mob_template_id).first()
+    if not template:
+        raise HTTPException(status_code=404, detail="Шаблон моба не найден")
+    if crud._get_location_name(db, data.location_id) is None:
+        raise HTTPException(status_code=404, detail="Локация не найдена")
+    if sea_crud.is_sea_zone(db, data.location_id):
+        db.rollback()
+        raise HTTPException(status_code=409, detail=sea_crud.MSG_OPEN_SEA)
+    try:
+        active_mob, character = crud.spawn_mob_from_template(
+            db, data.mob_template_id, data.location_id, DIALOGUE_SPAWN_DB_TYPE
+        )
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Ошибка при спавне моба диалога (шаблон {data.mob_template_id}, "
+                     f"локация {data.location_id}): {e}")
+        raise HTTPException(status_code=500, detail="Ошибка при создании моба")
+    return schemas.InternalMobSpawnResponse(
+        mob_character_id=int(character.id), active_mob_id=int(active_mob.id),
+        location_id=int(active_mob.location_id),
+    )
 
 
 @router.post("/admin/active-mobs/spawn", status_code=201)

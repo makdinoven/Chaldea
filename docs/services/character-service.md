@@ -361,6 +361,7 @@ PUT заменяет таблицу целиком (уровни подряд с
   - GET `/locations/game-time` — текущий игровой год из блока `computed.year` для проверки стажа
 
   **Все три graceful.** Клиент возвращает `None`, если сервис не смог ответить, и вызывающая сторона пропускает проверку. Недоступность locations-service никогда не блокирует подачу и не проваливает одобрение. Календарь здесь **не реализуется повторно** — игровой год всегда читается в рантайме, никаких захардкоженных годов в коде, валидации, фикстурах и сидах.
+- `locations-service:8006` — **FEAT-218:** POST `/locations/quests/internal/auto-progress/batch` (`visit_location`, `X-Internal-Token`, фоновый поток после коммита, fire-and-forget) — см. «Квесты: посетить локацию»
 - `battle-service:8010` — **FEAT-198** (`BATTLE_SERVICE_URL`, дефолт `http://battle-service:8010`; клиент `app/battle_client.py`, таймаут 10 с, `X-Internal-Token`): POST `/battles/internal/guard` (бой со стражей, async) и GET `/battles/internal/{id}/result` (опрос итога проходом закона, sync; 404 → «бой не найден»)
 
 ### RabbitMQ
@@ -462,6 +463,46 @@ battle-, inventory- и locations-service.
 локация → 400 «Персонаж уже в этой локации», иная блокировка активности (сон, чтение) → 409, нет локации → 404.
 Ответ `{character_id, from_location_id, location_id, location_name, gathering_cancelled}`. Тесты:
 `tests/test_home_teleport_internal.py`.
+
+## Квесты: «посетить локацию», телепорт и моб из диалога НПС (FEAT-218 задача #7)
+
+**Единая точка «игрок пришёл в локацию»** — `app/location_events.py` (импортируется в `main.py` и
+`caravan_escort_crud.py`, регистрирует слушатели при импорте). Все записи `characters.current_location_id` живут в
+character-service (переходы locations-service идут через `PUT /characters/internal/{id}/update_location`), поэтому:
+- ORM-слушатель `set` на `Character.current_location_id` (`active_history=True`) пишет в `session.info` для
+  **игроков** (`is_npc` ложь; НПС, мобы, стража пропускаются; новый персонаж без id — тоже) пару «первая старая
+  локация → последняя новая» за транзакцию. Ушёл и вернулся в одной транзакции / одно и то же значение — ничего.
+- `note_arrivals(db, character_ids, location_id)` — для сырых `UPDATE`, которые ORM не видит. Единственный такой
+  писатель во всех сервисах — `caravan_escort_crud.move_escorts` (охрана каравана едет с ним): до `UPDATE` выбираются
+  id игроков, чья локация реально меняется. Другие сервисы `characters.current_location_id` не пишут (проверено
+  grep по `services/`).
+- `after_commit` сессии (слушатели на классе `Session` — любые фабрики, включая планировщик) отдаёт события в пул
+  из 2 фоновых потоков: `POST {LOCATIONS_SERVICE_URL}/locations/quests/internal/auto-progress/batch`
+  `{source_key: null, events: [{character_id, event_type: "visit_location", target_id: <локация>, increment: 1}]}`,
+  `X-Internal-Token`, кусками ≤ 500, таймаут 5 с (connect 2 с). Ошибки только логируются — ход никогда не ломается
+  и не ждёт сети; потерянный визит — худший случай. Откат корневой транзакции / закрытие сессии без коммита
+  (`after_soft_rollback`, `after_transaction_end`) выбрасывают записанное.
+- Ограничение: прибытие, записанное внутри SAVEPOINT, откатанного при коммите внешней транзакции, всё равно уйдёт
+  (в сервисе нет записей локации внутри SAVEPOINT — там только чтения).
+- Тесты: `tests/conftest.py` подменяет `location_events._dispatch` на регистратор (фикстура `location_arrivals`,
+  autouse) — из тестов HTTP не уходит.
+
+`POST /characters/internal/{character_id}/npc-teleport {location_id ≥ 1, npc_id?}` (X-Internal-Token; nginx
+закрывает `/characters/internal/`) — locations-service выполняет действие диалога «телепорт» (узел, гейт диалога и
+ступень репутации он проверил сам). Зеркало `home-teleport`: НПС → 400, нет персонажа/локации → 404, та же
+локация → 400, палуба/морская зона → 409 (`sea_crud.teleport_target_refusal`), блокировка активности (бой через
+`_prepare_move`, подземелье, тюрьма, сон, чтение и т.д.) → 409, закрытая территория фракции → 409
+(`faction_territory.location_refusal`), затем `_prepare_move` (отмена добычи `reason=npc_teleport`, гашение
+намерений; 502 при сбое — никто не перенесён) и `crud.apply_admin_move(event_type="npc_teleport")` с описанием
+«Перенесён НПС «Имя»: «откуда» → «куда»». Бесплатно. Ответ — `HomeTeleportResponse`. Визит засчитывается
+слушателем выше.
+
+`POST /characters/internal/mobs/spawn {mob_template_id ≥ 1, location_id ≥ 1, spawn_type: "dialogue"}` → 201
+`{mob_character_id, active_mob_id, location_id}` (X-Internal-Token) — моб для действия «начать бой» (решение «нужен
+новый моб» принимает locations-service по своей записи `dialogue_node_claims`). Нет шаблона/локации → 404, морская
+зона → 409, сбой спавна → 500. `active_mobs.spawn_type` — ENUM('random','manual','dungeon'), схема не менялась:
+моб диалога хранится как `manual` — обычный видимый моб локации (после проигрыша игрока остаётся, при смерти
+возрождается по правилам шаблона, как админский спавн). Тесты: `tests/test_quest_location_events.py`.
 
 ## Присутствие в доме (FEAT-180 этап 7, миграция 026)
 

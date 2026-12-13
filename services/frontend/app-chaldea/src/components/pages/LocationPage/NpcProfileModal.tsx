@@ -299,6 +299,11 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcName={npc.name}
         npcAvatar={npc.avatar}
         onClose={() => setDialogueOpen(false)}
+        // FEAT-218: the dialogue action «Открыть магазин» swaps the dialogue for this NPC's shop
+        onOpenShop={() => {
+          setDialogueOpen(false);
+          setShopOpen(true);
+        }}
       />
     );
   }

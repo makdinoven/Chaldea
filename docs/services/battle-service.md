@@ -316,7 +316,7 @@ battle-service/app/
 | party:8014 | GET `/party/internal/active-members` | Состав отряда в локации (групповой PvE/PvP). **FEAT-169:** весь префикс `/party/internal/` закрыт токеном, заголовок обязателен на всех трёх вызовах (`main.py`) |
 | character-attributes:8002 | POST `/attributes/cumulative_stats/increment` | Кумулятивная статистика по итогам боя (`_track_cumulative_stats`). **FEAT-167 задача #17: роут стал internal-only** — обязателен `X-Internal-Token` (`main._internal_token_headers()`, читает env в момент вызова). Вызов fire-and-forget: ошибка логируется и глотается, поэтому потеря заголовка молча остановила бы учёт побед, убийств и разблокировку перков — покрыто тестами в `tests/test_cumulative_stats.py` |
 | autobattle:8011 | POST `/autobattle/internal/register` | Постановка моба/НПС под управление ИИ при создании PvE-боя (`main.py:801`). **FEAT-170 (волна 1):** вызов отправляет `X-Internal-Token` (`main._internal_token_headers()`). Ошибка глотается в WARNING — без заголовка мобы просто перестали бы ходить, поэтому заголовок проверяется тестом на самом вызове |
-| locations:8006 | POST `/locations/quests/internal/auto-progress` | Продвижение целей заданий за побеждённых врагов (`main.py:727`). **FEAT-170 (волна 1):** обязателен `X-Internal-Token`; ошибка глотается в WARNING |
+| locations:8006 | POST `/locations/quests/internal/auto-progress/batch` | Продвижение целей заданий за побеждённых врагов (`_send_quest_events`). **FEAT-218:** один запрос на бой `{source_key: "battle:{id}", events:[...]}` (повтор конца боя — no-op), по одному событию на врага; обязателен `X-Internal-Token`; не-200 и сетевые ошибки — WARNING со статусом, бой не ломается. Старый одиночный роут battle-service больше не вызывает |
 | locations:8006 | POST `/locations/internal/action-gate/consume` | Трата лимита действия: PvE-атака (`_consume_combat_gate` → общий `_consume_action_gate(character_id, location_id, action_type, target_ref)`, тип `combat`), налёт на караван (тот же хелпер, тип `caravan`, FEAT-211) и PvP (`_consume_pvp_gate`). **FEAT-170 (волна 1):** обязателен `X-Internal-Token`. Обработка ошибки fail-closed — при сбое возвращается `False` и атака/PvP запрещаются, то есть потеря заголовка видна игроку сразу |
 | locations:8006 | POST `/locations/internal/gathering-status` | Кто из соотрядцев занят сбором — 3 вызова (`main.py:1029`, `:1197`, `_filter_available`). **FEAT-170 (волна 1):** обязателен `X-Internal-Token`; ошибка глотается, и без заголовка сборщиков молча затягивало бы в бой |
 
@@ -1029,3 +1029,30 @@ HP, максимум +36%. `max_hp` нет/0 → 0; HP зажимается в `
   alive, mob_template_id}]}` (шаблон моба — `active_mobs` для проигравших), отправка `asyncio.create_task` с 3
   попытками (`_post_faction_callback`) на `POST /characters/internal/factions/battle-result`. Ошибки никогда не
   ломают завершение боя; окно результатов боя не меняется (очки — журнал фракций + уведомление).
+
+## FEAT-218: события заданий за бой и бой из диалога
+
+- **Определение побеждённых — до деспауна.** `_resolve_defeated_enemies(battle_state, winner_team, db)` классифицирует
+  каждого врага с `hp <= 0` вне `winner_team` (`{character_id, is_npc, level, mob_template_id, tier}`; моб = NPC со
+  строкой `active_mobs`). `_finalize_battle` вызывает её **перед** `_notify_law/_caravan/_sea/_sea_boarding_battle_end`:
+  морские набеги, налёты на караваны и абордаж заставляют character-service удалить строки `active_mobs`, после чего
+  моб неотличим от обычного NPC. Результат передаётся в `_track_cumulative_stats(..., defeated_enemies=, battle_id=)`
+  (если не передан — определяется там же, как раньше). Ошибка запроса по одному врагу → WARNING, враг считается игроком.
+- **Ровно одно событие на врага** (`_quest_event_for_enemy`): моб → `kill_mob` (`target_id` = шаблон, `meta.tier`),
+  обычный NPC → `defeat_npc` (`target_id` = персонаж), игрок → `defeat_any`. Матчер locations-service сам раскладывает
+  `kill_mob` на kill_mob / kill_mob_any / kill_mob_tier / defeat_any и `defeat_npc` на defeat_npc / defeat_any —
+  раньше battle-service слал ещё `defeat_any` и `kill_mob_any`, и они считались дважды.
+- **Кому засчитывается:** каждому **игроку** команды-победителя, живому или павшему (NPC-союзники — нет). Кумулятивная
+  статистика (`pve_kills`, `pve_points`, серия побед) по-прежнему только живым победителям.
+- **Один запрос на бой:** `POST /locations/quests/internal/auto-progress/batch` `{source_key: "battle:{id}", events}`.
+  Свыше `QUEST_BATCH_MAX_EVENTS` (500, лимит роута) события режутся на части с ключами `battle:{id}:2`, `:3`…
+  Ничья — запроса нет.
+- **`POST /battles/internal/dialogue-battle`** (X-Internal-Token; вызывает locations-service для действия диалога
+  `start_battle`) `{character_id, mob_character_id, location_id}` → 201 `BattleCreated`. Проверки как у
+  `/battles/mob-attack`, кроме боевого поста (его заменяет гейт диалога): персонаж существует (404) и принадлежит игроку
+  (400), стоит в `location_id` (400 «Персонаж находится в другой локации»); моб — NPC в этой локации (404/400, мёртвый
+  или оглушённый → 409); персонаж не в бою (409 «Персонаж уже в бою»), без блокировки активности (409), моб не в бою
+  (409 «Этот моб уже в бою»). Обычный PvE-бой: команда 0 — персонаж, команда 1 — моб. Путь `/battles/internal/`
+  закрыт снаружи в обоих nginx-конфигах.
+- Тесты: `tests/test_quest_battle_events.py` (события, кредит павшим, batch/source_key, WARNING, порядок в
+  `_finalize_battle`, dialogue-battle); `tests/test_internal_headers.py::TestQuestAutoProgress` обновлён под batch.

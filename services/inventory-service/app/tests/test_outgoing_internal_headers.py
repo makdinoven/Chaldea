@@ -626,10 +626,10 @@ class TestEveryInternalCallSiteSendsHeaders:
     def test_no_internal_call_is_missing_headers(self):
         checked, offenders = self._sweep()
 
-        # Floor raised from 4 to 5 by FEAT-170: the allowlist that hid
-        # `/locations/quests/internal/auto-progress` is gone, so that call site
-        # is now inspected like every other one.
-        assert checked >= 5, (
+        # Floor raised from 4 to 5 by FEAT-170 (the auto-progress call site
+        # joined the sweep) and back to 4 by FEAT-218, which removed that call
+        # site together with the `collect` quest event.
+        assert checked >= 4, (
             "свип перестал находить внутренние вызовы — URL отрефакторили, "
             f"и проверка стала пустой (найдено {checked})"
         )
@@ -656,34 +656,12 @@ class TestEveryInternalCallSiteSendsHeaders:
                          for word in ("UNGATED", "ALLOW", "EXEMPT", "SKIP"))}
         assert not attrs, f"allowlist reintroduced into the sweep: {attrs}"
 
-    def test_the_quest_auto_progress_call_is_inside_the_sweep(self):
-        """The formerly-allowlisted call site must now actually be inspected —
-        otherwise deleting the allowlist changed nothing."""
-        import ast
-
+    def test_the_quest_collect_call_site_is_gone(self):
+        """FEAT-218: inventory-service no longer emits the `collect` quest
+        event — locations-service counts what the bag holds. The formerly
+        swept call site must not come back."""
         source = open(os.path.join(_APP_DIR, "main.py"), encoding="utf-8").read()
-        tree = ast.parse(source)
-        self._source, self._tree = source, tree
-        self._blines = [line.encode("utf-8") for line in source.splitlines()]
-        env = self._resolve(source, tree)
-
-        seen = []
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)):
-                continue
-            if node.func.attr not in ("post", "put", "patch", "delete", "get"):
-                continue
-            if self._segment(node.func.value) not in (
-                    "httpx", "client", "requests"):
-                continue
-            url = self._url_of(source, env, node)
-            if "/locations/quests/internal/auto-progress" in url:
-                seen.append(node.lineno)
-        assert seen, (
-            "the quest auto-progress call site vanished from main.py — the "
-            "sweep can no longer prove it carries X-Internal-Token"
-        )
+        assert "/locations/quests/internal/auto-progress" not in source
 
     def test_the_known_internal_call_sites_are_still_there(self):
         """Guard for the sweep itself: if the URLs are refactored out of
@@ -691,24 +669,19 @@ class TestEveryInternalCallSiteSendsHeaders:
         source = open(os.path.join(_APP_DIR, "main.py"), encoding="utf-8").read()
         assert "internal/{character_id}/satiety" in source
         assert "internal/{character_id}/reconcile-perks" in source
-        assert "/locations/quests/internal/auto-progress" in source
         assert source.count("_internal_token_headers()") >= 6
 
 
 # ---------------------------------------------------------------------------
-# FEAT-170 — `POST /locations/quests/internal/auto-progress` is gated now
+# FEAT-218 — the `collect` quest event is gone from the item grant
 # ---------------------------------------------------------------------------
-# `_add_item_to_inventory_core` (main.py) fires quest auto-progress after every
-# collect/grant. The call is wrapped in `except Exception: logger.warning(...)`,
-# so a missing header produces a 401 that **nothing** observes: the item still
-# lands in the bag, the request still returns 200, and the player's "collect N
-# ore" objective simply never moves. The header value is therefore asserted on
-# the real function — "nothing raised" would pass even with the header gone,
-# which is what `test_quest_auto_progress_without_the_header_is_invisible`
-# below demonstrates.
+# Until FEAT-218 `_add_item_to_inventory_core` posted `collect` to
+# `POST /locations/quests/internal/auto-progress` after every grant (FEAT-170
+# pinned its X-Internal-Token here). `collect` objectives now count the items
+# held in the bag, so a grant must make no outgoing call at all.
 
 
-class TestQuestAutoProgressCallCarriesTheToken:
+class TestItemGrantSendsNoQuestEvent:
 
     @staticmethod
     def _fake_db(max_stack_size=10):
@@ -725,8 +698,7 @@ class TestQuestAutoProgressCallCarriesTheToken:
         db.query.return_value = query
         return db
 
-    def _run(self, monkeypatch, quantity=3):
-        """Call the real `_add_item_to_inventory_core`, recording every POST."""
+    def test_grant_makes_no_outgoing_call(self, monkeypatch, token_env):
         calls = []
         monkeypatch.setattr(
             main.httpx, "post",
@@ -734,61 +706,7 @@ class TestQuestAutoProgressCallCarriesTheToken:
 
         main._add_item_to_inventory_core(
             character_id=31,
-            item_data=main.schemas.InventoryItem(item_id=77, quantity=quantity),
+            item_data=main.schemas.InventoryItem(item_id=77, quantity=3),
             db=self._fake_db(),
         )
-        return calls
-
-    def test_collect_sends_the_token(self, monkeypatch, token_env):
-        calls = self._run(monkeypatch)
-
-        progress = [c for c in calls if "auto-progress" in c[0]]
-        assert progress, "the collect event never reached locations-service"
-        url, kwargs = progress[0]
-        assert url.endswith("/locations/quests/internal/auto-progress"), url
-        assert kwargs["headers"]["X-Internal-Token"] == TOKEN, (
-            "inventory-service dropped X-Internal-Token on quest "
-            "auto-progress — the caller only logs a WARNING, so collect "
-            "objectives would silently stop advancing"
-        )
-        assert kwargs["json"] == {
-            "character_id": 31,
-            "event_type": "collect",
-            "increment": 3,
-            "target_id": 77,
-        }
-
-    def test_the_token_is_read_at_call_time(self, monkeypatch):
-        """`main._internal_token_headers` reads env per call, so a rotated
-        secret must reach the next call without a restart."""
-        calls = []
-        monkeypatch.setattr(
-            main.httpx, "post",
-            lambda url, **kw: (calls.append((url, kw)), _Resp())[1])
-
-        monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "first")
-        main._add_item_to_inventory_core(
-            31, main.schemas.InventoryItem(item_id=77, quantity=1), self._fake_db())
-        monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "second")
-        main._add_item_to_inventory_core(
-            31, main.schemas.InventoryItem(item_id=77, quantity=1), self._fake_db())
-
-        sent = [kw["headers"]["X-Internal-Token"]
-                for url, kw in calls if "auto-progress" in url]
-        assert sent == ["first", "second"]
-
-    def test_quest_auto_progress_without_the_header_is_invisible(
-            self, monkeypatch, token_env):
-        """Negative control — proves the assertion above actually bites.
-
-        With the header helper neutered the call still happens, still carries
-        the right URL and the right body, and still raises nothing. Only the
-        header differs, so only a header assertion can catch a regression here.
-        """
-        monkeypatch.setattr(main, "_internal_token_headers", dict)
-        calls = self._run(monkeypatch)
-
-        progress = [c for c in calls if "auto-progress" in c[0]]
-        assert len(progress) == 1, (
-            "the call still happens — a call-count assertion sees nothing")
-        assert "X-Internal-Token" not in progress[0][1].get("headers", {})
+        assert calls == [], f"unexpected outgoing calls on item grant: {calls}"

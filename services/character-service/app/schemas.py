@@ -1,6 +1,6 @@
 from inspect import classify_class_attrs
-from typing import Optional, Dict, List, Any
-from pydantic import BaseModel, Field, root_validator, validator
+from typing import Optional, Dict, List, Any, Literal
+from pydantic import BaseModel, Field, conint, root_validator, validator
 from datetime import datetime
 
 # Базовая схема для заявки на создание персонажа
@@ -1699,6 +1699,25 @@ class HomeTeleportResponse(BaseModel):
     location_id: int
     location_name: Optional[str] = None
     gathering_cancelled: bool = False
+
+
+# FEAT-218 R14: internal teleport by an NPC dialogue action (locations-service). Answer = HomeTeleportResponse.
+class NpcTeleportRequest(BaseModel):
+    location_id: conint(ge=1)
+    npc_id: Optional[conint(ge=1)] = None
+
+
+# FEAT-218 R14: internal mob spawn for an NPC dialogue `start_battle` action (locations-service).
+class InternalMobSpawnRequest(BaseModel):
+    mob_template_id: conint(ge=1)
+    location_id: conint(ge=1)
+    spawn_type: Literal["dialogue"] = "dialogue"
+
+
+class InternalMobSpawnResponse(BaseModel):
+    mob_character_id: int
+    active_mob_id: int
+    location_id: int
 
 
 # ---------- Level thresholds (admin, 2026-10-25) ----------

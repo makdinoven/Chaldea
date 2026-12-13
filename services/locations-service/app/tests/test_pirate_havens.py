@@ -43,6 +43,9 @@ INJECTION = "Корабль'); DROP TABLE Locations; -- <script>alert(1)</script
 
 VERSIONS_DIR = Path(__file__).resolve().parent.parent / "alembic" / "versions"
 HAVEN_REVISION = "062_pirate_havens"
+# FEAT-218: the quest repair migrations (063 -> 064) sit on top of 062.
+QUEST_SCHEMA_REVISION = "063_quest_rework_schema"
+HEAD_REVISION = "064_quest_progress_repair"
 CUSTOMS_REVISION = "061_customs_posts"
 MAX_REVISION_LEN = 32
 
@@ -672,10 +675,11 @@ class TestMigration:
         assert len(HAVEN_REVISION) <= MAX_REVISION_LEN
         assert revs[HAVEN_REVISION][1] == [CUSTOMS_REVISION]
 
-    def test_single_head_is_062(self):
+    def test_single_head_after_062(self):
         revs = _revisions()
         parents = {d for _, downs in revs.values() for d in downs}
-        assert [r for r in revs if r not in parents] == [HAVEN_REVISION]
+        assert [r for r in revs if r not in parents] == [HEAD_REVISION]
+        assert [r for r, (_, downs) in revs.items() if HAVEN_REVISION in downs] == [QUEST_SCHEMA_REVISION]
 
     def test_only_062_revises_061(self):
         assert [r for r, (_, downs) in _revisions().items() if CUSTOMS_REVISION in downs] == [HAVEN_REVISION]

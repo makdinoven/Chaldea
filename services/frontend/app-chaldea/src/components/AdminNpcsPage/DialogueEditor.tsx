@@ -4,6 +4,9 @@ import toast from 'react-hot-toast';
 import { BASE_URL } from '../../api/api';
 import { getCurrencyForms } from '../../utils/currency';
 import { useDirtyReport, useOpenSnapshotDirty } from '../Admin/ExpandableList/useDirtyReport';
+import { apiErrorMessage } from '../../api/errors';
+import DialogueActionDataEditor, { actionDataProblem, normalizeActionData } from './DialogueActionDataEditor';
+import { adminSaveErrorMessage, describeListLoc } from './validationErrors';
 
 /* ── Types ── */
 
@@ -13,6 +16,8 @@ interface DialogueOptionForm {
 }
 
 interface DialogueNodeForm {
+  /** FEAT-218: id of the saved node — sent back so the server keeps its claim key (once-per-character gifts) */
+  id: number | null;
   npc_text: string;
   is_root: boolean;
   action_type: string;
@@ -42,8 +47,9 @@ interface ApiDialogueNode {
   id: number;
   npc_text: string;
   is_root: boolean;
-  is_end: boolean;
+  is_end?: boolean;
   action_type: string | null;
+  action_data?: Record<string, unknown> | null;
   options: ApiDialogueOption[];
 }
 
@@ -83,10 +89,11 @@ const apiTreeToForm = (tree: ApiDialogueTree): { title: string; nodes: DialogueN
   tree.nodes.forEach((node, idx) => nodeIdToIndex.set(node.id, idx));
 
   const nodes: DialogueNodeForm[] = tree.nodes.map((node) => ({
+    id: node.id,
     npc_text: node.npc_text,
     is_root: node.is_root,
     action_type: node.action_type || '',
-    action_data: (node as unknown as { action_data: Record<string, unknown> | null }).action_data || null,
+    action_data: node.action_data || null,
     options: node.options.map((opt) => ({
       text: opt.text,
       next_node_index: opt.next_node_id !== null ? (nodeIdToIndex.get(opt.next_node_id) ?? null) : null,
@@ -110,6 +117,7 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
   const [openSeq, setOpenSeq] = useState(0);
   const [saving, setSaving] = useState(false);
   const [npcQuests, setNpcQuests] = useState<QuestOption[]>([]);
+  const [npcQuestsError, setNpcQuestsError] = useState<string | null>(null);
 
   useDirtyReport(useOpenSnapshotDirty(editorOpen, { title, nodes }, openSeq), onDirtyChange);
 
@@ -141,8 +149,9 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
         });
         const items = Array.isArray(res.data) ? res.data : (res.data.items ?? []);
         setNpcQuests(items.map((q: { id: number; title: string }) => ({ id: q.id, title: q.title })));
-      } catch {
-        // silently fail
+        setNpcQuestsError(null);
+      } catch (e) {
+        setNpcQuestsError(apiErrorMessage(e, 'Не удалось загрузить квесты НПС'));
       }
     };
     fetchQuests();
@@ -153,6 +162,7 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
     setTitle('');
     setNodes([
       {
+        id: null,
         npc_text: '',
         is_root: true,
         action_type: '',
@@ -199,6 +209,7 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
     setNodes((prev) => [
       ...prev,
       {
+        id: null,
         npc_text: '',
         is_root: false,
         action_type: '',
@@ -299,15 +310,24 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
       toast.error('Отметьте один узел как корневой');
       return;
     }
+    for (let i = 0; i < nodes.length; i += 1) {
+      const problem = nodes[i].action_type ? actionDataProblem(nodes[i].action_type, nodes[i].action_data) : null;
+      if (problem) {
+        toast.error(`Узел ${i + 1}: ${problem}`);
+        return;
+      }
+    }
 
     const payload = {
       title: title.trim(),
       npc_id: npcId,
       nodes: nodes.map((node) => ({
+        // a node without id is new; ids of this tree's nodes keep their claim key on the server
+        ...(node.id ? { id: node.id } : {}),
         npc_text: node.npc_text,
         is_root: node.is_root,
         action_type: node.action_type || null,
-        action_data: node.action_data || null,
+        action_data: node.action_type ? normalizeActionData(node.action_type, node.action_data) : null,
         options: node.options.map((opt) => ({
           text: opt.text,
           next_node_index: opt.next_node_index,
@@ -328,11 +348,7 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
       setEditingTreeId(null);
       fetchTrees();
     } catch (err) {
-      const message =
-        axios.isAxiosError(err) && err.response?.data?.detail
-          ? err.response.data.detail
-          : 'Не удалось сохранить дерево диалога';
-      toast.error(message);
+      toast.error(adminSaveErrorMessage(err, 'Не удалось сохранить дерево диалога', describeListLoc('nodes', 'Узел')));
     } finally {
       setSaving(false);
     }
@@ -492,14 +508,14 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
                   </label>
 
                   {/* Action type */}
-                  <label className="flex items-center gap-2 flex-1 max-w-xs">
+                  <label className="flex items-center gap-2 flex-1 min-w-0 sm:max-w-xs">
                     <span className="text-white/50 text-xs font-medium uppercase whitespace-nowrap">
                       Действие:
                     </span>
                     <select
                       value={node.action_type}
                       onChange={(e) => updateNode(nodeIndex, 'action_type', e.target.value)}
-                      className="input-underline !text-sm"
+                      className="input-underline !text-sm min-w-0 flex-1"
                     >
                       {ACTION_TYPES.map((a) => (
                         <option key={a.value} value={a.value} className="bg-site-dark text-white">
@@ -508,34 +524,20 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
                       ))}
                     </select>
                   </label>
-
-                  {/* Quest picker when action_type is give_quest */}
-                  {node.action_type === 'give_quest' && (
-                    <label className="flex items-center gap-2 flex-1 max-w-xs">
-                      <span className="text-white/50 text-xs font-medium uppercase whitespace-nowrap">
-                        Квест:
-                      </span>
-                      <select
-                        value={(node.action_data?.quest_id as number) ?? ''}
-                        onChange={(e) => {
-                          const qid = e.target.value ? Number(e.target.value) : null;
-                          updateNode(nodeIndex, 'action_data', qid ? { quest_id: qid } : null);
-                        }}
-                        className="input-underline !text-sm"
-                      >
-                        <option value="" className="bg-site-dark text-white">Выберите квест...</option>
-                        {npcQuests.map((q) => (
-                          <option key={q.id} value={q.id} className="bg-site-dark text-white">
-                            {q.title}
-                          </option>
-                        ))}
-                      </select>
-                      {npcQuests.length === 0 && (
-                        <span className="text-site-red text-xs whitespace-nowrap">Нет квестов</span>
-                      )}
-                    </label>
-                  )}
                 </div>
+
+                {/* FEAT-218: parameters of the action */}
+                {node.action_type && (
+                  <div className="flex flex-wrap gap-3 min-w-0">
+                    <DialogueActionDataEditor
+                      actionType={node.action_type}
+                      data={node.action_data}
+                      onChange={(d) => updateNode(nodeIndex, 'action_data', d)}
+                      npcQuests={npcQuests}
+                      npcQuestsError={npcQuestsError}
+                    />
+                  </div>
+                )}
 
                 {/* Options */}
                 <div className="flex flex-col gap-2">
