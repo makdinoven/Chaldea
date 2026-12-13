@@ -869,10 +869,37 @@ def _select_ids(factory: SessionFactory, sql: str, params: dict) -> List[int]:
         db.close()
 
 
+QUEST_EVENT_ESCORT = "escort_caravan"   # FEAT-219 quest objective event
+
+
+def escort_quest_key(escort_id: int, joined_at) -> str:
+    """FEAT-219 per-event source key: the escort row id + its ``joined_at`` stamp (never an AUTO_INCREMENT id alone)."""
+    return f"escort:{int(escort_id)}:{location_events.stamp(joined_at)}"
+
+
+def escort_group_ref(caravan_id: int, created_at) -> str:
+    """FEAT-221 ``meta.group_ref`` of an escort deed: one caravan run (``caravan:{id}:{created_at stamp}``), the same
+    for every escort of that caravan, so a party quest counts the escorted caravan once (solo quests ignore it)."""
+    return f"caravan:{int(caravan_id)}:{location_events.stamp(created_at)}"
+
+
+def _note_escort_quest_event(db: Session, escort_id: int, character_id: int, info) -> None:
+    """Queue ``escort_caravan`` for the claimed row; posted to locations-service only after the claim commits."""
+    location_events.note_quest_event(db, {
+        "character_id": int(character_id), "event_type": QUEST_EVENT_ESCORT, "target_id": None, "increment": 1,
+        "meta": {"from_region_id": int(info[3]) if info[3] else None,
+                 "to_region_id": int(info[4]) if info[4] else None,
+                 "contraband": bool(info[6]),
+                 "group_ref": escort_group_ref(info[1], info[8])},
+        "source_key": escort_quest_key(escort_id, info[7])})
+
+
 def reward_one(db: Session, escort_id: int, now: datetime, params) -> bool:
     """Rewards of one delivered escort. Faction points first (own commits, idempotent per event key), then ONE
     transaction: the ``rewards_done`` claim + reputation (seller + buyer region, ``echo=False``) + for a repelled raid
-    fought by him the defense reputation and fame. Publishes after the commit. False = nothing to do / claimed."""
+    fought by him the defense reputation and fame. Publishes after the commit. False = nothing to do / claimed.
+    FEAT-219: a successful claim (normal and smuggling run) queues the quest event ``escort_caravan`` (sent after the
+    commit by ``location_events``); FEAT-221 adds ``meta.group_ref`` (see :func:`escort_group_ref`)."""
     import faction_core as fc
     import faction_kills
     import faction_notify
@@ -884,7 +911,7 @@ def reward_one(db: Session, escort_id: int, now: datetime, params) -> bool:
 
     info = db.execute(text(
         "SELECT e.character_id, e.caravan_id, e.in_raid, c.from_region_id, c.to_region_id, c.group_code, "
-        "c.is_contraband "
+        "c.is_contraband, e.joined_at, c.created_at "
         "FROM econ_caravan_escorts e JOIN econ_caravans c ON c.id = e.caravan_id "
         "WHERE e.id = :id AND e.status = :s AND e.rewards_done = 0"),
         {"id": int(escort_id), "s": STATUS_DELIVERED}).first()
@@ -898,6 +925,8 @@ def reward_one(db: Session, escort_id: int, now: datetime, params) -> bool:
             claimed = db.execute(text(
                 "UPDATE econ_caravan_escorts SET rewards_done = 1 WHERE id = :id AND rewards_done = 0"),
                 {"id": int(escort_id)})
+            if (claimed.rowcount or 0) == 1:
+                _note_escort_quest_event(db, escort_id, cid, info)   # FEAT-219: smuggling escorts count too
             db.commit()
         except Exception:
             db.rollback()
@@ -912,6 +941,7 @@ def reward_one(db: Session, escort_id: int, now: datetime, params) -> bool:
             db.rollback()
             faction_notify.publish(faction.notices)
             return False
+        _note_escort_quest_event(db, escort_id, cid, info)
         regions = [r for r in dict.fromkeys([int(info[3]) if info[3] else None, int(info[4]) if info[4] else None])
                    if r and _region_exists(db, r)]
         defended = in_raid and caravan_crud.active_raid_status(db, caravan_id) == RAID_REPELLED

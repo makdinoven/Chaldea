@@ -1,0 +1,605 @@
+"""FEAT-219 §3.1 / FEAT-220 §3.3 — reusable requirement evaluator (quest-take requirements and dialogue
+option conditions).
+
+A requirement is a small typed record ``Requirement(kind, params)``. Quests build their list from their columns
+and ``quest_prerequisites`` (``quest_requirements``); dialogue options store the same records as JSON
+(``requirement_from_dict(raw, DIALOGUE_CONDITION_KINDS)``) and call ``evaluate(..., dialogue=True)``.
+
+Kinds (params):
+    quest_completed  {quest_id}                         — at least one ``completed`` row of that quest
+    min_level        {level}                            — ``characters.level`` >= level
+    reputation_tier  {tier, region_id?, npc_id?}        — reputation tier in the region (no region_id: the
+                                                          region of ``npc_id``'s location = the quest giver)
+    fame_tier        {tier}                             — fame tier (fame never decays)
+  dialogue conditions only (FEAT-220):
+    quest_active     {quest_id}                         — an ``active`` row of that quest
+    quest_stage      {quest_id, stage_id}               — the active row stands on that stage
+    quest_ending     {quest_id, stage_id}               — a ``completed`` row finished on that ending
+    has_item         {item_id, quantity=1}              — bag count (``character_inventory`` only) >= quantity
+  fail conditions only (FEAT-221 §3.2.1, together with has_item / quest_completed / quest_ending /
+  reputation_tier — ``FAIL_CONDITION_KINDS``):
+    npc_dead         {npc_id}                           — ``characters.npc_status = 'dead'`` (a deleted NPC is
+                                                          broken = unmet: a failure never comes from missing data)
+    jailed           {}                                 — ``characters.jailed_until`` in the future (FEAT-198)
+  virtual (FEAT-221 §3.4.2, never stored — shown on the NPC board of a party quest):
+    party_leader     {}                                 — the character leads a party of >= 2 accepted members
+  every record may carry ``not: true`` — the result is flipped and the negative text is used.
+
+Dialogue texts name the state («задание «X» выполнено» / «… ещё не выполнено»); a faction quest is «секретное
+задание» (its stage / ending titles are not shown either). A referenced quest / stage / item that no longer
+exists makes a dialogue condition UNMET whatever ``not`` says (an admin warning names it).
+
+Unknown tier codes and a reputation requirement without a resolvable region are OPEN and not listed (same
+rule as the FEAT-197 / FEAT-199 gates). Texts are Russian, without the «Нужно: » prefix; a prerequisite that
+is a faction quest is named «предыдущее задание» (secret factions' quests must not leak).
+
+All reads are lazy and cached per ``RequirementContext`` (one context per character and request): a whole
+NPC list / dialogue node costs at most one query per kind (``prefetch`` batches the ids of many lists). Read-only, no HTTP — safe inside any transaction.
+"""
+
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+import fame_read
+import party_read
+import reputation_core as rc
+import reputation_read
+
+logger = logging.getLogger(__name__)
+
+REQ_QUEST_COMPLETED = "quest_completed"
+REQ_MIN_LEVEL = "min_level"
+REQ_REPUTATION_TIER = "reputation_tier"
+REQ_FAME_TIER = "fame_tier"
+REQUIREMENT_KINDS = (REQ_QUEST_COMPLETED, REQ_MIN_LEVEL, REQ_REPUTATION_TIER, REQ_FAME_TIER)
+# FEAT-220 §3.3: dialogue option conditions (quest-take requirements keep using only the four above)
+REQ_QUEST_ACTIVE = "quest_active"
+REQ_QUEST_STAGE = "quest_stage"
+REQ_QUEST_ENDING = "quest_ending"
+REQ_HAS_ITEM = "has_item"
+DIALOGUE_CONDITION_KINDS = REQUIREMENT_KINDS + (REQ_QUEST_ACTIVE, REQ_QUEST_STAGE, REQ_QUEST_ENDING, REQ_HAS_ITEM)
+QUEST_KINDS = (REQ_QUEST_COMPLETED, REQ_QUEST_ACTIVE, REQ_QUEST_STAGE, REQ_QUEST_ENDING)
+STAGE_KINDS = (REQ_QUEST_STAGE, REQ_QUEST_ENDING)
+# FEAT-221 §3.2.1: fail conditions (any-of) — two new kinds + the FEAT-219/220 records that make sense there
+REQ_NPC_DEAD = "npc_dead"
+REQ_JAILED = "jailed"
+FAIL_CONDITION_KINDS = (REQ_NPC_DEAD, REQ_JAILED, REQ_HAS_ITEM, REQ_QUEST_COMPLETED, REQ_QUEST_ENDING,
+                        REQ_REPUTATION_TIER)
+# per-character kinds fail only that participant's row of a party run; world kinds are true for everyone
+FAIL_PERSONAL_KINDS = (REQ_JAILED, REQ_HAS_ITEM, REQ_REPUTATION_TIER)
+# FEAT-221 §3.4.2: virtual take requirement of a party quest (never stored)
+REQ_PARTY_LEADER = "party_leader"
+PARTY_LEADER_MIN_MEMBERS = 2  # = quest_party.PARTY_QUEST_MIN_PARTICIPANTS (no import: quest_party is above)
+NEGATE_KEY = "not"
+
+LOCKED_PREFIX = "Нужно: "
+LOCKED_SEPARATOR = "; "
+TEXT_LEVEL = "уровень {level}"
+TEXT_QUEST = "задание «{title}»"
+TEXT_QUEST_HIDDEN = "предыдущее задание"
+TEXT_REPUTATION = "репутация в крае: {name}"
+TEXT_FAME = "слава: {name}"
+# FEAT-220: dialogue texts (positive / with `not`)
+TEXT_QUEST_SECRET = "секретное задание"
+TEXT_QUEST_DONE = "{quest} выполнено"
+TEXT_QUEST_NOT_DONE = "{quest} ещё не выполнено"
+TEXT_QUEST_ACTIVE = "взято {quest}"
+TEXT_QUEST_NOT_ACTIVE = "{quest} не взято"
+TEXT_QUEST_STAGE = "{quest}: этап «{stage}»"
+TEXT_QUEST_NOT_STAGE = "{quest} не на этапе «{stage}»"
+TEXT_QUEST_STAGE_SECRET = "{quest}: нужный этап"
+TEXT_QUEST_NOT_STAGE_SECRET = "{quest} не на нужном этапе"
+TEXT_QUEST_ENDING = "{quest} завершено: «{ending}»"
+TEXT_QUEST_NOT_ENDING = "{quest} не завершено так: «{ending}»"
+TEXT_QUEST_ENDING_SECRET = "{quest} завершено нужным образом"
+TEXT_QUEST_NOT_ENDING_SECRET = "{quest} завершено не так"
+TEXT_ITEM = "предмет «{name}»"
+TEXT_ITEM_QTY = "предмет «{name}» ×{qty}"
+TEXT_NO_ITEM = "нет предмета «{name}»"
+TEXT_ITEM_LESS = "предмета «{name}» меньше {qty}"
+TEXT_LEVEL_BELOW = "уровень ниже {level}"
+TEXT_REPUTATION_BELOW = "репутация в крае ниже: {name}"
+TEXT_FAME_BELOW = "слава ниже: {name}"
+TEXT_UNAVAILABLE = "условие больше не выполнимо"  # a dangling reference (quest / stage / item deleted)
+# FEAT-221
+TEXT_NPC_DEAD = "погиб «{name}»"
+TEXT_NPC_ALIVE = "«{name}» жив"
+TEXT_JAILED = "вы попали в тюрьму"
+TEXT_NOT_JAILED = "вы не в тюрьме"
+TEXT_PARTY_LEADER = "лидер отряда (от {count} участников)"
+TEXT_NOT_PARTY_LEADER = "не лидер отряда"
+NPC_STATUS_DEAD = "dead"
+
+MIN_LEVEL_FLOOR = 1  # every character has level >= 1: «уровень 1» is not a requirement worth listing
+
+
+@dataclass(frozen=True)
+class Requirement:
+    kind: str
+    params: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RequirementResult:
+    kind: str
+    text: str
+    met: bool
+
+    def as_dict(self) -> dict:
+        return {"kind": self.kind, "text": self.text, "met": self.met}
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    """What an evaluator found: `met` before negation, the positive / negative texts; `broken` = a referenced
+    quest / stage / item is gone (unmet whatever `not` says)."""
+    met: bool
+    text: str
+    text_not: str = ""
+    broken: bool = False
+
+
+def requirement_from_dict(raw: dict, allowed: Sequence[str] = REQUIREMENT_KINDS) -> Optional[Requirement]:
+    """A stored JSON record ``{"kind": ..., ...params}`` -> Requirement (None for a kind outside `allowed`).
+    ``not`` stays in the params."""
+    if not isinstance(raw, dict) or raw.get("kind") not in allowed:
+        return None
+    return Requirement(raw["kind"], {k: v for k, v in raw.items() if k != "kind"})
+
+
+def _int(value) -> Optional[int]:
+    """A positive int id / amount from stored JSON, None when absent or malformed."""
+    try:
+        if value is None or isinstance(value, bool):
+            return None
+        number = int(value)
+        return number if number > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _in(prefix: str, ids: Sequence[int]) -> Tuple[str, dict]:
+    return ", ".join(f":{prefix}{i}" for i in range(len(ids))), {f"{prefix}{i}": v for i, v in enumerate(ids)}
+
+
+class RequirementContext:
+    """The character's state, read lazily once per kind (and once per region / NPC)."""
+
+    def __init__(self, session: AsyncSession, character_id: int, now: Optional[datetime] = None):
+        self.session = session
+        self.character_id = int(character_id)
+        # FEAT-221: the moment `jailed` is judged at (naive UTC; a seam for tests / the sweep)
+        self.now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+        self._level: Optional[int] = None
+        self._completed: Optional[set] = None
+        self._quest_infos: Dict[int, Tuple[Optional[str], Optional[int]]] = {}
+        self._fame: Optional[fame_read.FameGates] = None
+        self._rep_tiers: Optional[List[rc.Tier]] = None
+        self._rep_values: Dict[int, int] = {}
+        self._npc_regions: Dict[int, Optional[int]] = {}
+        # FEAT-220 (dialogue conditions)
+        self._active: Optional[Dict[int, Tuple[int, Optional[int]]]] = None
+        self._endings: Optional[set] = None
+        self._stages: Dict[int, Optional[tuple]] = {}
+        self._items: Dict[int, Optional[str]] = {}
+        self._held: Dict[int, int] = {}
+        # FEAT-221 (fail conditions, party quests)
+        self._npcs: Dict[int, Optional[Tuple[str, bool]]] = {}
+        self._jailed_until: Optional[datetime] = None
+        self._jailed_read = False
+        self._party: Optional[party_read.PartyInfo] = None
+        self._party_read = False
+
+    async def level(self) -> int:
+        if self._level is None:
+            row = (await self.session.execute(
+                text("SELECT level FROM characters WHERE id = :cid"), {"cid": self.character_id})).first()
+            self._level = int(row[0]) if row is not None and row[0] is not None else MIN_LEVEL_FLOOR
+        return self._level
+
+    async def completed_quest_ids(self) -> set:
+        if self._completed is None:
+            rows = (await self.session.execute(
+                text("SELECT DISTINCT quest_id FROM character_quests "
+                     "WHERE character_id = :cid AND status = 'completed'"),
+                {"cid": self.character_id})).fetchall()
+            self._completed = {int(r[0]) for r in rows}
+        return self._completed
+
+    async def quest_infos(self, quest_ids: Iterable[int]) -> Dict[int, Tuple[Optional[str], Optional[int]]]:
+        """{quest_id: (title, faction_id)} — missing ids are fetched in one query."""
+        missing = sorted({int(q) for q in quest_ids} - set(self._quest_infos))
+        if missing:
+            placeholders = ", ".join(f":rq{i}" for i in range(len(missing)))
+            params = {f"rq{i}": q for i, q in enumerate(missing)}
+            rows = (await self.session.execute(
+                text(f"SELECT id, title, faction_id FROM quests WHERE id IN ({placeholders})"), params)).fetchall()
+            found = {int(r[0]): (r[1], r[2]) for r in rows}
+            for q in missing:
+                self._quest_infos[q] = found.get(q, (None, None))
+        return self._quest_infos
+
+    async def active_quests(self) -> Dict[int, Tuple[int, Optional[int]]]:
+        """{quest_id: (character_quest_id, current_stage_id)} of the character's ACTIVE quests. FEAT-221: an
+        overdue row (deadline passed at `now`, not formally failed yet) is not active."""
+        if self._active is None:
+            rows = (await self.session.execute(
+                text("SELECT quest_id, id, current_stage_id FROM character_quests "
+                     "WHERE character_id = :cid AND status = 'active' "
+                     "AND (deadline_at IS NULL OR deadline_at > :now) ORDER BY id"),
+                {"cid": self.character_id, "now": self.now})).fetchall()
+            self._active = {int(r[0]): (int(r[1]), int(r[2]) if r[2] is not None else None) for r in rows}
+        return self._active
+
+    async def completed_endings(self) -> set:
+        """{(quest_id, ending_stage_id)} of the character's completed staged quests."""
+        if self._endings is None:
+            rows = (await self.session.execute(
+                text("SELECT DISTINCT quest_id, ending_stage_id FROM character_quests "
+                     "WHERE character_id = :cid AND status = 'completed' AND ending_stage_id IS NOT NULL"),
+                {"cid": self.character_id})).fetchall()
+            self._endings = {(int(r[0]), int(r[1])) for r in rows}
+        return self._endings
+
+    async def stages(self, stage_ids: Iterable[int]) -> Dict[int, Optional[tuple]]:
+        """{stage_id: (quest_id, title, ending_title, is_ending) | None} — missing ids fetched in one query."""
+        missing = sorted({int(s) for s in stage_ids} - set(self._stages))
+        if missing:
+            placeholders, params = _in("rs", missing)
+            rows = (await self.session.execute(
+                text(f"SELECT id, quest_id, title, ending_title, is_ending FROM quest_stages "
+                     f"WHERE id IN ({placeholders})"), params)).fetchall()
+            found = {int(r[0]): (int(r[1]), r[2], r[3], bool(r[4])) for r in rows}
+            for sid in missing:
+                self._stages[sid] = found.get(sid)
+        return self._stages
+
+    async def item_names(self, item_ids: Iterable[int]) -> Dict[int, Optional[str]]:
+        """{item_id: name | None (item gone)} — missing ids fetched in one query."""
+        missing = sorted({int(i) for i in item_ids} - set(self._items))
+        if missing:
+            placeholders, params = _in("ri", missing)
+            rows = (await self.session.execute(
+                text(f"SELECT id, name FROM items WHERE id IN ({placeholders})"), params)).fetchall()
+            found = {int(r[0]): (r[1] or "") for r in rows}
+            for iid in missing:
+                self._items[iid] = found.get(iid)
+        return self._items
+
+    async def held(self, item_ids: Iterable[int]) -> Dict[int, int]:
+        """{item_id: count in the BAG} (``character_inventory`` only — the same rule as ``collect``; equipment,
+        camp backpack, house and auction do not count). Missing ids fetched in one grouped query."""
+        missing = sorted({int(i) for i in item_ids} - set(self._held))
+        if missing:
+            placeholders, params = _in("rh", missing)
+            params["cid"] = self.character_id
+            rows = (await self.session.execute(
+                text(f"SELECT item_id, COALESCE(SUM(quantity), 0) FROM character_inventory "
+                     f"WHERE character_id = :cid AND item_id IN ({placeholders}) GROUP BY item_id"),
+                params)).fetchall()
+            found = {int(r[0]): int(r[1] or 0) for r in rows}
+            for iid in missing:
+                self._held[iid] = found.get(iid, 0)
+        return self._held
+
+    async def npc_states(self, npc_ids: Iterable[int]) -> Dict[int, Optional[Tuple[str, bool]]]:
+        """{npc_id: (name, is_dead) | None (no such NPC)} — missing ids fetched in one query."""
+        missing = sorted({int(n) for n in npc_ids} - set(self._npcs))
+        if missing:
+            placeholders, params = _in("rn", missing)
+            rows = (await self.session.execute(
+                text(f"SELECT id, name, npc_status FROM characters WHERE is_npc = 1 AND id IN ({placeholders})"),
+                params)).fetchall()
+            found = {int(r[0]): (r[1] or "", r[2] == NPC_STATUS_DEAD) for r in rows}
+            for nid in missing:
+                self._npcs[nid] = found.get(nid)
+        return self._npcs
+
+    async def jailed_until(self) -> Optional[datetime]:
+        """``characters.jailed_until`` (naive UTC) or None. A missing column (character-service migration not
+        applied yet) reads as "not jailed" — a failure never comes from missing data."""
+        if not self._jailed_read:
+            self._jailed_read = True
+            try:
+                row = (await self.session.execute(
+                    text("SELECT jailed_until FROM characters WHERE id = :cid"), {"cid": self.character_id})).first()
+            except SQLAlchemyError as exc:
+                logger.warning("characters.jailed_until недоступен: %s", exc)
+                row = None
+            self._jailed_until = _naive_utc(row[0]) if row is not None else None
+        return self._jailed_until
+
+    async def party(self) -> Optional["party_read.PartyInfo"]:
+        """The character's accepted party (FEAT-221), read once."""
+        if not self._party_read:
+            self._party_read = True
+            self._party = await party_read.party_of(self.session, self.character_id)
+        return self._party
+
+    async def fame(self) -> fame_read.FameGates:
+        if self._fame is None:
+            tiers = await fame_read.load_fame_tiers(self.session)
+            self._fame = fame_read.FameGates(await fame_read.fame_value(self.session, self.character_id), tiers)
+        return self._fame
+
+    async def reputation_tiers(self) -> List[rc.Tier]:
+        if self._rep_tiers is None:
+            self._rep_tiers = await reputation_read.load_tiers(self.session)
+        return self._rep_tiers
+
+    async def reputation_value(self, region_id: int) -> int:
+        if region_id not in self._rep_values:
+            self._rep_values[region_id] = await reputation_read.effective_value(
+                self.session, self.character_id, region_id)
+        return self._rep_values[region_id]
+
+    async def npc_region(self, npc_id: Optional[int]) -> Optional[int]:
+        """Region of the NPC's current location (None without NPC / location / region)."""
+        if not npc_id:
+            return None
+        npc_id = int(npc_id)
+        if npc_id not in self._npc_regions:
+            _code, location_id = await reputation_read.npc_gate(self.session, npc_id)
+            self._npc_regions[npc_id] = await reputation_read.location_region(self.session, location_id)
+        return self._npc_regions[npc_id]
+
+
+def _naive_utc(value) -> Optional[datetime]:
+    """A DATETIME column value (aiomysql: datetime; SQLite: ISO string) as naive UTC, None when unreadable."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is not None:
+        value = (value - value.utcoffset()).replace(tzinfo=None)
+    return value
+
+
+# ----------------------------------------------------------------------------------------------- evaluators
+
+def _negated(params: dict) -> bool:
+    return params.get(NEGATE_KEY) is True
+
+
+async def _quest_label(ctx: RequirementContext, quest_id: int, dialogue: bool) -> Tuple[Optional[str], bool]:
+    """(label, secret): «задание «X»» / «секретное задание» (dialogue) or «предыдущее задание» (take
+    requirements) for a faction or unknown quest. Label None = the quest no longer exists."""
+    title, faction_id = (await ctx.quest_infos([quest_id]))[quest_id]
+    if title and not faction_id:
+        return TEXT_QUEST.format(title=title), False
+    hidden = TEXT_QUEST_SECRET if dialogue else TEXT_QUEST_HIDDEN
+    return (hidden if title else None), True
+
+
+def _broken(text_: str = TEXT_UNAVAILABLE) -> _Outcome:
+    return _Outcome(False, text_, text_, broken=True)
+
+
+async def _eval_quest_completed(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    quest_id = _int(params.get("quest_id"))
+    if quest_id is None:
+        return _broken()
+    label, _secret = await _quest_label(ctx, quest_id, dialogue)
+    met = quest_id in await ctx.completed_quest_ids()
+    if not dialogue:  # FEAT-219 take requirement: the label alone
+        return _Outcome(met, label or TEXT_QUEST_HIDDEN)
+    if label is None:
+        return _broken()
+    return _Outcome(met, TEXT_QUEST_DONE.format(quest=label), TEXT_QUEST_NOT_DONE.format(quest=label))
+
+
+async def _eval_quest_active(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    quest_id = _int(params.get("quest_id"))
+    label = (await _quest_label(ctx, quest_id, True))[0] if quest_id is not None else None
+    if label is None:
+        return _broken()
+    met = quest_id in await ctx.active_quests()
+    return _Outcome(met, TEXT_QUEST_ACTIVE.format(quest=label), TEXT_QUEST_NOT_ACTIVE.format(quest=label))
+
+
+async def _quest_and_stage(ctx: RequirementContext, params: dict):
+    """(quest_id, stage_id, label, secret, stage row) or None when the quest / stage (of that quest) is gone."""
+    quest_id, stage_id = _int(params.get("quest_id")), _int(params.get("stage_id"))
+    if quest_id is None or stage_id is None:
+        return None
+    label, secret = await _quest_label(ctx, quest_id, True)
+    stage = (await ctx.stages([stage_id]))[stage_id]
+    if label is None or stage is None or stage[0] != quest_id:
+        return None
+    return quest_id, stage_id, label, secret, stage
+
+
+async def _eval_quest_stage(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    found = await _quest_and_stage(ctx, params)
+    if found is None:
+        return _broken()
+    quest_id, stage_id, label, secret, stage = found
+    active = (await ctx.active_quests()).get(quest_id)
+    met = active is not None and active[1] == stage_id
+    if secret:
+        return _Outcome(met, TEXT_QUEST_STAGE_SECRET.format(quest=label),
+                        TEXT_QUEST_NOT_STAGE_SECRET.format(quest=label))
+    return _Outcome(met, TEXT_QUEST_STAGE.format(quest=label, stage=stage[1]),
+                    TEXT_QUEST_NOT_STAGE.format(quest=label, stage=stage[1]))
+
+
+async def _eval_quest_ending(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    found = await _quest_and_stage(ctx, params)
+    if found is None:
+        return _broken()
+    quest_id, stage_id, label, secret, stage = found
+    met = (quest_id, stage_id) in await ctx.completed_endings()
+    if secret:
+        return _Outcome(met, TEXT_QUEST_ENDING_SECRET.format(quest=label),
+                        TEXT_QUEST_NOT_ENDING_SECRET.format(quest=label))
+    ending = stage[2] or stage[1]
+    return _Outcome(met, TEXT_QUEST_ENDING.format(quest=label, ending=ending),
+                    TEXT_QUEST_NOT_ENDING.format(quest=label, ending=ending))
+
+
+async def _eval_has_item(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    item_id = _int(params.get("item_id"))
+    if item_id is None:
+        return _broken()
+    quantity = _int(params.get("quantity")) or 1
+    name = (await ctx.item_names([item_id]))[item_id]
+    if name is None:
+        return _broken()
+    met = (await ctx.held([item_id]))[item_id] >= quantity
+    if quantity > 1:
+        return _Outcome(met, TEXT_ITEM_QTY.format(name=name, qty=quantity), TEXT_ITEM_LESS.format(name=name, qty=quantity))
+    return _Outcome(met, TEXT_ITEM.format(name=name), TEXT_NO_ITEM.format(name=name))
+
+
+async def _eval_min_level(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    level = _int(params.get("level")) or MIN_LEVEL_FLOOR
+    if level <= MIN_LEVEL_FLOOR and not _negated(params):
+        return None
+    return _Outcome(await ctx.level() >= level, TEXT_LEVEL.format(level=level),
+                    TEXT_LEVEL_BELOW.format(level=level))
+
+
+async def _eval_reputation_tier(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    code = params.get("tier")
+    if not code:
+        return None
+    region_id = params.get("region_id") or await ctx.npc_region(params.get("npc_id"))
+    if not region_id:
+        return None  # a quest giver / dialogue NPC without a region = no reputation gate (FEAT-197)
+    tiers = await ctx.reputation_tiers()
+    tier = rc.tier_by_code(code, tiers)
+    if tier is None:
+        return None
+    met = rc.meets(await ctx.reputation_value(int(region_id)), code, tiers)
+    return _Outcome(met, TEXT_REPUTATION.format(name=tier.name), TEXT_REPUTATION_BELOW.format(name=tier.name))
+
+
+async def _eval_fame_tier(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    code = params.get("tier")
+    if not code:
+        return None
+    gates = await ctx.fame()
+    tier = fame_read.tier_by_code(code, gates.tiers)
+    if tier is None:
+        return None
+    return _Outcome(gates.reason(code) is None, TEXT_FAME.format(name=tier.name),
+                    TEXT_FAME_BELOW.format(name=tier.name))
+
+
+async def _eval_npc_dead(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    npc_id = _int(params.get("npc_id"))
+    if npc_id is None:
+        return _broken()
+    state = (await ctx.npc_states([npc_id]))[npc_id]
+    if state is None:
+        return _broken()  # a deleted NPC never fails a quest (the admin editor warns)
+    name, dead = state
+    return _Outcome(dead, TEXT_NPC_DEAD.format(name=name), TEXT_NPC_ALIVE.format(name=name))
+
+
+async def _eval_jailed(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    until = await ctx.jailed_until()
+    return _Outcome(until is not None and until > ctx.now, TEXT_JAILED, TEXT_NOT_JAILED)
+
+
+async def _eval_party_leader(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    party = await ctx.party()
+    met = (party is not None and party.leader_character_id == ctx.character_id
+           and len(party.members) >= PARTY_LEADER_MIN_MEMBERS)
+    return _Outcome(met, TEXT_PARTY_LEADER.format(count=PARTY_LEADER_MIN_MEMBERS), TEXT_NOT_PARTY_LEADER)
+
+
+_EVALUATORS = {
+    REQ_QUEST_COMPLETED: _eval_quest_completed,
+    REQ_MIN_LEVEL: _eval_min_level,
+    REQ_REPUTATION_TIER: _eval_reputation_tier,
+    REQ_FAME_TIER: _eval_fame_tier,
+    REQ_QUEST_ACTIVE: _eval_quest_active,
+    REQ_QUEST_STAGE: _eval_quest_stage,
+    REQ_QUEST_ENDING: _eval_quest_ending,
+    REQ_HAS_ITEM: _eval_has_item,
+    REQ_NPC_DEAD: _eval_npc_dead,      # FEAT-221
+    REQ_JAILED: _eval_jailed,          # FEAT-221
+    REQ_PARTY_LEADER: _eval_party_leader,  # FEAT-221 (virtual)
+}
+
+
+async def prefetch(ctx: RequirementContext, requirements: Iterable[Requirement]) -> None:
+    """Warm the context for many requirement lists at once (a whole dialogue node): one query per kind of
+    read (quest titles, stages, item names, bag counts)."""
+    quest_ids, stage_ids, item_ids, npc_ids = set(), set(), set(), set()
+    for r in requirements:
+        if r.kind == REQ_NPC_DEAD and _int(r.params.get("npc_id")) is not None:
+            npc_ids.add(_int(r.params.get("npc_id")))
+        if r.kind in QUEST_KINDS and _int(r.params.get("quest_id")) is not None:
+            quest_ids.add(_int(r.params.get("quest_id")))
+        if r.kind in STAGE_KINDS and _int(r.params.get("stage_id")) is not None:
+            stage_ids.add(_int(r.params.get("stage_id")))
+        if r.kind == REQ_HAS_ITEM and _int(r.params.get("item_id")) is not None:
+            item_ids.add(_int(r.params.get("item_id")))
+    if quest_ids:
+        await ctx.quest_infos(quest_ids)
+    if stage_ids:
+        await ctx.stages(stage_ids)
+    if item_ids:
+        await ctx.item_names(item_ids)
+        await ctx.held(item_ids)
+    if npc_ids:
+        await ctx.npc_states(npc_ids)
+
+
+async def evaluate(
+    ctx: RequirementContext, requirements: Sequence[Requirement], dialogue: bool = False,
+) -> List[RequirementResult]:
+    """Results in the given order; open / not applicable requirements (see module doc) are left out.
+    `dialogue` = dialogue-option texts (state named: «… выполнено»); ``not`` is honoured for every kind."""
+    await prefetch(ctx, requirements)
+    results: List[RequirementResult] = []
+    for requirement in requirements:
+        evaluator = _EVALUATORS.get(requirement.kind)
+        if evaluator is None:
+            continue
+        outcome = await evaluator(ctx, requirement.params, dialogue)
+        if outcome is None:
+            continue
+        negate = _negated(requirement.params)
+        text_ = (outcome.text_not or outcome.text) if negate else outcome.text
+        met = False if outcome.broken else (outcome.met != negate)
+        results.append(RequirementResult(requirement.kind, text_, met))
+    return results
+
+
+def quest_requirements(quest, prerequisite_ids: Sequence[int]) -> List[Requirement]:
+    """Adapter: a quest's own requirements — level, previous quests, reputation in the quest giver's region,
+    fame. (The faction gate and the NPC-level reputation gate stay separate: they come first and keep their
+    texts.)"""
+    requirements = [Requirement(REQ_MIN_LEVEL, {"level": quest.min_level or MIN_LEVEL_FLOOR})]
+    requirements += [Requirement(REQ_QUEST_COMPLETED, {"quest_id": int(q)}) for q in prerequisite_ids]
+    if quest.min_reputation_tier:
+        requirements.append(Requirement(REQ_REPUTATION_TIER, {"tier": quest.min_reputation_tier,
+                                                              "npc_id": quest.npc_id}))
+    if quest.min_fame_tier:
+        requirements.append(Requirement(REQ_FAME_TIER, {"tier": quest.min_fame_tier}))
+    return requirements
+
+
+def party_leader_requirement() -> Requirement:
+    """FEAT-221 §3.4.2: the virtual take requirement of a party quest (board `requirements` / `locked_reason`)."""
+    return Requirement(REQ_PARTY_LEADER, {})
+
+
+def locked_reason(results: Sequence[RequirementResult]) -> Optional[str]:
+    """«Нужно: уровень 5; задание «Знак Скитальцев»» from the unmet results, None when all are met."""
+    unmet = [r.text for r in results if not r.met]
+    return LOCKED_PREFIX + LOCKED_SEPARATOR.join(unmet) if unmet else None

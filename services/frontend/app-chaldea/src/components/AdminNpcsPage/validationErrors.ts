@@ -46,3 +46,26 @@ export const describeListLoc =
     const index = at >= 0 ? loc[at + 1] : undefined;
     return typeof index === 'number' ? `${label} ${index + 1}` : null;
   };
+
+/** FEAT-220: the `{loc, msg}` entries of a 422 list (empty for anything else) — for inline, per-row errors. */
+export const validationEntries = (error: unknown): { loc: (string | number)[]; msg: string }[] => {
+  if (!axios.isAxiosError(error) || error.response?.status !== 422) return [];
+  const detail = (error.response.data as { detail?: unknown } | undefined)?.detail;
+  if (!Array.isArray(detail)) return [];
+  return (detail as ValidationEntry[])
+    .filter((d) => Array.isArray(d?.loc) && typeof d?.msg === 'string' && d.msg.trim())
+    .map((d) => ({ loc: d.loc as (string | number)[], msg: String(d.msg) }));
+};
+
+/**
+ * FEAT-220: nested rows — `['body','nodes',1,'options',0,'conditions',2]` → «Узел 2, ответ 1, условие 3».
+ * Levels are matched in order; a level that is not in the path is skipped. Null when none matched.
+ */
+export const describeNestedLoc =
+  (...levels: [listName: string, label: string][]) =>
+  (loc: (string | number)[]): string | null => {
+    const parts = levels
+      .map(([listName, label]) => describeListLoc(listName, label)(loc))
+      .filter((p): p is string => p !== null);
+    return parts.length ? parts.join(', ') : null;
+  };

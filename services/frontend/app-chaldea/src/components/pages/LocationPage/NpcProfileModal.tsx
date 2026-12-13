@@ -122,15 +122,20 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
   useEffect(() => {
     const checkQuests = async () => {
       try {
-        const [questsRes, dqRes] = await Promise.allSettled([
+        const [questsRes, dqRes, turnInsRes] = await Promise.allSettled([
           characterId
             ? axios.get(`${BASE_URL}/locations/npcs/${npcId}/quests`, { params: { character_id: characterId } })
             : Promise.resolve({ data: [] }),
           axios.get<number[]>(`${BASE_URL}/locations/npcs/${npcId}/dialogue-quest-ids`),
+          // FEAT-219: an NPC that only takes quests back still needs the «Задания» button
+          characterId
+            ? axios.get(`${BASE_URL}/locations/npcs/${npcId}/turn-ins`, { params: { character_id: characterId } })
+            : Promise.resolve({ data: [] }),
         ]);
         const hasAvailable = questsRes.status === 'fulfilled' && Array.isArray(questsRes.value.data) && questsRes.value.data.length > 0;
         const hasDialogueQuests = dqRes.status === 'fulfilled' && Array.isArray(dqRes.value.data) && dqRes.value.data.length > 0;
-        setHasQuests(hasAvailable || hasDialogueQuests);
+        const hasTurnIns = turnInsRes.status === 'fulfilled' && Array.isArray(turnInsRes.value.data) && turnInsRes.value.data.length > 0;
+        setHasQuests(hasAvailable || hasDialogueQuests || hasTurnIns);
       } catch {
         setHasQuests(false);
       }

@@ -512,6 +512,7 @@ workshop), `furniture_sleep_bonus`, `furniture_storage_stacks`, `furniture_xp_bo
 - `character-attributes-service:8002` -> POST `/attributes/internal/{id}/reconcile-perks` (после equip/unequip, sync и async варианты; FEAT-169: с `X-Internal-Token`)
 - `character-service:8005` -> POST `/characters/internal/evaluate-titles` (после equip/unequip)
 - ~~`locations-service:8006` -> POST `/locations/quests/internal/auto-progress` (событие `collect`)~~ — **удалено в FEAT-218**: цель «Собрать» теперь считает предметы, лежащие в сумке (locations-service читает `character_inventory` сам), выдача предмета никаких квестовых событий не шлёт
+- `locations-service:8006` -> POST `/locations/quests/internal/auto-progress/batch` (**FEAT-219**, модуль `quest_events.py`): после успешного коммита `POST /crafting/{cid}/craft` и `POST /crafting/{cid}/refine` — `BackgroundTasks`, sync `httpx.Client`, таймаут 5 с, `X-Internal-Token`. Тело `{events: [{event_type: "craft_item", character_id, target_id: <предмет-результат>, increment: <кол-во результата>, meta: {profession_id, recipe_id (null у переработки), kind: "craft"|"refine"}}]}`, без `source_key` (один вызов на крафт). Неудачный крафт/переработка ничего не шлёт; не-200 и сетевые ошибки — WARNING (только статус/тип ошибки), крафт не ломается. В тестах отправка заглушена autouse-фикстурой `conftest.py`; проверки — `tests/test_quest_craft_events.py`
 
 ### ⚠️ Правило: никаких блокирующих HTTP-вызовов в `async def` (ревью #5 FEAT-168)
 

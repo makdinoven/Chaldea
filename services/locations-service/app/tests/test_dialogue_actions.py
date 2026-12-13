@@ -76,7 +76,11 @@ _DDL = (
 )
 
 _MODELS = (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
-           models.DialogueTree, models.DialogueNode, models.DialogueOption, models.DialogueNodeClaim)
+           models.DialogueTree, models.DialogueNode, models.DialogueOption, models.DialogueNodeClaim,
+           # FEAT-219: read by the player quest crud (requirements, reward options)
+           models.QuestPrerequisite, models.QuestRewardOption,
+           # FEAT-220: stages / stage path; dialogue options are scanned for quest references
+           models.QuestStage, models.CharacterQuestStage)
 
 
 @pytest.fixture()

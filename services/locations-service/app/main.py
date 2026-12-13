@@ -24,6 +24,10 @@ import faction_read
 import sea_read
 import visibility
 import activity_lock
+import quest_notify
+import quest_stages
+import quest_failure
+import quest_party
 from database import get_db, async_session
 from fastapi.middleware.cors import CORSMiddleware
 from auth_http import (
@@ -129,13 +133,49 @@ async def _auto_progress_quest(
     with an open InnoDB transaction (metadata lock) whenever no quest progressed and nothing was committed.
     `session` is kept in the signature for the callers and is not used.
     """
+    stage_transitions: list = []  # FEAT-220: «Новый этап»
     try:
         async with async_session() as own_session:
-            await crud.auto_progress_quests(
+            updated = await crud.auto_progress_quests(
                 own_session, character_id, event_type, increment, target_id, meta,
+                transitions_out=stage_transitions,
             )
     except Exception as e:
         logger.warning(f"Quest auto-progress error for char {character_id}, event {event_type}: {e}")
+        return
+    # FEAT-219 §3.5: «Цель выполнена» / «можно сдать» after the commit (errors swallowed inside)
+    if isinstance(updated, list):
+        await quest_notify.notify_transitions(
+            [u for u in updated if u.get("just_completed")] + stage_transitions)
+
+
+async def _emit_quest_events(character_id: int, events: list, source_key: Optional[str] = None) -> None:
+    """FEAT-219: in-process quest events (one batch, one transaction) — same contract as
+    `_auto_progress_quest`: own session, errors swallowed, notifications after the commit.
+    Every event: {event_type, increment?, target_id?, meta?, source_key?}; `character_id` is filled in."""
+    transitions: list = []
+    try:
+        async with async_session() as own_session:
+            await crud.process_quest_event_batch(
+                own_session, source_key, [{"character_id": character_id, **e} for e in events], transitions)
+    except Exception as e:
+        logger.warning(f"Quest events error for char {character_id}: {e}")
+        return
+    await quest_notify.notify_transitions(transitions)
+
+
+def _post_quest_events(location_id: int, char_count: int, gates: list) -> list:
+    """FEAT-218/219: quest events of one created RP post (counters + `rp_post` with its intents)."""
+    return [
+        {"event_type": "write_posts"},
+        {"event_type": "write_post_in_location", "target_id": location_id},
+        {"event_type": "write_chars", "increment": char_count},
+        {"event_type": "write_chars_in_location", "increment": char_count, "target_id": location_id},
+        {"event_type": "rp_post", "target_id": location_id,
+         "meta": {"chars": char_count,
+                  "intents": [{"action_type": g["action_type"], "targets": list(g.get("targets") or [])}
+                              for g in (gates or [])]}},
+    ]
 
 
 async def _count_unique_locations(session: AsyncSession, character_id: int) -> int:
@@ -187,6 +227,39 @@ app.add_middleware(
 )
 
 router = APIRouter(prefix="/locations")
+
+
+# FEAT-221 §3.3: background quest sweep (expiry / fail conditions on time for offline players). Kill switch
+# QUEST_SWEEP_ENABLED, period QUEST_SWEEP_SECONDS; never under pytest. Correctness never depends on it.
+@app.on_event("startup")
+async def _start_quest_sweep():
+    if quest_failure.sweep_enabled():
+        app.state.quest_sweep_task = asyncio.create_task(quest_failure.sweep_loop())
+    else:
+        logger.info("Quest sweep disabled")
+
+
+@app.on_event("shutdown")
+async def _stop_quest_sweep():
+    task = getattr(app.state, "quest_sweep_task", None)
+    if task is not None:
+        task.cancel()
+
+
+async def _refresh_quests(session: AsyncSession, character_id: int) -> list:
+    """FEAT-221 §3.2.1: the lazy pass of a player read / write path — overdue rows and rows with a met fail
+    condition are failed (committed inside), then notified. Returns the failures."""
+    failures = await quest_failure.refresh_character(session, character_id, crud._utcnow())
+    if failures:
+        await quest_notify.notify_failures(failures)
+    return failures
+
+
+def _own_failure(failures: list, character_id: int, quest_id: int) -> Optional[dict]:
+    for f in failures or []:
+        if int(f["character_id"]) == int(character_id) and int(f["quest_id"]) == int(quest_id):
+            return f
+    return None
 
 
 async def verify_character_ownership(db: AsyncSession, character_id: int, user_id: int):
@@ -434,6 +507,11 @@ async def locations_lookup(
 async def districts_lookup(session: AsyncSession = Depends(get_db)):
     data = await crud.get_districts_lookup(session)
     return data
+
+@router.get("/regions/lookup", response_model=List[schemas.RegionLookup])
+async def regions_lookup(session: AsyncSession = Depends(get_db)):
+    """FEAT-219: all regions (id, name) — the region picker of the quest editor. Public, like districts."""
+    return await crud.get_regions_lookup(session)
 
 @router.get("/countries/lookup", response_model=List[schemas.CountryLookup])
 async def countries_lookup(session: AsyncSession = Depends(get_db)):
@@ -1162,21 +1240,11 @@ async def create_new_post(
         _track_cumulative_stats, post_data.character_id, {"total_posts": 1}
     )
 
-    # Quest auto-progress: write_posts, write_post_in_location, write_chars, write_chars_in_location
+    # Quest auto-progress (FEAT-219: one in-process batch — post counters + `rp_post` with the intents).
+    # `char_count` here is the XP count of calculate_post_xp — the same plain-text length as above.
     background_tasks.add_task(
-        _auto_progress_quest, session, post_data.character_id, "write_posts"
-    )
-    background_tasks.add_task(
-        _auto_progress_quest, session, post_data.character_id,
-        "write_post_in_location", 1, post_data.location_id,
-    )
-    background_tasks.add_task(
-        _auto_progress_quest, session, post_data.character_id,
-        "write_chars", char_count,
-    )
-    background_tasks.add_task(
-        _auto_progress_quest, session, post_data.character_id,
-        "write_chars_in_location", char_count, post_data.location_id,
+        _emit_quest_events, post_data.character_id,
+        _post_quest_events(post_data.location_id, char_count, gate_list),
     )
 
     return result
@@ -1745,20 +1813,10 @@ async def move_and_post(
     # Post-related quest progress
     plain_text = crud.strip_html_tags(movement.content)
     move_char_count = len(plain_text)
+    # FEAT-219: one in-process batch — post counters + `rp_post` with the post's intents
     background_tasks.add_task(
-        _auto_progress_quest, session, movement.character_id, "write_posts"
-    )
-    background_tasks.add_task(
-        _auto_progress_quest, session, movement.character_id,
-        "write_post_in_location", 1, destination_location_id,
-    )
-    background_tasks.add_task(
-        _auto_progress_quest, session, movement.character_id,
-        "write_chars", move_char_count,
-    )
-    background_tasks.add_task(
-        _auto_progress_quest, session, movement.character_id,
-        "write_chars_in_location", move_char_count, destination_location_id,
+        _emit_quest_events, movement.character_id,
+        _post_quest_events(destination_location_id, move_char_count, mp_gates),
     )
 
     return _post_response(new_post, law_arrival)
@@ -2710,9 +2768,9 @@ async def create_dialogue_tree(
     session: AsyncSession = Depends(get_db),
     admin: UserRead = Depends(get_admin_user),
 ):
-    """Create a dialogue tree with nodes and options."""
+    """Create a dialogue tree with nodes and options (+ FEAT-220 option conditions / branch effects)."""
     tree = await crud.create_dialogue_tree(session, body.dict())
-    return tree
+    return await crud.dialogue_tree_view(session, tree)
 
 
 @router.get("/admin/dialogues", response_model=List[schemas.DialogueTreeListItem])
@@ -2736,7 +2794,7 @@ async def get_dialogue_tree(
     tree = await crud.get_dialogue_tree(session, tree_id)
     if not tree:
         raise HTTPException(status_code=404, detail="Дерево диалога не найдено")
-    return tree
+    return await crud.dialogue_tree_view(session, tree)  # FEAT-220: + warnings
 
 
 @router.put("/admin/dialogues/{tree_id}", response_model=schemas.DialogueTreeRead)
@@ -2747,10 +2805,13 @@ async def update_dialogue_tree(
     admin: UserRead = Depends(get_admin_user),
 ):
     """Update a dialogue tree (replace all nodes/options if provided)."""
-    tree = await crud.update_dialogue_tree(session, tree_id, body.dict(exclude_unset=True))
+    data = body.dict(exclude_unset=True)
+    if data.get("nodes") is not None:
+        data["nodes"] = [node.dict() for node in body.nodes]  # FEAT-220: full option dicts (defaults included)
+    tree = await crud.update_dialogue_tree(session, tree_id, data)
     if not tree:
         raise HTTPException(status_code=404, detail="Дерево диалога не найдено")
-    return tree
+    return await crud.dialogue_tree_view(session, tree)  # FEAT-220: + warnings
 
 
 @router.delete("/admin/dialogues/{tree_id}")
@@ -2809,10 +2870,18 @@ async def get_npc_dialogue(
         # FEAT-218 R6: opening the dialogue counts for `talk_to` — only the owner's own read (an admin
         # looking at someone's dialogue must not progress their quest), after the gate and tier checks.
         if current_user is not None and await _owns_character(session, character_id, current_user.id):
+            # FEAT-221: overdue / doomed quests fail before the talk counts and the options are filtered
+            await _refresh_quests(session, character_id)
             await _auto_progress_quest(session, character_id, "talk_to", 1, npc_id)
+            # FEAT-220: `talk_to` committed in its own session — end this read snapshot so the deliveries,
+            # turn-ins and option conditions below see it (a stage it finished changes the options)
+            await session.commit()
             # FEAT-218 R7: items this NPC is waiting for (own character only)
             node_data["deliveries"] = await crud.get_npc_deliveries(session, character_id, npc_id)
-    return node_data
+            # FEAT-219 §3.2: quests turned in at this NPC (own character only)
+            node_data["turn_ins"] = await crud.get_npc_turn_in_offers(session, character_id, npc_id)
+    # FEAT-220 §3.3: options with conditions / a branch — per character (hidden or locked), none without one
+    return await crud.filter_dialogue_options(session, node_data, character_id, npc_id)
 
 
 async def _owns_character(session: AsyncSession, character_id: int, user_id: int) -> bool:
@@ -2849,10 +2918,17 @@ async def choose_dialogue_option(
 
     FEAT-198: an optional `character_id` closes the activity-lock gap (jail, guard encounter,
     dungeon, ...) — when sent, ownership is verified and a locked character gets 409.
+
+    FEAT-220: plain answers keep the behaviour above. An answer with conditions / a branch effect needs
+    `character_id` (400 «Выберите персонажа»), the `npc_dialogue` intent post + NPC reputation tier (403), its
+    conditions re-checked server-side (403 «Этот ответ сейчас недоступен») and applies `quest_set_stage` (409
+    «Задание не взято» / «Выбор уже сделан»; a repeated click on a made choice is a no-op) before the next node
+    is built — so its options already see the new stage. The next node's options are filtered per character.
     """
     if body.character_id is not None:
         await verify_character_ownership(session, body.character_id, current_user.id)
         await check_not_activity_locked(session, body.character_id)
+        await _refresh_quests(session, body.character_id)  # FEAT-221
     # Verify the option belongs to this node; FEAT-218: the node belongs to an active tree of THIS NPC
     node = await crud.get_dialogue_node(session, node_id, npc_id=npc_id)
     if not node:
@@ -2868,8 +2944,27 @@ async def choose_dialogue_option(
     if not selected:
         raise HTTPException(status_code=400, detail="Вариант ответа не найден в этом узле")
 
+    # plain values: the effect may roll the session back (expiring ORM objects)
+    next_node_id, option_text = selected.next_node_id, selected.text
+    logic = crud.option_logic(selected)
+    if next_node_id is not None and not await crud.get_dialogue_node(session, next_node_id, npc_id=npc_id):
+        raise HTTPException(status_code=404, detail="Следующий узел диалога не найден")
+
+    quest_update = None
+    if logic is not None:
+        if body.character_id is None:
+            raise HTTPException(status_code=400, detail=crud.MSG_CHOOSE_NEED_CHARACTER)
+        await _require_npc_gate(session, body.character_id, npc_id)
+        failures: list = []  # FEAT-221 `quest_fail`
+        transitions, quest_update = await crud.apply_dialogue_option(
+            session, body.character_id, npc_id, option_text, logic, failures_out=failures)
+        if transitions:
+            await quest_notify.notify_transitions(transitions)  # after the commit (errors swallowed inside)
+        if failures:
+            await quest_notify.notify_failures(failures)
+
     # If next_node_id is None, conversation ends
-    if selected.next_node_id is None:
+    if next_node_id is None:
         return {
             "id": node_id,
             "npc_text": "Диалог завершён.",
@@ -2877,13 +2972,17 @@ async def choose_dialogue_option(
             "action_data": None,
             "options": [],
             "is_end": True,
+            "quest_update": quest_update,
         }
 
-    next_node = await crud.get_dialogue_node(session, selected.next_node_id, npc_id=npc_id)
+    next_node = await crud.get_dialogue_node(session, next_node_id, npc_id=npc_id)
     if not next_node:
         raise HTTPException(status_code=404, detail="Следующий узел диалога не найден")
 
-    return crud._build_node_response(next_node)
+    data = await crud.filter_dialogue_options(
+        session, crud._build_node_response(next_node, with_logic=True), body.character_id, npc_id)
+    data["quest_update"] = quest_update
+    return data
 
 
 # --------------------------------------------------------------------
@@ -3186,6 +3285,13 @@ async def run_dialogue_action(
     return {"action_type": action, "success": True, **result}
 
 
+MSG_DELIVERY_DONE = "Предмет уже передан"
+MSG_DELIVERY_BUSY = "Другой участник отряда уже передаёт этот предмет, попробуйте чуть позже"
+MSG_DELIVERY_REFUNDED = "Другой участник отряда уже передал этот предмет — ваши предметы возвращены"
+MSG_DELIVERY_REFUND_PENDING = ("Другой участник отряда уже передал этот предмет — ваши предметы будут возвращены, "
+                               "повторите выдачу в журнале заданий")
+
+
 @router.post("/npcs/{npc_id}/deliver", response_model=schemas.DeliverResponse)
 async def deliver_to_npc(
     npc_id: int,
@@ -3198,7 +3304,11 @@ async def deliver_to_npc(
     Ownership (403) -> activity lock (409) -> `npc_dialogue` gate + tier (403) -> the progress row is an
     open `deliver` objective of the caller's ACTIVE quest whose recipient is this NPC (404; already done
     -> 409). Items are taken all-or-nothing by inventory-service with a stable key (`crud.deliver_take_key`; a
-    replay takes nothing again; short -> 400 with the item name), then the objective is completed."""
+    replay takes nothing again; short -> 400 with the item name), then the objective is completed.
+
+    FEAT-221 party row: the run's hand-in claim of the objective is taken before the take (another participant
+    handing it in -> 409, nothing taken) and the objective is re-read under it; if a mirror still completed it
+    while the items were being taken, the items go back as a reward grant (409 with the refund text)."""
     character_id = body.character_id
     await verify_character_ownership(session, character_id, current_user.id)
     await check_not_activity_locked(session, character_id)
@@ -3207,17 +3317,43 @@ async def deliver_to_npc(
         await check_not_in_battle(session, character_id, "Действие недоступно во время боя")
     except HTTPException as exc:
         raise HTTPException(status_code=409, detail=exc.detail)
+    await _refresh_quests(session, character_id)  # FEAT-221: an overdue / failed quest takes no delivery
     delivery = await crud.get_delivery(session, character_id, npc_id, body.progress_id)
     if delivery is None:
         raise HTTPException(status_code=404, detail="Задание на доставку этому НПС не найдено")
     if delivery["is_completed"]:
-        raise HTTPException(status_code=409, detail="Предмет уже передан")
-    await session.rollback()
-    await _take_items_from_bag(
-        session, character_id, crud.deliver_take_key(character_id, body.progress_id, delivery["accepted_at"]),
-        [{"item_id": delivery["item_id"], "quantity": delivery["target_count"]}])
-    if not await crud.complete_delivery(session, body.progress_id, delivery["target_count"]):
-        raise HTTPException(status_code=409, detail="Предмет уже передан")
+        raise HTTPException(status_code=409, detail=MSG_DELIVERY_DONE)
+    # FEAT-221 (QA #7): a party objective is handed in by one participant at a time — claim it before the take
+    claim_key = None
+    if delivery.get("party_run_id") is not None:
+        claim_key = await crud.claim_party_delivery(session, delivery["party_run_id"], delivery["objective_id"])
+        if claim_key is None:
+            raise HTTPException(status_code=409, detail=MSG_DELIVERY_BUSY)
+    try:
+        if claim_key is not None:  # fresh re-check under the claim: another participant may have finished it
+            delivery = await crud.get_delivery(session, character_id, npc_id, body.progress_id)
+            if delivery is None:
+                raise HTTPException(status_code=404, detail="Задание на доставку этому НПС не найдено")
+            if delivery["is_completed"]:
+                raise HTTPException(status_code=409, detail=MSG_DELIVERY_DONE)
+        await session.rollback()
+        replayed = await _take_items_from_bag(
+            session, character_id, crud.deliver_take_key(character_id, body.progress_id, delivery["accepted_at"]),
+            [{"item_id": delivery["item_id"], "quantity": delivery["target_count"]}])
+        stage_transitions: list = []  # FEAT-220: the stage advance runs inside the delivery commit
+        if not await crud.complete_delivery(session, body.progress_id, delivery["target_count"], stage_transitions):
+            if claim_key is not None and not replayed:
+                # a mirror completed the run's objective while our items were being taken (a write path that
+                # takes no claim): the items must not be lost — give them back (retryable from the journal)
+                raise HTTPException(status_code=409, detail=await _refund_delivery(session, character_id, delivery))
+            raise HTTPException(status_code=409, detail=MSG_DELIVERY_DONE)
+    finally:
+        if claim_key is not None:
+            await crud.release_party_delivery(session, claim_key)
+    # FEAT-219 §3.5: the hand-over completed the objective — notify after its commit (errors swallowed)
+    await quest_notify.notify_transitions([{
+        "character_id": character_id, "quest_id": delivery["quest_id"], "objective_id": delivery["objective_id"]},
+        *stage_transitions])
     return {"objective_id": delivery["objective_id"], "quest_id": delivery["quest_id"],
             "current_count": delivery["target_count"], "target_count": delivery["target_count"],
             "is_completed": True, "message": "Предмет передан"}
@@ -3925,7 +4061,7 @@ async def create_quest(
     # Convert objectives from Pydantic models to dicts
     data["objectives"] = [obj.dict() for obj in body.objectives]
     quest = await crud.create_quest(session, data)
-    return quest
+    return await crud.quest_admin_view(session, quest)
 
 
 @router.get("/admin/quests", response_model=List[schemas.QuestListItem])
@@ -3935,8 +4071,9 @@ async def list_quests_admin(
     session: AsyncSession = Depends(get_db),
     admin: UserRead = Depends(get_admin_user),
 ):
-    """List all quests with optional filters."""
-    return await crud.get_quests_admin(session, npc_id=npc_id, quest_type=quest_type)
+    """List all quests with optional filters (+ FEAT-219 admin `warnings`)."""
+    quests = await crud.get_quests_admin(session, npc_id=npc_id, quest_type=quest_type)
+    return await crud.quest_admin_list_view(session, quests)
 
 
 @router.get("/admin/quests/{quest_id}", response_model=schemas.QuestRead)
@@ -3945,11 +4082,11 @@ async def get_quest_admin(
     session: AsyncSession = Depends(get_db),
     admin: UserRead = Depends(get_admin_user),
 ):
-    """Get quest details with objectives."""
+    """Get quest details with objectives (+ FEAT-219 prerequisites, reward options, warnings)."""
     quest = await crud.get_quest_by_id(session, quest_id)
     if not quest:
         raise HTTPException(status_code=404, detail="Квест не найден")
-    return quest
+    return await crud.quest_admin_view(session, quest)
 
 
 @router.get("/admin/quests/{quest_id}/progress", response_model=schemas.AdminQuestProgressPage)
@@ -3975,10 +4112,45 @@ async def set_quest_custom_progress_admin(
     admin: UserRead = Depends(require_permission("quests:progress")),
 ):
     """FEAT-218 R8: mark a `custom` objective of an active quest done / not done (moderator decision)."""
-    result = await crud.set_custom_objective_progress(session, progress_id, body.completed)
+    stage_transitions: list = []  # FEAT-220
+    result = await crud.set_custom_objective_progress(
+        session, progress_id, body.completed, transitions_out=stage_transitions)
     logger.info("Quest custom objective progress %s set to %s by user %s",
                 progress_id, body.completed, admin.id)
+    if isinstance(result, dict) and (result.get("just_completed") or stage_transitions):
+        # FEAT-219: after the commit, errors swallowed (FEAT-220: + «Новый этап»)
+        await quest_notify.notify_transitions(([result] if result.get("just_completed") else []) + stage_transitions)
     return result
+
+
+@router.put("/admin/quests/progress/cq/{character_quest_id}/stage", response_model=schemas.AdminStageMoveResponse)
+async def move_quest_holder_stage_admin(
+    character_quest_id: int,
+    body: schemas.AdminStageMoveRequest,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission("quests:progress")),
+):
+    """FEAT-220: move a holder of a staged quest to a stage (e.g. stuck on a fork without a dialogue)."""
+    result, transitions = await crud.admin_move_to_stage(session, character_quest_id, body.stage_id)
+    logger.info("Quest holder %s moved to stage %s by user %s", character_quest_id, body.stage_id, admin.id)
+    if transitions:
+        await quest_notify.notify_transitions(transitions)
+    return result
+
+
+@router.post("/admin/quests/progress/cq/{character_quest_id}/fail", response_model=schemas.AdminQuestFailResponse)
+async def fail_quest_holder_admin(
+    character_quest_id: int,
+    body: schemas.AdminQuestFailRequest,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission("quests:progress")),
+):
+    """FEAT-221 §3.2.3: fail a holder's active quest by hand (reason shown to the player, «Провалено
+    администрацией» by default); scope 'party' fails the whole party run. 404 when not active."""
+    failures = await crud.admin_fail_character_quest(session, character_quest_id, body.reason, body.scope)
+    logger.info("Quest holder %s failed by user %s (scope %s)", character_quest_id, admin.id, body.scope)
+    await quest_notify.notify_failures(failures)
+    return {"failed_character_quest_ids": [f["character_quest_id"] for f in failures]}
 
 
 @router.put("/admin/quests/{quest_id}", response_model=schemas.QuestRead)
@@ -3992,10 +4164,15 @@ async def update_quest_admin(
     data = body.dict(exclude_unset=True)
     if "objectives" in data and data["objectives"] is not None:
         data["objectives"] = [obj.dict() for obj in body.objectives]
-    updated = await crud.update_quest(session, quest_id, data)
+    if "stages" in data and data["stages"] is not None:
+        data["stages"] = [stage.dict() for stage in body.stages]  # FEAT-220
+    transitions: list = []
+    updated = await crud.update_quest(session, quest_id, data, transitions_out=transitions)
     if not updated:
         raise HTTPException(status_code=404, detail="Квест не найден")
-    return updated
+    if transitions:
+        await quest_notify.notify_transitions(transitions)  # FEAT-220: holders moved by the edit
+    return await crud.quest_admin_view(session, updated)
 
 
 @router.delete("/admin/quests/{quest_id}")
@@ -4028,6 +4205,7 @@ async def get_npc_quests(
     unknown character, 403 for a stranger.
     """
     await visibility.require_private_access(session, character_id, current_user)
+    await _refresh_quests(session, character_id)  # FEAT-221: overdue / doomed rows fail first
     return await crud.get_available_quests_for_npc(session, npc_id, character_id)
 
 
@@ -4038,11 +4216,25 @@ async def accept_quest(
     session: AsyncSession = Depends(get_db),
     current_user: UserRead = Depends(get_current_user_via_http),
 ):
-    """Accept a quest."""
+    """Accept a quest. FEAT-221: + 400 retake cooldown / final failure; a timed quest gets its deadline.
+    A party quest (§3.4.2): only the party leader takes it (403 «Групповое задание берёт лидер отряда»); every
+    eligible member gets it too, the others are skipped with a reason; < 2 participants -> 400. `party` =
+    {run_id, participants: [{character_id, name}], skipped: [{character_id, name, reason}]} (None for solo)."""
     await verify_character_ownership(session, body.character_id, current_user.id)
     await check_not_activity_locked(session, body.character_id)
-    cq = await crud.accept_quest(session, quest_id, body.character_id)
-    return {"detail": "Квест принят", "character_quest_id": cq.id}
+    failures: list = []
+    party: dict = {}
+    try:
+        cq = await crud.accept_quest(session, quest_id, body.character_id, failures_out=failures, party_out=party)
+    finally:
+        await quest_notify.notify_failures(failures)  # committed by the refresh inside, whatever happens next
+    if party:
+        names = {p["character_id"]: p["name"] for p in party["participants"]}
+        quest = await crud.get_quest_by_id(session, quest_id)
+        await quest_notify.notify_party_accepted(
+            names.get(int(body.character_id)) or "", quest_id, quest.title if quest else "",
+            [cid for cid in names if cid != int(body.character_id)])
+    return {"detail": "Квест принят", "character_quest_id": cq.id, "party": party or None}
 
 
 @router.get("/quests/active", response_model=List[schemas.ActiveQuestRead])
@@ -4057,7 +4249,51 @@ async def get_active_quests(
     admin only.
     """
     await visibility.require_private_access(session, character_id, current_user)
+    await _refresh_quests(session, character_id)  # FEAT-221: a timed-out quest moves to «Проваленные»
     return await crud.get_active_quests(session, character_id)
+
+
+@router.get("/quests/completed", response_model=schemas.CompletedQuestPage)
+async def get_completed_quests(
+    character_id: int,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(crud.HISTORY_PAGE_SIZE_DEFAULT, ge=1, le=crud.HISTORY_PAGE_SIZE_MAX),
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-219 §3.5: completed quests history (newest first, one entry per completion) with the rewards
+    really received (`reward_snapshot`). Private — owner / staff."""
+    await visibility.require_private_access(session, character_id, current_user)
+    return await crud.get_completed_quests(session, character_id, page, page_size)
+
+
+@router.get("/quests/failed", response_model=schemas.FailedQuestPage)
+async def get_failed_quests(
+    character_id: int,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(crud.HISTORY_PAGE_SIZE_DEFAULT, ge=1, le=crud.HISTORY_PAGE_SIZE_MAX),
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-221 «Проваленные»: failed quests (newest first) with the reason and the retake rule. Private —
+    owner / staff."""
+    await visibility.require_private_access(session, character_id, current_user)
+    await _refresh_quests(session, character_id)
+    return await crud.get_failed_quests(session, character_id, page, page_size)
+
+
+@router.get("/npcs/{npc_id}/turn-ins", response_model=List[schemas.TurnInOffer])
+async def get_npc_turn_ins(
+    npc_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-219 §3.2: the character's active quests turned in at this NPC (ready or what is missing).
+    No gate check here — the turn-in itself (`POST /quests/{id}/complete` with `npc_id`) checks it."""
+    await visibility.require_private_access(session, character_id, current_user)
+    await _refresh_quests(session, character_id)  # FEAT-221
+    return await crud.get_npc_turn_in_offers(session, character_id, npc_id)
 
 
 QUEST_REPUTATION_ATTEMPTS = 2       # FEAT-197 §3.4: one retry
@@ -4215,10 +4451,11 @@ async def _shortage_message(session: AsyncSession, shortages: list) -> str:
 
 
 async def _take_items_from_bag(session: AsyncSession, character_id: int, operation_key: str,
-                               items: list) -> None:
+                               items: list) -> bool:
     """FEAT-218: all-or-nothing take through inventory-service (exactly once per `operation_key` — a
     replay after a crash takes nothing again). Shortage -> 400 with the item names; any other failure
-    -> 502 (nothing changed on our side, the player may simply retry)."""
+    -> 502 (nothing changed on our side, the player may simply retry). Returns True when inventory-service
+    answered with a replay (the items were taken by an earlier call with this key)."""
     try:
         async with httpx.AsyncClient(timeout=QUEST_TAKE_TIMEOUT) as client:
             resp = await client.post(
@@ -4231,7 +4468,10 @@ async def _take_items_from_bag(session: AsyncSession, character_id: int, operati
                        character_id, operation_key, type(exc).__name__)
         raise HTTPException(status_code=502, detail="Не удалось забрать предметы, попробуйте ещё раз")
     if resp.status_code == 200:
-        return
+        try:
+            return bool(resp.json().get("replayed"))
+        except Exception:
+            return False
     shortages = None
     if resp.status_code == 409:
         try:
@@ -4243,6 +4483,21 @@ async def _take_items_from_bag(session: AsyncSession, character_id: int, operati
     logger.warning("Quest item take refused for character %s (%s): status %s",
                    character_id, operation_key, resp.status_code)
     raise HTTPException(status_code=502, detail="Не удалось забрать предметы, попробуйте ещё раз")
+
+
+async def _refund_delivery(session: AsyncSession, character_id: int, delivery: dict) -> str:
+    """FEAT-221 (QA #7): give back the items of a party hand-in whose objective another participant already
+    completed. A `pending` reward-grant row of the deliverer's quest (own UUID operation key — exactly once),
+    sent right away; a failed send stays retryable from the journal. Returns the 409 text."""
+    await crud.create_reward_grants(session, delivery["character_quest_id"], character_id, delivery["quest_id"],
+                                    [{"item_id": delivery["item_id"], "quantity": delivery["target_count"]}])
+    await session.commit()
+    grants = await crud.list_reward_grants(session, character_id, crud.REWARD_GRANT_RETRYABLE_STATUSES,
+                                           character_quest_id=delivery["character_quest_id"])
+    granted = await _deliver_reward_grants(session, character_id, grants)
+    if grants and len(granted) == len(grants):
+        return MSG_DELIVERY_REFUNDED
+    return MSG_DELIVERY_REFUND_PENDING
 
 
 async def _deliver_reward_grants(session: AsyncSession, character_id: int, grants: list) -> List[int]:
@@ -4296,19 +4551,38 @@ async def complete_quest(
     FEAT-218 flow: completable check -> XP multiplier -> collect items taken (all-or-nothing, key
     `crud.collect_take_key`) -> conditional completion + gold + XP + `pending` reward grants in one commit
     -> each grant delivered with its own operation key (failures stay retryable from the journal).
+
+    FEAT-219: before the take — turn-in place (NPC mode: `npc_id` must be the resolved NPC, 409, + its
+    npc_dialogue gate / tier, 403) and the reward choice (400 «Выберите награду» / stale id); the chosen
+    option is added to the base gold / XP / items of the same commit, with `reward_snapshot`.
     """
     await verify_character_ownership(session, body.character_id, current_user.id)
     await check_not_activity_locked(session, body.character_id)
 
+    # FEAT-221 §3.2.1: expiry + fail conditions first — a quest that fails now -> 409 with the reason
+    own_failure = _own_failure(await _refresh_quests(session, body.character_id), body.character_id, quest_id)
+    if own_failure is not None:
+        raise HTTPException(status_code=409, detail=quest_failure.failure_detail(own_failure))
+
     # Check if quest is completable
     check = await crud.check_quest_completable(session, body.character_id, quest_id)
     if not check:
+        failed = await crud.latest_quest_failure(session, body.character_id, quest_id)
+        if failed is not None:  # FEAT-221: failed meanwhile (e.g. by the sweep) -> say why
+            raise HTTPException(status_code=409, detail=quest_failure.failure_detail(failed))
         raise HTTPException(status_code=404, detail="Активный квест не найден")
+    # FEAT-220 §3.2.3: a staged quest is turned in only on an ending stage (its objectives only)
+    if not check.get("at_ending", True):
+        stage_title = (check.get("stage") or {}).get("title") or crud.STAGE_FALLBACK_TITLE
+        raise HTTPException(status_code=400, detail=crud.MSG_NOT_AT_ENDING.format(stage=stage_title))
     if not check.get("stored_completed", check["all_completed"]):
         raise HTTPException(status_code=400, detail="Не все задачи выполнены")
+    ending_stage = check.get("stage")  # None = stageless
+    expected_stage_id = check.get("stage_id") if check.get("has_stages") else None
     # The local bag pre-check is only a fast path while no take has been sent: after a take that was not
     # followed by a completion (crash / error after it) the bag is empty, and the replayable take decides.
-    take_key = crud.collect_take_key(body.character_id, check["character_quest_id"], check.get("accepted_at"))
+    take_key = crud.collect_take_key(body.character_id, check["character_quest_id"], check.get("accepted_at"),
+                                     expected_stage_id)
     if check.get("shortages") and not await crud.collect_take_started(session, take_key):
         raise HTTPException(status_code=400, detail=await _shortage_message(session, check["shortages"]))
 
@@ -4318,6 +4592,27 @@ async def complete_quest(
         raise HTTPException(status_code=404, detail="Квест не найден")
 
     cq_id = check["character_quest_id"]
+
+    # FEAT-219 §3.2: NPC-mode quests are turned in only at their NPC (with an npc_dialogue intent there —
+    # the gate also proves presence) — checked BEFORE the collect take, so a refused turn-in changes nothing.
+    # An unavailable NPC (deleted / dead / not placed) falls back to the journal.
+    turn_in = await crud.resolve_turn_in(session, quest)
+    if turn_in["mode"] == schemas.QUEST_TURN_IN_NPC:
+        if body.npc_id is None or int(body.npc_id) != int(turn_in["npc_id"]):
+            raise HTTPException(status_code=409, detail=crud.turn_in_wrong_place_message(turn_in))
+        await _require_npc_gate(session, body.character_id, int(turn_in["npc_id"]))
+    # FEAT-219 §3.3: reward choice (0 or 2..6 variants, exactly one picked) — also before the take
+    quest_options = (await crud.reward_options_by_quest(session, [quest_id])).get(int(quest_id), [])
+    chosen_option = crud.pick_reward_option(quest_options, body.reward_option_id)
+    total_currency = int(quest.reward_currency or 0) + int((chosen_option or {}).get("reward_currency") or 0)
+    total_exp = int(quest.reward_exp or 0) + int((chosen_option or {}).get("reward_exp") or 0)
+    reward_item_list = crud.merged_reward_items(quest.reward_items, chosen_option)
+    # FEAT-220 §3.1: the ending bonus joins the same totals (one ledger op, one XP grant, same grants)
+    ending = crud.ending_ref(ending_stage)
+    if ending is not None:
+        total_currency += int(ending_stage["reward_currency"] or 0)
+        total_exp += int(ending_stage["reward_exp"] or 0)
+        reward_item_list += crud.ending_bonus_items(ending_stage)
 
     # FEAT-168 #6: книга «опыт за задания» может увеличить награду — игроку
     # показываем фактически начисленный опыт, а не базовый. Множитель спрашиваем
@@ -4331,34 +4626,76 @@ async def complete_quest(
     # загруженный квест, и обработчик падает с MissingGreenlet на чтении своих же
     # полей (см. запись про battle-pass в docs/ISSUES.md).
     xp_multiplier = None
-    if quest.reward_exp > 0:
+    if total_exp > 0:
         xp_multiplier = await crud.get_character_xp_multiplier(
             body.character_id, crud.XP_SOURCE_QUEST,
         )
+
+    # FEAT-221 §3.4.5: a party quest — membership sync, the leader rule, the other participants' refresh and
+    # their XP multipliers, all before the reservation / take / claims (no HTTP inside the payout transaction)
+    party = None
+    run_id = check.get("party_run_id")
+    if run_id is not None:
+        party = await _prepare_party_turn_in(session, body.character_id, quest_id, cq_id, run_id, total_exp,
+                                             xp_multiplier)
+
+    # FEAT-221 §3.1.1: a timed quest reserves its turn-in BEFORE any item take — started before the deadline,
+    # it always finishes (the expiry skips a reserved row, the completion claim ignores the deadline); after
+    # the deadline -> 409, nothing taken
+    if check.get("deadline_at") is not None and not await crud.reserve_turn_in(session, cq_id):
+        await session.rollback()
+        await _refresh_quests(session, body.character_id)
+        failed = await crud.latest_quest_failure(session, body.character_id, quest_id)
+        if failed is not None:
+            raise HTTPException(status_code=409, detail=quest_failure.failure_detail(failed))
+        raise HTTPException(status_code=404, detail="Активный квест не найден")
 
     # FEAT-218 R5: the collected items are taken BEFORE the completion. Keyed per character quest: a
     # concurrent / repeated turn-in replays the same take (nothing taken twice), a shortage changes nothing.
     if check.get("collect_items"):
         await crud.mark_collect_take_started(session, take_key)
+        # FEAT-220 review: the marker commit ended the read snapshot — re-check the stage on a fresh read
+        # so a branch switch since the completable check takes nothing (the race window shrinks to the take)
+        if expected_stage_id is not None:
+            state = await crud.character_quest_state(session, cq_id)
+            if state is None or state[0] != crud.QUEST_STATUS_ACTIVE:
+                await session.rollback()
+                raise HTTPException(status_code=404, detail="Активный квест не найден")
+            if state[1] is None or int(state[1]) != int(expected_stage_id):
+                await session.rollback()
+                raise HTTPException(status_code=409, detail=crud.MSG_QUEST_CHANGED)
         await _take_items_from_bag(session, body.character_id, take_key, check["collect_items"])
+
+    if party is not None:
+        return await _finish_party_turn_in(
+            session, body.character_id, quest, quest_id, cq_id, expected_stage_id, party,
+            total_currency, total_exp, reward_item_list, chosen_option, ending)
 
     # FEAT-181: conditional completion FIRST (status 'active' -> 'completed'); a
     # concurrent second completion finds no active row and gets nothing. The gold
     # posting (idempotency key per character quest) and the XP go into the same
     # transaction and are committed together.
-    if not await crud.complete_quest_record(session, cq_id):
+    # FEAT-220: the claim also pins the stage — a branch switch racing the turn-in -> 409, nothing paid
+    if not await crud.complete_quest_record(session, cq_id, expected_stage_id):
         await session.rollback()
+        state = await crud.character_quest_state(session, cq_id) if expected_stage_id is not None else None
+        await session.rollback()
+        if expected_stage_id is not None and state is not None and state[0] == crud.QUEST_STATUS_ACTIVE:
+            raise HTTPException(status_code=409, detail=crud.MSG_QUEST_CHANGED)
         raise HTTPException(status_code=404, detail="Активный квест не найден")
+    if expected_stage_id is not None:
+        await quest_stages.close_path(session, cq_id)
 
     # Award currency: treasury of the quest giver's region (else the player's) -> character
+    # (FEAT-219: base + chosen option in ONE ledger operation under the same key)
     new_balance = None
-    if quest.reward_currency > 0:
+    if total_currency > 0:
         reward_location = await crud.get_npc_location(session, quest.npc_id) if quest.npc_id else None
         if reward_location is None:
             reward_location = await crud.get_character_location(session, body.character_id)
         try:
             new_balance = await crud.pay_character(
-                session, body.character_id, quest.reward_currency,
+                session, body.character_id, total_currency,
                 op_type="quest_reward", location_id=reward_location,
                 metadata={"quest_id": quest_id, "character_quest_id": cq_id},
                 idempotency_key=f"quest_reward:cq:{cq_id}",
@@ -4374,65 +4711,221 @@ async def complete_quest(
     if rep_delta != 0:
         rep_region_id = await reputation_read.quest_reward_region(session, quest.npc_id, body.character_id)
 
-    # Award experience (add_experience commits — together with the completion and the gold)
-    awarded_exp = quest.reward_exp
-    if quest.reward_exp > 0:
+    # FEAT-218 R13: reward items (base + chosen option) are recorded as `pending` grants in the same commit
+    has_reward_items = bool(reward_item_list)
+    if has_reward_items:
+        await crud.create_reward_grants(session, cq_id, body.character_id, quest_id, reward_item_list)
+    # FEAT-219 §3.3: the choice + what was really given, same commit (the history reads the snapshot)
+    awarded_exp = crud.multiply_xp(total_exp, xp_multiplier) if total_exp > 0 else total_exp
+    await crud.save_reward_choice(
+        session, cq_id, int(chosen_option["id"]) if chosen_option else None,
+        crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending))
+    # Award experience (add_experience commits — together with the completion, the gold, the grants and
+    # the snapshot; the XP-book multiplier applies to base + option)
+    if total_exp > 0:
         awarded_exp = await crud.add_experience(
-            session, body.character_id, quest.reward_exp,
+            session, body.character_id, total_exp,
             xp_multiplier=xp_multiplier,
         )
-    # FEAT-218 R13: reward items are recorded as `pending` grants in the same commit
-    reward_items = quest.reward_items
-    has_reward_items = bool(crud.parse_reward_items(reward_items))
-    if has_reward_items:
-        await crud.create_reward_grants(session, cq_id, body.character_id, quest_id, reward_items)
     await session.commit()
 
+    pending_rewards = await _after_quest_completion(
+        session, body.character_id, quest, quest_id, cq_id, total_currency, has_reward_items, rep_region_id)
+
+    return {
+        "success": True,
+        "message": MSG_REWARDS_PARTIAL if pending_rewards else "Квест выполнен! Награды получены.",
+        "reward_currency": total_currency,
+        "reward_exp": awarded_exp,
+        "reward_items": await crud.enrich_reward_items(session, reward_item_list) if reward_item_list else None,
+        "new_balance": new_balance,
+        "pending_rewards": pending_rewards,
+        "chosen_option": chosen_option,
+        "ending": ending,  # FEAT-220
+    }
+
+
+async def _after_quest_completion(session: AsyncSession, character_id: int, quest, quest_id: int, cq_id: int,
+                                  total_currency: int, has_reward_items: bool,
+                                  rep_region_id: Optional[int]) -> list:
+    """Everything a completed quest does AFTER its commit (no transaction across HTTP; nothing here fails the
+    completion): reward items, reputation, fame, faction points, cumulative stats, `complete_quest` progress,
+    «Доступно новое задание». Returns the reward grants still open (retry from the journal)."""
     # Award items via inventory-service (after the commit: no transaction across HTTP), exactly once
     # per grant; a failure stays pending/failed and is retried from the journal
     pending_rewards = []
     if has_reward_items:
         open_grants = await crud.list_reward_grants(
-            session, body.character_id, crud.REWARD_GRANT_RETRYABLE_STATUSES, character_quest_id=cq_id)
-        await _deliver_reward_grants(session, body.character_id, open_grants)
+            session, character_id, crud.REWARD_GRANT_RETRYABLE_STATUSES, character_quest_id=cq_id)
+        await _deliver_reward_grants(session, character_id, open_grants)
         pending_rewards = await crud.list_reward_grants(
-            session, body.character_id, crud.REWARD_GRANT_OPEN_STATUSES, character_quest_id=cq_id)
+            session, character_id, crud.REWARD_GRANT_OPEN_STATUSES, character_quest_id=cq_id)
 
     # FEAT-197: reputation in the quest giver's region (after the commit; never fails the completion)
     if rep_region_id:
-        await _apply_quest_reputation(body.character_id, rep_region_id, cq_id, rep_delta)
+        await _apply_quest_reputation(character_id, rep_region_id, cq_id, quest.reputation_reward)
 
     # FEAT-199: fame for the quest (after the commit, any region; 0 = none, NULL = the default)
     if quest.fame_reward != 0:
-        await _apply_quest_fame(body.character_id, cq_id, quest.fame_reward)
+        await _apply_quest_fame(character_id, cq_id, quest.fame_reward)
 
     # FEAT-205: faction points + rank re-check (after the commit; never fails the completion)
     try:
         faction_call = bool(quest.faction_points_rewards) or await faction_read.in_any_faction(
-            session, body.character_id)
+            session, character_id)
     except Exception:  # pragma: no cover - in_any_faction already swallows SQL errors
         logger.exception("Faction membership read failed for cq %s", cq_id)
         faction_call = True
     if faction_call:
-        await _apply_quest_faction(body.character_id, quest_id, cq_id, quest.faction_points_rewards)
+        await _apply_quest_faction(character_id, quest_id, cq_id, quest.faction_points_rewards)
 
     # Track cumulative stats: quests_completed + gold earned from quest
     quest_increments = {"quests_completed": 1}
-    if quest.reward_currency > 0:
-        quest_increments["total_gold_earned"] = quest.reward_currency
-    await _track_cumulative_stats(body.character_id, quest_increments)
+    if total_currency > 0:
+        quest_increments["total_gold_earned"] = total_currency
+    await _track_cumulative_stats(character_id, quest_increments)
 
     # Quest auto-progress: complete_quest (for quest chain objectives)
-    await _auto_progress_quest(session, body.character_id, "complete_quest", 1, quest_id)
+    await _auto_progress_quest(session, character_id, "complete_quest", 1, quest_id)
+    # FEAT-219 §3.5: «Доступно новое задание» for quests this (first) completion unlocked (errors swallowed)
+    await quest_notify.notify_unlocks(character_id, quest_id)
+    return pending_rewards
 
+
+MSG_PARTY_TURN_IN_NOT_LEADER = "Групповое задание сдаёт лидер отряда"
+MSG_PARTY_ALREADY_TURNED_IN = "Задание уже сдано"
+
+
+async def _active_run_participants(session: AsyncSession, run_id: int) -> List[tuple]:
+    """[(cq_id, character_id)] of the run's active rows, ascending."""
+    rows = (await session.execute(
+        text("SELECT id, character_id FROM character_quests WHERE party_run_id = :run AND status = 'active' "
+             "ORDER BY id"), {"run": int(run_id)})).fetchall()
+    return [(int(r[0]), int(r[1])) for r in rows]
+
+
+async def _prepare_party_turn_in(session: AsyncSession, character_id: int, quest_id: int, cq_id: int,
+                                 run_id: int, total_exp: int, own_multiplier: Optional[float]) -> dict:
+    """FEAT-221 §3.4.5 checks of a party turn-in (before any claim): the run is synced with the party (a caller
+    who left -> 409 with the reason), the caller must be the party's current leader — or any active participant
+    when the current leader is not one (decision 14) — else 403; the other participants are refreshed (expiry /
+    fail conditions: who fails now simply drops out) and their XP-book multipliers are fetched (no HTTP inside
+    the payout transaction). Returns {run_id, multipliers}."""
+    now = crud._utcnow()
+    failures = await quest_party.sync_run(session, run_id, now)
+    if failures:
+        await session.commit()
+        await quest_notify.notify_failures(failures)
+        own = _own_failure(failures, character_id, quest_id)
+        if own is not None:
+            raise HTTPException(status_code=409, detail=quest_failure.failure_detail(own))
+    run = await quest_party.run_info(session, run_id)
+    if run is None or run["status"] != quest_party.RUN_ACTIVE:
+        raise HTTPException(status_code=409, detail=MSG_PARTY_ALREADY_TURNED_IN)
+    participants = await _active_run_participants(session, run_id)
+    active_ids = [c for _cq, c in participants]
+    holder = await quest_party.turn_in_holder(session, run, active_ids)
+    if not quest_party.may_turn_in(holder, character_id, active_ids):
+        raise HTTPException(status_code=403, detail=MSG_PARTY_TURN_IN_NOT_LEADER)
+    for other in active_ids:
+        if other != int(character_id):
+            await _refresh_quests(session, other)
+    multipliers = {int(character_id): own_multiplier}
+    if total_exp > 0:
+        for _cq, other in await _active_run_participants(session, run_id):
+            if other not in multipliers:
+                multipliers[other] = await crud.get_character_xp_multiplier(other, crud.XP_SOURCE_QUEST)
+    return {"run_id": int(run_id), "multipliers": multipliers}
+
+
+async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest, quest_id: int, cq_id: int,
+                                expected_stage_id, party: dict, total_currency: int, total_exp: int,
+                                reward_item_list: list, chosen_option, ending) -> dict:
+    """FEAT-221 §3.4.5: the payout of a party run — ONE claim of the run (`active -> completed`; a concurrent
+    turn-in by another participant -> 409 «Задание уже сдано»), the caller's completion claim (+ the stage pin),
+    then every other still active participant row; each completed participant gets the FULL reward (decision
+    17): gold (ledger key `quest_reward:cq:{his cq}`), XP (his own XP-book multiplier, no commit), reward grants,
+    `reward_snapshot` — all in ONE commit. After it: grants / reputation / fame / faction / stats / chain
+    progress per participant, «Отряд сдал задание» to the others."""
+    run_id = party["run_id"]
+    now = crud._utcnow()
+    claim = await session.execute(
+        text("UPDATE quest_party_runs SET status = :done, closed_at = :now WHERE id = :run AND status = :active"),
+        {"done": quest_party.RUN_COMPLETED, "now": now, "run": run_id, "active": quest_party.RUN_ACTIVE})
+    if not claim.rowcount:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail=MSG_PARTY_ALREADY_TURNED_IN)
+    if not await crud.complete_quest_record(session, cq_id, expected_stage_id):
+        await session.rollback()
+        state = await crud.character_quest_state(session, cq_id) if expected_stage_id is not None else None
+        await session.rollback()
+        if expected_stage_id is not None and state is not None and state[0] == crud.QUEST_STATUS_ACTIVE:
+            raise HTTPException(status_code=409, detail=crud.MSG_QUEST_CHANGED)
+        raise HTTPException(status_code=404, detail="Активный квест не найден")
+    completed = [(int(cq_id), int(character_id))]
+    for other_cq, other_char in await _active_run_participants(session, run_id):
+        if other_cq != int(cq_id) and await crud.complete_quest_record(session, other_cq, expected_stage_id):
+            completed.append((other_cq, other_char))
+
+    reward_location = await crud.get_npc_location(session, quest.npc_id) if quest.npc_id else None
+    payouts = []
+    for p_cq, p_char in completed:
+        if expected_stage_id is not None:
+            await quest_stages.close_path(session, p_cq)
+        new_balance = None
+        if total_currency > 0:
+            location = reward_location if reward_location is not None else \
+                await crud.get_character_location(session, p_char)
+            try:
+                new_balance = await crud.pay_character(
+                    session, p_char, total_currency, op_type="quest_reward", location_id=location,
+                    metadata={"quest_id": quest_id, "character_quest_id": p_cq, "party_run_id": run_id},
+                    idempotency_key=f"quest_reward:cq:{p_cq}",
+                )
+            except econ_ledger.DuplicateOperation:
+                await session.rollback()
+                raise HTTPException(status_code=409, detail="Награда за этот квест уже получена")
+        rep_region_id = None
+        if quest.reputation_reward != 0:
+            rep_region_id = await reputation_read.quest_reward_region(session, quest.npc_id, p_char)
+        if reward_item_list:
+            await crud.create_reward_grants(session, p_cq, p_char, quest_id, reward_item_list)
+        multiplier = party["multipliers"].get(p_char)
+        awarded_exp = crud.multiply_xp(total_exp, multiplier) if total_exp > 0 else total_exp
+        await crud.save_reward_choice(
+            session, p_cq, int(chosen_option["id"]) if chosen_option else None,
+            crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending))
+        if total_exp > 0:
+            awarded_exp = await crud.add_experience(session, p_char, total_exp, xp_multiplier=multiplier,
+                                                    commit=False)
+        payouts.append({"cq_id": p_cq, "character_id": p_char, "new_balance": new_balance,
+                        "rep_region_id": rep_region_id, "reward_exp": awarded_exp})
+    await session.commit()
+
+    names = await crud._character_names(session, [p["character_id"] for p in payouts])
+    own_pending: list = []
+    for p in payouts:
+        pending = await _after_quest_completion(
+            session, p["character_id"], quest, quest_id, p["cq_id"], total_currency, bool(reward_item_list),
+            p["rep_region_id"])
+        if p["character_id"] == int(character_id):
+            own_pending = pending
+    party_rewards = [{"character_id": p["character_id"], "name": names.get(p["character_id"]),
+                      "reward_currency": total_currency, "reward_exp": p["reward_exp"]} for p in payouts]
+    await quest_notify.notify_party_completed(
+        quest_id, quest.title, [r for r in party_rewards if r["character_id"] != int(character_id)])
+    own = next(p for p in payouts if p["character_id"] == int(character_id))
     return {
         "success": True,
-        "message": MSG_REWARDS_PARTIAL if pending_rewards else "Квест выполнен! Награды получены.",
-        "reward_currency": quest.reward_currency,
-        "reward_exp": awarded_exp,
-        "reward_items": await crud.enrich_reward_items(session, reward_items) if reward_items else reward_items,
-        "new_balance": new_balance,
-        "pending_rewards": pending_rewards,
+        "message": MSG_REWARDS_PARTIAL if own_pending else "Квест выполнен! Награды получены.",
+        "reward_currency": total_currency,
+        "reward_exp": own["reward_exp"],
+        "reward_items": await crud.enrich_reward_items(session, reward_item_list) if reward_item_list else None,
+        "new_balance": own["new_balance"],
+        "pending_rewards": own_pending,
+        "chosen_option": chosen_option,
+        "ending": ending,
+        "party_rewards": party_rewards,
     }
 
 
@@ -4476,6 +4969,9 @@ async def dismiss_quest_reward(
     return {"grant_id": grant_id, "status": crud.REWARD_GRANT_DISMISSED}
 
 
+MSG_PARTY_QUEST_LEFT = "Вы вышли из группового задания"
+
+
 @router.post("/quests/{quest_id}/abandon")
 async def abandon_quest(
     quest_id: int,
@@ -4483,12 +4979,24 @@ async def abandon_quest(
     session: AsyncSession = Depends(get_db),
     current_user: UserRead = Depends(get_current_user_via_http),
 ):
-    """Abandon an active quest."""
+    """Abandon an active quest.
+
+    FEAT-221 decision 8: a quest with a time limit / cooldown / final failure / fail conditions is FAILED
+    instead (reason 'abandoned', the cooldown applies) -> `failed: true`; other quests are abandoned as before.
+    A quest that already failed (deadline passed) -> `failed: true` with that reason."""
     await verify_character_ownership(session, body.character_id, current_user.id)
-    abandoned = await crud.abandon_quest(session, body.character_id, quest_id)
+    own_failure = _own_failure(await _refresh_quests(session, body.character_id), body.character_id, quest_id)
+    if own_failure is not None:
+        return {"detail": quest_failure.failure_detail(own_failure), "failed": True}
+    outcome: dict = {}
+    abandoned = await crud.abandon_quest(session, body.character_id, quest_id, outcome)
     if not abandoned:
         raise HTTPException(status_code=404, detail="Активный квест не найден")
-    return {"detail": "Квест отменён"}
+    if outcome.get("party"):  # FEAT-221 decision 18: only this participant leaves the run, no cooldown
+        return {"detail": MSG_PARTY_QUEST_LEFT, "failed": True}
+    if outcome.get("failed"):
+        return {"detail": quest_failure.MSG_ABANDON_FAILED, "failed": True}
+    return {"detail": "Квест отменён", "failed": False}
 
 
 # NOTE (FEAT-169): `POST /quests/progress/update` moved to
@@ -4571,6 +5079,7 @@ async def auto_progress_quests_internal(
     Single-event route, kept for compatibility; battle-service and character-service use the batch
     route below. `collect` / `deliver` / `custom` events are ignored (FEAT-218).
     """
+    transitions: list = []  # FEAT-221: failures of a party sync inside the engine (kind 'failed')
     updated = await crud.auto_progress_quests(
         session,
         character_id=body.character_id,
@@ -4578,7 +5087,11 @@ async def auto_progress_quests_internal(
         increment=body.increment,
         target_id=body.target_id,
         meta=body.meta,
+        transitions_out=transitions,
     )
+    failures = [t for t in transitions if t.get("kind") == crud.TRANSITION_KIND_FAILED]
+    if failures:
+        await quest_notify.notify_failures(failures)
     return {"updated_objectives": updated}
 
 
@@ -4589,14 +5102,22 @@ async def auto_progress_quests_internal(
 )
 async def auto_progress_quests_batch_internal(
     body: schemas.QuestProgressBatchRequest,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_db),
 ):
     """FEAT-218: many quest events (1..500) in one transaction (`X-Internal-Token`).
 
     Callers: battle-service (`source_key = "battle:{id}"` — a replayed battle end counts nothing twice),
-    character-service location hook (`visit_location`, no key). A repeated `source_key` -> `duplicate: true`.
+    character-service location hook (`visit_location`, no key) and caravan / cargo events, inventory-service
+    (`craft_item`), dungeon-service (`complete_dungeon`). A repeated batch `source_key` -> `duplicate: true`;
+    FEAT-219: an event with its own `source_key` seen before is skipped (`skipped` counts them).
+    Quest notifications go out after the commit (background task).
     """
-    return await crud.process_quest_event_batch(session, body.source_key, body.events)
+    transitions: list = []
+    result = await crud.process_quest_event_batch(session, body.source_key, body.events, transitions)
+    if transitions:
+        background_tasks.add_task(quest_notify.notify_transitions, transitions)
+    return result
 
 
 # --------------------------------------------------------------------
@@ -5200,9 +5721,11 @@ async def update_quest_progress(
     Declared here, below `verify_internal_token`, because the dependency must
     already exist when the decorator runs.
     """
+    failures: list = []  # FEAT-221: a participant who left the party drops out first (membership sync)
     result = await crud.update_quest_progress(
-        session, body.character_id, body.quest_id, body.objective_id, body.increment
+        session, body.character_id, body.quest_id, body.objective_id, body.increment, failures_out=failures
     )
+    await quest_notify.notify_failures(failures)
     if not result:
         raise HTTPException(status_code=404, detail="Прогресс квеста не найден")
     return result

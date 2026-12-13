@@ -1042,6 +1042,14 @@ HP, максимум +36%. `max_hp` нет/0 → 0; HP зажимается в `
   обычный NPC → `defeat_npc` (`target_id` = персонаж), игрок → `defeat_any`. Матчер locations-service сам раскладывает
   `kill_mob` на kill_mob / kill_mob_any / kill_mob_tier / defeat_any и `defeat_npc` на defeat_npc / defeat_any —
   раньше battle-service слал ещё `defeat_any` и `kill_mob_any`, и они считались дважды.
+- **Место боя (FEAT-219):** если у боя есть `location_id` (в Redis-состоянии), он уходит в `meta.location_id`
+  каждого события (`kill_mob` → `{tier, location_id}`, `defeat_npc` / `defeat_any` → `{location_id}`) — для фильтров
+  целей «убить в локации / регионе». Бой без локации шлёт события как раньше (отфильтрованные цели не совпадут).
+- **Общее дело (FEAT-221):** при известном `battle_id` каждое событие несёт `meta.group_ref = "battle:{battle_id}:{participant_id}"`
+  (`_quest_group_ref`; `participant_id` — ключ участника в состоянии боя, его теперь возвращает
+  `_resolve_defeated_enemies`). Один и тот же для всех победителей по одному врагу и стабилен при повторе конца боя —
+  групповое задание засчитывает врага один раз на запуск, одиночные задания поле игнорируют. Поле аддитивное:
+  `source_key`, состав событий и остальной `meta` не меняются; без `battle_id` поля нет.
 - **Кому засчитывается:** каждому **игроку** команды-победителя, живому или павшему (NPC-союзники — нет). Кумулятивная
   статистика (`pve_kills`, `pve_points`, серия побед) по-прежнему только живым победителям.
 - **Один запрос на бой:** `POST /locations/quests/internal/auto-progress/batch` `{source_key: "battle:{id}", events}`.
@@ -1055,4 +1063,5 @@ HP, максимум +36%. `max_hp` нет/0 → 0; HP зажимается в `
   (409 «Этот моб уже в бою»). Обычный PvE-бой: команда 0 — персонаж, команда 1 — моб. Путь `/battles/internal/`
   закрыт снаружи в обоих nginx-конфигах.
 - Тесты: `tests/test_quest_battle_events.py` (события, кредит павшим, batch/source_key, WARNING, порядок в
-  `_finalize_battle`, dialogue-battle); `tests/test_internal_headers.py::TestQuestAutoProgress` обновлён под batch.
+  `_finalize_battle`, dialogue-battle, FEAT-219 `TestBattleLocationMeta`);
+  `tests/test_internal_headers.py::TestQuestAutoProgress` обновлён под batch.

@@ -66,7 +66,11 @@ _DDL = (
 )
 
 _MODELS = (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
-           models.QuestRewardGrant, models.QuestEventReceipt)
+           models.QuestRewardGrant, models.QuestEventReceipt,
+           # FEAT-219: read by the player quest crud (requirements, reward options)
+           models.QuestPrerequisite, models.QuestRewardOption,
+           # FEAT-220: stages / stage path; dialogue options are scanned for quest references
+           models.QuestStage, models.CharacterQuestStage, models.DialogueTree, models.DialogueNode, models.DialogueOption)
 
 
 @pytest.fixture()
@@ -172,8 +176,8 @@ class TestProgressEngine:
         await _quest(db, 1, [(11, "kill_mob", WOLF_TEMPLATE, 3)])
         first = await crud.process_quest_event_batch(db, "battle:7", [_kill(), _kill()])
         second = await crud.process_quest_event_batch(db, "battle:7", [_kill(), _kill()])
-        assert first == {"duplicate": False, "updated": 2}
-        assert second == {"duplicate": True, "updated": 0}
+        assert first == {"duplicate": False, "updated": 2, "skipped": 0}
+        assert second == {"duplicate": True, "updated": 0, "skipped": 0}
         assert await _progress(db, 11) == (2, False)
 
     @pytest.mark.parametrize("event_type", ["collect", "deliver", "custom", "kill"])

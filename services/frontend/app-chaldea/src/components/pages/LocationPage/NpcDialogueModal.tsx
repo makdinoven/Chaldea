@@ -9,14 +9,21 @@ import { getMe } from '../../../redux/slices/userSlice';
 import { useCurrency } from '../../../hooks/useCurrency';
 import { battlePath } from '../../../utils/battlePath';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
+import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
+import useQuestTurnIn from '../../ProfilePage/QuestsTab/useQuestTurnIn';
+import {
+  DIALOGUE_CHOICE_STALE_MESSAGES,
+  QUEST_UPDATED_EVENT,
+  type DialogueOptionView,
+  type QuestUpdateEventDetail,
+  type QuestUpdateNotice,
+  type TurnInOffer,
+} from '../../../types/quests';
 
 /* ── Types ── */
 
-interface DialogueOption {
-  id: number;
-  text: string;
-  next_node_id: number | null;
-}
+/** FEAT-220: an answer may come locked («Нужно: …») — shown, but not clickable */
+type DialogueOption = DialogueOptionView;
 
 /**
  * FEAT-218 (R7): a `deliver` objective this NPC takes, returned by
@@ -45,6 +52,10 @@ interface DialogueNode {
   action_data: Record<string, unknown> | null;
   options: DialogueOption[];
   deliveries?: DeliveryOffer[];
+  /** FEAT-219: quests the own character hands in at this NPC (GET only) */
+  turn_ins?: TurnInOffer[];
+  /** FEAT-220: `choose` only — the chosen answer moved a quest to another stage */
+  quest_update?: QuestUpdateNotice | null;
 }
 
 /** FEAT-218 §3.2 — answer of POST …/dialogue/{node}/action */
@@ -85,6 +96,34 @@ interface NpcDialogueModalProps {
 /** One-off gifts: after a success (or «already received») the button stays disabled. */
 const ONCE_ACTIONS = new Set(['give_item', 'give_gold', 'give_xp']);
 
+/** FEAT-220: the server's `detail` of a failed request (to recognise a stale choice) */
+const errorDetail = (err: unknown): string => {
+  if (!axios.isAxiosError(err)) return '';
+  const detail = (err.response?.data as { detail?: unknown } | undefined)?.detail;
+  return typeof detail === 'string' ? detail : '';
+};
+
+/**
+ * FEAT-220: the open node is stale after the choice — 409 «Выбор уже сделан» / «Задание не взято»,
+ * 403 «Этот ответ сейчас недоступен[ — Нужно: …]» (the gate's 403 is not stale: the root would fail too).
+ */
+const isStaleChoice = (err: unknown): boolean => {
+  if (!axios.isAxiosError(err)) return false;
+  const status = err.response?.status;
+  const detail = errorDetail(err);
+  if (status === 409) return true;
+  return status === 403 && DIALOGUE_CHOICE_STALE_MESSAGES.some((m) => detail.startsWith(m));
+};
+
+/** FEAT-220: the text of a branch notice (the server's message, else built from the titles) */
+const noticeText = (notice: QuestUpdateNotice): string => {
+  if (notice.message) return notice.message;
+  const quest = notice.quest_title ? `Задание «${notice.quest_title}»` : 'Задание';
+  if (notice.failed) return `${quest} провалено`;
+  if (notice.ready) return `${quest}: можно сдать`;
+  return notice.stage_title ? `${quest}: новый этап — «${notice.stage_title}»` : `${quest} обновлено`;
+};
+
 const num = (data: Record<string, unknown> | null, key: string): number | null => {
   const v = data?.[key];
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
@@ -95,6 +134,7 @@ const num = (data: Record<string, unknown> | null, key: string): number | null =
 const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: NpcDialogueModalProps) => {
   const [currentNode, setCurrentNode] = useState<DialogueNode | null>(null);
   const [deliveries, setDeliveries] = useState<DeliveryOffer[]>([]);
+  const [turnIns, setTurnIns] = useState<TurnInOffer[]>([]);
   const [loading, setLoading] = useState(true);
   const [choosing, setChoosing] = useState(false);
   const [fadeIn, setFadeIn] = useState(false);
@@ -102,6 +142,8 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
   const [deliveringId, setDeliveringId] = useState<number | null>(null);
   // nodes whose one-off gift is already taken (this session)
   const [claimedNodes, setClaimedNodes] = useState<Set<number>>(new Set());
+  // FEAT-220: the last branch notice («новый этап» / «можно сдать»), shown above the answers
+  const [questNotice, setQuestNotice] = useState<QuestUpdateNotice | null>(null);
   const characterId = useAppSelector((state) => state.user.character?.id) as number | null;
   const currentLocationId = useAppSelector((state) => state.user.character?.current_location?.id) as number | undefined;
   const dispatch = useAppDispatch();
@@ -121,6 +163,7 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
       );
       setCurrentNode(res.data);
       setDeliveries(Array.isArray(res.data.deliveries) ? res.data.deliveries : []);
+      setTurnIns(Array.isArray(res.data.turn_ins) ? res.data.turn_ins : []);
       setTimeout(() => setFadeIn(true), 50);
     } catch (err) {
       // FEAT-197: a reputation-gated NPC answers 403 «Нужна репутация: X» — shown as is.
@@ -135,28 +178,92 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
     startDialogue();
   }, [startDialogue]);
 
+  /** FEAT-220: a branch choice moved a quest — toast, notice, refresh the journal and the turn-ins */
+  const handleQuestUpdate = (notice: QuestUpdateNotice) => {
+    // FEAT-221: the answer failed the quest (`quest_fail`) — a red toast and notice
+    if (notice.failed) toast.error(noticeText(notice), { duration: 7000 });
+    else toast.success(noticeText(notice), { duration: 6000 });
+    setQuestNotice(notice);
+    const detail: QuestUpdateEventDetail = {
+      character_id: characterId ?? undefined,
+      quest_id: notice.quest_id,
+      kind: notice.failed ? 'failed' : notice.ready ? 'ready' : 'stage',
+    };
+    window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail }));
+    void reloadTurnIns();
+  };
+
   const handleChooseOption = async (option: DialogueOption) => {
-    if (!currentNode || choosing) return;
+    if (!currentNode || choosing || option.locked) return;
     setChoosing(true);
     setFadeIn(false);
+    setQuestNotice(null);
 
     try {
       const res = await axios.post<DialogueNode>(
         `${BASE_URL}/locations/npcs/${npcId}/dialogue/${currentNode.id}/choose`,
-        // FEAT-198: with the character the server checks ownership + the activity lock (jail, guards).
+        // FEAT-198 / FEAT-220: the character is always sent when there is one — the server checks ownership,
+        // the activity lock, the answer's conditions and applies its quest branch for this character.
         characterId ? { option_id: option.id, character_id: characterId } : { option_id: option.id },
       );
+      if (res.data.quest_update) handleQuestUpdate(res.data.quest_update);
       setTimeout(() => {
         setCurrentNode(res.data);
         setFadeIn(true);
         setChoosing(false);
       }, 200);
     } catch (err) {
+      // 400 «Выберите персонажа», 403 gate / «Этот ответ сейчас недоступен — Нужно: …»,
+      // 409 «Выбор уже сделан» / «Задание не взято» — as the server says
       toast.error(apiErrorMessage(err, 'Ошибка при выборе ответа'));
-      setFadeIn(true);
       setChoosing(false);
+      if (isStaleChoice(err)) {
+        // the node is stale (the choice was made elsewhere / the quest changed) — start over from the root
+        setFadeIn(false);
+        void startDialogue();
+        // the quest may have moved meanwhile — let an open journal catch up
+        window.dispatchEvent(
+          new CustomEvent(QUEST_UPDATED_EVENT, { detail: { character_id: characterId ?? undefined } }),
+        );
+      } else {
+        setFadeIn(true);
+      }
     }
   };
+
+  // FEAT-219: turn-in at this NPC (reward choice first when the quest has variants)
+  const reloadTurnIns = useCallback(async () => {
+    if (!characterId) return;
+    try {
+      const res = await axios.get<TurnInOffer[]>(`${BASE_URL}/locations/npcs/${npcId}/turn-ins`, {
+        params: { character_id: characterId },
+      });
+      setTurnIns(Array.isArray(res.data) ? res.data : []);
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Не удалось обновить список заданий для сдачи'));
+    }
+  }, [npcId, characterId]);
+
+  const { startTurnIn, turningInId, modal: rewardChoiceModal } = useQuestTurnIn({
+    characterId,
+    onSuccess: async (target) => {
+      setTurnIns((prev) => prev.filter((o) => o.quest_id !== target.questId));
+      await reloadTurnIns();
+    },
+    onError: reloadTurnIns,
+  });
+
+  const handleTurnIn = (offer: TurnInOffer) =>
+    startTurnIn({
+      questId: offer.quest_id,
+      title: offer.title,
+      npcId,
+      rewardCurrency: offer.reward_currency,
+      rewardExp: offer.reward_exp,
+      rewardItems: offer.reward_items ?? [],
+      rewardOptions: offer.reward_options ?? [],
+      endingTitle: offer.ending ? offer.ending.title : null,
+    });
 
   const markClaimed = (nodeId: number) => setClaimedNodes((prev) => new Set(prev).add(nodeId));
 
@@ -371,6 +478,84 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
             </div>
           )}
 
+          {/* FEAT-219: quests handed in at this NPC */}
+          {characterId && turnIns.length > 0 && (
+            <div className={`flex flex-col gap-2 transition-opacity duration-300 ease-in-out ${fadeIn ? 'opacity-100' : 'opacity-0'}`}>
+              <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Сдача заданий</span>
+              {turnIns.map((offer) => (
+                <div key={offer.character_quest_id} className="flex flex-col gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleTurnIn(offer)}
+                    disabled={!offer.ready || turningInId !== null}
+                    className="
+                      w-full text-left px-4 py-3 rounded-card
+                      border border-stat-energy/50 bg-stat-energy/10
+                      text-stat-energy text-sm sm:text-base font-medium
+                      hover:bg-stat-energy/20 hover:border-stat-energy/70
+                      disabled:opacity-50 disabled:cursor-not-allowed
+                      transition-all duration-200 ease-site
+                      flex items-center gap-2
+                    "
+                  >
+                    <svg xmlns="http://www.w3.org/2000/svg" className="w-5 h-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                    <span className="min-w-0 flex-1 break-words">
+                      {turningInId === offer.quest_id ? 'Сдаём...' : `Сдать: «${offer.title}»`}
+                    </span>
+                    {offer.reward_options?.length > 0 && offer.ready && (
+                      <span className="text-[11px] text-gold/80 shrink-0 hidden sm:inline">награда на выбор</span>
+                    )}
+                  </button>
+                  {/* FEAT-220: the ending and the totals it pays (bonus included) */}
+                  {offer.ending?.title && (
+                    <span className="text-xs text-gold-light break-words pl-1">Концовка: «{offer.ending.title}»</span>
+                  )}
+                  {offer.ready && (
+                    <QuestRewardChips
+                      currency={offer.reward_currency}
+                      exp={offer.reward_exp}
+                      items={offer.reward_items}
+                      className="pl-1"
+                    />
+                  )}
+                  {!offer.ready && (
+                    <span className="text-xs text-site-red/90 break-words pl-1">
+                      Не готово: {offer.missing.length > 0 ? offer.missing.join('; ') : 'не все задачи выполнены'}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* FEAT-220: the branch the last answer took */}
+          {questNotice && (
+            <div
+              role="status"
+              className={`flex items-start gap-2.5 px-4 py-3 rounded-card border transition-opacity duration-300 ease-in-out ${
+                questNotice.failed ? 'border-site-red/40 bg-site-red/[0.07]' : 'border-site-blue/30 bg-site-blue/[0.06]'
+              } ${fadeIn ? 'opacity-100' : 'opacity-0'}`}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" className={`w-5 h-5 shrink-0 mt-px ${questNotice.failed ? 'text-site-red' : 'text-site-blue'}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
+              </svg>
+              <div className="flex flex-col gap-0.5 min-w-0">
+                <span className={`text-sm break-words ${questNotice.failed ? 'text-site-red' : 'text-site-blue'}`}>
+                  {noticeText(questNotice)}
+                </span>
+                <span className="text-white/50 text-xs">
+                  {questNotice.failed
+                    ? 'Задание перенесено в «Проваленные» — там видно, когда его можно взять снова.'
+                    : questNotice.ready
+                      ? 'Задание готово к сдаче — подробности в журнале.'
+                      : 'Журнал заданий обновлён.'}
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Action button */}
           {hasAction && characterId && (
             <div className={`transition-opacity duration-300 ease-in-out delay-75 ${fadeIn ? 'opacity-100' : 'opacity-0'}`}>
@@ -420,28 +605,56 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
                 Завершить разговор
               </button>
             ) : (
-              currentNode.options.map((option) => (
-                <button
-                  type="button"
-                  key={option.id}
-                  onClick={() => handleChooseOption(option)}
-                  disabled={choosing || actionProcessing}
-                  className="
-                    w-full text-left px-4 py-3 rounded-card
-                    border border-white/20 bg-white/[0.03]
-                    text-white/80 text-sm sm:text-base break-words
-                    hover:bg-white/10 hover:border-white/40 hover:text-white
-                    disabled:opacity-50 disabled:cursor-not-allowed
-                    transition-all duration-200 ease-site
-                  "
-                >
-                  {option.text}
-                </button>
-              ))
+              currentNode.options.map((option) =>
+                option.locked ? (
+                  // FEAT-220: an answer whose conditions are unmet, shown with a lock and «Нужно: …»
+                  <button
+                    type="button"
+                    key={option.id}
+                    disabled
+                    aria-disabled
+                    title={option.locked_reason ?? undefined}
+                    className="
+                      w-full text-left px-4 py-3 rounded-card
+                      border border-white/10 bg-white/[0.02]
+                      text-white/45 text-sm sm:text-base
+                      cursor-not-allowed flex items-start gap-2.5
+                    "
+                  >
+                    <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4 shrink-0 mt-0.5 text-white/40" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} aria-hidden>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                    </svg>
+                    <span className="flex flex-col gap-0.5 min-w-0">
+                      <span className="break-words">{option.text}</span>
+                      {option.locked_reason && (
+                        <span className="text-xs text-site-red/80 break-words">{option.locked_reason}</span>
+                      )}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    key={option.id}
+                    onClick={() => handleChooseOption(option)}
+                    disabled={choosing || actionProcessing}
+                    className="
+                      w-full text-left px-4 py-3 rounded-card
+                      border border-white/20 bg-white/[0.03]
+                      text-white/80 text-sm sm:text-base break-words
+                      hover:bg-white/10 hover:border-white/40 hover:text-white
+                      disabled:opacity-50 disabled:cursor-not-allowed
+                      transition-all duration-200 ease-site
+                    "
+                  >
+                    {option.text}
+                  </button>
+                ),
+              )
             )}
           </div>
         </div>
       ) : null}
+      {rewardChoiceModal}
     </ModalShell>
   );
 };

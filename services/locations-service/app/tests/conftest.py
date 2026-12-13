@@ -80,6 +80,12 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "real_reputation: run the real FEAT-197 reputation reads (tables from reputation_sqlite.py)",
     )
+    config.addinivalue_line(
+        "markers", "real_quest_notify: run the real FEAT-219 quest notifications (quest_notify)",
+    )
+    config.addinivalue_line(
+        "markers", "real_quest_emit: run the real FEAT-219 in-process quest events of the post routes",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -135,3 +141,26 @@ def _activity_lock_default_unlocked(request, monkeypatch):
         return _activity_lock.compute_lock(None, None)
 
     monkeypatch.setattr(_activity_lock, "get_activity_lock", _unlocked)
+
+
+# ---------------------------------------------------------------------------
+# FEAT-219 quest notifications and in-process post quest events open their OWN
+# session (database.async_session = the real MySQL of the container) and publish
+# to RabbitMQ. Default: no-ops. Tests of the real code opt out with
+# @pytest.mark.real_quest_notify / @pytest.mark.real_quest_emit.
+# ---------------------------------------------------------------------------
+import sys as _sys  # noqa: E402
+import quest_notify as _quest_notify  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _quest_side_effects_off(request, monkeypatch):
+    async def _noop(*args, **kwargs):
+        return None
+
+    if not request.node.get_closest_marker("real_quest_notify"):
+        monkeypatch.setattr(_quest_notify, "notify_transitions", _noop)
+        monkeypatch.setattr(_quest_notify, "notify_unlocks", _noop)
+    main_module = _sys.modules.get("main")
+    if main_module is not None and not request.node.get_closest_marker("real_quest_emit"):
+        monkeypatch.setattr(main_module, "_emit_quest_events", _noop)

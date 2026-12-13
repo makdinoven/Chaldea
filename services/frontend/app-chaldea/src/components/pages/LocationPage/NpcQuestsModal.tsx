@@ -1,10 +1,26 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { BASE_URL } from '../../../api/api';
 import { apiErrorMessage } from '../../../api/errors';
 import { useAppSelector } from '../../../redux/store';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
+import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
+import useQuestTurnIn from '../../ProfilePage/QuestsTab/useQuestTurnIn';
+import { AlertTriangle, Crown, Hourglass, Lock, RotateCcw, Users, XCircle } from 'lucide-react';
+import {
+  type QuestAcceptResponse,
+  type QuestFailConditionView,
+  type QuestPartyAcceptResult,
+  type QuestPlayerStatus,
+  type QuestRequirement,
+  type QuestTurnInMode,
+  type RewardOption,
+  type TurnInOffer,
+  QUEST_UPDATED_EVENT,
+  formatMinutes,
+  formatServerDateTime,
+} from '../../../types/quests';
 
 /* ── Types ── */
 
@@ -25,13 +41,39 @@ interface Quest {
   reward_exp: number;
   reward_items: QuestRewardItem[];
   is_active: boolean;
-  player_status: 'available' | 'active' | 'completed';
+  /** FEAT-221: + cooldown (retake after `available_again_at`) and failed_final (closed for good) */
+  player_status: QuestPlayerStatus;
   /* FEAT-197: minimum region reputation tier (code) and why the quest cannot be taken now. */
   min_reputation_tier?: string | null;
   locked_reason?: string | null;
   /** FEAT-218 (R11): a daily quest done today — when it can be taken again (UTC midnight) */
   available_again_at?: string | null;
+  /** FEAT-219: what taking the quest needs (met / not met); locked = available + locked_reason */
+  requirements?: QuestRequirement[];
+  turn_in_mode?: QuestTurnInMode;
+  turn_in_npc_id?: number | null;
+  turn_in_npc_name?: string | null;
+  reward_options?: RewardOption[];
+  /** FEAT-220: a staged quest (later stages stay hidden until reached) */
+  has_stages?: boolean;
+  /** FEAT-221: time limit, retake rule, party flag and quest-level fail conditions */
+  time_limit_minutes?: number | null;
+  retry_cooldown_minutes?: number | null;
+  fail_is_final?: boolean;
+  is_party?: boolean;
+  fail_conditions?: QuestFailConditionView[];
 }
+
+/** Small info chip of a quest card (FEAT-221) */
+const chipClass = (tone: 'blue' | 'gold' | 'red' | 'epic'): string =>
+  `inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] sm:text-xs font-medium shrink-0 self-start ${
+    {
+      blue: 'bg-site-blue/15 text-site-blue',
+      gold: 'bg-gold/15 text-gold',
+      red: 'bg-site-red/15 text-site-red',
+      epic: 'bg-rarity-epic/15 text-rarity-epic',
+    }[tone]
+  }`;
 
 interface NpcQuestsModalProps {
   npcId: number;
@@ -62,56 +104,114 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
   const [loading, setLoading] = useState(true);
   const [accepting, setAccepting] = useState<number | null>(null);
   const [dialogueQuestIds, setDialogueQuestIds] = useState<Set<number>>(new Set());
+  const [turnIns, setTurnIns] = useState<TurnInOffer[]>([]);
+  // FEAT-221: a party quest asks first, then shows who joined and who was skipped
+  const [partyConfirm, setPartyConfirm] = useState<Quest | null>(null);
+  const [partyResult, setPartyResult] = useState<{ title: string; party: QuestPartyAcceptResult } | null>(null);
   const character = useAppSelector((state) => state.user.character);
   const characterId = character?.id ?? null;
 
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const [questsRes, dqRes] = await Promise.allSettled([
-          axios.get<Quest[]>(`${BASE_URL}/locations/npcs/${npcId}/quests`, {
-            params: characterId ? { character_id: characterId } : {},
-          }),
-          axios.get<number[]>(`${BASE_URL}/locations/npcs/${npcId}/dialogue-quest-ids`),
-        ]);
+  const fetchData = useCallback(async () => {
+    try {
+      const [questsRes, dqRes, turnInsRes] = await Promise.allSettled([
+        axios.get<Quest[]>(`${BASE_URL}/locations/npcs/${npcId}/quests`, {
+          params: characterId ? { character_id: characterId } : {},
+        }),
+        axios.get<number[]>(`${BASE_URL}/locations/npcs/${npcId}/dialogue-quest-ids`),
+        // FEAT-219: the character's quests handed in at this NPC
+        characterId
+          ? axios.get<TurnInOffer[]>(`${BASE_URL}/locations/npcs/${npcId}/turn-ins`, {
+              params: { character_id: characterId },
+            })
+          : Promise.resolve({ data: [] as TurnInOffer[] }),
+      ]);
 
-        if (questsRes.status === 'fulfilled') {
-          setQuests(questsRes.value.data);
-        } else {
-          toast.error(apiErrorMessage(questsRes.reason, 'Не удалось загрузить задания'));
-        }
-
-        if (dqRes.status === 'fulfilled') {
-          setDialogueQuestIds(new Set(dqRes.value.data));
-        } else {
-          toast.error(apiErrorMessage(dqRes.reason, 'Не удалось узнать, какие задания выдаются в диалоге'));
-        }
-      } finally {
-        setLoading(false);
+      if (questsRes.status === 'fulfilled') {
+        setQuests(questsRes.value.data);
+      } else {
+        toast.error(apiErrorMessage(questsRes.reason, 'Не удалось загрузить задания'));
       }
-    };
-    fetchData();
+
+      if (dqRes.status === 'fulfilled') {
+        setDialogueQuestIds(new Set(dqRes.value.data));
+      } else {
+        toast.error(apiErrorMessage(dqRes.reason, 'Не удалось узнать, какие задания выдаются в диалоге'));
+      }
+
+      if (turnInsRes.status === 'fulfilled') {
+        setTurnIns(Array.isArray(turnInsRes.value.data) ? turnInsRes.value.data : []);
+      } else {
+        toast.error(apiErrorMessage(turnInsRes.reason, 'Не удалось узнать, какие задания можно сдать'));
+      }
+    } finally {
+      setLoading(false);
+    }
   }, [npcId, characterId]);
 
-  const handleAccept = async (questId: number) => {
+  useEffect(() => {
+    void fetchData();
+  }, [fetchData]);
+
+  const { startTurnIn, turningInId, modal: rewardChoiceModal } = useQuestTurnIn({
+    characterId,
+    onSuccess: async (target) => {
+      setTurnIns((prev) => prev.filter((o) => o.quest_id !== target.questId));
+      await fetchData();
+    },
+    onError: async () => {
+      await fetchData();
+    },
+  });
+
+  const handleTurnIn = (offer: TurnInOffer) =>
+    startTurnIn({
+      questId: offer.quest_id,
+      title: offer.title,
+      npcId,
+      rewardCurrency: offer.reward_currency,
+      rewardExp: offer.reward_exp,
+      rewardItems: offer.reward_items ?? [],
+      rewardOptions: offer.reward_options ?? [],
+      endingTitle: offer.ending ? offer.ending.title : null,
+    });
+
+  const handleAccept = async (quest: Quest) => {
     if (!characterId) {
       toast.error('Персонаж не найден');
       return;
     }
+    const questId = quest.id;
     setAccepting(questId);
     try {
-      await axios.post(`${BASE_URL}/locations/quests/${questId}/accept`, {
+      const res = await axios.post<QuestAcceptResponse>(`${BASE_URL}/locations/quests/${questId}/accept`, {
         character_id: characterId,
       });
-      toast.success('Задание принято!');
+      setPartyConfirm(null);
+      const party = res.data?.party ?? null;
+      if (party) {
+        // FEAT-221: who got the quest and who was skipped (and why)
+        setPartyResult({ title: quest.title, party });
+        toast.success('Групповое задание принято!');
+      } else {
+        toast.success('Задание принято!');
+      }
       // Remove accepted quest from list
       setQuests((prev) => prev.filter((q) => q.id !== questId));
+      window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail: { character_id: characterId } }));
     } catch (err) {
       // FEAT-197: a reputation gate answers 403 «Нужна репутация: X» — shown as is.
-      toast.error(apiErrorMessage(err, 'Не удалось принять задание'));
+      // FEAT-221: 400 cooldown / final failure / «нужен отряд хотя бы из двух участников…», 403 not the leader.
+      toast.error(apiErrorMessage(err, 'Не удалось принять задание'), { duration: 7000 });
+      setPartyConfirm(null);
+      void fetchData();
     } finally {
       setAccepting(null);
     }
+  };
+
+  const startAccept = (quest: Quest) => {
+    if (quest.is_party) setPartyConfirm(quest);
+    else void handleAccept(quest);
   };
 
   return (
@@ -135,12 +235,69 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
       }
     >
       <p className="text-white/50 text-xs sm:text-sm mb-4">{npcName}</p>
+      {/* FEAT-219: quests the character hands in at this NPC */}
+      {!loading && characterId && turnIns.length > 0 && (
+        <div className="flex flex-col gap-2 mb-5">
+          <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Сдать задание</span>
+          {turnIns.map((offer) => (
+            <div
+              key={offer.character_quest_id}
+              className={`flex flex-col gap-2.5 p-3 sm:p-4 rounded-card border ${
+                offer.ready ? 'border-stat-energy/40 bg-stat-energy/[0.05]' : 'border-white/10 bg-black/40'
+              }`}
+            >
+              <h3 className="text-white font-medium text-sm sm:text-base break-words">{offer.title}</h3>
+              {/* FEAT-220: the ending (its bonus is in the totals below) */}
+              {offer.ending?.title && (
+                <span className="text-xs text-gold-light break-words">Концовка: «{offer.ending.title}»</span>
+              )}
+              <QuestRewardChips
+                currency={offer.reward_currency}
+                exp={offer.reward_exp}
+                items={offer.reward_items}
+              />
+              {offer.reward_options?.length > 0 && (
+                <span className="text-xs text-gold/80">
+                  + награда на выбор ({offer.reward_options.length} вар.)
+                </span>
+              )}
+              {offer.ready ? (
+                <button
+                  type="button"
+                  onClick={() => handleTurnIn(offer)}
+                  disabled={turningInId !== null}
+                  className="w-full px-4 py-2.5 rounded-card border border-stat-energy/50 bg-stat-energy/10 text-stat-energy text-sm font-medium uppercase tracking-wide hover:bg-stat-energy/20 hover:border-stat-energy/70 disabled:opacity-50 disabled:cursor-not-allowed transition-all duration-200 flex items-center justify-center gap-2"
+                >
+                  {turningInId === offer.quest_id ? (
+                    <div className="w-4 h-4 border-2 border-stat-energy/30 border-t-stat-energy rounded-full animate-spin" />
+                  ) : (
+                    <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                  )}
+                  Сдать
+                </button>
+              ) : (
+                <div className="flex flex-col gap-1 text-xs">
+                  <span className="text-white/60">Не готово:</span>
+                  <ul className="flex flex-col gap-0.5 pl-3">
+                    {(offer.missing.length > 0 ? offer.missing : ['не все задачи выполнены']).map((m, idx) => (
+                      <li key={idx} className="text-site-red/90 break-words list-disc">{m}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="space-y-3">
         {loading ? (
           <div className="flex items-center justify-center py-12">
             <div className="w-8 h-8 border-4 border-white/30 border-t-gold rounded-full animate-spin" />
           </div>
-        ) : quests.length === 0 ? (
+        ) : quests.length === 0 && turnIns.length === 0 ? (
           <p className="text-center text-white/50 text-sm py-8">
             Нет доступных заданий
           </p>
@@ -148,6 +305,10 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
           quests.map((quest) => {
             // FEAT-197: a reputation-gated quest stays visible, greyed, with the reason instead of «Принять».
             const lockedReason = quest.player_status === 'available' ? quest.locked_reason : null;
+            // FEAT-219: unmet requirements get their own list; the button then just says it is locked
+            const hasUnmet = (quest.requirements ?? []).some((r) => !r.met);
+            const lockedButtonText =
+              lockedReason && hasUnmet && lockedReason.startsWith('Нужно:') ? 'Пока нельзя взять' : lockedReason;
             return (
             <div
               key={quest.id}
@@ -164,15 +325,49 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                 <span className="px-2 py-0.5 rounded-full bg-gold/20 text-gold text-[10px] sm:text-xs font-medium uppercase shrink-0 self-start">
                   {QUEST_TYPE_LABELS[quest.quest_type] || quest.quest_type}
                 </span>
+                {quest.has_stages && (
+                  <span className="px-2 py-0.5 rounded-full bg-site-blue/15 text-site-blue text-[10px] sm:text-xs font-medium uppercase shrink-0 self-start">
+                    Многоэтапное задание
+                  </span>
+                )}
               </div>
+
+              {/* FEAT-221: time limit, party, retake rule */}
+              {(quest.time_limit_minutes || quest.is_party || quest.fail_is_final || (quest.retry_cooldown_minutes ?? 0) > 0) && (
+                <div className="flex flex-wrap gap-1.5 mb-2">
+                  {quest.time_limit_minutes ? (
+                    <span className={chipClass('blue')} title="Время на выполнение — с момента взятия">
+                      <Hourglass size={11} strokeWidth={2} className="shrink-0" />
+                      Лимит: {formatMinutes(quest.time_limit_minutes)}
+                    </span>
+                  ) : null}
+                  {quest.is_party && (
+                    <span className={chipClass('epic')} title="Берёт лидер отряда, прогресс общий, награда каждому">
+                      <Users size={11} strokeWidth={2} className="shrink-0" />
+                      Групповое
+                    </span>
+                  )}
+                  {quest.fail_is_final ? (
+                    <span className={chipClass('red')} title="После провала задание взять снова нельзя">
+                      <Lock size={11} strokeWidth={2} className="shrink-0" />
+                      Провал окончательный
+                    </span>
+                  ) : (quest.retry_cooldown_minutes ?? 0) > 0 ? (
+                    <span className={chipClass('gold')} title="Через сколько можно взять снова после провала">
+                      <RotateCcw size={11} strokeWidth={2} className="shrink-0" />
+                      Откат {formatMinutes(quest.retry_cooldown_minutes ?? 0)}
+                    </span>
+                  ) : null}
+                </div>
+              )}
 
               {/* Description */}
               <p className="text-white/70 text-xs sm:text-sm mb-3 leading-relaxed">
                 {quest.description}
               </p>
 
-              {/* Min level */}
-              {quest.min_level > 1 && (
+              {/* Min level (FEAT-219: the requirements list below covers it) */}
+              {quest.min_level > 1 && !(quest.requirements?.length) && (
                 <p className="text-white/40 text-xs mb-2">
                   Мин. уровень: {quest.min_level}
                 </p>
@@ -208,7 +403,66 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                   </span>
                 ))}
               </div>
+
+              {/* FEAT-219: reward variants */}
+              {(quest.reward_options?.length ?? 0) > 0 && (
+                <div className="flex flex-col gap-1.5 mb-3">
+                  <span className="text-white/50 text-xs uppercase font-medium">Награда на выбор (одна):</span>
+                  {quest.reward_options!.map((opt, idx) => (
+                    <div key={opt.id} className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3 min-w-0">
+                      <span className="text-white/70 text-xs shrink-0 break-words">{opt.title || `Вариант ${idx + 1}`}</span>
+                      <QuestRewardChips currency={opt.reward_currency} exp={opt.reward_exp} items={opt.reward_items} />
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* FEAT-221: what fails the quest */}
+              {(quest.fail_conditions?.length ?? 0) > 0 && (
+                <div className="flex items-start gap-2 mb-3 text-xs">
+                  <AlertTriangle size={14} strokeWidth={2} className="text-site-red shrink-0 mt-px" />
+                  <div className="flex flex-col gap-0.5 min-w-0">
+                    <span className="text-site-red">Провал, если:</span>
+                    <ul className="flex flex-col gap-0.5 pl-4 list-disc marker:text-site-red/60">
+                      {quest.fail_conditions!.map((fc, idx) => (
+                        <li key={`${fc.kind}-${idx}`} className="text-white/70 break-words">
+                          {fc.text}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
+
+              {/* FEAT-219: where it is handed in */}
+              {quest.turn_in_mode === 'npc' && (
+                <p className="text-xs text-gold-light/80 mb-3 break-words">
+                  {quest.turn_in_npc_id === npcId || !quest.turn_in_npc_name
+                    ? 'Сдавать: этому НПС'
+                    : `Сдавать: у НПС «${quest.turn_in_npc_name}»`}
+                </p>
+              )}
               </div>
+
+              {/* FEAT-219: «Нужно: …» — met lines greyed out and crossed */}
+              {lockedReason && hasUnmet && (
+                <div className="flex flex-col gap-1 mb-3">
+                  <span className="text-white/60 text-xs uppercase font-medium">Нужно:</span>
+                  <ul className="flex flex-col gap-1">
+                    {quest.requirements!.map((req, idx) => (
+                      <li
+                        key={`${req.kind}-${idx}`}
+                        className={`flex items-start gap-2 text-xs break-words ${
+                          req.met ? 'text-white/35 line-through' : 'text-site-red/90'
+                        }`}
+                      >
+                        <span className="shrink-0 mt-px" aria-hidden>{req.met ? '✓' : '✗'}</span>
+                        <span className="min-w-0">{req.text}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               {/* Action button based on status */}
               {lockedReason ? (
@@ -220,7 +474,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                   <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                     <path strokeLinecap="round" strokeLinejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
                   </svg>
-                  <span className="break-words">{lockedReason}</span>
+                  <span className="break-words">{lockedButtonText}</span>
                 </button>
               ) : quest.player_status === 'active' ? (
                 <div className="w-full px-4 py-2.5 rounded-card border border-site-blue/50 bg-site-blue/10 text-site-blue text-sm font-medium uppercase tracking-wide flex items-center justify-center gap-2">
@@ -244,6 +498,23 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                     </span>
                   )}
                 </div>
+              ) : quest.player_status === 'failed_final' ? (
+                <div className="w-full px-4 py-2.5 rounded-card border border-site-red/40 bg-site-red/[0.08] text-site-red text-sm font-medium tracking-wide flex items-center justify-center gap-2 text-center">
+                  <XCircle size={16} strokeWidth={2} className="shrink-0" />
+                  <span className="uppercase">Провалено — закрыто навсегда</span>
+                </div>
+              ) : quest.player_status === 'cooldown' ? (
+                <div className="w-full px-4 py-2.5 rounded-card border border-gold/30 bg-gold/[0.06] text-gold text-sm font-medium tracking-wide flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 text-center">
+                  <span className="flex items-center gap-2 uppercase">
+                    <Lock size={16} strokeWidth={2} className="shrink-0" />
+                    Задание провалено
+                  </span>
+                  <span className="text-xs text-white/65 normal-case">
+                    {formatServerDateTime(quest.available_again_at)
+                      ? `Можно взять снова: ${formatServerDateTime(quest.available_again_at)}`
+                      : 'Скоро можно будет взять снова'}
+                  </span>
+                </div>
               ) : dialogueQuestIds.has(quest.id) ? (
                 <button
                   disabled
@@ -256,7 +527,8 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                 </button>
               ) : (
                 <button
-                  onClick={() => handleAccept(quest.id)}
+                  type="button"
+                  onClick={() => startAccept(quest)}
                   disabled={accepting === quest.id}
                   className="w-full px-4 py-2.5 rounded-card border border-gold/50 bg-gold/10 text-gold text-sm font-medium uppercase tracking-wide hover:bg-gold/20 hover:border-gold/80 disabled:opacity-50 disabled:cursor-not-allowed transition-all duration-200 flex items-center justify-center gap-2"
                 >
@@ -267,7 +539,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                       <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
                     </svg>
                   )}
-                  Принять задание
+                  {quest.is_party ? 'Взять для отряда' : 'Принять задание'}
                 </button>
               )}
             </div>
@@ -275,6 +547,99 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
           })
         )}
       </div>
+      {rewardChoiceModal}
+
+      {/* FEAT-221: party quest — confirm first */}
+      <ModalShell
+        open={partyConfirm !== null}
+        onClose={() => setPartyConfirm(null)}
+        title="Групповое задание"
+        icon={<Users size={18} strokeWidth={1.8} className="text-gold shrink-0" />}
+        size="sm"
+        dismissible={accepting === null}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-line w-full sm:w-auto"
+              onClick={() => setPartyConfirm(null)}
+              disabled={accepting !== null}
+            >
+              Отмена
+            </button>
+            <button
+              type="button"
+              className="btn-blue w-full sm:w-auto"
+              onClick={() => partyConfirm && void handleAccept(partyConfirm)}
+              disabled={accepting !== null}
+            >
+              {accepting !== null ? 'Берём…' : 'Взять для отряда'}
+            </button>
+          </>
+        }
+      >
+        {partyConfirm && (
+          <div className="flex flex-col gap-2.5 text-sm leading-relaxed">
+            <p className="text-white/85 break-words">Взять «{partyConfirm.title}» для всего отряда?</p>
+            <ul className="flex flex-col gap-1 pl-4 list-disc text-white/65 text-xs sm:text-sm">
+              <li>Задание получат все участники отряда, кому оно доступно (уровень, требования, откат).</li>
+              <li>Состав фиксируется сейчас: кто вступит в отряд позже, задание не получит.</li>
+              <li>Прогресс общий, сдаёт лидер отряда, награду получает каждый участник.</li>
+              {partyConfirm.time_limit_minutes ? (
+                <li>Лимит времени — {formatMinutes(partyConfirm.time_limit_minutes)} с этого момента.</li>
+              ) : null}
+            </ul>
+          </div>
+        )}
+      </ModalShell>
+
+      {/* FEAT-221: party accept result — who joined, who was skipped and why */}
+      <ModalShell
+        open={partyResult !== null}
+        onClose={() => setPartyResult(null)}
+        title="Задание взято отрядом"
+        icon={<Crown size={18} strokeWidth={1.8} className="text-gold shrink-0" />}
+        size="sm"
+        footer={
+          <button type="button" className="btn-blue w-full sm:w-auto" onClick={() => setPartyResult(null)}>
+            Понятно
+          </button>
+        }
+      >
+        {partyResult && (
+          <div className="flex flex-col gap-4 text-sm">
+            <p className="text-white/85 break-words">«{partyResult.title}»</p>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">
+                Получили задание ({partyResult.party.participants.length})
+              </span>
+              <ul className="flex flex-col gap-1">
+                {partyResult.party.participants.map((p) => (
+                  <li key={p.character_id} className="flex items-center gap-2 text-stat-energy break-words">
+                    <span aria-hidden>✓</span>
+                    <span className="min-w-0">{p.name || `Персонаж #${p.character_id}`}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            {partyResult.party.skipped.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">
+                  Не получили ({partyResult.party.skipped.length})
+                </span>
+                <ul className="flex flex-col gap-1.5">
+                  {partyResult.party.skipped.map((p) => (
+                    <li key={p.character_id} className="flex flex-col gap-0.5 min-w-0">
+                      <span className="text-white/80 break-words">{p.name || `Персонаж #${p.character_id}`}</span>
+                      <span className="text-site-red/90 text-xs break-words">{p.reason}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+      </ModalShell>
     </ModalShell>
   );
 };

@@ -16,6 +16,7 @@ import activity_lock
 import backpack
 import equipment_rules
 import house_workshop
+import quest_events
 from database import SessionLocal, engine
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -2719,6 +2720,7 @@ def get_refining_rules(
 def craft_item(
     character_id: int,
     req: schemas.CraftRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user_via_http),
 ):
@@ -2759,8 +2761,15 @@ def craft_item(
 
     # 6. Execute craft in transaction
     try:
+        profession_id, recipe_id = recipe.profession_id, recipe.id
         result = crud.execute_craft(db, character_id, recipe, cp=cp)
         db.commit()
+        # FEAT-219: quest progress «Скрафтить предмет» — after the commit, best effort
+        crafted = result.get("crafted_item") or {}
+        background_tasks.add_task(quest_events.send_quest_events, [quest_events.craft_item_event(
+            character_id, crafted.get("item_id"), crafted.get("quantity"),
+            profession_id, recipe_id, quest_events.CRAFT_KIND_CRAFT,
+        )])
         return result
     except ValueError as e:
         db.rollback()
@@ -3370,6 +3379,7 @@ def get_refine_info(
 def refine_item(
     character_id: int,
     req: schemas.RefineRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user_via_http),
 ):
@@ -3381,7 +3391,14 @@ def refine_item(
 
     try:
         result = crud.refine_items(db, character_id, req.source_item_id, req.quantity)
+        cp = crud.get_character_profession(db, character_id)
+        profession_id = cp.profession_id if cp is not None else None
         db.commit()
+        # FEAT-219: refining counts for «Скрафтить предмет» too (§3.13 q5)
+        background_tasks.add_task(quest_events.send_quest_events, [quest_events.craft_item_event(
+            character_id, (result.get("result_item") or {}).get("id"), result.get("result_quantity"),
+            profession_id, None, quest_events.CRAFT_KIND_REFINE,
+        )])
         return result
     except crud.RefineNotFoundError as e:
         db.rollback()

@@ -601,3 +601,31 @@ async def despawn_dungeon_mobs(character_ids: List[int]) -> None:
             resp.raise_for_status()
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
         logger.warning("Не удалось убрать мобов подземелья %s: %s", character_ids, e)
+
+
+# =====================================================================
+# Locations Service — quest events (FEAT-219)
+# =====================================================================
+
+QUEST_BATCH_PATH = "/locations/quests/internal/auto-progress/batch"
+QUEST_EVENT_TIMEOUT = 5.0
+
+
+async def send_quest_events(events: List[dict]) -> None:
+    """POST quest events to the locations batch route — best effort.
+
+    Every event carries its own stable `source_key`, so a replay is a no-op in
+    locations-service. Failures are logged at WARNING (status code only) and
+    never raised: the dungeon flow must not depend on quests."""
+    if not events:
+        return
+    url = f"{settings.LOCATIONS_SERVICE_URL}{QUEST_BATCH_PATH}"
+    try:
+        async with _client(QUEST_EVENT_TIMEOUT) as client:
+            resp = await client.post(url, json={"events": events}, headers=_internal_token_headers())
+        if resp.status_code != 200:
+            logger.warning("Квестовые события подземелья не приняты: status=%s, событий=%d",
+                           resp.status_code, len(events))
+    except Exception as e:
+        logger.warning("Квестовые события подземелья не отправлены (событий=%d): %s",
+                       len(events), type(e).__name__)

@@ -487,6 +487,24 @@ character-service (переходы locations-service идут через `PUT /
 - Тесты: `tests/conftest.py` подменяет `location_events._dispatch` на регистратор (фикстура `location_arrivals`,
   autouse) — из тестов HTTP не уходит.
 
+**Другие события квестов (FEAT-219 задача #5).** Тот же механизм «после коммита» везёт и готовые события целей:
+`location_events.note_quest_event(db, {character_id, event_type, target_id?, increment?, meta?, source_key?})` кладёт
+событие в `session.info["feat219_quest_events"]`; `after_commit` отправляет прибытия **и** эти события одним батчем
+(кусками ≤ 500), откат корневой транзакции выбрасывает оба списка. У таких событий свой ключ `source_key` (поле
+события, не батча) — locations-service пропускает повтор с тем же ключом. `location_events.stamp(ts)` →
+`YYYYMMDDHHMMSS` для ключей (ключ никогда не держится на одном AUTO_INCREMENT id).
+- `escort_caravan` — `caravan_escort_crud.reward_one` (шаг 6 прохода караванов) при успешном захвате
+  `rewards_done = 1`, в **обеих** ветках (обычная охрана и контрабанда): `character_id` = охранник, `target_id` null,
+  `meta = {from_region_id, to_region_id, contraband, group_ref}`, ключ `escort:{id строки}:{joined_at}`. Повторный
+  проход после сбоя захвата шлёт тот же ключ. **FEAT-221:** `group_ref` = `caravan:{caravan_id}:{econ_caravans.created_at
+  YYYYMMDDHHMMSS}` (`escort_group_ref`) — один на рейс каравана для всех его охранников: групповое задание засчитывает
+  сопровождение одного каравана один раз, одиночные задания поле игнорируют.
+- `deliver_cargo` — `sea_cargo.charge_freight`, ветка своего корабля (`owner_id`, FEAT-217), при выгрузке каравана в
+  порту высадки (до проверки `freight_paid`, в т.ч. при нулевом фрахте): `character_id` = владелец-капитан,
+  `meta = {to_region_id: регион порта высадки (иначе to_region_id каравана), port_location_id}`, ключ
+  `cargo:{id каравана}:{created_at}`. Выброшенный на берег груз и линейные корабли событий не дают.
+- Тесты: `tests/test_quest_caravan_events.py`, `tests/test_quest_cargo_events.py`.
+
 `POST /characters/internal/{character_id}/npc-teleport {location_id ≥ 1, npc_id?}` (X-Internal-Token; nginx
 закрывает `/characters/internal/`) — locations-service выполняет действие диалога «телепорт» (узел, гейт диалога и
 ступень репутации он проверил сам). Зеркало `home-teleport`: НПС → 400, нет персонажа/локации → 404, та же

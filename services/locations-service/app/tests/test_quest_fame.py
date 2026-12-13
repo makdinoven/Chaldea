@@ -117,7 +117,7 @@ class TestFameList:
     async def test_fame_gated_quest_is_listed_with_the_reason(self, fdb):
         rows = _by_id(await crud.get_available_quests_for_npc(fdb, Q_NPC, Q_CHAR))
         assert set(rows) == {Q_OPEN, Q_GATED, Q_FAME, Q_BOTH}
-        assert rows[Q_FAME]["locked_reason"] == "Нужна слава: Известный"
+        assert rows[Q_FAME]["locked_reason"] == "Нужно: слава: Известный"
         assert rows[Q_FAME]["min_fame_tier"] == "known"
         assert rows[Q_FAME]["player_status"] == "available"
         assert rows[Q_OPEN]["locked_reason"] is None
@@ -133,29 +133,29 @@ class TestFameList:
         await _exec(fdb, "INSERT INTO character_renown (character_id, fame, infamy, updated_at) "
                          "VALUES (:c, 0, 9999, :u)", c=Q_CHAR, u=datetime.utcnow())
         rows = _by_id(await crud.get_available_quests_for_npc(fdb, Q_NPC, Q_CHAR))
-        assert rows[Q_FAME]["locked_reason"] == "Нужна слава: Известный"
+        assert rows[Q_FAME]["locked_reason"] == "Нужно: слава: Известный"
 
     async def test_other_characters_fame_does_not_count(self, fdb):
         await _fame(fdb, 5000, cid=Q_CHAR + 1)
         rows = _by_id(await crud.get_available_quests_for_npc(fdb, Q_NPC, Q_CHAR))
-        assert rows[Q_FAME]["locked_reason"] == "Нужна слава: Известный"
+        assert rows[Q_FAME]["locked_reason"] == "Нужно: слава: Известный"
 
     async def test_fame_gate_works_without_a_region(self, fdb):
         """Fame is global: a quest giver outside any region opens the reputation gate, not the fame one."""
         await _exec(fdb, "UPDATE characters SET current_location_id = 1003 WHERE id = :n", n=Q_NPC)
         rows = _by_id(await crud.get_available_quests_for_npc(fdb, Q_NPC, Q_CHAR))
         assert rows[Q_GATED]["locked_reason"] is None                       # reputation: no region = open
-        assert rows[Q_FAME]["locked_reason"] == "Нужна слава: Известный"
-        assert rows[Q_BOTH]["locked_reason"] == "Нужна слава: Знаменитый"
+        assert rows[Q_FAME]["locked_reason"] == "Нужно: слава: Известный"
+        assert rows[Q_BOTH]["locked_reason"] == "Нужно: слава: Знаменитый"
 
-    async def test_both_gates_fail_reputation_reason_wins(self, fdb):
+    async def test_both_gates_fail_both_are_listed(self, fdb):
         rows = _by_id(await crud.get_available_quests_for_npc(fdb, Q_NPC, Q_CHAR))
-        assert rows[Q_BOTH]["locked_reason"] == "Нужна репутация: Свой человек"
+        assert rows[Q_BOTH]["locked_reason"] == "Нужно: репутация в крае: Свой человек; слава: Знаменитый"
 
     async def test_reputation_met_fame_reason_shows(self, fdb):
         await _rep(fdb, 300)
         rows = _by_id(await crud.get_available_quests_for_npc(fdb, Q_NPC, Q_CHAR))
-        assert rows[Q_BOTH]["locked_reason"] == "Нужна слава: Знаменитый"
+        assert rows[Q_BOTH]["locked_reason"] == "Нужно: слава: Знаменитый"
         await _fame(fdb, 600)
         rows = _by_id(await crud.get_available_quests_for_npc(fdb, Q_NPC, Q_CHAR))
         assert rows[Q_BOTH]["locked_reason"] is None
@@ -174,7 +174,7 @@ class TestFameList:
     async def test_empty_tiers_fall_back_to_the_seed_ladder(self, fdb):
         await _exec(fdb, "DELETE FROM renown_tiers")
         rows = _by_id(await crud.get_available_quests_for_npc(fdb, Q_NPC, Q_CHAR))
-        assert rows[Q_FAME]["locked_reason"] == "Нужна слава: Известный"
+        assert rows[Q_FAME]["locked_reason"] == "Нужно: слава: Известный"
         await _fame(fdb, 200)
         rows = _by_id(await crud.get_available_quests_for_npc(fdb, Q_NPC, Q_CHAR))
         assert rows[Q_FAME]["locked_reason"] is None
@@ -184,7 +184,7 @@ class TestFameList:
                          "WHERE scale = 'fame' AND code = 'known'")
         await _fame(fdb, 250)
         rows = _by_id(await crud.get_available_quests_for_npc(fdb, Q_NPC, Q_CHAR))
-        assert rows[Q_FAME]["locked_reason"] == "Нужна слава: Узнаваемый"
+        assert rows[Q_FAME]["locked_reason"] == "Нужно: слава: Узнаваемый"
 
     async def test_active_and_completed_quests_are_never_locked(self, fdb):
         await _active_quest(fdb, Q_FAME, status="active")
@@ -217,7 +217,7 @@ class TestFameAccept:
     async def test_fame_gate_is_403_and_creates_nothing(self, fdb):
         with pytest.raises(HTTPException) as exc:
             await crud.accept_quest(fdb, Q_FAME, Q_CHAR)
-        assert (exc.value.status_code, exc.value.detail) == (403, "Нужна слава: Известный")
+        assert (exc.value.status_code, exc.value.detail) == (403, "Нужно: слава: Известный")
         assert await _count_cq(fdb) == 0
 
     async def test_tier_met_accepts(self, fdb):
@@ -225,16 +225,16 @@ class TestFameAccept:
         cq = await crud.accept_quest(fdb, Q_FAME, Q_CHAR)
         assert cq.status == "active" and await _count_cq(fdb) == 1
 
-    async def test_both_gates_reputation_reason_wins(self, fdb):
+    async def test_both_gates_both_are_listed(self, fdb):
         with pytest.raises(HTTPException) as exc:
             await crud.accept_quest(fdb, Q_BOTH, Q_CHAR)
-        assert (exc.value.status_code, exc.value.detail) == (403, "Нужна репутация: Свой человек")
+        assert (exc.value.status_code, exc.value.detail) == (403, "Нужно: репутация в крае: Свой человек; слава: Знаменитый")
 
     async def test_reputation_met_then_fame_403(self, fdb):
         await _rep(fdb, 300)
         with pytest.raises(HTTPException) as exc:
             await crud.accept_quest(fdb, Q_BOTH, Q_CHAR)
-        assert (exc.value.status_code, exc.value.detail) == (403, "Нужна слава: Знаменитый")
+        assert (exc.value.status_code, exc.value.detail) == (403, "Нужно: слава: Знаменитый")
         await _fame(fdb, 600)
         assert (await crud.accept_quest(fdb, Q_BOTH, Q_CHAR)).status == "active"
 
@@ -242,7 +242,7 @@ class TestFameAccept:
         await _exec(fdb, "UPDATE characters SET current_location_id = 1003 WHERE id = :n", n=Q_NPC)
         with pytest.raises(HTTPException) as exc:
             await crud.accept_quest(fdb, Q_FAME, Q_CHAR)
-        assert (exc.value.status_code, exc.value.detail) == (403, "Нужна слава: Известный")
+        assert (exc.value.status_code, exc.value.detail) == (403, "Нужно: слава: Известный")
         assert await _count_cq(fdb) == 0
 
     async def test_unknown_code_accepts(self, fdb):
@@ -258,7 +258,7 @@ class TestFameAccept:
             with pytest.raises(HTTPException) as exc:
                 await main.accept_quest(quest_id=Q_FAME, body=schemas.QuestAcceptRequest(character_id=Q_CHAR),
                                         session=fdb, current_user=_user(Q_USER))
-        assert (exc.value.status_code, exc.value.detail) == (403, "Нужна слава: Известный")
+        assert (exc.value.status_code, exc.value.detail) == (403, "Нужно: слава: Известный")
         assert await _count_cq(fdb) == 0
 
 

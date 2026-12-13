@@ -97,6 +97,9 @@ class _FakeQuest:
         self.fame_reward = 0
         # FEAT-205: no faction points (the membership read decides the faction call)
         self.faction_points_rewards = None
+        # FEAT-219: journal turn-in (no NPC check)
+        self.turn_in_mode = "journal"
+        self.turn_in_npc_id = None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -351,6 +354,14 @@ class TestAddExperienceQuestBook:
 # ═══════════════════════════════════════════════════════════════════════════
 
 class TestQuestCompleteEndpoint:
+    @pytest.fixture(autouse=True)
+    def _feat219_reads(self):
+        """FEAT-219: the mocked session cannot answer the reward-option read / snapshot write."""
+        with patch("main.crud.reward_options_by_quest", new_callable=AsyncMock, return_value={}), \
+                patch("main.crud.save_reward_choice", new_callable=AsyncMock), \
+                patch("main._refresh_quests", new_callable=AsyncMock, return_value=[]):  # FEAT-221 lazy refresh
+            yield
+
     def _complete(self, client, quest_id=7):
         from main import app
         app.dependency_overrides[get_current_user_via_http] = lambda: MOCK_USER

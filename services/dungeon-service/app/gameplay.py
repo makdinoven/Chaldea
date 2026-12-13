@@ -3689,6 +3689,40 @@ async def _handle_use_portal(
     )
 
 
+QUEST_KEY_STAMP_FORMAT = "%Y%m%d%H%M%S"
+
+
+async def _dungeon_complete_quest_events(
+    db: AsyncSession, session_obj: DungeonSession, dungeon: Dungeon,
+) -> List[dict]:
+    """FEAT-219: one `complete_dungeon` event per session member, each with its
+    own stable `source_key` `dungeon:{session_id}:{created_at}:{character_id}`
+    (the timestamp keeps the key unique even if AUTO_INCREMENT ids are reused).
+    FEAT-221: `meta.group_ref` `dungeon:{session_id}:{created_at}` — the same for
+    every member, so a party quest counts one cleared run once.
+    Built BEFORE the boss-chest commit; never raises (quests are best effort)."""
+    try:
+        created_at = (await db.execute(
+            select(DungeonSession.created_at).where(DungeonSession.id == session_obj.id)
+        )).scalar()
+        stamp = created_at.strftime(QUEST_KEY_STAMP_FORMAT) if created_at else "0"
+        group_ref = f"dungeon:{session_obj.id}:{stamp}"
+        return [
+            {
+                "event_type": "complete_dungeon",
+                "character_id": int(cid),
+                "target_id": int(dungeon.id),
+                "meta": {"location_id": dungeon.location_id, "group_ref": group_ref},
+                "source_key": f"dungeon:{session_obj.id}:{stamp}:{int(cid)}",
+            }
+            for cid in dict.fromkeys(_member_ids(session_obj))
+        ]
+    except Exception as e:
+        logger.warning("Квестовые события подземелья (сессия %s) не собраны: %s",
+                       session_obj.id, type(e).__name__)
+        return []
+
+
 async def _handle_open_chest(
     db: AsyncSession, session_obj: DungeonSession, dungeon: Dungeon,
     room: DungeonRoom, room_state: DungeonRoomState,
@@ -3724,7 +3758,9 @@ async def _handle_open_chest(
         key_found = await _grant_key(session_obj, room_config.get("key_reward"), f"Сундук: {room.name}")
 
     cooldown_until = None
+    quest_events: List[dict] = []
     if room.room_type == "boss":
+        quest_events = await _dungeon_complete_quest_events(db, session_obj, dungeon)
         now = _utcnow()
         cooldown_until = now + timedelta(hours=dungeon.cooldown_hours or 0)
         session_obj.status = "completed"
@@ -3738,6 +3774,8 @@ async def _handle_open_chest(
         # The run is won: members are free to go while the loot is shared out.
         # _close_session clears again at finalize, which covers a failed call here.
         await http_clients.clear_dungeon_lock(_member_ids(session_obj), session_id)
+        # FEAT-219: «Пройти подземелье» quest progress for every member — after the commit
+        await http_clients.send_quest_events(quest_events)
     await _sync_inventory_cache(db, session_id)
 
     message = "Сундук открыт!" if loot_gained or key_found else "Сундук оказался пустым..."

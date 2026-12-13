@@ -33,6 +33,7 @@ locations-service/app/
 |-------|------|----------|
 | GET | `/locations/lookup` | id+name всех локаций |
 | GET | `/districts/lookup` | id+name всех районов |
+| GET | `/regions/lookup` | id+name всех регионов, по имени (FEAT-219, выбор региона в редакторе заданий; публичный, как районы) |
 | GET | `/countries/lookup` | id+name всех стран |
 
 ### Countries
@@ -349,7 +350,7 @@ D7 намеренно **не** проверяет владельца: строк
 | POST | `/locations/{id}/move_and_post` | Перемещение + создание поста |
 | GET | `/locations/admin/moderation/gate-requests` | Очередь заявок на ретро-гейты (`moderation:read`, FEAT-159 — см. «Редактирование поста») |
 | PUT | `/locations/admin/moderation/gate-requests/{id}/review` | Одобрить / отклонить заявку (`moderation:review`, FEAT-159) |
-| POST | `/locations/npcs/{npc_id}/dialogue/{node_id}/choose` | Выбор реплики в диалоге НПС. FEAT-169: добавлен `Depends(get_current_user_via_http)` — **только JWT, проверки владения намеренно нет**: в теле (`DialogueChooseRequest = {option_id}`) вообще нет `character_id`, а обработчик только ходит по дереву диалога и ничего не выдаёт (квест берётся отдельным `POST /locations/quests/{id}/accept`). Добавлять `character_id` ради проверки владения — ломать контракт и править фронт без выигрыша в защите. **FEAT-198:** в теле появилось **необязательное** `character_id` (обратно совместимо): если передано — проверяется владение и блокировка активности (тюрьма, встреча со стражей, подземелье и т.д. → 409); без него поведение прежнее **FEAT-218:** узел (и следующий узел) должен принадлежать **активному** дереву этого НПС, иначе 404 |
+| POST | `/locations/npcs/{npc_id}/dialogue/{node_id}/choose` | Выбор реплики в диалоге НПС. FEAT-169: добавлен `Depends(get_current_user_via_http)` — **только JWT, проверки владения намеренно нет**: в теле (`DialogueChooseRequest = {option_id}`) вообще нет `character_id`, а обработчик только ходит по дереву диалога и ничего не выдаёт (квест берётся отдельным `POST /locations/quests/{id}/accept`). Добавлять `character_id` ради проверки владения — ломать контракт и править фронт без выигрыша в защите. **FEAT-198:** в теле появилось **необязательное** `character_id` (обратно совместимо): если передано — проверяется владение и блокировка активности (тюрьма, встреча со стражей, подземелье и т.д. → 409); без него поведение прежнее **FEAT-218:** узел (и следующий узел) должен принадлежать **активному** дереву этого НПС, иначе 404. **FEAT-220:** ответ с условиями / веткой требует `character_id` (400), пост-намерение «Диалог с НПС» + тир НПС (403), заново проверяет условия (403) и выполняет `quest_set_stage` (409); ответ + `quest_update` |
 
 ### Персональные чтения по `character_id` (FEAT-171, фикс по ревью)
 
@@ -373,8 +374,10 @@ character-attributes-service, inventory-service и skills-service:
 | GET | `/locations/npcs/{npc_id}/shop` | **Без `character_id`** — публичная витрина: состав лавки, текущие `buy_price` / `sell_price` (FEAT-183, см. «Торговцы НПС»), карточка предмета, поля `discounted_buy_price` в ответе нет (гость видит именно это). **С `character_id`** — персональный прайс: гейт владельца **до** обращения к атрибутам, только после него считается скидка от харизмы |
 | GET | `/locations/npcs/{npc_id}/quests` | `player_status` — это прогресс конкретного персонажа. Гейт владельца |
 | GET | `/locations/quests/active` | Журнал заданий и прогресс целей. Гейт владельца |
+| GET | `/locations/quests/completed` | FEAT-219. История выполненных заданий (страницы). Гейт владельца |
+| GET | `/locations/npcs/{npc_id}/turn-ins` | FEAT-219. Что персонаж может сдать этому НПС. Гейт владельца |
 | GET | `/locations/action-gate/status` | Открытые гейты персонажа на локации (какие посты-намерения он уже написал). Раньше маршрут был помечен «Public (FEAT-145 v2)» — теперь гейт владельца |
-| GET | `/locations/npcs/{npc_id}/dialogue` | Без `character_id` дерево диалога публично. С `character_id` проверка гейта отвечает «есть ли у этого персонажа пост-намерение» — гейт владельца. **FEAT-218:** для своего персонажа ответ содержит `deliveries[]` (доставки по заданиям этому НПС) |
+| GET | `/locations/npcs/{npc_id}/dialogue` | Без `character_id` дерево диалога публично. С `character_id` проверка гейта отвечает «есть ли у этого персонажа пост-намерение» — гейт владельца. **FEAT-218:** для своего персонажа ответ содержит `deliveries[]` (доставки по заданиям этому НПС). **FEAT-220:** ответы с условиями / веткой — только с `character_id` (скрыты или `locked` + `locked_reason`) |
 | POST | `/locations/npcs/{npc_id}/dialogue/{node_id}/action` | FEAT-218. Выполняет действие реплики на сервере (см. «Ремонт квестов — действия диалога») |
 | POST | `/locations/npcs/{npc_id}/deliver` | FEAT-218. Передать НПС предметы цели «Доставить» `{character_id, progress_id}` |
 
@@ -417,7 +420,7 @@ inventory-service и character-attributes-service ходят исключите�
 | GET | `/locations/quests/internal/check-completed` | FEAT-170. Завершил ли персонаж квест X. Вызывающий — `perk_evaluator._fetch_quest_completed` в character-attributes-service (ошибку глотает и возвращает `False`, то есть без заголовка перки молча перестали бы открываться) |
 | GET | `/locations/quests/internal/completed-count` | FEAT-170. Количество завершённых квестов персонажа. Вызывающих нет ни в одном сервисе, ни на фронтенде — маршрут **закрыт, но не удалён** (§3.9: удаление не даёт выигрыша в безопасности после закрытия токеном) |
 | POST | `/locations/quests/internal/auto-progress` | FEAT-170. Продвигает подходящие цели квестов по игровому событию; завершение цели выплачивает награду. Вызывающие: battle-service (на каждого побеждённого врага) и inventory-service (событие `collect`). Оба глотают ошибку на WARNING **FEAT-218:** одиночный маршрут оставлен для совместимости; battle-service и character-service ходят в пачечный `…/auto-progress/batch` (см. «Ремонт квестов — движок, админка, сдача»), события `collect` / `deliver` / `custom` игнорируются |
-| POST | `/locations/quests/internal/auto-progress/batch` | FEAT-218. `{source_key?: ≤128, events: [1..500]}` → `{duplicate, updated}`; одна транзакция, `source_key` пишется в `quest_event_receipts` первым — повтор = `duplicate: true`, ничего не меняется |
+| POST | `/locations/quests/internal/auto-progress/batch` | FEAT-218. `{source_key?: ≤128, events: [1..500]}` → `{duplicate, updated, skipped}`; одна транзакция, `source_key` пишется в `quest_event_receipts` первым — повтор = `duplicate: true`, ничего не меняется. FEAT-219: у события свой `source_key?` — повтор пропускается (`skipped`); новые события `rp_post`, `craft_item`, `gather_resource`, `complete_dungeon`, `escort_caravan`, `deliver_cargo`; уведомления — фоном после коммита |
 | POST | `/locations/internal/gathering-status` | FEAT-170. Кто из переданных персонажей сейчас собирает ресурсы. Вызывающий — battle-service (три места: два старта группового боя и `_drop_busy`). Ошибку глотает в пустое множество, то есть без заголовка сборщиков затягивало бы в бой |
 | GET | `/locations/internal/action-gate` | FEAT-170. Открыт ли у персонажа гейт на действие. Вызывающих нет — игровой двойник `GET /locations/action-gate/status` закрыт гейтом владельца (FEAT-171, фикс по ревью). **Закрыт, но не удалён** (§3.9) |
 | POST | `/locations/internal/action-gate/consume` | FEAT-170. Сжигает один подходящий открытый гейт перед действием. **Вызывающие падают ЗАКРЫТО:** боевой и PvP-гейт battle-service (`main.py:905`, `:1245`) и вход в подземелье dungeon-service (`http_clients.py:84`) при любой ошибке возвращают `False`, то есть отказывают игроку в атаке, PvP и входе в подземелье. Все три шлют заголовок (волна 1 FEAT-170) — проверено перед закрытием маршрута |
@@ -527,7 +530,7 @@ character-service), ответ содержит `law_slipped: true` (иначе 
 - `character-service:8005` -> DELETE `/locations/admin/drafts/by_character/{character_id}` (FEAT-156, эндпоинт D7). Шаг 4.5 внутри `delete_character` (`character-service/app/main.py:1209-1221`), под `require_permission("locations:delete")` с проброшенным Bearer-токеном вызывающего. Вызов graceful: `try/except` + `logger.warning`, недоступность locations-service **не отменяет** удаление персонажа
 
 ### RabbitMQ (исходящие)
-- `rabbitmq_publisher` → очередь `general_notifications` («зовёт вас на локацию», новый пост в избранной локации), всегда `category: "world"` (настройки уведомлений notification-service).
+- `rabbitmq_publisher` → очередь `general_notifications` («зовёт вас на локацию», новый пост в избранной локации), по умолчанию `category: "world"` (настройки уведомлений notification-service). FEAT-219: необязательные `category` / `ws_type` / `ws_data` — уведомления заданий идут с `category: "progress"`, `ws_type: "quest_update"` (`quest_notify.py`).
 
 ### HTTP (исходящие)
 - `character-service:8005` -> GET `/characters/internal/{id}/profile` (+ `X-Internal-Token`; FEAT-212: реальная локация для move/drop/pickup/перемещения, хелпер `_get_character_profile`, при 404 — откат на публичный `/characters/{id}/profile`), GET `/characters/{id}/profile` (имя/аватар: приглашение, посты), GET `/characters/by_location`, PUT `/characters/internal/{id}/update_location` (+ `X-Internal-Token`; FEAT-198: тело `{new_location_id, source}`, 409 пробрасывается игроку, из ответа берётся `law_encounter`; FEAT-203: и `law_slipped`), POST `/characters/internal/{id}/set_travel_cooldown` (+ `X-Internal-Token`), GET `/characters/internal/{id}/short_info` (+ `X-Internal-Token`, для имени/аватара активных gatherers в client/details и в очереди модерации постов; **FEAT-171:** публичный `short_info` теряет `currency_balance` и может стать тоньше, поэтому сервис-к-сервису читает внутренний двойник; ошибка глотается в WARNING — лог называет URL двойника)
@@ -1540,7 +1543,8 @@ defeat_npc / defeat_any, остальные — сами в себя; `collect`,
   `POST /locations/admin/quests/progress/{progress_id}` `{completed}` → обновлённая цель в той же форме; только
   `custom` (иначе 400) и только у активного квеста (иначе 404); аудит — `logger.info` с id админа.
 
-**Сдача и награды** (`POST /locations/quests/{id}/complete`):
+**Сдача и награды** (`POST /locations/quests/{id}/complete`; FEAT-219: лимит nginx `npc_action_limit`, 20 r/m,
+burst 10, 429):
 1. владение + блокировка активности; `check_quest_completable` (сохранённые цели + живой счёт collect; требования
    на один предмет суммируются) — не хватает целей → 400 «Не все задачи выполнены», не хватает предметов → 400
    «Не хватает предметов: <название> (N из M)»;
@@ -1632,3 +1636,469 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
 - `POST /locations/quests/rewards/{grant_id}/dismiss` `{character_id}` (JWT, владелец) → `{grant_id, status:
   "dismissed"}`; только для `failed_permanent` (pending / failed → 409 «Эту награду ещё можно получить — повторите
   выдачу», чужая / нет → 404); скрытые строки в `GET /quests/rewards/pending` не попадают.
+
+## Механики квестов, этап A — схема и админка (FEAT-219, миграция 065, задача #1)
+
+- **Миграция `065_quest_mechanics_a`** (revises `064_quest_progress_repair`; каждый шаг сначала проверяет схему —
+  повторный прогон после частичного применения безопасен; бэкфилла нет):
+  - `quests.turn_in_mode` VARCHAR(10) NOT NULL DEFAULT `'journal'` (`journal` | `npc`), `quests.turn_in_npc_id` INT NULL
+    (только для `npc`; NULL = квестодатель).
+  - `quest_objectives.params` JSON NULL — параметры цели по типу (белый список ключей, см. ниже).
+  - `character_quests.reward_option_id` BIGINT NULL (**без FK** — история переживает удаление варианта),
+    `reward_snapshot` JSON NULL (что реально выдано), `ready_notified_at` DATETIME NULL (пуш «можно сдать» — один раз),
+    индекс истории `ix_cq_char_status_done (character_id, status, completed_at)`.
+  - `quest_prerequisites (quest_id, required_quest_id)` PK — цепочки, семантика «нужны все». FK `fk_qp_quest` →
+    `quests` CASCADE, `fk_qp_required` → `quests` **RESTRICT** (звено цепочки не удалить); второй FK держит индекс
+    `ix_qp_required`, первый — PK (ведущая колонка `quest_id`).
+  - `quest_reward_options` — id, quest_id (FK `fk_qro_quest` CASCADE, индекс `ix_qro_quest`), sort_order, title
+    VARCHAR(100) NULL, reward_currency, reward_exp, reward_items JSON `[{item_id, quantity}]`.
+  - Откат удаляет таблицы, колонки и индекс — **с потерей** цепочек, вариантов награды, параметров целей, выбранных
+    вариантов / снимков наград и настроек сдачи у НПС. Таблицы удаляются целиком (их FK-индексы — вместе с ними).
+- **Админка** (`get_admin_user`, обратно совместимо — старые тела запросов работают как раньше):
+  - `QuestCreate` / `QuestUpdate` + `prerequisite_quest_ids` (≤ 10, дубли схлопываются), `turn_in_mode`
+    (в Create по умолчанию `journal`), `turn_in_npc_id`, `reward_options: [RewardOptionWrite]`. В PUT `null` /
+    отсутствие = без изменений, `[]` = очистить. Переключение на `journal` без `turn_in_npc_id` сбрасывает НПС.
+  - Проверки (422, по-русски): предыдущие квесты существуют, не сам квест, **нет цикла** (DFS по
+    `quest_prerequisites` + новые рёбра); `turn_in_npc_id` — существующий НПС и только при `npc`; вариантов 0 или
+    2..6 («Вариантов должно быть хотя бы два»), каждый что-то даёт («Вариант награды пуст»), золото/опыт 0..1 000 000,
+    ≤ 5 предметов по 1..1000 шт., предметы существуют.
+  - Варианты награды сохраняются диффом по `id` (совпавшие — правка на месте, новые — вставка, пропавшие — удаление).
+  - `DELETE /admin/quests/{id}` → 409 «Квест нужен для цепочки: «A», «B»», если квест — чьё-то предыдущее
+    задание (FK RESTRICT — страховка, `IntegrityError` → 409).
+  - `QuestRead` + `prerequisite_quest_ids`, `turn_in_mode`, `turn_in_npc_id`, `reward_options` (`RewardOptionRead`,
+    предметы с `item_name` / `item_image`), `warnings`; `QuestListItem` + `warnings`; `QuestObjectiveRead` + `params`.
+    Ответы собирает `crud.quest_admin_view` / `quest_admin_list_view` (константное число запросов на список).
+  - `warnings`: «НПС для сдачи удалён» (нет строки или не НПС), «НПС для сдачи мёртв — игроки сдают из журнала»,
+    «НПС для сдачи не стоит ни в одной локации», «Предыдущий квест «X» выключен — цепочка недоступна».
+    Правило доступности НПС — `crud.npc_turn_in_states` + `crud.turn_in_npc_warning` (общие для игровой стороны).
+- **Новые типы целей** (`schemas.QUEST_OBJECTIVE_TYPES`): `rp_post`, `craft_item`, `gather_resource`, `complete_dungeon`
+  (цель необязательна: локация / предмет / предмет / подземелье), `escort_caravan`, `deliver_cargo` (цели нет).
+  Параметры — `schemas.validate_objective_params` (неизвестный ключ → 422, `null`/пустые значения отбрасываются):
+  | Тип | Ключи `params` |
+  |---|---|
+  | `kill_mob`, `kill_mob_any`, `kill_mob_tier`, `defeat_npc`, `defeat_any` | `location_id` **или** `region_id` (не оба) |
+  | `rp_post` | `min_chars` 300..20000 (по умолчанию 300, сохраняется всегда), `intent` ∈ намерения поста (`combat`, `pvp`, `gathering`, `dungeon`, `npc_dialogue`, `caravan`), `intent_target_id` (только вместе с `intent`, не проверяется на существование) |
+  | `craft_item` | `profession_id` |
+  | `gather_resource` | `skill_slug` ∈ `mining` / `herbalism` / `woodcutting` / `foraging` |
+  | `escort_caravan` | `from_region_id`, `to_region_id` |
+  | `deliver_cargo` | `to_region_id` |
+  Существование (`validate_quest_objective_targets`): локации (`Locations`), регионы (`Regions`), подземелья
+  (`dungeons`), предметы, профессии (`professions`); ошибка параметра — 422 с `loc: [body, objectives, i, params, key]`.
+  Изменение `params` существующей цели сбрасывает её прогресс у активных игроков (как смена типа / цели).
+- **Внутренний контракт:** `QuestAutoProgressRequest` + `source_key?` (≤ 128, ключ отдельного события),
+  `QuestProgressBatchResponse` + `skipped` (события, пропущенные по уже виденному ключу — см. задачу #3 ниже).
+
+## Механики квестов, этап A — требования, сдача у НПС, выбор награды, история (FEAT-219, задача #2)
+
+- **Требования — `app/quest_requirements.py`** (переиспользуемый вычислитель; этап B повесит те же записи на
+  условия диалогов): `Requirement(kind, params)`, `RequirementResult(kind, text, met)`, `RequirementContext`
+  (ленивые кэшированные чтения на персонажа — не больше одного запроса на вид требования на весь список),
+  `evaluate(ctx, reqs)`, адаптер `quest_requirements(quest, prerequisite_ids)`, `locked_reason(results)`,
+  `requirement_from_dict` (для хранимых JSON-записей). Виды:
+  | kind | params | текст |
+  |---|---|---|
+  | `min_level` | `level` (уровень 1 не показывается) | «уровень N» |
+  | `quest_completed` | `quest_id` — хотя бы одна строка `completed` (все из списка — «нужны все») | «задание «Название»»; квест фракции → «предыдущее задание» |
+  | `reputation_tier` | `tier`, `region_id` или `npc_id` (регион локации квестодателя) | «репутация в крае: Ступень» |
+  | `fame_tier` | `tier` | «слава: Ступень» |
+  Неизвестная ступень / квестодатель без региона = открыто и не показывается (как в гейтах FEAT-197/199).
+- **Список квестов НПС** `GET /npcs/{npc_id}/quests`: фильтр по уровню убран — квесты выше уровня видны с замком.
+  Каждому элементу добавлены `requirements: [{kind, text, met}]`, `turn_in_mode`, `turn_in_npc_id`,
+  `turn_in_npc_name`, `reward_options`. `locked_reason` (только у `available`) = гейт фракции → гейт репутации
+  самого НПС (тексты прежние) → «Нужно: уровень 5; задание «X»; слава: Y».
+- **Взятие** (`POST /quests/{id}/accept` и действие диалога `give_quest` — оба через `crud.accept_quest`): фракция
+  (404/403) → ступень НПС (403) → требования: любое невыполненное → **403** «Нужно: …». Уровень раньше давал
+  400 «Требуется уровень N» — теперь 403 «Нужно: уровень N»; репутация/слава квеста — «Нужно: репутация в крае: X» /
+  «Нужно: слава: X» (раньше «Нужна репутация/слава: X»; ступень НПС по-прежнему «Нужна репутация: X»).
+  Потом требования не перепроверяются — взятый квест остаётся взятым.
+- **Место сдачи** — `crud.resolve_turn_ins` (один запрос на список): НПС = `turn_in_npc_id` или квестодатель;
+  он недоступен (нет строки / не НПС / мёртв / не стоит в локации — правило `turn_in_npc_warning`) → квест сдаётся
+  из журнала. Во всех ответах игроку `turn_in_mode` — **фактический** режим (`npc` только у доступного НПС).
+- **Сдача** `POST /quests/{id}/complete` + `npc_id?`, `reward_option_id?`. До изъятия предметов: режим `npc` —
+  `npc_id` обязан совпасть с НПС сдачи, иначе **409** «Сдать задание можно только у НПС «Имя» (Локация)», затем
+  `_require_npc_gate` (403 «Нужен пост-намерение «Диалог с НПС» с этим персонажем» / ступень НПС); режим `journal` —
+  `npc_id` игнорируется. Варианты награды: нет выбора → **400** «Выберите награду», чужой/удалённый id → **400**
+  «Варианты награды изменились — выберите снова»; у квеста без вариантов выбор игнорируется. В одном коммите с
+  переводом `active → completed`: золото база+вариант одной операцией с прежним ключом `quest_reward:cq:{id}`,
+  опыт база+вариант одним `add_experience` (множитель книги — на сумму), выдачи `quest_reward_grants` на предметы
+  базы + варианта, `reward_option_id` + `reward_snapshot` `{currency, exp, items, option: {id, title}|null}` (пишется
+  и у квестов без вариантов). Повторная/параллельная сдача (другой вариант, другая вкладка) → 404, ничего не
+  выдаётся. В ответе `reward_currency`/`reward_exp`/`reward_items` — **итог** (база + вариант), плюс `chosen_option`.
+  `cumulative_stats.total_gold_earned` получает итоговое золото.
+- **Что сдать у НПС** `GET /npcs/{npc_id}/turn-ins?character_id=` (`require_private_access`, без проверки гейта) →
+  `[TurnInOffer {quest_id, character_quest_id, title, ready, missing: ["описание: 1/3"], reward_currency,
+  reward_exp, reward_items, reward_options}]` — активные квесты персонажа с фактическим режимом `npc` у этого НПС;
+  `ready` — правило `check_quest_completable` (сохранённые цели + сбор из сумки). То же — `turn_ins` в
+  `GET /npcs/{id}/dialogue` (только свой персонаж, после гейта, как `deliveries`).
+- **Журнал** `GET /quests/active` + `turn_in_mode`, `turn_in_npc_id`, `turn_in_npc_name`, `turn_in_location_id`,
+  `turn_in_location_name`, `can_turn_in_from_journal`, `reward_options`; цели + `params`.
+- **История** `GET /quests/completed?character_id=&page=1&page_size=20` (`require_private_access`; `page ≥ 1`,
+  `page_size` 1..50) → `{total, page, page_size, items: [{id (character_quests.id), quest_id, title, description,
+  quest_type, npc_id, npc_name, accepted_at, completed_at, rewards: {currency, exp, items (+ item_name/item_image),
+  option}}]}`, порядок `completed_at DESC, id DESC`, повторяемые — по записи на сдачу. `rewards` = снимок; у старых
+  строк (снимка нет) — текущая базовая награда квеста, `option: null`.
+
+## Механики квестов, этап A — движок новых целей и уведомления (FEAT-219, задача #3)
+
+- **Движок** (`crud._quest_event_types` / `_objective_matches` / `_advance_matching_objectives`): 6 новых прямых
+  событий (`rp_post`, `craft_item`, `gather_resource`, `complete_dungeon`, `escort_caravan`, `deliver_cargo`), цель
+  совпадает по `target_id` (NULL = любая) **и** по `params` (`_params_match`):
+  | Цель | Событие (кто шлёт) | `target_id` | Фильтр `params` ↔ `meta` | Шаг |
+  |---|---|---|---|---|
+  | `rp_post` | locations: `create_new_post`, `move_and_post` | локация | `meta.chars ≥ min_chars` (без params — 300); `intent` есть в `meta.intents`; `intent_target_id` среди его `targets` | 1 |
+  | `craft_item` | inventory: крафт и переработка | предмет | `profession_id` | кол-во |
+  | `gather_resource` | locations: `finalize_due_sessions` | предмет | `skill_slug` | реально добавлено |
+  | `complete_dungeon` | dungeon-service: сундук босса | подземелье | — | 1 |
+  | `escort_caravan` | character-service: проход каравана | — | `from_region_id`, `to_region_id` | 1 |
+  | `deliver_cargo` | character-service: фрахт своего корабля | — | `to_region_id` | 1 |
+  | `kill_mob`, `kill_mob_any`, `kill_mob_tier`, `defeat_npc`, `defeat_any` | battle-service (+ `meta.location_id`) | как раньше | `location_id` = `meta.location_id`; `region_id` = регион `meta.location_id` (`econ_ledger.resolve_location`, кэш на пачку); событие без `meta.location_id` такие цели **не** засчитывает | как раньше |
+  Мусор в `meta` (строки вместо чисел, не-объект) ничего не роняет — просто нет совпадения.
+- **Ключи событий** (`process_quest_event_batch`): сначала ключ пачки (как в FEAT-218, повтор → `duplicate`); затем у
+  каждого события со своим `source_key` — `INSERT IGNORE` (SQLite `INSERT OR IGNORE`) в `quest_event_receipts` в той же
+  транзакции; 0 строк → событие пропускается и считается в `skipped` (повтор внутри той же пачки тоже). Ответ
+  `{duplicate, updated, skipped}`. Ключи: подземелье `dungeon:{сессия}:{created_at}:{персонаж}`, охрана
+  `escort:{id}:{joined_at}`, груз `cargo:{id}:{created_at}`, добыча `gather:{сессия}:{started_at}` (не только id —
+  правило FEAT-218). Посты и крафт ключей не несут.
+- **Посты**: четыре фоновые задачи `_auto_progress_quest` в `create_new_post` / `move_and_post` заменены одной —
+  `main._emit_quest_events(character_id, events)` (своя сессия, ошибки глотаются, одна пачка): `write_posts`,
+  `write_post_in_location`, `write_chars`, `write_chars_in_location` и `rp_post` с
+  `meta = {chars, intents: [{action_type, targets}]}` (`main._post_quest_events`). `quick_move` по-прежнему ничего не шлёт.
+- **Добыча**: `finalize_due_sessions` после своего коммита вызывает `crud.emit_gather_quest_events` — событие на
+  каждую завершённую сессию с `result_quantity > 0` (`completed` / `inventory_full`), `meta = {skill_slug, location_id}`;
+  та же сессия, ошибки → WARNING + rollback, ответ добычи не ломается.
+- **Уведомления — `app/quest_notify.py`** (после коммита, своя сессия, ошибки → WARNING). Доставка:
+  `rabbitmq_publisher.publish_notification(user_id, текст, category="progress", ws_type="quest_update",
+  ws_data={character_id, quest_id, kind})` → notification-service (колокольчик «Прогресс», WS `quest_update`).
+  НПС и персонажи без `user_id` ничего не получают.
+  - `notify_transitions(rows)` — строки «цель только что выполнена» (сборщик `transitions` пачки,
+    `_auto_progress_quest`, `_emit_quest_events`, сдача предмета `deliver`, ручная отметка «Особое»). По каждому
+    квесту: готов к сдаче (правило `check_quest_completable`) → условный `UPDATE character_quests SET
+    ready_notified_at` (только при NULL и `active`) → ровно один раз «Задание «X» можно сдать» (режим НПС и НПС
+    доступен — « у НПС «N» (Локация)»); иначе «Цель выполнена: A — «X»» (несколько целей одной пачкой — «Цели
+    выполнены: A; B — «X»»). «Можно сдать» заменяет «цель выполнена».
+  - `notify_unlocks(character_id, quest_id)` — после сдачи (`/complete`), только при **первом** выполнении квеста:
+    активные квесты, где он указан в `quest_prerequisites`, которые персонаж не держит и не выполнял, с открытым
+    гейтом фракции и выполненными требованиями (`quest_requirements`) → «Доступно новое задание «Y» — НПС (Локация)».
+  - Правка целей в админке (`_sync_quest_objectives`: сброс / новая цель / смена количества) обнуляет
+    `ready_notified_at` активных строк — «можно сдать» придёт снова, когда квест опять будет готов.
+  - Ограничение: если последнее недостающее — предмет «Собрать», просто попавший в сумку, пуша нет (сбор считается
+    вживую, inventory ничего не шлёт); журнал показывает квест готовым.
+- **Тесты**: автофикстура `tests/conftest.py` глушит `quest_notify.notify_transitions` / `notify_unlocks` и
+  `main._emit_quest_events` (они открывают реальную сессию и RabbitMQ); настоящий код — маркеры
+  `@pytest.mark.real_quest_notify` / `@pytest.mark.real_quest_emit`. Тесты движка — `tests/test_quest_new_objectives.py`.
+
+## Механики квестов, этап B — этапы, ветки, условия диалогов: схема и админка (FEAT-220, миграция 066, задача #1)
+
+- **Миграция `066_quest_stages_b`** (revises `065_quest_mechanics_a`; каждый шаг проверяет схему — повторный прогон
+  после частичного применения безопасен; бэкфилла нет):
+  - `quest_stages` — id, quest_id (FK `fk_qs_quest` → `quests` CASCADE, индекс `ix_qs_quest (quest_id, sort_order)`),
+    sort_order, title VARCHAR(255), description TEXT, is_ending TINYINT(1), next_stage_id BIGINT NULL (**без FK** —
+    тот же квест, проверяет приложение), ending_title VARCHAR(100), reward_currency / reward_exp INT, reward_items JSON.
+  - `quest_objectives.stage_id` BIGINT NULL + индекс `ix_qo_stage` + FK `fk_qo_stage` → `quest_stages` CASCADE
+    (FK к существующей таблице создаётся только на MySQL — SQLite не умеет ALTER constraint).
+  - `character_quests.current_stage_id`, `ending_stage_id` BIGINT NULL (**без FK** — согласует приложение, история
+    переживает удаление этапа).
+  - `character_quest_stages` — путь персонажа по этапам: character_quest_id (FK `fk_cqs_cq` CASCADE, индекс
+    `ix_cqs_cq (character_quest_id, entered_at)`), stage_id (без FK), stage_title (снимок), via (`start` |
+    `objectives` | `dialogue` | `admin` | `edit`), choice_text VARCHAR(500), npc_id, entered_at, completed_at.
+  - `dialogue_options.conditions` JSON, `quest_effect` JSON, `show_locked` TINYINT(1) NOT NULL DEFAULT 0 (старая
+    неиспользуемая колонка `condition` не тронута).
+  - Откат — **с потерей** этапов, концовок, пути по этапам и условий/веток диалогов: `fk_qo_stage` снимается до своего
+    индекса, новые таблицы удаляются целиком.
+- **Квест без этапов = один неявный этап**: `stage_id` / `current_stage_id` = NULL, поведение прежнее. Квест «с
+  этапами» ⇔ есть строки `quest_stages`; тогда у **каждой** цели есть `stage_id`.
+- **Виды этапа (без колонки)**: концовка (`is_ending`), развилка (не концовка и без целей — ждёт выбора в диалоге),
+  обычный (по выполнении целей → `next_stage_id`, иначе следующий по `(sort_order, id)`).
+- **`app/quest_stages.py`** (без коммитов, без импорта crud): `stage_graphs` / `stage_graph` (None = без этапов),
+  `enter_stage` (переход = захват условным `UPDATE … WHERE current_stage_id = :from AND status='active'`, сброс
+  `ready_notified_at`, закрытие открытой строки истории и новая строка со снимком названия), `advance_stages`
+  (проход по выполненным обычным этапам; стоп на концовке / развилке / невыполненном / проигранном захвате; не
+  больше числа этапов шагов), `reconcile_holders` (§3.2.4: стало без этапов → `current_stage_id = NULL`; не
+  посажен → первый этап `via='edit'`; текущий этап удалён → последний существующий этап из пути, иначе первый;
+  затем `advance_stages`; держатели страницами по 500). Возвращают переходы
+  `{kind:'stage', character_id, character_quest_id, quest_id, stage_id, stage_title, is_ending, via}`.
+- **Админка квестов** (`get_admin_user`; старые тела запросов работают как раньше):
+  - `QuestCreate` / `QuestUpdate` + `stages: [QuestStageWrite] | null` (≤ 20; в PUT `null` = без изменений, `[]` =
+    квест без этапов). `QuestStageWrite {id?, title 1..255, description?, sort_order, is_ending, next_stage_index?
+    (индекс в этом же массиве, null = по порядку), ending_title? ≤100, reward_currency/exp 0..1 000 000,
+    reward_items ≤5 × 1..1000}`. `QuestObjectiveCreate.stage_index` — индекс в `stages` (PUT без `stages` — в
+    текущих этапах по `(sort_order, id)`); у квеста без этапов игнорируется.
+  - Этапы диффятся по `id` (`crud.sync_quest_stages`); хранимый `sort_order` = итоговый ранг по
+    `(sort_order, индекс в запросе)`; `next_stage_index` → `next_stage_id` после flush.
+  - Проверки (422 по-русски, `loc` до этапа / цели — `crud.validate_stage_plan`): у цели нет этапа («Укажите этап
+    задачи») / этап не найден; «Собрать предмет» только в концовке; хотя бы одна концовка; `next_stage_index` в
+    диапазоне, не на себя, не у концовки и не у развилки; обычный последний этап без следующего — «Последний этап
+    должен быть концовкой»; цикл по цепочке «следующих» — «Этапы замкнулись в кольцо…»; награда и `ending_title`
+    только у концовки (у не-концовки `ending_title` сбрасывается, бонус — 422); предметы бонуса существуют. PUT
+    только с `stages`, когда у целей ещё нет этапа → 422 «У задачи «…» не указан этап — сохраните задачи вместе с
+    этапами».
+  - Удаление этапа, на который ссылается условие/ветка диалога → **409** «Этап «X» используется в диалоге «T»
+    (НПС «N»)»; удаление квеста, на который ссылается условие/ветка → **409** «Квест используется в диалоге «T»
+    (НПС «N»)». Задачи удалённого этапа удаляются вместе с прогрессом; `stages: []` снимает `stage_id` со всех целей.
+  - Сохранение с `stages` и/или `objectives` у квеста с этапами (до или после) запускает `reconcile_holders` в той же
+    транзакции; переходы уходят в `quest_notify.notify_transitions` после коммита («Новый этап» / «можно сдать»,
+    см. задачу #2 ниже).
+  - `QuestRead` + `stages: [QuestStageRead]` (все поля записи + `next_stage_id`, `next_stage_index`, предметы с
+    названием/картинкой); `QuestObjectiveRead` + `stage_id`; `QuestListItem` + `stages_count`.
+  - `warnings` (только у квестов с этапами; скан диалогов — один на запрос): «Этап «S» ждёт выбора в диалоге, но ни
+    один активный диалог не переводит с него дальше», «Этап «S» недостижим» (не первый, не по цепочке «следующих» и
+    не цель ни одной активной ветки), «Диалог «T» (НПС «N») ссылается на удалённый этап задания», «Диалог «T» (НПС
+    «N») проверяет концовку «S», но этот этап больше не концовка».
+  - Панель прогресса `GET /admin/quests/{id}/progress`: держатель + `current_stage_id`, `current_stage_title`, цели —
+    все, каждая с `stage_id`.
+  - **Новый** `PUT /locations/admin/quests/progress/cq/{character_quest_id}/stage` `{stage_id}` → `{character_quest_id,
+    current_stage_id, current_stage_title}` (право `quests:progress`, как у панели): `enter_stage(via='admin')` +
+    `advance_stages` + уведомление; 404 «Активное задание не найдено», 422 «Этап не относится к этому заданию», 409
+    «Задание изменилось — обновите страницу» (проигран захват).
+- **Админка диалогов**: `DialogueOptionCreate` / `DialogueOptionRead` + `conditions` (≤10 записей
+  `{kind, …params, not}`; виды `quest_completed`, `min_level`, `reputation_tier` (+`region_id?`), `fame_tier`,
+  `quest_active`, `quest_stage`, `quest_ending`, `has_item` (`quantity` 1..1000, по умолчанию 1); нормализация
+  `schemas.normalize_dialogue_condition`, лишние ключи отбрасываются), `show_locked` (bool), `quest_effect`
+  (`{"type": "quest_set_stage", quest_id, to_stage_id, from_stage_ids? ≤10}`, `to ∉ from`;
+  `schemas.normalize_quest_effect`). Сохраняются при каждом пересохранении дерева. Существование
+  (`crud._validate_option_logic`): задание, этап принадлежит заданию, у `quest_ending` этап — концовка, предмет,
+  регион → 422 с `loc: [body, nodes, i, options, j, conditions, k]` / `[…, quest_effect]`.
+  `DialogueTreeRead` + `warnings` (`crud.dialogue_option_warnings`: удалённое задание / этап / предмет, этап больше не
+  концовка). Вычисление условий и выполнение веток в игре — см. раздел «условия и ветки в диалогах» ниже.
+
+## Механики квестов, этап B — движок этапов и сторона игрока (FEAT-220, задача #2)
+
+- **Один предикат** `quest_stages.STAGE_SCOPE_SQL` = `(qo.stage_id IS NULL OR qo.stage_id = cq.current_stage_id)`:
+  движок событий (`_advance_matching_objectives`), внутренний `update_quest_progress` (цель другого этапа → 404
+  «Прогресс квеста не найден»), доставки (`_DELIVERY_SQL` — `deliveries` в диалоге и `POST /npcs/{id}/deliver`),
+  `check_quest_completable`, предложения сдачи, журнал. Квесты без этапов — как раньше.
+- **Принятие**: `accept_quest` сажает на первый этап (`quest_stages.seat_first_stage`, строка истории `via='start'`,
+  без уведомления) в той же транзакции.
+- **Продвижение этапа** (`quest_stages.advance_stages`, захват условным UPDATE) — внутри транзакции каждого пути,
+  который может выполнить цель: пакет событий (**после каждого события** — оставшиеся убийства того же боя идут уже
+  в следующий этап), `auto_progress_quests` (`transitions_out`; возвращаемые строки целей — прежний контракт),
+  `complete_delivery`, галочка «Особое» (`set_custom_objective_progress`; снятие галочки этап назад не двигает),
+  внутренний `update_quest_progress`. Переходы этапа идут вместе с выполненными целями в
+  `quest_notify.notify_transitions`.
+- **Сдача** (`POST /quests/{id}/complete`): не на концовке → **400** «Задание ещё не завершено: текущий этап «S»»;
+  учитываются только цели текущего этапа; бонус концовки (`reward_currency/exp/items` этапа) прибавляется к базе и
+  выбранному варианту — одна проводка (`quest_reward:cq:{id}`), один опыт (множитель книги — на сумму), общие
+  выдачи предметов. `complete_quest_record(cq, expected_stage_id)` — захват ещё и по `current_stage_id`: смена ветки
+  во время сдачи → **409** «Задание изменилось — откройте журнал снова», ничего не выплачено (после отката —
+  свежее чтение строки: активна → 409, иначе прежний 404). Успех пишет `ending_stage_id`, закрывает открытую
+  строку пути, `reward_snapshot.ending = {stage_id, title}` (`title` = `ending_title`, иначе название этапа);
+  ответ + `ending`. Ключ изъятия «Собрать» у квеста с этапами — `quest_collect:{char}:{cq}:{stamp}:s{stage}`
+  (после смены концовки — новое изъятие; у квестов без этапов ключ прежний).
+- **Журнал** `GET /quests/active` + `has_stages`, `at_ending`, `current_stage {id, number, title, description,
+  is_ending, ending_title, awaiting_choice, reward_currency, reward_exp, reward_items}` (бонус — только у
+  концовки), `past_stages [{stage_id, title, choice_text, entered_at, completed_at}]`; `objectives` — только
+  текущего этапа. `number` = позиция на собственном пути игрока (пройдено + 1); будущие этапы и их число не
+  отдаются. `choice_text` пройденного этапа — ответ, данный **на этом** этапе (в БД он хранится на строке этапа, в
+  который привёл; `quest_stages.choices_made_on` сдвигает). Без этапов: `false / true / null / []`.
+- **Доска НПС** `GET /npcs/{id}/quests` + `has_stages`; цели квеста с этапами — только первого этапа.
+- **Сдача у НПС** (`GET /npcs/{id}/turn-ins`, `turn_ins` диалога): `ready` с учётом концовки; в `missing` —
+  «текущий этап «S» ещё не финальный»; `reward_currency/exp/items` уже включают бонус текущей концовки; + `ending`.
+- **История** `GET /quests/completed` + `ending` (из снимка; у строк без снимка — по `ending_stage_id`) и
+  `stages [{title, choice_text, entered_at}]` (весь путь, один запрос на страницу).
+- **Уведомления** (`quest_notify`): на квест — «можно сдать» > «Задание «X»: новый этап — «S»» (kind `stage`,
+  последний этап пачки; `via='start'` молчит) > «Цель выполнена». Категория `progress`, `ws_type quest_update`.
+
+## Механики квестов, этап B — условия и ветки в диалогах (FEAT-220, задача #3)
+
+- **Вычислитель** `quest_requirements` (общий с требованиями взятия квеста): новые виды `quest_active {quest_id}`,
+  `quest_stage {quest_id, stage_id}` (активная строка стоит на этапе), `quest_ending {quest_id, stage_id}`
+  (выполненная строка с `ending_stage_id`), `has_item {item_id, quantity}` (только сумка `character_inventory`, как
+  `collect`); у каждой записи `not` — результат переворачивается, берётся «отрицательный» текст.
+  `requirement_from_dict(raw, DIALOGUE_CONDITION_KINDS)`, `evaluate(ctx, reqs, dialogue=True)`; тексты диалога
+  называют состояние: «задание «X» выполнено» / «… ещё не выполнено», «взято задание «X»» / «задание «X» не взято»,
+  «задание «X»: этап «S»» / «… не на этапе «S»», «задание «X» завершено: «E»» / «… не завершено так: «E»»,
+  «предмет «N»» (×Q при Q > 1) / «нет предмета «N»» / «предмета «N» меньше Q», «уровень ниже N», «репутация в крае
+  ниже: T», «слава ниже: T». Фракционное задание — «секретное задание» (названия его этапов и концовок не
+  показываются). Удалённое задание / этап (или этап чужого задания) / предмет → условие **не выполнено** при любом
+  `not` («условие больше не выполнимо»). Неизвестная ступень / НПС без региона — открыто (как в FEAT-219).
+  Репутация без своего `region_id` — регион **НПС диалога**. Тексты требований взятия квеста не изменились.
+- **Кэш на запрос**: `RequirementContext` + `active_quests()` `{quest_id: (cq_id, current_stage_id)}`,
+  `completed_endings()`, `stages(ids)`, `item_names(ids)`, `held(ids)`; `prefetch(ctx, reqs)` собирает id всех
+  ответов узла — один запрос на вид чтения на весь узел.
+- **Видимость** (`crud.filter_dialogue_options`, GET диалога и следующий узел `choose`): обычные ответы — как
+  раньше; ответ с условиями / веткой без персонажа — не отдаётся; условия не выполнены → скрыт, или при
+  `show_locked` отдаётся с `locked: true`, `locked_reason: «Нужно: …»`; ветка, которая не может примениться
+  (задание не активно, текущий этап не из `from_stage_ids`, уже на целевом, целевой этап удалён) → скрыта — так
+  сделанный выбор исчезает. `is_end` считается по видимым ответам. `_build_node_response(node)` по умолчанию
+  выбрасывает такие ответы (публичный вид); `with_logic=True` оставляет их под служебным ключом `_logic`, который
+  фильтр всегда снимает. GET диалога после `talk_to` делает `commit()` — конец снимка чтения, чтобы доставки,
+  сдачи и условия видели только что засчитанный разговор.
+- **`choose` ответа с условиями / веткой** (`crud.apply_dialogue_option`): нет `character_id` → 400 «Выберите
+  персонажа»; владение + блокировка активности (как раньше); `_require_npc_gate` (пост-намерение «Диалог с НПС» +
+  тир НПС, 403); уже на целевом этапе → ничего не делает (двойной клик, повтор того же выбора); условия заново →
+  403 «Этот ответ сейчас недоступен» (+ « — Нужно: …» при `show_locked`); ветка: нет активной строки → 409
+  «Задание не взято»; этап не из `from_stage_ids` (или задание без этапов) → 409 «Выбор уже сделан»; целевой этап
+  удалён → 403; захват `quest_stages.enter_stage(via='dialogue', choice_text=текст ответа, npc_id)` → проигран →
+  `rollback` + свежее чтение: уже на целевом → ничего, иначе 409 «Выбор уже сделан»; `advance_stages`; один
+  коммит; затем `quest_notify.notify_transitions` (можно сдать > новый этап). Следующий узел строится **после**
+  коммита — его ответы видят новый этап. Ответ + `quest_update {quest_id, quest_title, stage_id, stage_title,
+  ready, message «Задание «X»: новый этап — «S»»}` (null, если этап не менялся). Обычные ответы — без гейта и
+  без персонажа, как в FEAT-169/198.
+- Тесты: `tests/test_dialogue_branch_choose.py`.
+
+## Механики квестов, этап C — фундамент: лимит времени, провал, групповые квесты (FEAT-221, задача #1)
+
+- **Миграция `067_quest_fail_party_c`** (revises `066_quest_stages_b`, идемпотентна, без бэкфилла):
+  `quests.time_limit_minutes` INT NULL (1..43200 = 30 дней, NULL = без лимита), `retry_cooldown_minutes` INT NULL
+  (0..43200, NULL/0 = взять снова сразу), `fail_is_final` TINYINT(1) DEFAULT 0, `fail_conditions` JSON NULL,
+  `is_party` TINYINT(1) DEFAULT 0; `quest_stages.fail_conditions` JSON NULL; новая таблица **`quest_party_runs`**
+  (`id, quest_id` FK `fk_qpr_quest` → quests CASCADE + `ix_qpr_quest`, `party_id` INT без FK (таблица party-service,
+  строки удаляются при роспуске), `leader_character_id, status` active|completed|failed, `fail_reason, created_at,
+  closed_at, checked_at`, `ix_qpr_status_checked (status, checked_at)`); `character_quests.deadline_at, failed_at,
+  fail_reason` VARCHAR(20), `fail_text` VARCHAR(255), `turn_in_started_at, fail_checked_at, party_run_id` BIGINT
+  (`ix_cq_party_run` держит `fk_cq_party_run` → quest_party_runs **SET NULL**, FK только на MySQL), индексы
+  `ix_cq_char_status_failed (character_id, status, failed_at)` и `ix_cq_status_deadline (status, deadline_at)`.
+  `status` остаётся VARCHAR(20): `'failed'` — терминальный статус, `active_slot` у него NULL (провал не мешает
+  взять квест снова). Откат (с потерями): `failed` → `abandoned`, затем FK → индексы → колонки → таблица.
+  JSON-колонки условий провала — `JSON(none_as_null=True)`: «нет условий» хранится как SQL NULL.
+- **Админка квестов** (`QuestCreate` / `QuestUpdate` / `QuestRead`, `QuestStageWrite` / `QuestStageRead`,
+  `QuestListItem` + `time_limit_minutes`, `is_party`): поля выше; `fail_conditions` — до 10 записей `{kind, …, not}`
+  (виды `FAIL_CONDITION_KINDS`: `npc_dead {npc_id}`, `jailed {}`, `has_item`, `quest_completed`, `quest_ending`,
+  `reputation_tier`; нормализуются `schemas.normalize_fail_conditions`, дубли схлопываются, `[]` = NULL). PUT:
+  отсутствует = не менять, `null` у лимитов очищает, `null` у флагов = не менять. Новый лимит действует только на
+  новые взятия. 422 (рус.): «Выберите: откат или окончательный провал» (`fail_is_final` + откат > 0, по итоговым
+  значениям), «В групповом задании вместо «Собрать предмет» используйте «Доставить предмет НПС»» (`is_party` +
+  `collect` в любом этапе, по итоговым задачам), ссылки условий провала: «НПС не найден» / «Задание не найдено» /
+  «Этап не относится к этому заданию» / «Этап «S» — не концовка» / «Предмет не найден» / «Регион не найден»
+  (`loc` = `fail_conditions[k]` или `stages[i].fail_conditions[k]`). 409: удаление квеста, который назван в
+  условиях провала **другого** квеста — «Квест используется в условиях провала задания «X»»; удаление этапа,
+  названного там же, — «Этап «S» используется в условиях провала задания «X»». Подсказки (`warnings`, через
+  `quest_admin_warnings`): НПС условия удалён / уже мёртв, условие ссылается на сам квест, висячая ссылка.
+- **Диалог**: `quest_effect` принимает `{"type": "quest_fail", quest_id, from_stage_ids?, fail_text? ≤255}`
+  (проверка как у `quest_set_stage`, без целевого этапа). Исполнение в `choose` — задача #2 (см. ниже).
+- **Вычислитель** `quest_requirements`: `npc_dead` («погиб «N»»; удалённый НПС — не выполнено при любом `not`),
+  `jailed` (`characters.jailed_until > now`, нет колонки → «не в тюрьме»), виртуальный `party_leader` («лидер отряда
+  (от 2 участников)», не хранится; `party_leader_requirement()`); `RequirementContext(..., now=)`,
+  `FAIL_PERSONAL_KINDS` (личные виды для групповых прогонов).
+- **`app/party_read.py`**: `party_of(cid)` → `PartyInfo(party_id, leader_character_id, members)` | None,
+  `party_members(party_id)` → frozenset принятых | None (отряд распущен). Только чтение `parties` /
+  `party_members` (`status='accepted'`); ошибки не глотаются — сбой чтения не должен выглядеть как роспуск.
+- **`app/quest_failure.py`**: `fail_rows(session, cq_ids, reason, fail_text, now, failed_at)` — захват
+  `active → failed` по возрастанию id, закрывает открытую строку пути этапов, пустые прогоны → `failed`; возвращает
+  провалы этого вызова (для уведомлений после коммита). `expire_due(session, character_id=None, limit=500, now)` —
+  просроченные строки (`fail_reason='timeout'`, `failed_at = deadline_at`), пропускает строки с бронью сдачи моложе
+  10 мин (`TURN_IN_RESERVATION_MINUTES`); групповая строка тянет весь прогон. Без коммита. Причины:
+  `timeout | condition | dialogue | admin | abandoned | party_left | party_disbanded`; откат дают только первые пять.
+- **`app/quest_party.py`**: `run_rows(cq_id)` (активные строки прогона по id; соло → `[cq_id]`),
+  `active_run_rows(run_ids)`, `close_empty_runs(run_ids, reason)`, `PARTY_QUEST_MIN_PARTICIPANTS = 2`.
+- Игровые пути (срок при взятии, ленивая проверка, фоновая проверка, откат, групповое взятие / зеркальный прогресс /
+  сдача) — задачи #2 / #3. Тесты фундамента: `tests/test_quest_fail_party_foundation.py`.
+
+## Механики квестов, этап C — лимит времени и провал (FEAT-221, задача #2)
+
+- **Срок**: при взятии `deadline_at = now + time_limit_minutes` (наивный UTC, `crud._utcnow()`); этапы срок не
+  продлевают, правка лимита действует на новые взятия. **Просроченная строка неактивна везде**, даже пока не
+  провалена формально: предикат `quest_stages.NOT_OVERDUE_SQL` (`cq.deadline_at IS NULL OR cq.deadline_at >
+  :deadline_now`) в движке событий (`_advance_matching_objectives`), `update_quest_progress` (internal single),
+  `_DELIVERY_SQL` (доставки), предложениях сдачи у НПС, журнале, доске НПС, `abandon_quest`, захватах этапов
+  (`enter_stage` / `advance_stages`), `RequirementContext.active_quests` (условия / ветки диалога), отметке
+  «Особое» админом (404). `check_quest_completable` пускает просроченную строку только с бронью сдачи моложе
+  10 мин и возвращает `deadline_at`.
+- **Бронь сдачи** (`POST /quests/{id}/complete`, только у квестов со сроком): после всех проверок и запроса
+  множителя опыта, **до** изъятия предметов — `crud.reserve_turn_in` (`turn_in_started_at = now`, пока срок не
+  прошёл или есть свежая бронь; коммит). Начатая до срока сдача всегда завершается (истечение пропускает
+  забронированную строку, захват завершения на срок не смотрит); после срока — **409 «Время на задание вышло»**,
+  ничего не изъято. Сдача квеста, провалившегося раньше (например, фоновой проверкой) — 409 с причиной
+  («Время на задание вышло» / «Задание провалено: …»), а не 404.
+- **Ленивая проверка** `quest_failure.refresh_character` (истечение + условия провала; коммитит только при провале,
+  уведомления после коммита через `main._refresh_quests`) на: доске НПС, взятии (внутри `crud.accept_quest`,
+  провалы — в `failures_out`), журнале, «Проваленных», предложениях сдачи, сдаче (провал этого квеста → 409),
+  отказе, диалоге (GET своего персонажа / `choose` с `character_id`), доставке. В движке событий не вызывается.
+- **Условия провала** (`check_fail_conditions`): записи квеста + **текущего** этапа, любое выполненное →
+  `fail_reason='condition'`, `fail_text` = «Провал: » + текст условия (тексты диалогового вычислителя,
+  `reputation_tier` без региона — регион выдавшего НПС). Битые / неразрешимые записи не срабатывают. Строки со
+  свежей бронью сдачи и просроченные (это таймаут) не проверяются.
+- **Откат / окончательный провал**: `quest_failure.last_failures` (только «штрафные» причины: timeout, condition,
+  dialogue, admin, abandoned) + `retake_block`. Взятие: 400 «Задание провалено — взять его снова нельзя» /
+  «Задание можно взять снова после ДД.ММ ЧЧ:ММ (МСК)». Доска: `player_status` active > completed > `failed_final`
+  > `cooldown` (+ `available_again_at`, UTC) > available. Провал — не выполнение (цепочки не открывает).
+- **Отказ** (`POST /quests/{id}/abandon` → `{detail, failed}`): квест со сроком / откатом / окончательным провалом /
+  условиями провала (квеста или любого этапа) — провал `abandoned` («Задание провалено (вы отказались)», откат
+  действует, без уведомления); групповая строка — `party_left` (без отката); прочие — `abandoned` как раньше;
+  уже просроченный — `{detail: «Время на задание вышло», failed: true}`.
+- **Диалог `quest_fail`**: ответ виден, пока квест активен (и не просрочен) и — с `from_stage_ids` — стоит на одном
+  из этапов. `choose`: проверки как у веток, захват провала (`dialogue`, текст эффекта или «Провалено в разговоре
+  с «НПС»»; групповой прогон — целиком), коммит, `quest_update {failed: true, message «Задание «X» провалено: …»}`;
+  повтор — 409 «Задание не взято».
+- **Админ**: `POST /locations/admin/quests/progress/cq/{cq_id}/fail` `{reason ≤255 | null, scope character|party
+  (по умолч. party)}` (право `quests:progress`, как у соседних маршрутов прогресса) → `{failed_character_quest_ids}`;
+  404 «Активное задание не найдено». Держатели в `GET /admin/quests/{id}/progress` + `deadline_at`, `party_run_id`.
+- **Игрок**: `GET /quests/active` + `deadline_at` (UTC), `seconds_left`, `time_limit_minutes`, `fail_conditions
+  [{kind, text}]` (квест + текущий этап), `party` (null; задача #3). `GET /npcs/{npc}/quests` + `time_limit_minutes,
+  retry_cooldown_minutes, fail_is_final, is_party, fail_conditions` (уровня квеста). **Новый** `GET
+  /quests/failed?character_id&page&page_size` (приватно) → `{items: [{character_quest_id, quest_id, title,
+  accepted_at, failed_at, fail_reason, fail_text, party, available_again_at, final, stages}], total, page,
+  page_size}`. `POST /quests/{id}/accept` → + `party: null`.
+- **Уведомления** (`quest_notify.notify_failures`): «Задание «X» провалено: <причина>» (+ «. Взять снова можно
+  после ….» / «. Задание закрыто навсегда.» — причина закрывается точкой, если сама не кончается на `.!?…`), категория `progress`, `ws_type quest_update`, `kind: failed`; по одному
+  на строку, проваленную этим запросом / проходом (rowcount захвата).
+- **Фоновая проверка** (`quest_failure.sweep_loop`, задача на `startup`): через 30 с, затем каждые
+  `QUEST_SWEEP_SECONDS` (60, минимум 15); шаги — истечение (≤500), условия провала (≤200 строк, самые давно
+  проверенные первыми, отметка `fail_checked_at`), сверка групп (≤200 прогонов, см. задачу #3); каждый шаг — свой коммит, ошибки
+  логируются. Выключатель `QUEST_SWEEP_ENABLED` (по умолчанию 1; в обоих compose-файлах), под pytest не
+  запускается. Корректность от неё не зависит. Тесты: `tests/test_quest_time_failure.py`.
+
+## Механики квестов, этап C — групповые квесты (FEAT-221, задача #3)
+
+- **Модель**: групповой квест (`quests.is_party`) = прогон `quest_party_runs` (active | completed | failed) + обычная
+  строка `character_quests` у каждого участника с `party_run_id`. Состав фиксируется при взятии (кто вступил позже —
+  не получает). Инвариант: у всех активных строк прогона одинаковые прогресс, этап и срок.
+- **Взятие** (`POST /quests/{id}/accept`, тот же маршрут; `crud._accept_party_quest`): берёт только лидер отряда
+  (`party_read.party_of`) → иначе **403 «Групповое задание берёт лидер отряда»**; лидер проходит все проверки соло-
+  взятия (`crud._take_block`: фракция, репутация НПС, требования, уже взят, выполнен/дейлик, откат/окончательный
+  провал); каждый другой принятый участник — ленивая проверка + те же проверки, не прошедшие **пропускаются** с
+  причиной (без ошибки; секретная фракция → «задание недоступно»). Меньше 2 участников → **400 «Для группового
+  задания нужен отряд хотя бы из двух участников, которым оно доступно: Имя — причина; …»**. Одна транзакция: прогон +
+  строки (по возрастанию id персонажа, один срок, первый этап); гонка (`uq_character_quest_active`) → **400 «Кто-то
+  из отряда уже взял это задание — попробуйте снова»**, ничего не создаётся. Ответ `party: {run_id, participants:
+  [{character_id, name}], skipped: [{character_id, name, reason}]}` (соло — `null`); участникам — «Лидер отряда «L»
+  взял групповое задание «X»» (`kind: party_accepted`). Локация / блокировка участников не проверяются.
+  Доска НПС: у группового квеста в `requirements` виртуальное `party_leader` («лидер отряда (от 2 участников)»), для
+  не-лидера — `locked_reason` «Нужно: лидер отряда (от 2 участников)».
+- **Зеркальный прогресс** (`quest_party.mirror_targets` — строки прогресса той же задачи во всех активных, не
+  просроченных строках прогона текущего этапа, по возрастанию id): движок событий (`_advance_party_objective`),
+  internal single (`update_quest_progress`), доставка (`complete_delivery` — доставка любого засчитывается всем),
+  «Особое» админом (отметка и снятие, на любом этапе), продвижение этапов (по всем строкам), ветка диалога
+  `quest_set_stage` и админский перевод на этап (`quest_party.stage_mirror_rows`: все строки прогона на том же этапе,
+  захваты по возрастанию id — из двух разных одновременных выборов первый забирает всё, второй 409), `quest_fail`
+  и админ-провал `scope=party` — весь прогон. Каждая зеркальная строка даёт своё уведомление.
+- **Доставка в групповом квесте** (после QA #7): перед забором предметов участник берёт бронь цели прогона
+  (`crud.claim_party_delivery`, строка `quest_deliver_claim:{run_id}:{objective_id}` в `quest_event_receipts`,
+  чужая бронь моложе `PARTY_DELIVERY_CLAIM_STALE_SECONDS` = 120 с → **409 «Другой участник отряда уже передаёт этот
+  предмет, попробуйте чуть позже»**, ничего не забрано; бронь снимается в `finally`, брошенная — перехватывается по
+  истечении 120 с) и перечитывает цель под бронью (уже сдана → 409 «Предмет уже передан» без забора). Если зеркало
+  всё же закрыло цель во время забора (путь без брони), а забор не был повтором (`replayed` от inventory-service),
+  предметы возвращаются строкой `quest_reward_grants` того же квеста (свой UUID-ключ, сразу отправляется; сбой —
+  повтор из журнала) → 409 «Другой участник отряда уже передал этот предмет — ваши предметы возвращены» (или «…будут
+  возвращены, повторите выдачу в журнале заданий»). Соло-строки идут прежним путём.
+- **Общие дела** (`meta.group_ref`, задача #4): бой `battle:{battle_id}:{participant_id}`, данж
+  `dungeon:{session_id}:{stamp}`, караван `caravan:{caravan_id}:{stamp}` — засчитываются прогону **один раз**
+  (квитанция `qpr:{run_id}:{group_ref}` в `quest_event_receipts`, длинная ссылка → `sha1[:32]`; одна квитанция на
+  событие покрывает все его задачи). События без `group_ref` (посты, крафт, сбор, визиты, разговоры) — личные,
+  суммируются. Соло-строки `group_ref` не смотрят.
+- **Сверка состава** (`quest_party.sync_run`; party-service событий не шлёт): участник не в отряде → `party_left`
+  («Вы покинули отряд», без отката), отряда нет → все `party_disbanded` («Отряд распался»); прогон без активных строк
+  → `failed`. Вызывается: в `refresh_character` (все ленивые точки; сбой чтения отряда логируется и пропускается), в
+  движке событий перед зеркалированием (раз на прогон за батч; события вышедшего не считаются; провалы уходят
+  уведомлениями через `notify_transitions`, kind `failed`), при сдаче и шагом 3 фоновой проверки (≤200 прогонов,
+  самые давно проверенные первыми, отметка `checked_at`), в internal single (`update_quest_progress` — сверка
+  прогонов персонажа до записи; вышедший получает 404 и уведомление о провале, прогресс никому не засчитан).
+  Вернувшийся в отряд участником не становится.
+- **Отказ** участника или лидера — только его строка (`party_left`, без отката), ответ `{detail «Вы вышли из
+  группового задания», failed: true}`; прогон проваливается, когда активных строк не осталось.
+- **Сдача** (`POST /quests/{id}/complete`): сверка прогона (вышедший → 409 с причиной); сдаёт **текущий лидер
+  отряда**, если он ещё участник, иначе — любой активный участник; прочим **403 «Групповое задание сдаёт лидер
+  отряда»**. Ленивая проверка остальных участников (кто провалился — просто выбывает), множители опыта каждого — до
+  захватов (`_prepare_party_turn_in`). Бронь срока (на строку сдающего; истечение пропускает весь прогон, пока есть
+  свежая бронь) → **захват прогона** `active → completed` (проиграл → **409 «Задание уже сдано»**) → захват строки
+  сдающего (+ этап) → захват строк остальных активных участников → каждому **полная** награда (золото с ключом
+  `quest_reward:cq:{его cq}`, опыт со своим множителем через `add_experience(commit=False)`, выдачи предметов,
+  `reward_snapshot`) — **один коммит**. После коммита по каждому: выдача предметов, репутация, слава, фракция,
+  статистика, `complete_quest`, «Доступно новое задание» (`main._after_quest_completion`, общий с соло); остальным —
+  «Отряд сдал задание «X»: +G марок, +E опыта» (`kind: party_completed`). Ответ + `party_rewards: [{character_id,
+  name, reward_currency, reward_exp}]` (соло — `[]`).
+- **Журнал** (`GET /quests/active`): `party: {run_id, party_id, leader_character_id (текущий лидер отряда),
+  is_leader, can_turn_in, participants: [{character_id, name, avatar, active, status}]}` — только участники прогона.
+  **Админ** (`GET /admin/quests/{id}/progress`): у держателя + `party_leader_character_id`, `party_participants:
+  [{character_id, name, status}]`.
+- Тесты: `tests/test_quest_party.py`.

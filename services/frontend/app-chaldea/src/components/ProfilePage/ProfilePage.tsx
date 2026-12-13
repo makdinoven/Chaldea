@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import { UserX } from 'lucide-react';
 import toast from 'react-hot-toast';
@@ -8,7 +9,7 @@ import {
   selectProfileLoading,
   selectProfileError,
 } from '../../redux/slices/profileSlice';
-import ProfileTabs from './ProfileTabs';
+import ProfileTabs, { TABS } from './ProfileTabs';
 import CharacterTab from './CharacterTab/CharacterTab';
 import SkillsTab from './SkillsTab/SkillsTab';
 import PerksTab from './PerksTab/PerksTab';
@@ -35,7 +36,16 @@ const ProfilePage = () => {
   const character = useAppSelector((state) => state.user.character);
   const loading = useAppSelector(selectProfileLoading);
   const error = useAppSelector(selectProfileError);
-  const [activeTab, setActiveTab] = useState('character');
+  // FEAT-219: `?tab=quests` (bell links of quest notifications) opens that tab
+  const [searchParams] = useSearchParams();
+  const tabParam = searchParams.get('tab');
+  const [activeTab, setActiveTab] = useState(() =>
+    tabParam && TABS.some((t) => t.key === tabParam) ? tabParam : 'character',
+  );
+
+  useEffect(() => {
+    if (tabParam && TABS.some((t) => t.key === tabParam)) setActiveTab(tabParam);
+  }, [tabParam]);
 
   const characterId = character?.id ?? null;
 

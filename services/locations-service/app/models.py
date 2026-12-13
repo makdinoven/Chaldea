@@ -553,8 +553,87 @@ class Quest(Base):
     faction_id = Column(Integer, nullable=True)  # index ix_quests_faction (migration 058)
     min_faction_rank_id = Column(Integer, nullable=True)
     faction_points_rewards = Column(JSON, nullable=True)
+    # FEAT-219: where the quest is turned in — 'journal' (anywhere) | 'npc' (at `turn_in_npc_id`,
+    # NULL = the quest giver; an unavailable NPC falls back to the journal)
+    turn_in_mode = Column(String(10), nullable=False, default='journal', server_default=text("'journal'"))
+    turn_in_npc_id = Column(Integer, nullable=True)
+    # FEAT-221: time limit from accept (NULL = none), retake after a failure (NULL / 0 = right away) or never
+    # (`fail_is_final`), quest-level fail conditions (any-of records {kind, ...params, not}) and the party flag
+    time_limit_minutes = Column(Integer, nullable=True)
+    retry_cooldown_minutes = Column(Integer, nullable=True)
+    fail_is_final = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    fail_conditions = Column(JSON(none_as_null=True), nullable=True)
+    is_party = Column(Boolean, nullable=False, default=False, server_default=text("0"))
 
     objectives = relationship("QuestObjective", back_populates="quest", cascade="all, delete-orphan")
+    # FEAT-219: 0 or 2..6 reward variants, the player picks one at turn-in
+    reward_options = relationship(
+        "QuestRewardOption", back_populates="quest", cascade="all, delete-orphan", passive_deletes=True,
+        order_by="(QuestRewardOption.sort_order, QuestRewardOption.id)",
+    )
+    # FEAT-220: 0 (stageless = one implicit stage) or 1..20 stages; objectives then all carry a stage_id
+    stages = relationship(
+        "QuestStage", back_populates="quest", cascade="all, delete-orphan", passive_deletes=True,
+        order_by="(QuestStage.sort_order, QuestStage.id)",
+    )
+
+
+class QuestStage(Base):
+    """FEAT-220: one stage of a quest. Kind is derived: ending (`is_ending`), fork (not ending, no
+    objectives — waits for a dialogue choice) or normal (auto-advances to `next_stage_id`, else the next
+    stage by (sort_order, id)). Ending stages carry an ending title and a fixed reward bonus."""
+    __tablename__ = 'quest_stages'
+    __table_args__ = (
+        Index('ix_qs_quest', 'quest_id', 'sort_order'),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_qs_quest'), nullable=False)
+    sort_order = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    title = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    is_ending = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    next_stage_id = Column(BigInteger, nullable=True)  # same quest, validated by the app (no FK)
+    ending_title = Column(String(100), nullable=True)
+    reward_currency = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    reward_exp = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    reward_items = Column(JSON, nullable=True)
+    # FEAT-221: fail conditions active only while a holder stands on this stage
+    fail_conditions = Column(JSON(none_as_null=True), nullable=True)
+
+    quest = relationship("Quest", back_populates="stages")
+
+
+class QuestPrerequisite(Base):
+    """FEAT-219: quest chains — `quest_id` can be taken only after `required_quest_id` was completed
+    (all-of). A required quest cannot be deleted (FK RESTRICT; the admin route answers 409 first)."""
+    __tablename__ = 'quest_prerequisites'
+    __table_args__ = (
+        Index('ix_qp_required', 'required_quest_id'),
+    )
+
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_qp_quest'),
+                      primary_key=True)
+    required_quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='RESTRICT', name='fk_qp_required'),
+                               primary_key=True)
+
+
+class QuestRewardOption(Base):
+    """FEAT-219: one reward variant of a quest (gold / XP / items [{item_id, quantity}])."""
+    __tablename__ = 'quest_reward_options'
+    __table_args__ = (
+        Index('ix_qro_quest', 'quest_id'),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_qro_quest'), nullable=False)
+    sort_order = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    title = Column(String(100), nullable=True)
+    reward_currency = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    reward_exp = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    reward_items = Column(JSON, nullable=True)
+
+    quest = relationship("Quest", back_populates="reward_options")
 
 
 class QuestObjective(Base):
@@ -569,8 +648,18 @@ class QuestObjective(Base):
     sort_order = Column(Integer, nullable=False, default=0, server_default=text("0"))
     # FEAT-218: `deliver` objective — NPC who takes the item (NULL = the quest giver `quests.npc_id`)
     target_npc_id = Column(Integer, nullable=True)
+    # FEAT-219: per-type parameters (whitelisted in schemas.validate_objective_params), e.g.
+    # {"location_id"} / {"region_id"} of kill objectives, {"min_chars", "intent", "intent_target_id"} of rp_post
+    params = Column(JSON, nullable=True)
+    # FEAT-220: the stage of a staged quest (NULL = the quest has no stages)
+    stage_id = Column(BigInteger, ForeignKey('quest_stages.id', ondelete='CASCADE', name='fk_qo_stage'),
+                      nullable=True)
 
     quest = relationship("Quest", back_populates="objectives")
+
+    __table_args__ = (
+        Index('ix_qo_stage', 'stage_id'),
+    )
 
 
 class CharacterQuest(Base):
@@ -590,13 +679,80 @@ class CharacterQuest(Base):
         Computed("CASE WHEN status = 'active' THEN 1 ELSE NULL END", persisted=True),
         nullable=True,
     )
+    # FEAT-219: the reward option picked at turn-in (no FK — history survives option deletion), what the
+    # completion really gave ({currency, exp, items, option}) and when «можно сдать» was pushed (once)
+    reward_option_id = Column(BigInteger, nullable=True)
+    reward_snapshot = Column(JSON, nullable=True)
+    ready_notified_at = Column(DateTime, nullable=True)
+    # FEAT-220: the stage the character is on (NULL = stageless quest) and the ending reached at completion.
+    # No FKs: reconciled by the app on admin edits; the history survives stage deletion.
+    current_stage_id = Column(BigInteger, nullable=True)
+    ending_stage_id = Column(BigInteger, nullable=True)
+    # FEAT-221: deadline (naive UTC, fixed at accept), failure (status 'failed' + when / why / text), the
+    # turn-in reservation against expiry, the sweep's fail-condition stamp and the party run of the row
+    deadline_at = Column(DateTime, nullable=True)
+    failed_at = Column(DateTime, nullable=True)
+    fail_reason = Column(String(20), nullable=True)
+    fail_text = Column(String(255), nullable=True)
+    turn_in_started_at = Column(DateTime, nullable=True)
+    fail_checked_at = Column(DateTime, nullable=True)
+    party_run_id = Column(BigInteger, ForeignKey('quest_party_runs.id', ondelete='SET NULL', name='fk_cq_party_run'),
+                          nullable=True)
 
     quest = relationship("Quest")
     progress = relationship("CharacterQuestProgress", back_populates="character_quest", cascade="all, delete-orphan")
 
     __table_args__ = (
         UniqueConstraint('character_id', 'quest_id', 'active_slot', name='uq_character_quest_active'),
+        # FEAT-219: completed-quests history (paged by completed_at)
+        Index('ix_cq_char_status_done', 'character_id', 'status', 'completed_at'),
+        # FEAT-221: party run rows (backs fk_cq_party_run), «Проваленные» history, expiry sweep
+        Index('ix_cq_party_run', 'party_run_id'),
+        Index('ix_cq_char_status_failed', 'character_id', 'status', 'failed_at'),
+        Index('ix_cq_status_deadline', 'status', 'deadline_at'),
     )
+
+
+class QuestPartyRun(Base):
+    """FEAT-221: one party run of a party quest — the leader took it for the party; every participant has a
+    normal `character_quests` row linked by `party_run_id` (progress mirrored). The run row is the single
+    claim for the turn-in. status active | completed | failed. `party_id` has no FK (party-service table,
+    rows deleted on disband)."""
+    __tablename__ = 'quest_party_runs'
+    __table_args__ = (
+        Index('ix_qpr_quest', 'quest_id'),
+        Index('ix_qpr_status_checked', 'status', 'checked_at'),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_qpr_quest'), nullable=False)
+    party_id = Column(Integer, nullable=False)
+    leader_character_id = Column(Integer, nullable=False)
+    status = Column(String(16), nullable=False, default='active', server_default=text("'active'"))
+    fail_reason = Column(String(20), nullable=True)
+    created_at = Column(DateTime, nullable=False)
+    closed_at = Column(DateTime, nullable=True)
+    checked_at = Column(DateTime, nullable=True)
+
+
+class CharacterQuestStage(Base):
+    """FEAT-220: the stage path of a character quest — one row per entered stage (title snapshot, how it
+    was entered: start | objectives | dialogue | admin | edit, the dialogue choice that led there)."""
+    __tablename__ = 'character_quest_stages'
+    __table_args__ = (
+        Index('ix_cqs_cq', 'character_quest_id', 'entered_at'),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    character_quest_id = Column(
+        BigInteger, ForeignKey('character_quests.id', ondelete='CASCADE', name='fk_cqs_cq'), nullable=False)
+    stage_id = Column(BigInteger, nullable=False)  # no FK: the history survives stage deletion
+    stage_title = Column(String(255), nullable=False)
+    via = Column(String(16), nullable=False)
+    choice_text = Column(String(500), nullable=True)
+    npc_id = Column(Integer, nullable=True)
+    entered_at = Column(DateTime, nullable=False)
+    completed_at = Column(DateTime, nullable=True)
 
 
 class CharacterQuestProgress(Base):
@@ -680,7 +836,12 @@ class DialogueOption(Base):
     text = Column(String(500), nullable=False)
     next_node_id = Column(BigInteger, ForeignKey('dialogue_nodes.id', ondelete='SET NULL'), nullable=True)
     sort_order = Column(Integer, nullable=False, default=0)
-    condition = Column(JSON, nullable=True)
+    condition = Column(JSON, nullable=True)  # legacy, unused (FEAT-220 uses `conditions`)
+    # FEAT-220: all-of requirement records [{kind, ...params, not}], hidden / shown locked when unmet,
+    # and the branch effect {"type": "quest_set_stage", quest_id, to_stage_id, from_stage_ids?}
+    conditions = Column(JSON, nullable=True)
+    quest_effect = Column(JSON, nullable=True)
+    show_locked = Column(Boolean, nullable=False, default=False, server_default="0")  # `text` is a column here
 
     node = relationship("DialogueNode", back_populates="options", foreign_keys=[node_id])
     next_node = relationship("DialogueNode", foreign_keys=[next_node_id])

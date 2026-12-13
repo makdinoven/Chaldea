@@ -33,6 +33,7 @@ import customs_crud
 import econ_core as core
 import econ_ledger
 import economy_caravan_crud as caravan_crud
+import location_events
 import models
 import sea_core
 import sea_crud
@@ -213,15 +214,44 @@ def _port_name(db: Session, location_id) -> str:
     return (info.name if info is not None and info.name else None) or "—"
 
 
+QUEST_EVENT_CARGO = "deliver_cargo"   # FEAT-219 quest objective event
+
+
+def cargo_quest_key(caravan_id: int, created_at) -> str:
+    """FEAT-219 per-event source key: the caravan id + its ``created_at`` stamp (never an AUTO_INCREMENT id alone)."""
+    return f"cargo:{int(caravan_id)}:{location_events.stamp(created_at)}"
+
+
+def _note_cargo_quest_event(db: Session, caravan: "models.EconCaravan", owner_id: int) -> None:
+    """Queue ``deliver_cargo`` for the captain of an own ship. ``to_region_id`` = the region of the landing port (where
+    the cargo was actually delivered), else the caravan's destination region. Never raises."""
+    try:
+        port = _i(caravan.sea_alight_port_id) or None
+        region_id = econ_ledger.resolve_location(db, port)[0] if port else None
+        if not region_id:
+            region_id = _i(caravan.to_region_id) or None
+        location_events.note_quest_event(db, {
+            "character_id": int(owner_id), "event_type": QUEST_EVENT_CARGO, "target_id": None, "increment": 1,
+            "meta": {"to_region_id": int(region_id) if region_id else None, "port_location_id": port},
+            "source_key": cargo_quest_key(caravan.id, caravan.created_at)})
+    except Exception:
+        logger.exception("sea cargo: failed to queue the deliver_cargo quest event of caravan %s", caravan.id)
+
+
 def charge_freight(db: Session, caravan: "models.EconCaravan", ship_id: Optional[int], now: datetime,
                    owner_id: Optional[int] = None) -> Optional[int]:
     """§3.7: the reserved freight leaves the escrow at unloading — to the boarding port's region treasury minus the
     country tax (an explicit leg: ``caravan_escrow`` is not a tax source), or wholly to the region / world treasury
     when the port has no country / region. Idempotent (``caravan:c<id>:freight``); F = 0 or already charged →
     nothing. Returns the op id. FEAT-217: on an own ship (``owner_id``) the whole freight goes to the owner (one leg
-    ``caravan_escrow → owner``, no tax; the owner's row is locked by the caller)."""
+    ``caravan_escrow → owner``, no tax; the owner's row is locked by the caller). FEAT-219: the owner also gets the
+    quest event ``deliver_cargo`` (queued, sent after the pass transaction commits; even for a zero freight)."""
     amount = _i(caravan.freight)
-    if amount <= 0 or _i(caravan.freight_paid) > 0:
+    if _i(caravan.freight_paid) > 0:
+        return None
+    if owner_id:
+        _note_cargo_quest_event(db, caravan, int(owner_id))
+    if amount <= 0:
         return None
     board = caravan.sea_board_port_id
     region_id, country_id = econ_ledger.resolve_location(db, board)

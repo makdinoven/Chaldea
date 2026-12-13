@@ -626,7 +626,10 @@ async def quest_db(tmp_path):
         dbapi_conn.create_function("NOW", 0, lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
 
     async with engine.begin() as conn:
-        for m in (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress):
+        for m in (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
+                  models.QuestPrerequisite, models.QuestRewardOption,
+           # FEAT-220: stages / stage path; dialogue options are scanned for quest references
+           models.QuestStage, models.CharacterQuestStage, models.DialogueTree, models.DialogueNode, models.DialogueOption):  # FEAT-219
             await conn.run_sync(m.__table__.create)
         await conn.execute(text(
             "CREATE TABLE characters (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', user_id INTEGER, "

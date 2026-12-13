@@ -6,13 +6,26 @@ import { getCurrencyForms } from '../../utils/currency';
 import { useDirtyReport, useOpenSnapshotDirty } from '../Admin/ExpandableList/useDirtyReport';
 import { apiErrorMessage } from '../../api/errors';
 import DialogueActionDataEditor, { actionDataProblem, normalizeActionData } from './DialogueActionDataEditor';
-import { adminSaveErrorMessage, describeListLoc } from './validationErrors';
+import { adminSaveErrorMessage, describeNestedLoc, validationEntries } from './validationErrors';
+import DialogueOptionLogicEditor, {
+  EMPTY_OPTION_LOGIC,
+  invalidateQuestStagesCache,
+  optionLogicFromRead,
+  optionLogicPayload,
+  optionLogicProblem,
+  type OptionLogic,
+} from './DialogueOptionLogicEditor';
+import type { DialogueCondition, DialogueQuestEffect } from '../../types/quests';
 
 /* ── Types ── */
 
 interface DialogueOptionForm {
   text: string;
   next_node_index: number | null; // index in nodes array
+  /** FEAT-220: conditions, show-locked, branch effect */
+  logic: OptionLogic;
+  /** legacy unused `condition` of the option — sent back unchanged (round-trip) */
+  condition: Record<string, unknown> | null;
 }
 
 interface DialogueNodeForm {
@@ -41,6 +54,11 @@ interface ApiDialogueOption {
   id: number;
   text: string;
   next_node_id: number | null;
+  condition?: Record<string, unknown> | null;
+  /** FEAT-220 */
+  conditions?: DialogueCondition[] | null;
+  show_locked?: boolean;
+  quest_effect?: DialogueQuestEffect | null;
 }
 
 interface ApiDialogueNode {
@@ -58,7 +76,18 @@ interface ApiDialogueTree {
   title: string;
   npc_id: number;
   nodes: ApiDialogueNode[];
+  /** FEAT-220: dangling quest / stage / item references of option conditions and branches */
+  warnings?: string[];
 }
+
+/** FEAT-220: «Узел 2, ответ 1, условие 3» / «…, ветка» for a 422 location. */
+const describeDialogueLoc = (loc: (string | number)[]): string | null => {
+  const base = describeNestedLoc(['nodes', 'Узел'], ['options', 'ответ'], ['conditions', 'условие'])(loc);
+  return base && loc.includes('quest_effect') ? `${base}, ветка` : base;
+};
+
+/** key of an option in the inline-error map */
+const optionKey = (nodeIndex: number, optionIndex: number) => `${nodeIndex}:${optionIndex}`;
 
 interface DialogueEditorProps {
   npcId: number;
@@ -97,6 +126,8 @@ const apiTreeToForm = (tree: ApiDialogueTree): { title: string; nodes: DialogueN
     options: node.options.map((opt) => ({
       text: opt.text,
       next_node_index: opt.next_node_id !== null ? (nodeIdToIndex.get(opt.next_node_id) ?? null) : null,
+      logic: optionLogicFromRead(opt),
+      condition: opt.condition ?? null,
     })),
   }));
 
@@ -118,6 +149,9 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
   const [saving, setSaving] = useState(false);
   const [npcQuests, setNpcQuests] = useState<QuestOption[]>([]);
   const [npcQuestsError, setNpcQuestsError] = useState<string | null>(null);
+  /** FEAT-220: warnings of the open tree + inline 422 messages per option */
+  const [treeWarnings, setTreeWarnings] = useState<string[]>([]);
+  const [optionErrors, setOptionErrors] = useState<Record<string, string>>({});
 
   useDirtyReport(useOpenSnapshotDirty(editorOpen, { title, nodes }, openSeq), onDirtyChange);
 
@@ -158,6 +192,9 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
   }, [npcId]);
 
   const openNewTree = () => {
+    invalidateQuestStagesCache();
+    setTreeWarnings([]);
+    setOptionErrors({});
     setEditingTreeId(null);
     setTitle('');
     setNodes([
@@ -178,6 +215,9 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
     try {
       const res = await axios.get<ApiDialogueTree>(`${BASE_URL}/locations/admin/dialogues/${treeId}`);
       const { title: t, nodes: n } = apiTreeToForm(res.data);
+      invalidateQuestStagesCache();
+      setTreeWarnings(Array.isArray(res.data.warnings) ? res.data.warnings : []);
+      setOptionErrors({});
       setEditingTreeId(treeId);
       setTitle(t);
       setNodes(n);
@@ -259,7 +299,10 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
     setNodes((prev) =>
       prev.map((node, i) =>
         i === nodeIndex
-          ? { ...node, options: [...node.options, { text: '', next_node_index: null }] }
+          ? {
+              ...node,
+              options: [...node.options, { text: '', next_node_index: null, logic: EMPTY_OPTION_LOGIC, condition: null }],
+            }
           : node,
       ),
     );
@@ -279,7 +322,7 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
     nodeIndex: number,
     optionIndex: number,
     field: keyof DialogueOptionForm,
-    value: string | number | null,
+    value: string | number | null | OptionLogic,
   ) => {
     setNodes((prev) =>
       prev.map((node, i) =>
@@ -316,6 +359,15 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
         toast.error(`Узел ${i + 1}: ${problem}`);
         return;
       }
+      // FEAT-220: conditions / branch of every option
+      for (let j = 0; j < nodes[i].options.length; j += 1) {
+        const logicProblem = optionLogicProblem(nodes[i].options[j].logic);
+        if (logicProblem) {
+          toast.error(`Узел ${i + 1}, ответ ${j + 1}: ${logicProblem}`);
+          setOptionErrors({ [optionKey(i, j)]: logicProblem });
+          return;
+        }
+      }
     }
 
     const payload = {
@@ -331,24 +383,37 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
         options: node.options.map((opt) => ({
           text: opt.text,
           next_node_index: opt.next_node_index,
+          ...(opt.condition ? { condition: opt.condition } : {}),
+          ...optionLogicPayload(opt.logic),
         })),
       })),
     };
 
     setSaving(true);
+    setOptionErrors({});
     try {
-      if (editingTreeId) {
-        await axios.put(`${BASE_URL}/locations/admin/dialogues/${editingTreeId}`, payload);
-        toast.success('Дерево диалога обновлено');
-      } else {
-        await axios.post(`${BASE_URL}/locations/admin/dialogues`, payload);
-        toast.success('Дерево диалога создано');
-      }
+      const res = editingTreeId
+        ? await axios.put<{ warnings?: string[] }>(`${BASE_URL}/locations/admin/dialogues/${editingTreeId}`, payload)
+        : await axios.post<{ warnings?: string[] }>(`${BASE_URL}/locations/admin/dialogues`, payload);
+      toast.success(editingTreeId ? 'Дерево диалога обновлено' : 'Дерево диалога создано');
+      const savedWarnings = Array.isArray(res.data?.warnings) ? res.data.warnings : [];
+      if (savedWarnings.length) toast(`Внимание: ${savedWarnings.join('; ')}`, { duration: 8000 });
       setEditorOpen(false);
       setEditingTreeId(null);
       fetchTrees();
     } catch (err) {
-      toast.error(adminSaveErrorMessage(err, 'Не удалось сохранить дерево диалога', describeListLoc('nodes', 'Узел')));
+      toast.error(adminSaveErrorMessage(err, 'Не удалось сохранить дерево диалога', describeDialogueLoc));
+      // FEAT-220: also on the option the error is about
+      const inline: Record<string, string> = {};
+      for (const { loc, msg } of validationEntries(err)) {
+        const n = loc[loc.indexOf('nodes') + 1];
+        const o = loc[loc.indexOf('options') + 1];
+        if (loc.includes('nodes') && loc.includes('options') && typeof n === 'number' && typeof o === 'number') {
+          const where = describeNestedLoc(['conditions', 'Условие'])(loc) ?? (loc.includes('quest_effect') ? 'Действие с заданием' : null);
+          inline[optionKey(n, o)] = inline[optionKey(n, o)] ?? (where ? `${where}: ${msg}` : msg);
+        }
+      }
+      setOptionErrors(inline);
     } finally {
       setSaving(false);
     }
@@ -430,6 +495,18 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
           <h3 className="gold-text text-lg sm:text-xl font-medium uppercase tracking-[0.06em]">
             {editingTreeId ? 'Редактирование дерева' : 'Новое дерево диалога'}
           </h3>
+
+          {/* FEAT-220: dangling references of option conditions / branches */}
+          {treeWarnings.length > 0 && (
+            <div className="flex flex-col gap-1 rounded-card border border-gold/40 bg-gold/10 px-3 py-2.5">
+              <span className="text-gold text-xs font-medium uppercase tracking-[0.06em]">Внимание</span>
+              <ul className="flex flex-col gap-0.5 list-disc pl-4">
+                {treeWarnings.map((w) => (
+                  <li key={w} className="text-gold/90 text-sm leading-snug">{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {/* Title */}
           <label className="flex flex-col gap-1">
@@ -548,56 +625,64 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
                   {node.options.map((option, optIndex) => (
                     <div
                       key={optIndex}
-                      className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-black/20 rounded-card p-3"
+                      className="flex flex-col gap-2 bg-black/20 rounded-card p-3"
                     >
-                      {/* Option text */}
-                      <input
-                        value={option.text}
-                        onChange={(e) => updateOption(nodeIndex, optIndex, 'text', e.target.value)}
-                        className="input-underline !text-sm flex-1"
-                        placeholder="Текст ответа игрока..."
-                      />
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                        {/* Option text */}
+                        <input
+                          value={option.text}
+                          onChange={(e) => updateOption(nodeIndex, optIndex, 'text', e.target.value)}
+                          className="input-underline !text-sm flex-1"
+                          placeholder="Текст ответа игрока..."
+                        />
 
-                      {/* Next node selector */}
-                      <select
-                        value={option.next_node_index ?? ''}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          updateOption(
-                            nodeIndex,
-                            optIndex,
-                            'next_node_index',
-                            val === '' ? null : Number(val),
-                          );
-                        }}
-                        className="input-underline !text-sm max-w-[180px]"
-                      >
-                        <option value="" className="bg-site-dark text-white">
-                          Конец диалога
-                        </option>
-                        {nodes.map((_, ni) => (
-                          <option
-                            key={ni}
-                            value={ni}
-                            className="bg-site-dark text-white"
-                            disabled={ni === nodeIndex}
-                          >
-                            Узел #{ni + 1}
-                            {ni === nodeIndex ? ' (текущий)' : ''}
+                        {/* Next node selector */}
+                        <select
+                          value={option.next_node_index ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            updateOption(
+                              nodeIndex,
+                              optIndex,
+                              'next_node_index',
+                              val === '' ? null : Number(val),
+                            );
+                          }}
+                          className="input-underline !text-sm max-w-[180px]"
+                        >
+                          <option value="" className="bg-site-dark text-white">
+                            Конец диалога
                           </option>
-                        ))}
-                      </select>
+                          {nodes.map((_, ni) => (
+                            <option
+                              key={ni}
+                              value={ni}
+                              className="bg-site-dark text-white"
+                              disabled={ni === nodeIndex}
+                            >
+                              Узел #{ni + 1}
+                              {ni === nodeIndex ? ' (текущий)' : ''}
+                            </option>
+                          ))}
+                        </select>
 
-                      {/* Delete option */}
-                      <button
-                        onClick={() => removeOption(nodeIndex, optIndex)}
-                        className="text-site-red hover:text-white transition-colors p-1 shrink-0 self-center"
-                        title="Удалить вариант"
-                      >
-                        <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                        </svg>
-                      </button>
+                        {/* Delete option */}
+                        <button
+                          onClick={() => removeOption(nodeIndex, optIndex)}
+                          className="text-site-red hover:text-white transition-colors p-1 shrink-0 self-center"
+                          title="Удалить вариант"
+                        >
+                          <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                          </svg>
+                        </button>
+                      </div>
+                      {/* FEAT-220: conditions / show-locked / branch */}
+                      <DialogueOptionLogicEditor
+                        logic={option.logic}
+                        onChange={(logic) => updateOption(nodeIndex, optIndex, 'logic', logic)}
+                        error={optionErrors[optionKey(nodeIndex, optIndex)] ?? null}
+                      />
                     </div>
                   ))}
 

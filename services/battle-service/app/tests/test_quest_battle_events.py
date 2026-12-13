@@ -183,9 +183,11 @@ class TestOneEventPerEnemy:
         events = batches[0]["json"]["events"]
         assert events == [
             {"event_type": "kill_mob", "character_id": 10, "target_id": 4,
-             "meta": {"tier": "elite"}},
-            {"event_type": "defeat_npc", "character_id": 10, "target_id": 30},
-            {"event_type": "defeat_any", "character_id": 10},
+             "meta": {"tier": "elite", "group_ref": "battle:55:2"}},
+            {"event_type": "defeat_npc", "character_id": 10, "target_id": 30,
+             "meta": {"group_ref": "battle:55:3"}},
+            {"event_type": "defeat_any", "character_id": 10,
+             "meta": {"group_ref": "battle:55:4"}},
         ]
         types = [e["event_type"] for e in events]
         assert "kill_mob_any" not in types
@@ -267,7 +269,8 @@ class TestQuestCredit:
         state = _state(_p(10, 0), _p(20, 1, 0))
         await main._track_cumulative_stats(state, 0, "pvp_training", 3, db, battle_id=2)
         events = _batches(calls)[0]["json"]["events"]
-        assert events == [{"event_type": "defeat_any", "character_id": 10}]
+        assert events == [{"event_type": "defeat_any", "character_id": 10,
+                           "meta": {"group_ref": "battle:2:2"}}]
 
     @pytest.mark.asyncio
     async def test_pve_points_still_level_weighted(self, monkeypatch):
@@ -312,8 +315,8 @@ class TestFailures:
         db = AsyncMock()
         db.execute = AsyncMock(side_effect=RuntimeError("db gone"))
         enemies = await main._resolve_defeated_enemies(_state(_p(10, 0), _p(20, 1, 0)), 0, db)
-        assert enemies == [{"character_id": 20, "is_npc": False, "level": 0,
-                            "mob_template_id": None, "tier": None}]
+        assert enemies == [{"character_id": 20, "participant_id": "2", "is_npc": False,
+                            "level": 0, "mob_template_id": None, "tier": None}]
         assert calls == []
 
 
@@ -364,6 +367,140 @@ class TestResolutionOrder:
         kwargs = spies.track_cumulative.call_args.kwargs
         assert kwargs["defeated_enemies"] is resolved
         assert kwargs["battle_id"] == 1
+
+
+# ===========================================================================
+# FEAT-219: the battle location travels with every kill event
+# ===========================================================================
+
+class TestBattleLocationMeta:
+    @pytest.mark.asyncio
+    async def test_every_event_carries_battle_location(self, monkeypatch):
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 20: (1, 7), 30: (1, 9), 40: (0, 3)},
+                 mobs={20: (4, "elite")})
+        state = _state(_p(10, 0), _p(20, 1, 0), _p(30, 1, 0), _p(40, 1, 0))
+        state["location_id"] = 77
+
+        await main._track_cumulative_stats(state, 0, "pve", 3, db, battle_id=56)
+
+        events = _batches(calls)[0]["json"]["events"]
+        assert events == [
+            {"event_type": "kill_mob", "character_id": 10, "target_id": 4,
+             "meta": {"tier": "elite", "location_id": 77, "group_ref": "battle:56:2"}},
+            {"event_type": "defeat_npc", "character_id": 10, "target_id": 30,
+             "meta": {"location_id": 77, "group_ref": "battle:56:3"}},
+            {"event_type": "defeat_any", "character_id": 10,
+             "meta": {"location_id": 77, "group_ref": "battle:56:4"}},
+        ]
+
+    def test_no_location_keeps_the_old_payload(self):
+        mob = {"mob_template_id": 4, "tier": "normal"}
+        npc = {"is_npc": True, "character_id": 30}
+        assert main._quest_event_for_enemy(10, mob) == {
+            "event_type": "kill_mob", "character_id": 10, "target_id": 4,
+            "meta": {"tier": "normal"}}
+        assert main._quest_event_for_enemy(10, npc, None) == {
+            "event_type": "defeat_npc", "character_id": 10, "target_id": 30}
+        assert main._quest_event_for_enemy(10, {}, None) == {
+            "event_type": "defeat_any", "character_id": 10}
+
+    # ---- task #10 (QA) -------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_state_without_location_sends_old_payload_end_to_end(self, monkeypatch):
+        """A battle whose state has no ``location_id`` (or None) sends exactly the FEAT-218 payload."""
+        for loc in ("missing", None):
+            calls = _transport(monkeypatch)
+            db = _db({10: (0, 5), 20: (1, 7), 30: (1, 9)}, mobs={20: (4, "normal")})
+            state = _state(_p(10, 0), _p(20, 1, 0), _p(30, 1, 0))
+            if loc != "missing":
+                state["location_id"] = loc
+            await main._track_cumulative_stats(state, 0, "pve", 2, db, battle_id=60)
+            events = _batches(calls)[0]["json"]["events"]
+            assert events == [
+                {"event_type": "kill_mob", "character_id": 10, "target_id": 4,
+                 "meta": {"tier": "normal", "group_ref": "battle:60:2"}},
+                {"event_type": "defeat_npc", "character_id": 10, "target_id": 30,
+                 "meta": {"group_ref": "battle:60:3"}},
+            ]
+            assert all("location_id" not in (e.get("meta") or {}) for e in events)
+
+    @pytest.mark.asyncio
+    async def test_every_winner_incl_fallen_ally_gets_the_location(self, monkeypatch):
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 11: (0, 5), 20: (1, 7)}, mobs={20: (9, "boss")})
+        # 11 fell during the fight but its team won — quest credit includes it
+        state = _state(_p(10, 0), _p(11, 0, 0), _p(20, 1, 0))
+        state["location_id"] = 501
+
+        await main._track_cumulative_stats(state, 0, "pve", 4, db, battle_id=61)
+
+        events = _batches(calls)[0]["json"]["events"]
+        assert sorted(e["character_id"] for e in events) == [10, 11]
+        assert all(e["meta"] == {"tier": "boss", "location_id": 501, "group_ref": "battle:61:3"}
+                   for e in events)
+
+    @pytest.mark.asyncio
+    async def test_location_does_not_change_source_key_or_chunking(self, monkeypatch):
+        calls = _transport(monkeypatch)
+        monkeypatch.setattr(main, "QUEST_BATCH_MAX_EVENTS", 2)
+        db = _db({10: (0, 5), 20: (1, 7), 21: (1, 7), 22: (1, 7)},
+                 mobs={20: (4, "normal"), 21: (4, "normal"), 22: (4, "normal")})
+        state = _state(_p(10, 0), _p(20, 1, 0), _p(21, 1, 0), _p(22, 1, 0))
+        state["location_id"] = 33
+        await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=62)
+        batches = _batches(calls)
+        assert [b["json"]["source_key"] for b in batches] == ["battle:62", "battle:62:2"]
+        assert all(e["meta"]["location_id"] == 33 for b in batches for e in b["json"]["events"])
+        assert all(b["headers"]["X-Internal-Token"] == TOKEN for b in batches)
+
+    @pytest.mark.asyncio
+    async def test_losers_get_no_event_even_with_location(self, monkeypatch):
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 20: (0, 7)})
+        state = _state(_p(10, 0, 0), _p(20, 1))
+        state["location_id"] = 7
+        await main._track_cumulative_stats(state, 1, "pvp", 3, db, battle_id=63)
+        events = _batches(calls)[0]["json"]["events"]
+        assert events == [{"event_type": "defeat_any", "character_id": 20,
+                           "meta": {"location_id": 7, "group_ref": "battle:63:1"}}]
+
+    def test_location_zero_is_kept_and_meta_not_shared_between_events(self):
+        """``0`` is a value (``is not None``); every event owns its meta dict."""
+        mob = {"mob_template_id": 4, "tier": "normal"}
+        a = main._quest_event_for_enemy(10, mob, 0)
+        b = main._quest_event_for_enemy(11, mob, 0)
+        assert a["meta"] == {"tier": "normal", "location_id": 0}
+        a["meta"]["location_id"] = 999
+        assert b["meta"]["location_id"] == 0
+        assert "meta" not in mob  # the enemy dict is not mutated
+
+    @pytest.mark.asyncio
+    async def test_missing_token_still_sends_header_and_never_raises(self, monkeypatch):
+        """Security: without a configured token the call carries an empty header (locations answers 401/403
+        and the battle end is not broken)."""
+        calls = _transport(monkeypatch, batch_status=401)
+        monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "")
+        monkeypatch.setattr(auth_http, "INTERNAL_SERVICE_TOKEN", "")
+        db = _db({10: (0, 5), 20: (1, 7)}, mobs={20: (4, "normal")})
+        state = _state(_p(10, 0), _p(20, 1, 0))
+        state["location_id"] = 5
+        await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=64)
+        [batch] = _batches(calls)
+        assert batch["headers"] == {"X-Internal-Token": ""}
+
+    @pytest.mark.asyncio
+    async def test_injection_like_location_value_travels_verbatim(self, monkeypatch):
+        """Security: the emitter does not interpret the value — locations-service validates (int) it."""
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 20: (1, 7)}, mobs={20: (4, "normal")})
+        state = _state(_p(10, 0), _p(20, 1, 0))
+        evil = "1; DROP TABLE quests --"
+        state["location_id"] = evil
+        await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=65)
+        [event] = _batches(calls)[0]["json"]["events"]
+        assert event["meta"]["location_id"] == evil
 
 
 # ===========================================================================
@@ -515,3 +652,227 @@ class TestDialogueBattle:
         r, assemble, _ = _post(_chars(), payload={"character_id": PLAYER})
         assert r.status_code == 422
         assemble.assert_not_called()
+
+
+# ===========================================================================
+# FEAT-221 task #4: meta.group_ref — one shared deed per defeated enemy
+# ===========================================================================
+
+class TestGroupRef:
+    @pytest.mark.asyncio
+    async def test_winners_share_one_ref_per_enemy(self, monkeypatch):
+        """Two winners x two mobs: each enemy has ONE ref shared by both winners' events."""
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 11: (0, 5), 20: (1, 7), 21: (1, 7)},
+                 mobs={20: (4, "normal"), 21: (4, "normal")})
+        state = _state(_p(10, 0), _p(11, 0), _p(20, 1, 0), _p(21, 1, 0))
+        state["location_id"] = 9
+        await main._track_cumulative_stats(state, 0, "pve", 2, db, battle_id=900)
+
+        [batch] = _batches(calls)
+        assert batch["json"]["source_key"] == "battle:900"  # key unchanged
+        events = batch["json"]["events"]
+        by_ref: dict = {}
+        for e in events:
+            by_ref.setdefault(e["meta"]["group_ref"], []).append(e["character_id"])
+            assert e["meta"]["tier"] == "normal" and e["meta"]["location_id"] == 9
+        assert by_ref == {"battle:900:3": [10, 11], "battle:900:4": [10, 11]}
+
+    @pytest.mark.asyncio
+    async def test_ref_is_stable_on_replay(self, monkeypatch):
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 20: (1, 7)}, mobs={20: (4, "normal")})
+        state = _state(_p(10, 0), _p(20, 1, 0))
+        for _ in range(2):
+            await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=901)
+        refs = [b["json"]["events"][0]["meta"]["group_ref"] for b in _batches(calls)]
+        assert refs == ["battle:901:2", "battle:901:2"]
+
+    @pytest.mark.asyncio
+    async def test_two_battles_give_different_refs(self, monkeypatch):
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 20: (1, 7)}, mobs={20: (4, "normal")})
+        state = _state(_p(10, 0), _p(20, 1, 0))
+        await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=902)
+        await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=903)
+        refs = [b["json"]["events"][0]["meta"]["group_ref"] for b in _batches(calls)]
+        assert refs == ["battle:902:2", "battle:903:2"]
+
+    @pytest.mark.asyncio
+    async def test_no_battle_id_sends_no_ref(self, monkeypatch):
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 20: (1, 7), 30: (1, 9)}, mobs={20: (4, "normal")})
+        state = _state(_p(10, 0), _p(20, 1, 0), _p(30, 1, 0))
+        await main._track_cumulative_stats(state, 0, "pve", 1, db)
+        events = _batches(calls)[0]["json"]["events"]
+        assert events == [
+            {"event_type": "kill_mob", "character_id": 10, "target_id": 4,
+             "meta": {"tier": "normal"}},
+            {"event_type": "defeat_npc", "character_id": 10, "target_id": 30},
+        ]
+
+    def test_helper_and_event_builder(self):
+        assert main._quest_group_ref(5, {"participant_id": "3"}) == "battle:5:3"
+        assert main._quest_group_ref(None, {"participant_id": "3"}) is None
+        assert main._quest_group_ref(5, {}) is None  # pre-resolved list without ids
+        assert main._quest_event_for_enemy(10, {}, None, "battle:5:3") == {
+            "event_type": "defeat_any", "character_id": 10,
+            "meta": {"group_ref": "battle:5:3"}}
+        assert main._quest_event_for_enemy(10, {"is_npc": True, "character_id": 30}, 4,
+                                           "battle:5:1") == {
+            "event_type": "defeat_npc", "character_id": 10, "target_id": 30,
+            "meta": {"location_id": 4, "group_ref": "battle:5:1"}}
+        assert len("battle:%d:%d" % (2**63, 2**31)) <= 100  # fits the ≤100 contract
+
+
+# ===========================================================================
+# FEAT-221 task #8 (QA): group_ref edge cases
+# ===========================================================================
+
+class TestGroupRefEdgeCases:
+    @pytest.mark.asyncio
+    async def test_pvp_two_vs_two_each_enemy_player_one_shared_ref(self, monkeypatch):
+        """PvP: two winners x two defeated players -> two refs, each shared by both winners."""
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 11: (0, 5), 20: (0, 5), 21: (0, 5)})
+        state = _state(_p(10, 0), _p(11, 0), _p(20, 1, 0), _p(21, 1, 0))
+        await main._track_cumulative_stats(state, 0, "pvp_training", 3, db, battle_id=910)
+
+        [batch] = _batches(calls)
+        events = batch["json"]["events"]
+        assert all(e["event_type"] == "defeat_any" and "target_id" not in e for e in events)
+        by_ref: dict = {}
+        for e in events:
+            by_ref.setdefault(e["meta"]["group_ref"], []).append(e["character_id"])
+        assert by_ref == {"battle:910:3": [10, 11], "battle:910:4": [10, 11]}
+
+    @pytest.mark.asyncio
+    async def test_mixed_battle_refs_only_for_defeated_enemies(self, monkeypatch):
+        """Winner side: player, fallen player, NPC ally. Loser side: mob, NPC, player, and a
+        still-standing enemy. Only hp<=0 losers get a ref; NPC allies emit nothing."""
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 11: (0, 5), 12: (1, 5), 20: (1, 7), 30: (1, 9), 40: (0, 3), 41: (0, 3)},
+                 mobs={20: (4, "normal")})
+        state = _state(_p(10, 0), _p(11, 0, 0), _p(12, 0),            # pids 1, 2, 3
+                       _p(20, 1, 0), _p(30, 1, 0), _p(40, 1, 0),      # pids 4, 5, 6
+                       _p(41, 1, 5))                                  # pid 7 still standing
+        await main._track_cumulative_stats(state, 0, "pve", 3, db, battle_id=911)
+
+        events = _batches(calls)[0]["json"]["events"]
+        assert {e["character_id"] for e in events} == {10, 11}
+        refs = {(e["character_id"], e["event_type"], e["meta"]["group_ref"]) for e in events}
+        assert refs == {
+            (cid, t, ref)
+            for cid in (10, 11)
+            for t, ref in (("kill_mob", "battle:911:4"), ("defeat_npc", "battle:911:5"),
+                           ("defeat_any", "battle:911:6"))
+        }
+        assert not any(e["meta"]["group_ref"].endswith(":7") for e in events)
+        assert not any(e["meta"]["group_ref"] in ("battle:911:1", "battle:911:2", "battle:911:3")
+                       for e in events)
+
+    @pytest.mark.asyncio
+    async def test_three_mobs_of_one_template_get_three_distinct_refs(self, monkeypatch):
+        """Same mob template id -> same target_id, but every mob is its own deed (per participant)."""
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5), 20: (1, 7), 21: (1, 7), 22: (1, 7)},
+                 mobs={20: (4, "normal"), 21: (4, "normal"), 22: (4, "normal")})
+        state = _state(_p(10, 0), _p(20, 1, 0), _p(21, 1, 0), _p(22, 1, 0))
+        await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=912)
+
+        events = _batches(calls)[0]["json"]["events"]
+        assert [e["target_id"] for e in events] == [4, 4, 4]
+        assert [e["meta"]["group_ref"] for e in events] == [
+            "battle:912:2", "battle:912:3", "battle:912:4"]
+
+    @pytest.mark.asyncio
+    async def test_int_and_str_participant_keys_give_the_same_ref(self, monkeypatch):
+        """In-memory states may carry int participant keys, Redis-loaded ones str keys —
+        the ref must be byte-identical so a replay dedupes."""
+        refs = []
+        for keyed in (lambda i: i, str):
+            calls = _transport(monkeypatch)
+            db = _db({10: (0, 5), 20: (1, 7)}, mobs={20: (4, "normal")})
+            state = {"participants": {keyed(1): _p(10, 0), keyed(2): _p(20, 1, 0)}}
+            enemies = await main._resolve_defeated_enemies(state, 0, db)
+            assert enemies[0]["participant_id"] == keyed(2)
+            await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=913,
+                                               defeated_enemies=enemies)
+            refs.append(_batches(calls)[0]["json"]["events"][0]["meta"]["group_ref"])
+        assert refs == ["battle:913:2", "battle:913:2"]
+
+    @pytest.mark.asyncio
+    async def test_pre_resolved_enemies_without_participant_id_send_no_ref(self, monkeypatch):
+        """A caller-supplied list without ``participant_id`` (legacy shape): no ref, location kept;
+        an entry with one gets its ref — refs are per enemy, not all-or-nothing."""
+        calls = _transport(monkeypatch)
+        db = _db({10: (0, 5)})
+        state = _state(_p(10, 0), _p(20, 1, 0), _p(30, 1, 0))
+        state["location_id"] = 8
+        enemies = [
+            {"character_id": 20, "is_npc": True, "level": 7, "mob_template_id": 4, "tier": "normal"},
+            {"character_id": 30, "participant_id": "3", "is_npc": True, "level": 9,
+             "mob_template_id": None, "tier": None},
+        ]
+        await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=914,
+                                           defeated_enemies=enemies)
+        events = _batches(calls)[0]["json"]["events"]
+        assert events == [
+            {"event_type": "kill_mob", "character_id": 10, "target_id": 4,
+             "meta": {"tier": "normal", "location_id": 8}},
+            {"event_type": "defeat_npc", "character_id": 10, "target_id": 30,
+             "meta": {"location_id": 8, "group_ref": "battle:914:3"}},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_source_key_and_batch_shape_unchanged(self, monkeypatch):
+        """group_ref lives only in each event's meta: the batch body stays
+        ``{source_key, events}``, events carry no own source_key, chunk keys unchanged,
+        and one enemy's ref may span chunks unchanged."""
+        calls = _transport(monkeypatch)
+        monkeypatch.setattr(main, "QUEST_BATCH_MAX_EVENTS", 3)
+        db = _db({10: (0, 5), 11: (0, 5), 20: (1, 7), 21: (1, 7)},
+                 mobs={20: (4, "normal"), 21: (4, "normal")})
+        state = _state(_p(10, 0), _p(11, 0), _p(20, 1, 0), _p(21, 1, 0))
+        await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=915)
+
+        batches = _batches(calls)
+        assert [b["json"]["source_key"] for b in batches] == ["battle:915", "battle:915:2"]
+        assert all(set(b["json"]) == {"source_key", "events"} for b in batches)
+        events = [e for b in batches for e in b["json"]["events"]]
+        assert all("source_key" not in e and "group_ref" not in e for e in events)
+        assert sorted(e["meta"]["group_ref"] for e in events) == [
+            "battle:915:3", "battle:915:3", "battle:915:4", "battle:915:4"]
+
+    def test_zero_ids_are_values_not_missing(self):
+        assert main._quest_group_ref(0, {"participant_id": 0}) == "battle:0:0"
+        assert main._quest_group_ref(7, {"participant_id": ""}) == "battle:7:"
+        assert main._quest_group_ref(7, {"participant_id": None}) is None
+
+    def test_length_fits_the_contract_for_max_ids(self):
+        ref = main._quest_group_ref(2 ** 63 - 1, {"participant_id": str(2 ** 63 - 1)})
+        assert ref == f"battle:{2 ** 63 - 1}:{2 ** 63 - 1}"
+        assert len(ref) <= 100
+
+    def test_ref_builder_does_not_mutate_enemy_and_meta_not_shared(self):
+        enemy = {"mob_template_id": 4, "tier": "normal", "participant_id": "2"}
+        snapshot = dict(enemy)
+        ref = main._quest_group_ref(5, enemy)
+        a = main._quest_event_for_enemy(10, enemy, 3, ref)
+        b = main._quest_event_for_enemy(11, enemy, 3, ref)
+        a["meta"]["group_ref"] = "tampered"
+        assert b["meta"]["group_ref"] == "battle:5:2"
+        assert enemy == snapshot
+
+    @pytest.mark.asyncio
+    async def test_injection_like_participant_key_travels_verbatim(self, monkeypatch):
+        """Security: the emitter does not interpret the key (participant keys are internal);
+        locations-service only uses group_ref inside a parameterised / hashed receipt key."""
+        calls = _transport(monkeypatch)
+        evil = "2'; DROP TABLE quest_party_runs; --<script>"
+        db = _db({10: (0, 5), 20: (1, 7)}, mobs={20: (4, "normal")})
+        state = {"participants": {"1": _p(10, 0), evil: _p(20, 1, 0)}}
+        await main._track_cumulative_stats(state, 0, "pve", 1, db, battle_id=916)
+        [event] = _batches(calls)[0]["json"]["events"]
+        assert event["meta"]["group_ref"] == f"battle:916:{evil}"
+        assert _batches(calls)[0]["json"]["source_key"] == "battle:916"

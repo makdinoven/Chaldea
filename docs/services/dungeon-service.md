@@ -396,6 +396,13 @@ info|good|bad, character_id, name}`; новая рассылается по WS `
 * inventory-service: выдача предметов, названия предметов.
 * battle-service: `POST /battles/internal/dungeon`, `GET /battles/internal/{id}/state|result`; обратно — колбэк.
 * party-service: состав отряда на локации. locations-service: пост-намерение «Данж».
+* locations-service (FEAT-219): `POST /locations/quests/internal/auto-progress/batch` (`http_clients.send_quest_events`,
+  `X-Internal-Token`, таймаут 5 с) — после коммита сундука босса (`_handle_open_chest`) один запрос с событием
+  `complete_dungeon` на каждого участника забега (`_member_ids`, включая павших): `target_id` = подземелье,
+  `meta.location_id`, свой `source_key` `dungeon:{session_id}:{created_at YYYYMMDDHHMMSS}:{character_id}` (повтор —
+  no-op). **FEAT-221:** `meta.group_ref` `dungeon:{session_id}:{created_at YYYYMMDDHHMMSS}` — общий для всех
+  участников забега (групповое задание считает пройденный забег один раз; одиночные — игнорируют), ключи не меняются. События собираются до коммита (`_dungeon_complete_quest_events`); любая ошибка — WARNING, сундук и
+  завершение забега не ломаются. Сундук сокровищницы ничего не шлёт. Тесты: `tests/test_quest_dungeon_events.py`.
 
 ## Тесты
 

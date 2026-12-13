@@ -35,7 +35,7 @@ def test_auto_progress_uses_its_own_session_and_closes_it():
     with patch.object(main, "async_session", lambda: own), \
             patch.object(main.crud, "auto_progress_quests", progress):
         asyncio.run(main._auto_progress_quest(request_session, 7, "visit_location", 1, 42))
-    progress.assert_awaited_once_with(own, 7, "visit_location", 1, 42, None)
+    progress.assert_awaited_once_with(own, 7, "visit_location", 1, 42, None, transitions_out=[])  # FEAT-220
     assert own.entered and own.exited
     request_session.execute.assert_not_called()
 

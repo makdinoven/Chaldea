@@ -14,6 +14,13 @@ import { getIncomingInvites, respondInvite, IncomingInvite } from '../../../api/
 import toast from 'react-hot-toast';
 import { parseServerDate } from '../../../utils/serverDate';
 
+/** Text of a bell entry's link: the old «Открыть бой» only for battles (FEAT-219: quest pushes lead to the journal). */
+const bellLinkLabel = (link: string): string => {
+  if (link.includes('/battle')) return 'Открыть бой';
+  if (link.includes('tab=quests')) return 'Открыть журнал';
+  return 'Открыть';
+};
+
 const NotificationBell = () => {
   const dispatch = useAppDispatch();
   const navigate = useNavigate();
@@ -190,7 +197,7 @@ const NotificationBell = () => {
                         }}
                         className="text-xs text-site-blue hover:text-gold-light font-montserrat transition-colors duration-200 ease-site cursor-pointer"
                       >
-                        Открыть бой
+                        {bellLinkLabel(notification.link)}
                       </button>
                     )}
                   </div>

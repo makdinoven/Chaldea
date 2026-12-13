@@ -59,7 +59,7 @@ def progress_calls(monkeypatch):
     that rejected *after* writing progress would show up here."""
     calls = []
 
-    async def fake_update(session, character_id, quest_id, objective_id, increment):
+    async def fake_update(session, character_id, quest_id, objective_id, increment, **kwargs):
         calls.append((character_id, quest_id, objective_id, increment))
         return {"objective_id": objective_id, "current_progress": increment,
                 "is_completed": False}

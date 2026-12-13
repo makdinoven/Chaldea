@@ -185,7 +185,10 @@ class TestExactlyNofN:
         await _quest(db, 1, [(11, "kill_mob_any", None, 2, 1, False)])
         updated = await crud.auto_progress_quests(db, CHAR, "kill_mob", 1, WOLF_TEMPLATE, {"tier": "normal"})
         assert updated == [{"objective_id": 11, "objective_type": "kill_mob_any", "current_count": 2,
-                            "target_count": 2, "is_completed": True}]
+                            "target_count": 2, "is_completed": True,
+                            # FEAT-219 notification collector fields
+                            "character_id": CHAR, "character_quest_id": 1, "quest_id": 1,
+                            "description": "Задача 11", "just_completed": True}]
 
     async def test_finished_foreign_and_inactive_rows_never_move(self, db):
         await _quest(db, 1, [(11, "write_posts", None, 3)])
@@ -319,7 +322,7 @@ class TestBatch:
             {"character_id": 555, "event_type": "write_posts"},
             {"character_id": 777, "event_type": "write_posts"},   # no quests at all
         ])
-        assert result == {"duplicate": False, "updated": 3}
+        assert result == {"duplicate": False, "updated": 3, "skipped": 0}
         assert await _progress(db, 11, cq=1) == (1, False)
         assert await _progress(db, 11, cq=9) == (2, False)
 
@@ -344,7 +347,7 @@ class TestBatch:
         retry = await crud.process_quest_event_batch(db, "battle:5", [
             {"character_id": CHAR, "event_type": "write_posts"},
             {"character_id": CHAR, "event_type": "write_posts"}])
-        assert retry == {"duplicate": False, "updated": 2}
+        assert retry == {"duplicate": False, "updated": 2, "skipped": 0}
         assert await _progress(db, 11) == (2, False)
 
     async def test_without_a_source_key_nothing_is_deduplicated(self, db):
@@ -416,7 +419,7 @@ class TestBatchRoute:
         batch = AsyncMock(return_value={"duplicate": True, "updated": 0})
         with patch.object(main.crud, "process_quest_event_batch", batch):
             resp = http.post(BATCH_URL, json=_BATCH_BODY, headers={"X-Internal-Token": TOKEN})
-        assert resp.status_code == 200 and resp.json() == {"duplicate": True, "updated": 0}
+        assert resp.status_code == 200 and resp.json() == {"duplicate": True, "updated": 0, "skipped": 0}
         assert batch.await_args.args[1] == "battle:9"
 
     @pytest.mark.parametrize("body", [

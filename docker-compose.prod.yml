@@ -177,6 +177,8 @@ services:
       INVENTORY_SERVICE_URL: http://inventory-service:8004
       BATTLEPASS_SERVICE_URL: http://battle-pass-service:8012
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN is required in production}
+      QUEST_SWEEP_ENABLED: ${QUEST_SWEEP_ENABLED:-1}
+      QUEST_SWEEP_SECONDS: ${QUEST_SWEEP_SECONDS:-60}
 
   battle-pass-service:
     <<: *restart

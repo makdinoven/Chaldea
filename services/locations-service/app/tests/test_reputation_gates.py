@@ -65,7 +65,11 @@ async def qdb(tmp_path):
         dbapi_conn.create_function("NOW", 0, lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
 
     async with engine.begin() as conn:
-        for m in (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress):
+        # FEAT-219: quest_prerequisites / quest_reward_options are read by the admin quest crud
+        for m in (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
+                  models.QuestPrerequisite, models.QuestRewardOption,
+           # FEAT-220: stages / stage path; dialogue options are scanned for quest references
+           models.QuestStage, models.CharacterQuestStage, models.DialogueTree, models.DialogueNode, models.DialogueOption):
             await conn.run_sync(m.__table__.create)
         await conn.execute(text(
             "CREATE TABLE characters (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', user_id INTEGER, "
@@ -139,7 +143,7 @@ class TestQuestList:
         rows = _by_id(await crud.get_available_quests_for_npc(qdb, Q_NPC, Q_CHAR))
         assert set(rows) == {Q_OPEN, Q_GATED}
         assert rows[Q_OPEN]["locked_reason"] is None
-        assert rows[Q_GATED]["locked_reason"] == "Нужна репутация: Свой человек"
+        assert rows[Q_GATED]["locked_reason"] == "Нужно: репутация в крае: Свой человек"
         assert rows[Q_GATED]["min_reputation_tier"] == "trusted"
         assert rows[Q_GATED]["player_status"] == "available"
 
@@ -151,7 +155,7 @@ class TestQuestList:
     async def test_region_is_the_quest_givers_not_the_players(self, qdb):
         await _rep(qdb, 900, region=REGION_A)
         rows = _by_id(await crud.get_available_quests_for_npc(qdb, Q_NPC, Q_CHAR))
-        assert rows[Q_GATED]["locked_reason"] == "Нужна репутация: Свой человек"
+        assert rows[Q_GATED]["locked_reason"] == "Нужно: репутация в крае: Свой человек"
 
     async def test_npc_gate_locks_every_quest_and_comes_first(self, qdb):
         await _exec(qdb, "UPDATE characters SET reputation_min_tier = 'familiar' WHERE id = :n", n=Q_NPC)
@@ -161,7 +165,7 @@ class TestQuestList:
         await _rep(qdb, 100)                                    # NPC gate met, the quest's own still not
         rows = _by_id(await crud.get_available_quests_for_npc(qdb, Q_NPC, Q_CHAR))
         assert (rows[Q_OPEN]["locked_reason"], rows[Q_GATED]["locked_reason"]) == (
-            None, "Нужна репутация: Свой человек")
+            None, "Нужно: репутация в крае: Свой человек")
 
     async def test_active_and_completed_quests_are_never_locked(self, qdb):
         await _active_quest(qdb, Q_GATED, status="active")
@@ -203,7 +207,7 @@ class TestQuestAccept:
     async def test_quest_gate_is_403_and_creates_nothing(self, qdb):
         with pytest.raises(HTTPException) as exc:
             await crud.accept_quest(qdb, Q_GATED, Q_CHAR)
-        assert (exc.value.status_code, exc.value.detail) == (403, "Нужна репутация: Свой человек")
+        assert (exc.value.status_code, exc.value.detail) == (403, "Нужно: репутация в крае: Свой человек")
         assert await self._count(qdb) == 0
 
     async def test_tier_met_accepts(self, qdb):
@@ -523,7 +527,12 @@ def admin_client():
     main.app.dependency_overrides[get_db] = _fake_get_db
     main.app.dependency_overrides[get_admin_user] = lambda: UserRead(id=1, username="a", role="admin",
                                                                      permissions=[])
-    with TestClient(main.app) as c:
+    # FEAT-219: the admin quest routes build their answer with crud.quest_admin_view (prerequisites,
+    # reward options, warnings) — those reads are stubbed here because the session is a MagicMock.
+    with patch.object(crud, "quest_prerequisite_map", AsyncMock(return_value={})), \
+            patch.object(crud, "reward_options_by_quest", AsyncMock(return_value={})), \
+            patch.object(crud, "quest_admin_warnings", AsyncMock(return_value={})),             patch.object(crud, "quest_stage_warnings", AsyncMock(return_value={})),             patch.object(crud, "quest_stages_view", AsyncMock(return_value=[])), \
+            TestClient(main.app) as c:
         yield c
     main.app.dependency_overrides.clear()
 

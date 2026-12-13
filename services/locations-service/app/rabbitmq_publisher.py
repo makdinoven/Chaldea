@@ -42,29 +42,37 @@ def _publish_sync(payload: dict) -> None:
         logger.warning(f"Failed to publish notification to RabbitMQ: {e}")
 
 
-async def publish_notification(target_user_id: int, message: str) -> None:
-    """
-    Publish a notification for a single user.
-    Runs the blocking pika call in a thread-pool executor.
-    """
+def _user_payload(target_user_id: int, message: str, category: Optional[str],
+                  ws_type: Optional[str], ws_data: Optional[dict]) -> dict:
     payload = {
         "target_type": "user",
         "target_value": target_user_id,
         "message": message,
-        "category": CATEGORY_WORLD,
+        "category": category or CATEGORY_WORLD,
     }
+    # FEAT-219: optional typed WS push (notification-service sends {type: ws_type, data: ws_data})
+    if ws_type:
+        payload["ws_type"] = ws_type
+        payload["ws_data"] = ws_data or {}
+    return payload
+
+
+async def publish_notification(target_user_id: int, message: str, category: Optional[str] = None,
+                               ws_type: Optional[str] = None, ws_data: Optional[dict] = None) -> None:
+    """
+    Publish a notification for a single user.
+    Runs the blocking pika call in a thread-pool executor.
+    Defaults keep the old behaviour (category «world», no ws_type).
+    """
+    payload = _user_payload(target_user_id, message, category, ws_type, ws_data)
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(None, _publish_sync, payload)
 
 
-def publish_notification_sync(target_user_id: int, message: str) -> None:
+def publish_notification_sync(target_user_id: int, message: str, category: Optional[str] = None,
+                              ws_type: Optional[str] = None, ws_data: Optional[dict] = None) -> None:
     """
     Synchronous version for use inside BackgroundTasks (already in a thread).
     """
-    payload = {
-        "target_type": "user",
-        "target_value": target_user_id,
-        "message": message,
-        "category": CATEGORY_WORLD,
-    }
+    payload = _user_payload(target_user_id, message, category, ws_type, ws_data)
     _publish_sync(payload)

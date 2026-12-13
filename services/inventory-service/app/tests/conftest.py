@@ -288,3 +288,15 @@ def _activity_lock_default_unlocked(request, monkeypatch):
         _activity_lock, "get_activity_lock",
         lambda db, character_id: _activity_lock.compute_lock(None, None),
     )
+
+
+# FEAT-219: crafting / refining emit quest events to locations-service after
+# the commit (background task). Tests must never reach the network: the
+# sender is replaced by a no-op here; test_quest_craft_events.py installs its
+# own recorder.
+import quest_events as _quest_events  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _quest_events_no_network(monkeypatch):
+    monkeypatch.setattr(_quest_events, "send_quest_events", lambda events: None)

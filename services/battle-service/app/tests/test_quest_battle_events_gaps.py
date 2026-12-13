@@ -60,7 +60,7 @@ class TestDespawnedMobs:
 
         events = _batches(calls)[0]["json"]["events"]
         assert events == [{"event_type": "kill_mob", "character_id": 10, "target_id": 8,
-                           "meta": {"tier": "normal"}}]
+                           "meta": {"tier": "normal", "group_ref": "battle:31:2"}}]
 
     @pytest.mark.asyncio
     async def test_late_resolution_would_lose_the_mob(self, monkeypatch):
@@ -71,7 +71,8 @@ class TestDespawnedMobs:
         await main._track_cumulative_stats(_state(_p(10, 0), _p(20, 1, 0)), 0, "pve", 2, db,
                                            battle_id=32)
         assert _batches(calls)[0]["json"]["events"] == [
-            {"event_type": "defeat_npc", "character_id": 10, "target_id": 20}]
+            {"event_type": "defeat_npc", "character_id": 10, "target_id": 20,
+             "meta": {"group_ref": "battle:32:2"}}]
 
     @pytest.mark.asyncio
     async def test_pre_resolved_list_skips_db_lookups_for_enemies(self, monkeypatch):
@@ -96,8 +97,8 @@ class TestResolution:
     async def test_tier_forwarded(self, tier):
         db = _db({20: (1, 6)}, mobs={20: (5, tier)})
         enemies = await main._resolve_defeated_enemies(_state(_p(10, 0), _p(20, 1, 0)), 0, db)
-        assert enemies == [{"character_id": 20, "is_npc": True, "level": 6,
-                            "mob_template_id": 5, "tier": tier}]
+        assert enemies == [{"character_id": 20, "participant_id": "2", "is_npc": True,
+                            "level": 6, "mob_template_id": 5, "tier": tier}]
 
     @pytest.mark.asyncio
     async def test_draw_resolves_nothing(self):
@@ -122,7 +123,7 @@ class TestResolution:
         await main._track_cumulative_stats(state, 1, "pve", 2, db, battle_id=40)
         assert _batches(calls)[0]["json"]["events"] == [
             {"event_type": "kill_mob", "character_id": 10, "target_id": 5,
-             "meta": {"tier": "normal"}}]
+             "meta": {"tier": "normal", "group_ref": "battle:40:1"}}]
 
     @pytest.mark.asyncio
     async def test_partial_lookup_failure_only_degrades_that_enemy(self):

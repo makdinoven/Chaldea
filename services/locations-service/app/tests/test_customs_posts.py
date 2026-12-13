@@ -34,9 +34,9 @@ ADMIN = UserRead(id=1, username="admin", role="admin",
 
 VERSIONS_DIR = Path(__file__).resolve().parent.parent / "alembic" / "versions"
 CUSTOMS_REVISION = "061_customs_posts"
-# FEAT-217: the pirate-haven migration revises 061; FEAT-218 quest repair (063 -> 064) is the head now.
+# FEAT-217: the pirate-haven migration revises 061; FEAT-219 quest mechanics (065) is the head now.
 HAVEN_REVISION = "062_pirate_havens"
-HEAD_REVISION = "064_quest_progress_repair"
+HEAD_REVISION = "067_quest_fail_party_c"
 PREV_REVISION = "060_sea_zones"
 MAX_REVISION_LEN = 32  # MySQL alembic_version.version_num is VARCHAR(32)
 

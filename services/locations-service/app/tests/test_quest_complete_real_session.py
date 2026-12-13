@@ -54,7 +54,8 @@ import econ_contract_cases  # noqa: E402
 import main  # noqa: E402
 import schemas  # noqa: E402
 from models import (  # noqa: E402
-    CharacterQuest, CharacterQuestProgress, Quest, QuestObjective, QuestRewardGrant,
+    CharacterQuest, CharacterQuestProgress, Quest, QuestObjective, QuestRewardGrant, QuestPrerequisite, QuestRewardOption,
+    QuestStage, CharacterQuestStage,
 )
 
 
@@ -129,6 +130,12 @@ async def session():
         await conn.run_sync(CharacterQuestProgress.__table__.create)
         # FEAT-218 R13: reward items go through pending grant rows
         await conn.run_sync(QuestRewardGrant.__table__.create)
+        # FEAT-219: read by the completion (reward options)
+        await conn.run_sync(QuestPrerequisite.__table__.create)
+        await conn.run_sync(QuestRewardOption.__table__.create)
+        # FEAT-220: stages + stage path
+        await conn.run_sync(QuestStage.__table__.create)
+        await conn.run_sync(CharacterQuestStage.__table__.create)
         for ddl in _CROSS_SERVICE_DDL:
             await conn.execute(text(ddl))
         # FEAT-181 ledger + world hierarchy (CREATE IF NOT EXISTS: `characters` above wins)

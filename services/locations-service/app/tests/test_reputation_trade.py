@@ -561,7 +561,9 @@ class TestNpcGate:
         node = {"id": 1, "npc_text": "Здравствуй", "options": []}
         with patch.object(crud, "get_active_dialogue_for_npc", AsyncMock(return_value=node)), \
                 patch.object(crud, "check_action_gate", AsyncMock(return_value=True)), \
-                patch.object(visibility, "require_private_access", AsyncMock(return_value=None)),                 patch.object(crud, "get_npc_deliveries", AsyncMock(return_value=[])):  # FEAT-218: no quest tables here
+                patch.object(visibility, "require_private_access", AsyncMock(return_value=None)),                 patch.object(crud, "get_npc_deliveries", AsyncMock(return_value=[])), \
+                patch.object(crud, "get_npc_turn_in_offers", AsyncMock(return_value=[])), \
+                patch.object(main, "_refresh_quests", AsyncMock(return_value=[])):  # no quest tables here
             return await main.get_npc_dialogue(npc_id=NPC_REGION, character_id=character_id, session=s,
                                                current_user=_user())
 

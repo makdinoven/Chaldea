@@ -707,8 +707,10 @@ async def _resolve_defeated_enemies(
 ) -> list[dict]:
     """Classify every defeated enemy of the winning team (FEAT-218 R3).
 
-    Returns ``[{character_id, is_npc, level, mob_template_id, tier}, ...]`` for
-    each participant with ``hp <= 0`` outside ``winner_team``; empty on a draw.
+    Returns ``[{character_id, participant_id, is_npc, level, mob_template_id,
+    tier}, ...]`` for each participant with ``hp <= 0`` outside
+    ``winner_team``; empty on a draw. ``participant_id`` is the battle-state
+    participant key (FEAT-221: it makes the per-enemy ``meta.group_ref``).
 
     Must run BEFORE the ``_notify_*_battle_end`` callbacks: sea raids, caravan
     raids and boarding battles make character-service despawn their mobs (the
@@ -719,13 +721,13 @@ async def _resolve_defeated_enemies(
     defeated: list[dict] = []
     if winner_team is None:
         return defeated
-    for pdata in battle_state["participants"].values():
+    for pid, pdata in battle_state["participants"].items():
         if pdata["hp"] > 0 or pdata["team"] == winner_team:
             continue
         enemy_char_id = pdata["character_id"]
         enemy_info = {
-            "character_id": enemy_char_id, "is_npc": False, "level": 0,
-            "mob_template_id": None, "tier": None,
+            "character_id": enemy_char_id, "participant_id": pid, "is_npc": False,
+            "level": 0, "mob_template_id": None, "tier": None,
         }
         try:
             row = await db_session.execute(
@@ -757,26 +759,61 @@ async def _resolve_defeated_enemies(
     return defeated
 
 
-def _quest_event_for_enemy(char_id: int, enemy: dict) -> dict:
+def _quest_group_ref(battle_id: int | None, enemy: dict) -> str | None:
+    """FEAT-221: the shared deed of one defeated enemy — ``battle:{id}:{participant_id}``.
+
+    Every winner gets its own event for the same enemy; party quests count the
+    enemy once per run by this ref (solo quests ignore it). Stable across a
+    replayed battle end. ``None`` without a battle id or participant id."""
+    pid = enemy.get("participant_id")
+    if battle_id is None or pid is None:
+        return None
+    return f"battle:{battle_id}:{pid}"
+
+
+def _quest_event_for_enemy(
+    char_id: int,
+    enemy: dict,
+    location_id: int | None = None,
+    group_ref: str | None = None,
+) -> dict:
     """Exactly ONE quest event per defeated enemy (FEAT-218 R2). The
     locations-service matcher fans it out: ``kill_mob`` -> kill_mob /
     kill_mob_any / kill_mob_tier / defeat_any; ``defeat_npc`` -> defeat_npc /
     defeat_any; ``defeat_any`` (a player) -> defeat_any. Sending the fan-out
-    targets as separate events counted them twice."""
+    targets as separate events counted them twice.
+
+    FEAT-219: the battle location goes into ``meta.location_id`` so kill
+    objectives filtered by location / region can match. A battle without a
+    location sends no ``location_id`` (filtered objectives then don't match).
+
+    FEAT-221: an optional ``group_ref`` goes into ``meta.group_ref`` (additive)."""
     if enemy.get("mob_template_id") is not None:
+        meta = {"tier": enemy.get("tier")}
+        if location_id is not None:
+            meta["location_id"] = location_id
+        if group_ref is not None:
+            meta["group_ref"] = group_ref
         return {
             "event_type": "kill_mob",
             "character_id": char_id,
             "target_id": enemy["mob_template_id"],
-            "meta": {"tier": enemy.get("tier")},
+            "meta": meta,
         }
+    extra: dict = {}
+    if location_id is not None:
+        extra["location_id"] = location_id
+    if group_ref is not None:
+        extra["group_ref"] = group_ref
+    loc_meta = {"meta": extra} if extra else {}
     if enemy.get("is_npc"):
         return {
             "event_type": "defeat_npc",
             "character_id": char_id,
             "target_id": enemy["character_id"],
+            **loc_meta,
         }
-    return {"event_type": "defeat_any", "character_id": char_id}
+    return {"event_type": "defeat_any", "character_id": char_id, **loc_meta}
 
 
 QUEST_BATCH_MAX_EVENTS = 500  # locations-service batch route limit (FEAT-218 §3.2)
@@ -842,6 +879,7 @@ async def _track_cumulative_stats(
 
     if defeated_enemies is None:
         defeated_enemies = await _resolve_defeated_enemies(battle_state, winner_team, db_session)
+    battle_location_id = battle_state.get("location_id")
     # pve_kills / pve_points: NPC / mob enemies only (points are level-weighted:
     # a lvl-25 mob is worth 25).
     defeated_npc_count = sum(1 for e in defeated_enemies if e.get("is_npc"))
@@ -955,7 +993,12 @@ async def _track_cumulative_stats(
         # alive or fallen; cumulative stats above keep the alive-only rule.
         if winner_team is not None and pdata["team"] == winner_team:
             for enemy in defeated_enemies:
-                quest_events.append(_quest_event_for_enemy(char_id, enemy))
+                quest_events.append(
+                    _quest_event_for_enemy(
+                        char_id, enemy, battle_location_id,
+                        _quest_group_ref(battle_id, enemy),
+                    )
+                )
 
     await _send_quest_events(quest_events, battle_id)
 

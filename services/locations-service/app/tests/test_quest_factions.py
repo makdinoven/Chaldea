@@ -119,7 +119,11 @@ def qw(tmp_path):
     path = tmp_path / "qf.db"
     eng = create_engine(f"sqlite:///{path}")
     with eng.begin() as conn:
-        for m in (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress):
+        # FEAT-219: quest_prerequisites / quest_reward_options are read by the admin quest crud
+        for m in (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
+                  models.QuestPrerequisite, models.QuestRewardOption,
+           # FEAT-220: stages / stage path; dialogue options are scanned for quest references
+           models.QuestStage, models.CharacterQuestStage, models.DialogueTree, models.DialogueNode, models.DialogueOption):
             m.__table__.create(conn)
         conn.execute(text("CREATE TABLE characters (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', "
                           "user_id INTEGER, current_location_id INTEGER, level INTEGER DEFAULT 5, "
@@ -251,14 +255,10 @@ class TestQuestList:
     def test_faction_reason_comes_before_reputation(self, qw, monkeypatch):
         import reputation_read
 
-        class Gates:
-            def reason(self, code):
-                return "Нужна репутация: Свой человек"
+        async def npc_gate(*_a, **_k):  # FEAT-219: the NPC's own tier gate (unchanged text)
+            return "Нужна репутация: Свой человек"
 
-        async def gates(*_a, **_k):
-            return Gates()
-
-        monkeypatch.setattr(reputation_read, "quest_gates", gates)
+        monkeypatch.setattr(reputation_read, "npc_gate_failure", npc_gate)
         rows = qw.quests()
         assert rows[Q_MEMBERS]["locked_reason"] == "Только для членов фракции «Орден Зари»"
         assert rows[Q_OPEN]["locked_reason"] == "Нужна репутация: Свой человек"
@@ -409,7 +409,12 @@ def admin_http():
     main.app.dependency_overrides[get_db] = _db
     main.app.dependency_overrides[get_admin_user] = lambda: UserRead(id=1, username="a", role="admin",
                                                                      permissions=[])
-    with TestClient(main.app) as c:
+    # FEAT-219: the admin quest routes build their answer with crud.quest_admin_view (prerequisites,
+    # reward options, warnings) — those reads are stubbed here because the session is a MagicMock.
+    with patch.object(crud, "quest_prerequisite_map", AsyncMock(return_value={})), \
+            patch.object(crud, "reward_options_by_quest", AsyncMock(return_value={})), \
+            patch.object(crud, "quest_admin_warnings", AsyncMock(return_value={})),             patch.object(crud, "quest_stage_warnings", AsyncMock(return_value={})),             patch.object(crud, "quest_stages_view", AsyncMock(return_value=[])), \
+            TestClient(main.app) as c:
         yield c
     main.app.dependency_overrides.clear()
 
@@ -604,6 +609,9 @@ class _FakeQuest:
         self.reputation_reward = 0
         self.fame_reward = 0
         self.faction_points_rewards = faction_points_rewards
+        # FEAT-219: journal turn-in (no NPC check)
+        self.turn_in_mode = "journal"
+        self.turn_in_npc_id = None
 
 
 MOCK_USER = UserRead(id=USER, username="p", role="user", permissions=[])
@@ -622,6 +630,9 @@ class TestCompleteRoute:
                     patch("main.crud.complete_quest_record", AsyncMock(return_value=True)), \
                     patch("main._track_cumulative_stats", AsyncMock()), \
                     patch("main._auto_progress_quest", AsyncMock()), \
+                    patch("main.crud.reward_options_by_quest", AsyncMock(return_value={})), \
+                    patch("main.crud.save_reward_choice", AsyncMock()), \
+                    patch("main._refresh_quests", AsyncMock(return_value=[])), \
                     patch("main.faction_read.in_any_faction", in_any_mock), \
                     patch("main._apply_quest_faction", AsyncMock(return_value=False)) as apply_mock:
                 resp = client.post(f"/locations/quests/{Q_MEMBERS}/complete", json={"character_id": CHAR})
@@ -663,6 +674,9 @@ class TestCompleteRoute:
                     patch("main.crud.complete_quest_record", AsyncMock(return_value=True)), \
                     patch("main._track_cumulative_stats", AsyncMock()), \
                     patch("main._auto_progress_quest", AsyncMock()), \
+                    patch("main.crud.reward_options_by_quest", AsyncMock(return_value={})), \
+                    patch("main.crud.save_reward_choice", AsyncMock()), \
+                    patch("main._refresh_quests", AsyncMock(return_value=[])), \
                     patch("main.httpx.AsyncClient", return_value=_client(httpx.ConnectError("x"),
                                                                          httpx.ConnectError("x"))):
                 resp = client.post(f"/locations/quests/{Q_MEMBERS}/complete", json={"character_id": CHAR})

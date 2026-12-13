@@ -122,6 +122,7 @@ class FakeWorld:
         self.spawned: List[dict] = []
         self.despawned: List[int] = []
         self.given: List[tuple] = []             # (character_id, item_id, qty)
+        self.quest_batches: List[List[dict]] = []  # FEAT-219 send_quest_events calls
         self.give_fail_items: set = set()
         self.gold: Dict[int, int] = {}
         self.stamina_spent: Dict[int, int] = {}
@@ -279,6 +280,9 @@ class FakeWorld:
         self.given.append((cid, item_id, quantity))
         return {}
 
+    async def send_quest_events(self, events):
+        self.quest_batches.append(list(events))
+
     async def get_item_info(self, item_id):
         return {"name": f"Предмет{item_id}"}
 
@@ -297,6 +301,7 @@ class FakeWorld:
             "consume_stamina", "recover_character",
             "add_item_to_character", "get_item_info",
             "check_faction_access", "faction_access_labels",  # FEAT-207
+            "send_quest_events",  # FEAT-219
         ):
             monkeypatch.setattr(http_clients, name, getattr(self, name))
         monkeypatch.setattr(ws_manager, "broadcast_to_session", self.broadcast)

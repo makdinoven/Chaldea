@@ -2,20 +2,31 @@
 // header with icon/title/type, description, objectives with progress bars,
 // reward chips, «Сдать задание» / «Отказаться» actions.
 // FEAT-166 — sits under the «Детали» PanelShell header; shared primitives.
+// FEAT-220 — staged quests: current stage, fork hint, ending + its bonus, passed stages.
+// FEAT-221 — timer, «Провал, если: …», party block (participants, leader, who turns in).
+import { useState } from 'react';
 import { motion } from 'motion/react';
-import { Check, Coins, Scroll, Star, X } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { AlertTriangle, Check, ChevronDown, Coins, Crown, Flag, GitFork, MapPin, MessageCircle, Scroll, Star, Users, X } from 'lucide-react';
+import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
 import SectionHeader from '../shared/SectionHeader';
 import GoldIconFrame from '../shared/GoldIconFrame';
 import LoadingState from '../shared/LoadingState';
 import ProgressBar from '../shared/ProgressBar';
+import QuestTimer from './QuestTimer';
 import {
-  type ActiveQuest,
+  type ActiveQuestWithPlace,
   type QuestObjective,
   BAG_COUNTED_TYPES,
   QUEST_TYPE_BADGES,
   QUEST_TYPE_LABELS,
+  canTurnInFromJournal,
+  canTurnInParty,
+  endingBonus,
+  endingTitle,
   isObjectiveDone,
   isQuestComplete,
+  objectiveHint,
   rewardItemName,
 } from './questModel';
 
@@ -28,11 +39,13 @@ const objectiveCounter = (obj: QuestObjective): string => {
 };
 
 interface QuestDetailProps {
-  quest: ActiveQuest;
+  quest: ActiveQuestWithPlace;
   completing: boolean;
   abandoning: boolean;
   onComplete: () => void;
   onAbandon: () => void;
+  /** FEAT-221: the timer hit zero — re-fetch the journal */
+  onExpire?: () => void;
 }
 
 const QuestDetail = ({
@@ -41,6 +54,7 @@ const QuestDetail = ({
   abandoning,
   onComplete,
   onAbandon,
+  onExpire,
 }: QuestDetailProps) => {
   const complete = isQuestComplete(quest);
   const typeLabel = QUEST_TYPE_LABELS[quest.quest_type] ?? quest.quest_type;
@@ -50,6 +64,24 @@ const QuestDetail = ({
     quest.reward_currency > 0 || quest.reward_exp > 0 || (quest.reward_items?.length ?? 0) > 0;
   // FEAT-218 (R5): collect items leave the bag on turn-in
   const takesItems = quest.objectives.some((o) => BAG_COUNTED_TYPES.has(o.objective_type));
+  // FEAT-219: NPC-mode quests are handed in at that NPC (in the dialogue / on its quest board)
+  const fromJournal = canTurnInFromJournal(quest);
+  const atNpc = quest.turn_in_mode === 'npc' && !fromJournal;
+  const npcLabel = quest.turn_in_npc_name ? `«${quest.turn_in_npc_name}»` : '';
+  const rewardOptions = [...(quest.reward_options ?? [])].sort(
+    (a, b) => a.sort_order - b.sort_order || a.id - b.id,
+  );
+  // FEAT-220: stages (future stages are never sent by the server)
+  const stage = quest.has_stages ? quest.current_stage ?? null : null;
+  const pastStages = quest.has_stages ? quest.past_stages ?? [] : [];
+  const bonus = endingBonus(quest);
+  const [pastOpen, setPastOpen] = useState(false);
+  // FEAT-221: party quests are turned in by the party leader (or any participant when he dropped out)
+  const party = quest.party ?? null;
+  const partyMayTurnIn = canTurnInParty(quest);
+  const partyLeader = party?.participants.find((p) => p.character_id === party.leader_character_id) ?? null;
+  const failConditions = quest.fail_conditions ?? [];
+  const partyHint = complete && party !== null && !partyMayTurnIn;
 
   return (
     <motion.div
@@ -78,18 +110,176 @@ const QuestDetail = ({
                 Выполнено
               </span>
             )}
+            {party && (
+              <span className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-[0.06em] px-2 py-0.5 rounded text-rarity-epic bg-rarity-epic/[0.14]">
+                <Users size={11} strokeWidth={2} className="shrink-0" />
+                Групповое
+              </span>
+            )}
           </div>
         </div>
       </div>
 
       {/* Scrollable body */}
       <div className="flex-1 min-h-0 lg:overflow-y-auto gold-scrollbar-wide p-4 lg:p-5 flex flex-col gap-6">
+        {/* FEAT-221: time left */}
+        {quest.ends_at_ms != null && <QuestTimer quest={quest} variant="block" onExpire={onExpire} />}
+
         <p className="text-sm leading-relaxed text-white/70">{quest.description}</p>
+
+        {/* FEAT-221: what fails the quest */}
+        {failConditions.length > 0 && (
+          <div className="flex items-start gap-2.5 p-3 rounded-[10px] border border-site-red/25 bg-site-red/[0.05]">
+            <AlertTriangle size={16} strokeWidth={1.8} className="text-site-red shrink-0 mt-0.5" />
+            <div className="flex flex-col gap-1 min-w-0 text-[13px] leading-snug">
+              <span className="text-site-red">Провал, если:</span>
+              <ul className="flex flex-col gap-0.5 pl-4 list-disc marker:text-site-red/60">
+                {failConditions.map((fc, idx) => (
+                  <li key={`${fc.kind}-${idx}`} className="text-white/70 break-words">
+                    {fc.text}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
+        {/* FEAT-221: party quest — participants and who turns it in */}
+        {party && (
+          <div className="flex flex-col gap-2.5">
+            <SectionHeader title="Групповое задание" />
+            <span className="text-white/55 text-xs leading-snug">
+              Прогресс общий для отряда, награду получает каждый участник, оставшийся в отряде.
+            </span>
+            <ul className="flex flex-col gap-1.5">
+              {party.participants.map((p) => {
+                const isLeader = p.character_id === party.leader_character_id;
+                return (
+                  <li key={p.character_id} className="flex items-center gap-2.5 min-w-0">
+                    <GoldIconFrame
+                      size={28}
+                      shape="circle"
+                      src={p.avatar}
+                      alt={p.name ?? ''}
+                      className={p.active ? '' : 'opacity-40'}
+                      fallback={<Users size={12} className="text-white/30" />}
+                    />
+                    <span
+                      className={`text-[13px] min-w-0 truncate ${
+                        p.active ? 'text-white/85' : 'text-white/35 line-through'
+                      }`}
+                    >
+                      {p.name || `Персонаж #${p.character_id}`}
+                    </span>
+                    {isLeader && (
+                      <span
+                        className="flex items-center gap-1 text-[10px] uppercase tracking-[0.05em] text-gold shrink-0"
+                        title="Лидер отряда"
+                      >
+                        <Crown size={12} strokeWidth={2} className="shrink-0" />
+                        лидер
+                      </span>
+                    )}
+                    {!p.active && (
+                      <span className="text-[10px] text-white/35 shrink-0">
+                        {p.status === 'completed' ? 'сдал' : 'выбыл'}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+
+        {/* FEAT-220: the current stage */}
+        {stage && (
+          <div className="flex flex-col gap-2.5">
+            <SectionHeader title={`Этап ${stage.number}`} />
+            <div className="flex flex-col gap-1.5 min-w-0">
+              <span className="text-white text-[15px] font-medium break-words">{stage.title}</span>
+              {stage.description && (
+                <p className="text-[13px] leading-relaxed text-white/65 whitespace-pre-wrap break-words">
+                  {stage.description}
+                </p>
+              )}
+            </div>
+            {stage.awaiting_choice && (
+              <div className="flex items-start gap-2.5 p-3 rounded-[10px] border border-site-blue/30 bg-site-blue/[0.06]">
+                <GitFork size={16} strokeWidth={1.8} className="text-site-blue shrink-0 mt-0.5" />
+                <div className="flex flex-col gap-0.5 min-w-0 text-[13px] leading-snug">
+                  <span className="text-site-blue">Развилка — ждёт выбора в диалоге</span>
+                  <span className="text-white/55 text-xs">Решите, как поступить, в разговоре с НПС.</span>
+                </div>
+              </div>
+            )}
+            {stage.is_ending && (
+              <div className="flex items-start gap-2.5 p-3 rounded-[10px] border border-gold/25 bg-gold/[0.05]">
+                <Flag size={16} strokeWidth={1.8} className="text-gold shrink-0 mt-0.5" />
+                <div className="flex flex-col gap-2 min-w-0 text-[13px] leading-snug">
+                  <span className="text-gold-light break-words">Концовка: «{endingTitle(stage)}»</span>
+                  {bonus && (
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-white/55 text-xs">Прибавка к награде за эту концовку:</span>
+                      <QuestRewardChips
+                        currency={bonus.reward_currency}
+                        exp={bonus.reward_exp}
+                        items={bonus.reward_items}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* FEAT-220: passed stages with the answers given on them */}
+        {pastStages.length > 0 && (
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => setPastOpen((v) => !v)}
+              aria-expanded={pastOpen}
+              className="flex items-center justify-between gap-2 text-left text-white/60 hover:text-white text-xs font-medium uppercase tracking-[0.06em] transition-colors duration-200 ease-site"
+            >
+              <span>Пройденные этапы ({pastStages.length})</span>
+              <ChevronDown
+                size={16}
+                strokeWidth={2}
+                className={`shrink-0 transition-transform duration-200 ${pastOpen ? 'rotate-180' : ''}`}
+              />
+            </button>
+            {pastOpen && (
+              <ol className="flex flex-col gap-2">
+                {pastStages.map((ps, idx) => (
+                  <li
+                    key={`${ps.stage_id}-${idx}`}
+                    className="flex flex-col gap-1 pl-3 border-l-2 border-stat-energy/40 min-w-0"
+                  >
+                    <span className="flex items-center gap-1.5 text-[13px] text-white/75 min-w-0">
+                      <Check size={13} strokeWidth={2.6} className="text-stat-energy shrink-0" />
+                      <span className="break-words min-w-0">
+                        Этап {idx + 1}: {ps.title}
+                      </span>
+                    </span>
+                    {ps.choice_text && (
+                      <span className="flex items-start gap-1.5 text-xs text-gold/80 min-w-0">
+                        <MessageCircle size={12} strokeWidth={2} className="shrink-0 mt-0.5" />
+                        <span className="break-words min-w-0">Ваш выбор: «{ps.choice_text}»</span>
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+        )}
 
         {/* Objectives */}
         {quest.objectives.length > 0 && (
           <div className="flex flex-col gap-3.5">
-            <SectionHeader title="Задачи" />
+            <SectionHeader title={stage ? 'Задачи этапа' : 'Задачи'} />
             {quest.objectives.map((obj) => {
               const done = isObjectiveDone(obj);
               const barValue = BAG_COUNTED_TYPES.has(obj.objective_type) && obj.held != null
@@ -122,6 +312,9 @@ const QuestDetail = ({
                       {objectiveCounter(obj)}
                     </span>
                   </div>
+                  {objectiveHint(obj) && (
+                    <span className="text-[11px] text-white/45 pl-[21px] break-words">{objectiveHint(obj)}</span>
+                  )}
                   {obj.objective_type === 'deliver' && !done && obj.held != null && (
                     <span className="text-[11px] text-white/50 pl-[21px]">
                       Отнесите НПС — в сумке: {obj.held} из {obj.target_count}
@@ -183,6 +376,56 @@ const QuestDetail = ({
           </div>
         )}
 
+        {/* FEAT-219: reward variants — one is picked on turn-in */}
+        {rewardOptions.length > 0 && (
+          <div className="flex flex-col gap-3">
+            <SectionHeader title="Награда на выбор" />
+            <div className="flex flex-col gap-2">
+              {rewardOptions.map((opt, idx) => (
+                <div
+                  key={opt.id}
+                  className="flex flex-col gap-2 p-3 rounded-[10px] border border-white/10 bg-white/[0.03]"
+                >
+                  <span className="text-[13px] text-white/85 font-medium break-words">
+                    {opt.title || `Вариант ${idx + 1}`}
+                  </span>
+                  <QuestRewardChips
+                    currency={opt.reward_currency}
+                    exp={opt.reward_exp}
+                    items={opt.reward_items}
+                    emptyText="Без награды"
+                  />
+                </div>
+              ))}
+              <span className="text-[11px] text-white/45">При сдаче выберите один вариант.</span>
+            </div>
+          </div>
+        )}
+
+        {/* FEAT-219: where the quest is handed in */}
+        {atNpc && (
+          <div className="flex items-start gap-2.5 p-3 rounded-[10px] border border-gold/25 bg-gold/[0.05]">
+            <MapPin size={16} strokeWidth={1.8} className="text-gold shrink-0 mt-0.5" />
+            <div className="flex flex-col gap-1 min-w-0 text-[13px] leading-snug">
+              <span className="text-gold-light break-words">
+                Сдать у НПС {npcLabel}
+                {quest.turn_in_location_name ? ` (${quest.turn_in_location_name})` : ''}
+              </span>
+              <span className="text-white/55 text-xs">
+                Поговорите с ним — нужен пост-намерение «Диалог с НПС».
+              </span>
+              {quest.turn_in_location_id != null && (
+                <Link
+                  to={`/location/${quest.turn_in_location_id}`}
+                  className="site-link text-xs self-start"
+                >
+                  Перейти в локацию
+                </Link>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* FEAT-218: what the turn-in takes */}
         {complete && takesItems && (
           <p className="text-xs leading-snug text-gold-light/80 mt-auto pt-4">
@@ -190,9 +433,19 @@ const QuestDetail = ({
           </p>
         )}
 
+        {/* FEAT-221: someone else turns the party quest in */}
+        {partyHint && (
+          <p className="flex items-start gap-2 text-xs leading-snug text-white/60 mt-auto pt-4">
+            <Crown size={14} strokeWidth={2} className="text-gold shrink-0 mt-px" />
+            <span className="min-w-0 break-words">
+              Сдаёт лидер отряда{partyLeader?.name ? ` «${partyLeader.name}»` : ''} — награду получат все участники.
+            </span>
+          </p>
+        )}
+
         {/* Actions */}
-        <div className={`flex flex-col sm:flex-row gap-2.5 ${complete && takesItems ? 'pt-1' : 'mt-auto pt-4'}`}>
-          {complete && (
+        <div className={`flex flex-col sm:flex-row gap-2.5 ${(complete && takesItems) || partyHint ? 'pt-1' : 'mt-auto pt-4'}`}>
+          {complete && fromJournal && partyMayTurnIn && (
             <button
               type="button"
               onClick={onComplete}

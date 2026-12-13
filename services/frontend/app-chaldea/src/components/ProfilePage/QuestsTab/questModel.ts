@@ -1,5 +1,17 @@
 // FEAT-151 — QuestsTab shared types, labels and progress helpers.
 // API shapes match locations-service GET /locations/quests/active.
+import type {
+  QuestCurrentStage,
+  QuestEnding,
+  QuestObjectiveParams,
+  QuestFailConditionView,
+  QuestPartyInfo,
+  QuestPartyReward,
+  QuestPastStage,
+  QuestTurnInPlace,
+  RewardOption,
+} from '../../../types/quests';
+import { QUEST_GATHER_SKILLS, QUEST_POST_INTENTS } from '../../../types/quests';
 
 export interface QuestObjective {
   objective_id: number;
@@ -13,6 +25,8 @@ export interface QuestObjective {
   /** FEAT-218: collect / deliver — how many of the item are in the bag now */
   held?: number | null;
   target_name?: string | null;
+  /** FEAT-219: per-type parameters (UI hints) */
+  params?: QuestObjectiveParams | null;
 }
 
 export interface QuestRewardItem {
@@ -46,6 +60,12 @@ export interface QuestCompleteResult {
   reward_items?: QuestRewardItem[] | null;
   new_balance?: number | null;
   pending_rewards?: PendingRewardGrant[];
+  /** FEAT-219: the reward variant the player picked */
+  chosen_option?: RewardOption | null;
+  /** FEAT-220: the ending reached (its bonus is already in the totals) */
+  ending?: QuestEnding | null;
+  /** FEAT-221: a party quest — what every rewarded participant got (the caller included); [] = solo */
+  party_rewards?: QuestPartyReward[];
 }
 
 /** FEAT-218 — POST /quests/rewards/retry */
@@ -71,7 +91,94 @@ export interface ActiveQuest {
   reward_items: QuestRewardItem[];
   objectives: QuestObjective[];
   accepted_at: string;
+  /** FEAT-219: reward variants — the player picks one on turn-in */
+  reward_options?: RewardOption[];
+  /** FEAT-220: stages. `objectives` = the current stage only; stageless: has_stages false, at_ending true */
+  has_stages?: boolean;
+  at_ending?: boolean;
+  current_stage?: QuestCurrentStage | null;
+  past_stages?: QuestPastStage[];
+  /** FEAT-221: deadline (UTC) and seconds left at the moment of the response; null = no time limit */
+  deadline_at?: string | null;
+  seconds_left?: number | null;
+  time_limit_minutes?: number | null;
+  /** FEAT-221: «Провал, если: …» — quest-level + current-stage conditions */
+  fail_conditions?: QuestFailConditionView[];
+  /** FEAT-221: the party block (null = solo quest) */
+  party?: QuestPartyInfo | null;
+  /**
+   * Client-only: `Date.now() + seconds_left` taken when the journal was loaded. The countdown runs from it, so a
+   * skewed browser clock does not matter (the server already computed `seconds_left`).
+   */
+  ends_at_ms?: number | null;
 }
+
+/** FEAT-219: an active quest with its effective turn-in place (fields are optional on older responses) */
+export type ActiveQuestWithPlace = ActiveQuest & Partial<QuestTurnInPlace>;
+
+/** FEAT-219: may this quest be turned in right from the journal? */
+export const canTurnInFromJournal = (quest: ActiveQuestWithPlace): boolean =>
+  quest.can_turn_in_from_journal !== false;
+
+/** FEAT-221: a party quest is turned in only by the participant the server allows (`party.can_turn_in`) */
+export const canTurnInParty = (quest: ActiveQuest): boolean => !quest.party || quest.party.can_turn_in;
+
+/** FEAT-221: stamp the client-side end of the countdown on freshly loaded journal entries */
+export const withCountdown = <T extends ActiveQuest>(quests: T[], nowMs: number = Date.now()): T[] =>
+  quests.map((q) => ({
+    ...q,
+    ends_at_ms: typeof q.seconds_left === 'number' ? nowMs + Math.max(0, q.seconds_left) * 1000 : null,
+  }));
+
+/** FEAT-221: «1 ч 12 мин», «4 мин 05 с», «2 д 3 ч» — the time left of a quest timer */
+export const formatTimeLeft = (seconds: number): string => {
+  const s = Math.max(0, Math.floor(seconds));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (d > 0) return h > 0 ? `${d} д ${h} ч` : `${d} д`;
+  if (h > 0) return m > 0 ? `${h} ч ${m} мин` : `${h} ч`;
+  if (m >= 10) return `${m} мин`;
+  if (m > 0) return `${m} мин ${String(sec).padStart(2, '0')} с`;
+  return `${sec} с`;
+};
+
+/** Below this many seconds left the timer turns amber (or below 10 % of the limit) */
+export const QUEST_TIMER_WARN_SECONDS = 10 * 60;
+/** Below this many seconds left the timer turns red */
+export const QUEST_TIMER_DANGER_SECONDS = 60;
+const QUEST_TIMER_WARN_SHARE = 0.1;
+
+export type QuestTimerLevel = 'normal' | 'warn' | 'danger' | 'expired';
+
+/** FEAT-221: the colour level of a timer: amber < 10 % of the limit or < 10 min, red < 1 min */
+export const timerLevel = (secondsLeft: number, limitMinutes?: number | null): QuestTimerLevel => {
+  if (secondsLeft <= 0) return 'expired';
+  if (secondsLeft < QUEST_TIMER_DANGER_SECONDS) return 'danger';
+  const limitSeconds = limitMinutes ? limitMinutes * 60 : null;
+  if (secondsLeft < QUEST_TIMER_WARN_SECONDS) return 'warn';
+  if (limitSeconds && secondsLeft < limitSeconds * QUEST_TIMER_WARN_SHARE) return 'warn';
+  return 'normal';
+};
+
+export const QUEST_TIMER_TEXT_CLASSES: Record<QuestTimerLevel, string> = {
+  normal: 'text-site-blue',
+  warn: 'text-gold',
+  danger: 'text-site-red',
+  expired: 'text-site-red',
+};
+
+export const QUEST_TIMER_CHIP_CLASSES: Record<QuestTimerLevel, string> = {
+  normal: 'border-site-blue/30 bg-site-blue/[0.08] text-site-blue',
+  warn: 'border-gold/40 bg-gold/[0.08] text-gold',
+  danger: 'border-site-red/50 bg-site-red/[0.1] text-site-red',
+  expired: 'border-site-red/50 bg-site-red/[0.1] text-site-red',
+};
+
+/** FEAT-221: abandoning a timed / conditioned quest counts as a failure (server rule, §3.1.2) */
+export const abandonCountsAsFailure = (quest: ActiveQuest): boolean =>
+  quest.deadline_at != null || (quest.time_limit_minutes ?? 0) > 0 || (quest.fail_conditions?.length ?? 0) > 0;
 
 export const QUEST_TYPE_LABELS: Record<string, string> = {
   standard: 'Обычный',
@@ -101,10 +208,36 @@ export const isObjectiveDone = (obj: QuestObjective): boolean =>
   typeof obj.is_completed === 'boolean' ? obj.is_completed : obj.current_count >= obj.target_count;
 
 /**
- * A quest is ready to turn in when every objective is done. A quest without
- * objectives is not blocked here — the server decides on «Сдать задание».
+ * A quest is ready to turn in when every objective (of the current stage) is done and — FEAT-220 —
+ * the quest stands on an ending (a staged quest on a normal stage or a fork is not ready). A quest
+ * without objectives is not blocked here — the server decides on «Сдать задание».
  */
-export const isQuestComplete = (quest: ActiveQuest): boolean => quest.objectives.every(isObjectiveDone);
+export const isQuestComplete = (quest: ActiveQuest): boolean =>
+  quest.at_ending !== false && quest.objectives.every(isObjectiveDone);
+
+/** FEAT-220: the title of an ending (its own title, else the stage title) */
+export const endingTitle = (stage: Pick<QuestCurrentStage, 'title' | 'ending_title'>): string =>
+  stage.ending_title || stage.title;
+
+/** FEAT-220: the ending bonus of the current stage, when the quest stands on an ending with a bonus */
+export const endingBonus = (quest: ActiveQuest): QuestCurrentStage | null => {
+  const stage = quest.current_stage;
+  if (!stage?.is_ending) return null;
+  const has = stage.reward_currency > 0 || stage.reward_exp > 0 || (stage.reward_items?.length ?? 0) > 0;
+  return has ? stage : null;
+};
+
+/** FEAT-220: base reward items + ending bonus items, summed per item (what the turn-in will give) */
+export const mergeRewardItems = (...lists: (QuestRewardItem[] | null | undefined)[]): QuestRewardItem[] => {
+  const merged = new Map<number, QuestRewardItem>();
+  for (const list of lists) {
+    for (const ri of list ?? []) {
+      const prev = merged.get(ri.item_id);
+      merged.set(ri.item_id, prev ? { ...prev, quantity: prev.quantity + ri.quantity } : { ...ri });
+    }
+  }
+  return [...merged.values()];
+};
 
 /** Overall quest progress 0–100 across all objectives */
 export const questProgressPct = (quest: ActiveQuest): number => {
@@ -117,4 +250,36 @@ export const questProgressPct = (quest: ActiveQuest): number => {
     current += isObjectiveDone(obj) ? t : Math.min(obj.current_count, t);
   }
   return Math.round((current / target) * 100);
+};
+
+/** FEAT-219: short labels of objective types (the description stays the main text) */
+export const OBJECTIVE_TYPE_LABELS: Record<string, string> = {
+  rp_post: 'Отыграть пост',
+  craft_item: 'Скрафтить предмет',
+  gather_resource: 'Собрать ресурс',
+  complete_dungeon: 'Пройти подземелье',
+  escort_caravan: 'Сопроводить караван',
+  deliver_cargo: 'Довезти груз на своём корабле',
+};
+
+/**
+ * FEAT-219: a one-line «how it counts» hint for the new objective types, built
+ * from the objective's params. Old types return null (their description says it all).
+ */
+export const objectiveHint = (obj: QuestObjective): string | null => {
+  const label = OBJECTIVE_TYPE_LABELS[obj.objective_type];
+  if (!label) return null;
+  const p = obj.params ?? {};
+  const parts: string[] = [label];
+  if (obj.objective_type === 'rp_post') {
+    if (p.min_chars) parts.push(`от ${p.min_chars} символов`);
+    const intent = QUEST_POST_INTENTS.find((i) => i.value === p.intent);
+    if (intent) parts.push(`с намерением «${intent.label}»`);
+  }
+  if (obj.objective_type === 'gather_resource') {
+    const skill = QUEST_GATHER_SKILLS.find((s) => s.value === p.skill_slug);
+    if (skill) parts.push(skill.label.toLowerCase());
+  }
+  if (obj.target_name) parts.push(obj.target_name);
+  return parts.join(' · ');
 };

@@ -376,6 +376,7 @@ class TestInternalRoutesAcceptTheToken:
         assert crud_calls["auto_progress_quests"] == [{
             "character_id": 31, "event_type": "collect",
             "increment": 2, "target_id": 77, "meta": None,
+            "transitions_out": [],  # FEAT-221: party-sync failures inside the engine are notified after it
         }]
 
     def test_gathering_status_returns_the_busy_characters(

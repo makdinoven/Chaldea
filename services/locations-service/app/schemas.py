@@ -505,6 +505,12 @@ class DistrictLookup(BaseModel):
     name: str
 
 
+class RegionLookup(BaseModel):
+    """FEAT-219: region picker of the quest editor."""
+    id: int
+    name: str
+
+
 class CountryDistrictRead(BaseModel):
     """FEAT-202: a district of a country for the prison select of the country edit form."""
     id: int
@@ -1024,11 +1030,205 @@ class PostModerationReview(BaseModel):
 # -------------------------------
 #   DIALOGUE TREE SCHEMAS (Admin)
 # -------------------------------
+# FEAT-220 §3.3: conditions on dialogue options (all-of records {kind, ...params, not}) and the branch effect
+DIALOGUE_CONDITION_KINDS = (
+    "quest_completed", "min_level", "reputation_tier", "fame_tier",
+    "quest_active", "quest_stage", "quest_ending", "has_item",
+)
+DIALOGUE_CONDITIONS_MAX = 10
+DIALOGUE_CONDITION_LEVEL_MAX = 1000
+DIALOGUE_CONDITION_QUANTITY_MAX = 1000
+DIALOGUE_EFFECT_SET_STAGE = "quest_set_stage"
+DIALOGUE_EFFECT_FAIL = "quest_fail"  # FEAT-221 §3.2.2
+DIALOGUE_EFFECT_TYPES = (DIALOGUE_EFFECT_SET_STAGE, DIALOGUE_EFFECT_FAIL)
+DIALOGUE_EFFECT_FROM_MAX = 10
+DIALOGUE_EFFECT_FAIL_TEXT_MAX = 255
+# FEAT-221 §3.2.1: fail conditions of a quest / a stage (any-of, ≤10). `npc_dead` / `jailed` are new kinds;
+# the rest reuse the FEAT-220 records (usually with `not`: «предмет утрачен», «репутация упала»).
+FAIL_CONDITION_KINDS = (
+    "npc_dead", "jailed", "has_item", "quest_completed", "quest_ending", "reputation_tier",
+)
+FAIL_CONDITIONS_MAX = 10
+
+
+def normalize_dialogue_condition(raw, allowed=DIALOGUE_CONDITION_KINDS) -> dict:
+    """FEAT-220: one condition record in canonical form (unknown keys dropped) or a Russian ValueError.
+    Existence of the referenced quest / stage / item / region / NPC is checked by the save (crud).
+    FEAT-221: `allowed` = the kinds of the context (dialogue options or fail conditions)."""
+    if not isinstance(raw, dict):
+        raise ValueError("Условие должно быть объектом")
+    kind = raw.get("kind")
+    if kind not in allowed:
+        raise ValueError("Неизвестный вид условия")
+    negate = raw.get("not", False)
+    if negate is None:
+        negate = False
+    if not isinstance(negate, bool):
+        raise ValueError("Флаг «НЕ» должен быть true или false")
+    out: dict = {"kind": kind}
+    if kind in ("quest_completed", "quest_active", "quest_stage", "quest_ending"):
+        out["quest_id"] = _action_int(raw, "quest_id", 1, _ID_MAX, "Выберите задание")
+    if kind in ("quest_stage", "quest_ending"):
+        out["stage_id"] = _action_int(raw, "stage_id", 1, _ID_MAX, "Выберите этап задания")
+    if kind == "min_level":
+        out["level"] = _action_int(raw, "level", 1, DIALOGUE_CONDITION_LEVEL_MAX,
+                                   f"Уровень — от 1 до {DIALOGUE_CONDITION_LEVEL_MAX}")
+    if kind == "reputation_tier":
+        tier = validate_tier_code(raw.get("tier"))
+        if tier is None:
+            raise ValueError("Выберите ступень репутации")
+        out["tier"] = tier
+        region_id = _action_int(raw, "region_id", 1, _ID_MAX, "Неверный регион", required=False)
+        if region_id is not None:
+            out["region_id"] = region_id
+    if kind == "fame_tier":
+        tier = validate_fame_tier_code(raw.get("tier"))
+        if tier is None:
+            raise ValueError("Выберите ступень славы")
+        out["tier"] = tier
+    if kind == "has_item":
+        out["item_id"] = _action_int(raw, "item_id", 1, _ID_MAX, "Выберите предмет")
+        out["quantity"] = _action_int(raw, "quantity", 1, DIALOGUE_CONDITION_QUANTITY_MAX,
+                                      f"Количество — от 1 до {DIALOGUE_CONDITION_QUANTITY_MAX}", default=1)
+    if kind == "npc_dead":  # FEAT-221 (`jailed` has no params)
+        out["npc_id"] = _action_int(raw, "npc_id", 1, _ID_MAX, "Выберите НПС")
+    out["not"] = negate
+    return out
+
+
+def normalize_fail_condition(raw) -> dict:
+    """FEAT-221 §3.2.1: one fail condition record (kinds of FAIL_CONDITION_KINDS) or a Russian ValueError."""
+    return normalize_dialogue_condition(raw, FAIL_CONDITION_KINDS)
+
+
+def normalize_fail_conditions(value) -> Optional[List[dict]]:
+    """FEAT-221: a fail-condition list in canonical form; None / [] -> None (no conditions). ≤10 records,
+    exact duplicates collapse."""
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError("Условия провала должны быть списком")
+    if len(value) > FAIL_CONDITIONS_MAX:
+        raise ValueError(f"Не больше {FAIL_CONDITIONS_MAX} условий провала")
+    out: List[dict] = []
+    for raw in value:
+        record = normalize_fail_condition(raw)
+        if record not in out:
+            out.append(record)
+    return out or None
+
+
+def normalize_quest_effect(raw) -> Optional[dict]:
+    """FEAT-220 §3.4: the branch effect of an option in canonical form (None = no effect) or a ValueError."""
+    if raw is None or raw == {}:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("Действие ответа должно быть объектом")
+    effect_type = raw.get("type")
+    if effect_type not in DIALOGUE_EFFECT_TYPES:
+        raise ValueError("Неизвестное действие ответа")
+    quest_id = _action_int(raw, "quest_id", 1, _ID_MAX, "Выберите задание")
+    to_stage_id = None
+    if effect_type == DIALOGUE_EFFECT_SET_STAGE:
+        to_stage_id = _action_int(raw, "to_stage_id", 1, _ID_MAX, "Выберите этап, на который переводит ответ")
+    from_raw = raw.get("from_stage_ids") or []
+    if not isinstance(from_raw, list):
+        raise ValueError("Этапы «с» должны быть списком")
+    if len(from_raw) > DIALOGUE_EFFECT_FROM_MAX:
+        raise ValueError(f"Не больше {DIALOGUE_EFFECT_FROM_MAX} этапов «с»")
+    from_ids: List[int] = []
+    for value in from_raw:
+        sid = _action_int({"v": value}, "v", 1, _ID_MAX, "Неверный этап «с»")
+        if sid not in from_ids:
+            from_ids.append(sid)
+    if effect_type == DIALOGUE_EFFECT_FAIL:
+        # FEAT-221 §3.2.2: fail the quest (optionally only from some stages) with an optional text
+        fail_text = raw.get("fail_text")
+        if fail_text is not None and not isinstance(fail_text, str):
+            raise ValueError("Текст провала должен быть строкой")
+        fail_text = (fail_text or "").strip()
+        if len(fail_text) > DIALOGUE_EFFECT_FAIL_TEXT_MAX:
+            raise ValueError(f"Текст провала — не длиннее {DIALOGUE_EFFECT_FAIL_TEXT_MAX} символов")
+        out = {"type": DIALOGUE_EFFECT_FAIL, "quest_id": quest_id}
+        if from_ids:
+            out["from_stage_ids"] = from_ids
+        if fail_text:
+            out["fail_text"] = fail_text
+        return out
+    if to_stage_id in from_ids:
+        raise ValueError("Этап назначения не может быть среди этапов «с»")
+    out = {"type": DIALOGUE_EFFECT_SET_STAGE, "quest_id": quest_id, "to_stage_id": to_stage_id}
+    if from_ids:
+        out["from_stage_ids"] = from_ids
+    return out
+
+
+class DialogueConditionValue(dict):
+    """FEAT-220: a list item type — validated / normalised per item, so a 422 `loc` ends with its index."""
+
+    @classmethod
+    def __get_validators__(cls):
+        yield cls.validate
+
+    @classmethod
+    def validate(cls, value):
+        return normalize_dialogue_condition(value)
+
+
+class FailConditionValue(dict):
+    """FEAT-221: a fail-condition list item — validated per item, so a 422 `loc` ends with its index."""
+
+    @classmethod
+    def __get_validators__(cls):
+        yield cls.validate
+
+    @classmethod
+    def validate(cls, value):
+        return normalize_fail_condition(value)
+
+
+def _fail_conditions_count(value):
+    if value is not None and isinstance(value, list) and len(value) > FAIL_CONDITIONS_MAX:
+        raise ValueError(f"Не больше {FAIL_CONDITIONS_MAX} условий провала")
+    return value
+
+
+def _fail_conditions_plain(value):
+    """Plain dicts, exact duplicates collapsed; [] -> None (no conditions)."""
+    out: List[dict] = []
+    for record in value or []:
+        if dict(record) not in out:
+            out.append(dict(record))
+    return out or None
+
+
 class DialogueOptionCreate(BaseModel):
     text: str
     next_node_index: Optional[int] = None
     sort_order: int = 0
-    condition: Optional[dict] = None
+    condition: Optional[dict] = None  # legacy, unused (kept for round-trips)
+    # FEAT-220: conditions (all-of, ≤10), unmet -> hidden (default) or shown locked; branch effect
+    conditions: Optional[List[DialogueConditionValue]] = None
+    show_locked: bool = False
+    quest_effect: Optional[dict] = None
+
+    @validator("conditions", pre=True)
+    def _conditions_count(cls, value):
+        if value is not None and isinstance(value, list) and len(value) > DIALOGUE_CONDITIONS_MAX:
+            raise ValueError(f"Не больше {DIALOGUE_CONDITIONS_MAX} условий у ответа")
+        return value
+
+    @validator("conditions")
+    def _conditions_plain(cls, value):
+        return [dict(c) for c in value] if value else None
+
+    @validator("quest_effect")
+    def _effect_shape(cls, value):
+        return normalize_quest_effect(value)
+
+    @validator("show_locked", pre=True)
+    def _show_locked_default(cls, value):
+        return bool(value) if value is not None else False
 
 # FEAT-218 R14: actions a dialogue node may carry, and the bounds of their `action_data`
 DIALOGUE_ACTION_TYPES = (
@@ -1136,6 +1336,14 @@ class DialogueOptionRead(BaseModel):
     next_node_id: Optional[int] = None
     sort_order: int = 0
     condition: Optional[dict] = None
+    # FEAT-220
+    conditions: Optional[List[dict]] = None
+    show_locked: bool = False
+    quest_effect: Optional[dict] = None
+
+    @validator("show_locked", pre=True, always=True)
+    def _show_locked_default(cls, value):
+        return bool(value)  # a transient ORM option has no server default yet
 
     class Config:
         orm_mode = True
@@ -1159,6 +1367,8 @@ class DialogueTreeRead(BaseModel):
     is_active: bool
     created_at: datetime
     nodes: List[DialogueNodeRead] = []
+    # FEAT-220: dangling references of option conditions / effects (quest, stage, item gone; not an ending)
+    warnings: List[str] = []
 
     class Config:
         orm_mode = True
@@ -1181,6 +1391,21 @@ class DialogueOptionResponse(BaseModel):
     id: int
     text: str
     next_node_id: Optional[int] = None
+    # FEAT-220 §3.3: an option whose conditions are unmet but shown (`show_locked`): disabled, «Нужно: …»
+    locked: bool = False
+    locked_reason: Optional[str] = None
+
+
+class QuestUpdateNotice(BaseModel):
+    """FEAT-220 §3.4: `choose` moved a quest to another stage (a branch choice)."""
+    quest_id: int
+    quest_title: str = ""
+    stage_id: Optional[int] = None
+    stage_title: str = ""
+    ready: bool = False  # the stage reached is an ending whose objectives are done — the quest can be turned in
+    message: str = ""
+    # FEAT-221 §3.2.2: the answer failed the quest (`quest_fail`); stage_id None, message «Задание «X» провалено: …»
+    failed: bool = False
 
 class DeliveryOffer(BaseModel):
     """FEAT-218 R7: an active `deliver` objective of the caller's character that this NPC takes."""
@@ -1205,6 +1430,10 @@ class DialogueNodeResponse(BaseModel):
     is_end: bool = False
     # FEAT-218 R7: filled only by GET dialogue for the caller's own character
     deliveries: List[DeliveryOffer] = []
+    # FEAT-219 §3.2: quests the caller's own character turns in at this NPC (GET dialogue only)
+    turn_ins: List["TurnInOffer"] = []
+    # FEAT-220 §3.4: set by `choose` when the chosen answer moved a quest to another stage
+    quest_update: Optional[QuestUpdateNotice] = None
 
 
 class DialogueActionRequest(BaseModel):
@@ -1486,6 +1715,8 @@ QUEST_OBJECTIVE_TYPES = (
     "kill_mob", "kill_mob_any", "kill_mob_tier", "defeat_npc", "defeat_any", "collect", "talk_to",
     "visit_location", "write_posts", "write_post_in_location", "write_chars", "write_chars_in_location",
     "complete_quest", "deliver", "custom",
+    # FEAT-219 §3.4
+    "rp_post", "craft_item", "gather_resource", "complete_dungeon", "escort_caravan", "deliver_cargo",
 )
 # target_id is required for these ...
 QUEST_OBJECTIVE_TARGET_REQUIRED = frozenset({
@@ -1493,13 +1724,89 @@ QUEST_OBJECTIVE_TARGET_REQUIRED = frozenset({
     "write_post_in_location", "write_chars_in_location",
 })
 # ... optional (NULL = any) for these, and must be NULL for every other type
-QUEST_OBJECTIVE_TARGET_OPTIONAL = frozenset({"defeat_npc", "visit_location"})
+QUEST_OBJECTIVE_TARGET_OPTIONAL = frozenset({
+    "defeat_npc", "visit_location",
+    # FEAT-219: location (rp_post), result / gathered item (craft_item, gather_resource), dungeon
+    "rp_post", "craft_item", "gather_resource", "complete_dungeon",
+})
 QUEST_OBJECTIVE_TIER_MIN = 1   # kill_mob_tier: 1 normal, 2 elite, 3 boss
 QUEST_OBJECTIVE_TIER_MAX = 3
 QUEST_OBJECTIVE_COUNT_MAX = 100000
 QUEST_PROGRESS_INCREMENT_MAX = 1000000
 QUEST_EVENT_BATCH_MAX = 500
 QUEST_SOURCE_KEY_MAX_LENGTH = 128
+QUEST_STAGES_MAX = 20                 # FEAT-220: stages per quest
+QUEST_TIME_LIMIT_MAX_MINUTES = 43_200  # FEAT-221: 30 days (time limit and retake cooldown)
+
+# FEAT-219 §3.4: objective params — allowed keys per objective type (any other key -> 422)
+QUEST_KILL_OBJECTIVE_TYPES = frozenset({"kill_mob", "kill_mob_any", "kill_mob_tier", "defeat_npc", "defeat_any"})
+QUEST_OBJECTIVE_PARAM_KEYS = {
+    **{t: frozenset({"location_id", "region_id"}) for t in QUEST_KILL_OBJECTIVE_TYPES},
+    "rp_post": frozenset({"min_chars", "intent", "intent_target_id"}),
+    "craft_item": frozenset({"profession_id"}),
+    "gather_resource": frozenset({"skill_slug"}),
+    "escort_caravan": frozenset({"from_region_id", "to_region_id"}),
+    "deliver_cargo": frozenset({"to_region_id"}),
+}
+QUEST_RP_POST_MIN_CHARS = 300        # the general post minimum
+QUEST_RP_POST_MAX_CHARS = 20000
+# mirrors crud.GATED_POST_TYPES (post intents); kept here so the schema has no crud import
+QUEST_RP_POST_INTENTS = ("combat", "pvp", "gathering", "dungeon", "npc_dialogue", "caravan")
+# mirrors the values of crud._CATEGORY_TO_SKILL_SLUG (gathering professions)
+QUEST_GATHER_SKILL_SLUGS = ("mining", "herbalism", "woodcutting", "foraging")
+# id-valued params (positive ints)
+QUEST_OBJECTIVE_ID_PARAMS = frozenset({
+    "location_id", "region_id", "intent_target_id", "profession_id", "from_region_id", "to_region_id",
+})
+
+
+def _param_int(key: str, value, low: int = 1, high: Optional[int] = None) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"Параметр {key}: нужно целое число")
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        value = int(value.strip())
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if not isinstance(value, int):
+        raise ValueError(f"Параметр {key}: нужно целое число")
+    if value < low or (high is not None and value > high):
+        raise ValueError(f"Параметр {key}: допустимо от {low}" + (f" до {high}" if high is not None else ""))
+    return value
+
+
+def validate_objective_params(objective_type: Optional[str], params) -> Optional[dict]:
+    """FEAT-219: normalise + validate `params` of an objective. None / {} -> None (rp_post -> {min_chars: 300}).
+    Keys with a null / empty value are dropped. Raises a Russian ValueError."""
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        raise ValueError("Параметры задачи должны быть объектом")
+    params = {k: v for k, v in params.items() if v is not None and v != ""}
+    allowed = QUEST_OBJECTIVE_PARAM_KEYS.get(objective_type, frozenset())
+    unknown = sorted(str(k) for k in set(params) - allowed)
+    if unknown:
+        raise ValueError(f"Недопустимые параметры для этого типа задачи: {', '.join(unknown)}")
+    out: dict = {}
+    for key, value in params.items():
+        if key in QUEST_OBJECTIVE_ID_PARAMS:
+            out[key] = _param_int(key, value)
+    if objective_type in QUEST_KILL_OBJECTIVE_TYPES and "location_id" in out and "region_id" in out:
+        raise ValueError("Укажите либо локацию, либо регион — не оба сразу")
+    if objective_type == "rp_post":
+        out["min_chars"] = _param_int("min_chars", params.get("min_chars", QUEST_RP_POST_MIN_CHARS),
+                                      QUEST_RP_POST_MIN_CHARS, QUEST_RP_POST_MAX_CHARS)
+        intent = params.get("intent")
+        if intent is not None:
+            if intent not in QUEST_RP_POST_INTENTS:
+                raise ValueError("Неизвестное намерение поста")
+            out["intent"] = intent
+        if "intent_target_id" in out and "intent" not in out:
+            raise ValueError("Цель намерения задаётся только вместе с намерением")
+    if objective_type == "gather_resource" and "skill_slug" in params:
+        if params["skill_slug"] not in QUEST_GATHER_SKILL_SLUGS:
+            raise ValueError("Неизвестная профессия добычи")
+        out["skill_slug"] = params["skill_slug"]
+    return out or None
 
 
 class QuestObjectiveCreate(BaseModel):
@@ -1512,6 +1819,11 @@ class QuestObjectiveCreate(BaseModel):
     target_npc_id: Optional[int] = None
     target_count: conint(ge=1, le=QUEST_OBJECTIVE_COUNT_MAX) = 1
     sort_order: int = 0
+    # FEAT-219: per-type parameters (see QUEST_OBJECTIVE_PARAM_KEYS); normalised by the root validator
+    params: Optional[dict] = None
+    # FEAT-220: index into the payload `stages` (PUT without `stages`: into the quest's current stages by
+    # (sort_order, id)); required when the quest has stages, ignored when it has none
+    stage_index: Optional[conint(ge=0, le=QUEST_STAGES_MAX)] = None
 
     @validator("objective_type")
     def _known_type(cls, value):
@@ -1532,6 +1844,7 @@ class QuestObjectiveCreate(BaseModel):
             raise ValueError("Тир моба: 1 — обычный, 2 — элитный, 3 — босс")
         if values.get("target_npc_id") is not None and otype != "deliver":
             raise ValueError("НПС-получатель задаётся только для задачи «Доставить»")
+        values["params"] = validate_objective_params(otype, values.get("params"))
         return values
 
 class QuestObjectiveRead(BaseModel):
@@ -1543,9 +1856,149 @@ class QuestObjectiveRead(BaseModel):
     target_npc_id: Optional[int] = None
     target_count: int = 1
     sort_order: int = 0
+    params: Optional[dict] = None  # FEAT-219
+    stage_id: Optional[int] = None  # FEAT-220 (NULL = the quest has no stages)
 
     class Config:
         orm_mode = True
+
+# FEAT-219 §3.1–3.3: chains, turn-in mode, reward choice
+QUEST_PREREQUISITES_MAX = 10
+QUEST_TURN_IN_JOURNAL = "journal"
+QUEST_TURN_IN_NPC = "npc"
+QUEST_TURN_IN_MODES = (QUEST_TURN_IN_JOURNAL, QUEST_TURN_IN_NPC)
+QUEST_REWARD_OPTIONS_MIN = 2
+QUEST_REWARD_OPTIONS_MAX = 6
+QUEST_REWARD_OPTION_ITEMS_MAX = 5
+QUEST_REWARD_OPTION_AMOUNT_MAX = 1_000_000
+QUEST_REWARD_OPTION_QUANTITY_MAX = 1000
+
+
+class RewardOptionItem(BaseModel):
+    item_id: int = Field(..., ge=1)
+    quantity: conint(ge=1, le=QUEST_REWARD_OPTION_QUANTITY_MAX) = 1
+
+
+class RewardOptionWrite(BaseModel):
+    # the id of an existing option of this quest — updated in place; unknown / missing id = a new option
+    id: Optional[int] = None
+    title: Optional[constr(max_length=100)] = None
+    sort_order: int = 0
+    reward_currency: conint(ge=0, le=QUEST_REWARD_OPTION_AMOUNT_MAX) = 0
+    reward_exp: conint(ge=0, le=QUEST_REWARD_OPTION_AMOUNT_MAX) = 0
+    reward_items: conlist(RewardOptionItem, max_items=QUEST_REWARD_OPTION_ITEMS_MAX) = []
+
+    @validator("title")
+    def _strip_title(cls, value):
+        value = (value or "").strip()
+        return value or None
+
+    @validator("reward_items", pre=True)
+    def _null_items(cls, value):
+        return value or []
+
+    @root_validator(skip_on_failure=True)
+    def _gives_something(cls, values):
+        if not values.get("reward_currency") and not values.get("reward_exp") and not values.get("reward_items"):
+            raise ValueError("Вариант награды пуст")
+        return values
+
+
+# FEAT-220 §3.1: quest stages (diffed by id on save; `next_stage_index` = index in the same payload)
+QUEST_STAGE_TITLE_MAX = 255
+QUEST_STAGE_ENDING_TITLE_MAX = 100
+
+
+class QuestStageWrite(BaseModel):
+    # the id of an existing stage of this quest — updated in place; unknown / missing id = a new stage
+    id: Optional[int] = None
+    title: constr(max_length=QUEST_STAGE_TITLE_MAX)
+    description: Optional[str] = None
+    sort_order: int = 0
+    is_ending: bool = False
+    next_stage_index: Optional[conint(ge=0, le=QUEST_STAGES_MAX)] = None  # null = the next stage by order
+    ending_title: Optional[constr(max_length=QUEST_STAGE_ENDING_TITLE_MAX)] = None
+    reward_currency: conint(ge=0, le=QUEST_REWARD_OPTION_AMOUNT_MAX) = 0
+    reward_exp: conint(ge=0, le=QUEST_REWARD_OPTION_AMOUNT_MAX) = 0
+    reward_items: conlist(RewardOptionItem, max_items=QUEST_REWARD_OPTION_ITEMS_MAX) = []
+    # FEAT-221: active only while a holder stands on this stage (any-of, ≤10)
+    fail_conditions: Optional[List[FailConditionValue]] = None
+
+    _fail_count = validator("fail_conditions", pre=True, allow_reuse=True)(_fail_conditions_count)
+    _fail_plain = validator("fail_conditions", allow_reuse=True)(_fail_conditions_plain)
+
+    @validator("title")
+    def _title_required(cls, value):
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("Укажите название этапа")
+        return value
+
+    @validator("description")
+    def _strip_description(cls, value):
+        value = (value or "").strip()
+        return value or None
+
+    @validator("ending_title")
+    def _strip_ending_title(cls, value):
+        value = (value or "").strip()
+        return value or None
+
+    @validator("reward_items", pre=True)
+    def _null_items(cls, value):
+        return value or []
+
+    @root_validator(skip_on_failure=True)
+    def _bonus_only_on_endings(cls, values):
+        if not values.get("is_ending"):
+            if values.get("reward_currency") or values.get("reward_exp") or values.get("reward_items"):
+                raise ValueError("Награда концовки задаётся только у этапа-концовки")
+            values["ending_title"] = None  # fork / normal (decided by the objectives) is checked on save
+        elif values.get("next_stage_index") is not None:
+            raise ValueError("У концовки не бывает следующего этапа")
+        return values
+
+
+def validate_quest_stages(value):
+    """None stays None (PUT: unchanged); [] makes the quest stageless; at most 20 stages."""
+    if value is None:
+        return None
+    if len(value) > QUEST_STAGES_MAX:
+        raise ValueError(f"Не больше {QUEST_STAGES_MAX} этапов")
+    return value
+
+
+def validate_turn_in_mode(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    if value not in QUEST_TURN_IN_MODES:
+        raise ValueError("Способ сдачи: journal (из журнала) или npc (у НПС)")
+    return value
+
+
+def validate_prerequisite_ids(value):
+    """None stays None (PUT: unchanged); duplicates collapse, order kept."""
+    if value is None:
+        return None
+    out: List[int] = []
+    for qid in value:
+        if qid < 1:
+            raise ValueError("Неверный id предыдущего квеста")
+        if qid not in out:
+            out.append(qid)
+    return out
+
+
+def validate_reward_options(value):
+    """None stays None (PUT: unchanged); [] clears; otherwise 2..6 options."""
+    if value is None:
+        return None
+    if len(value) == 1:
+        raise ValueError("Вариантов должно быть хотя бы два")
+    if len(value) > QUEST_REWARD_OPTIONS_MAX:
+        raise ValueError(f"Не больше {QUEST_REWARD_OPTIONS_MAX} вариантов награды")
+    return value
+
 
 class QuestCreate(BaseModel):
     npc_id: int
@@ -1566,10 +2019,40 @@ class QuestCreate(BaseModel):
     faction_id: Optional[int] = Field(None, ge=1)
     min_faction_rank_id: Optional[int] = Field(None, ge=1)
     faction_points_rewards: Optional[List[QuestFactionPoints]] = None
+    # FEAT-219: chains (all-of), where it is turned in, reward variants (0 or 2..6)
+    prerequisite_quest_ids: Optional[conlist(int, max_items=QUEST_PREREQUISITES_MAX)] = None
+    turn_in_mode: Optional[str] = QUEST_TURN_IN_JOURNAL
+    turn_in_npc_id: Optional[int] = Field(None, ge=1)
+    reward_options: Optional[List[RewardOptionWrite]] = None
+    # FEAT-220: None (PUT) = unchanged, [] = stageless, else 1..20 stages
+    stages: Optional[List[QuestStageWrite]] = None
+    # FEAT-221: time limit (minutes, NULL = none), retake after a failure (NULL / 0 = right away) or never,
+    # fail conditions (any-of, ≤10), party quest (taken by a party leader, reward to every participant)
+    time_limit_minutes: Optional[conint(ge=1, le=QUEST_TIME_LIMIT_MAX_MINUTES)] = None
+    retry_cooldown_minutes: Optional[conint(ge=0, le=QUEST_TIME_LIMIT_MAX_MINUTES)] = None
+    fail_is_final: bool = False
+    fail_conditions: Optional[List[FailConditionValue]] = None
+    is_party: bool = False
 
     _tier = validator("min_reputation_tier", pre=True, allow_reuse=True)(validate_tier_code)
     _fame_tier = validator("min_fame_tier", pre=True, allow_reuse=True)(validate_fame_tier_code)
     _faction_points = validator("faction_points_rewards", allow_reuse=True)(validate_faction_points_rewards)
+    _turn_in_mode = validator("turn_in_mode", allow_reuse=True)(validate_turn_in_mode)
+    _prerequisites = validator("prerequisite_quest_ids", allow_reuse=True)(validate_prerequisite_ids)
+    _reward_options = validator("reward_options", allow_reuse=True)(validate_reward_options)
+    _stages = validator("stages", allow_reuse=True)(validate_quest_stages)
+    _fail_count = validator("fail_conditions", pre=True, allow_reuse=True)(_fail_conditions_count)
+    _fail_plain = validator("fail_conditions", allow_reuse=True)(_fail_conditions_plain)
+
+    @validator("fail_is_final", "is_party", pre=True)
+    def _flag_default(cls, value):
+        return bool(value) if value is not None else False
+
+    @root_validator(skip_on_failure=True)
+    def _turn_in_npc_only_for_npc_mode(cls, values):
+        if values.get("turn_in_mode") == QUEST_TURN_IN_JOURNAL and values.get("turn_in_npc_id") is not None:
+            raise ValueError("НПС для сдачи указывается только при сдаче у НПС")
+        return values
 
 class QuestUpdate(BaseModel):
     title: Optional[str] = None
@@ -1589,10 +2072,36 @@ class QuestUpdate(BaseModel):
     faction_id: Optional[int] = Field(None, ge=1)
     min_faction_rank_id: Optional[int] = Field(None, ge=1)
     faction_points_rewards: Optional[List[QuestFactionPoints]] = None
+    # FEAT-219: chains (all-of), where it is turned in, reward variants (0 or 2..6)
+    prerequisite_quest_ids: Optional[conlist(int, max_items=QUEST_PREREQUISITES_MAX)] = None
+    turn_in_mode: Optional[str] = None
+    turn_in_npc_id: Optional[int] = Field(None, ge=1)
+    reward_options: Optional[List[RewardOptionWrite]] = None
+    # FEAT-220: None (PUT) = unchanged, [] = stageless, else 1..20 stages
+    stages: Optional[List[QuestStageWrite]] = None
+    # FEAT-221: time limit (minutes, NULL = none), retake after a failure (NULL / 0 = right away) or never,
+    # fail conditions (any-of, ≤10), party quest (taken by a party leader, reward to every participant)
+    time_limit_minutes: Optional[conint(ge=1, le=QUEST_TIME_LIMIT_MAX_MINUTES)] = None
+    retry_cooldown_minutes: Optional[conint(ge=0, le=QUEST_TIME_LIMIT_MAX_MINUTES)] = None
+    fail_is_final: Optional[bool] = None  # None (PUT) = unchanged
+    fail_conditions: Optional[List[FailConditionValue]] = None
+    is_party: Optional[bool] = None
 
     _tier = validator("min_reputation_tier", pre=True, allow_reuse=True)(validate_tier_code)
     _fame_tier = validator("min_fame_tier", pre=True, allow_reuse=True)(validate_fame_tier_code)
     _faction_points = validator("faction_points_rewards", allow_reuse=True)(validate_faction_points_rewards)
+    _turn_in_mode = validator("turn_in_mode", allow_reuse=True)(validate_turn_in_mode)
+    _prerequisites = validator("prerequisite_quest_ids", allow_reuse=True)(validate_prerequisite_ids)
+    _reward_options = validator("reward_options", allow_reuse=True)(validate_reward_options)
+    _stages = validator("stages", allow_reuse=True)(validate_quest_stages)
+    _fail_count = validator("fail_conditions", pre=True, allow_reuse=True)(_fail_conditions_count)
+    _fail_plain = validator("fail_conditions", allow_reuse=True)(_fail_conditions_plain)
+
+    @root_validator(skip_on_failure=True)
+    def _turn_in_npc_only_for_npc_mode(cls, values):
+        if values.get("turn_in_mode") == QUEST_TURN_IN_JOURNAL and values.get("turn_in_npc_id") is not None:
+            raise ValueError("НПС для сдачи указывается только при сдаче у НПС")
+        return values
 
 class QuestRead(BaseModel):
     id: int
@@ -1614,6 +2123,29 @@ class QuestRead(BaseModel):
     min_faction_rank_id: Optional[int] = None
     faction_points_rewards: Optional[List[dict]] = None
     objectives: List[QuestObjectiveRead] = []
+    # FEAT-219
+    prerequisite_quest_ids: List[int] = []
+    turn_in_mode: Optional[str] = QUEST_TURN_IN_JOURNAL
+    turn_in_npc_id: Optional[int] = None
+    reward_options: List["RewardOptionRead"] = []
+    # FEAT-220: stages by (sort_order, id); empty = stageless
+    stages: List["QuestStageRead"] = []
+    # FEAT-221: time limit / retake / fail conditions / party
+    time_limit_minutes: Optional[int] = None
+    retry_cooldown_minutes: Optional[int] = None
+    fail_is_final: bool = False
+    fail_conditions: Optional[List[dict]] = None
+    is_party: bool = False
+    # admin hints: dead / deleted / unplaced turn-in NPC, inactive previous quest, stage / dialogue hints
+    warnings: List[str] = []
+
+    @validator("turn_in_mode", pre=True, always=True)
+    def _default_turn_in_mode(cls, value):
+        return value or QUEST_TURN_IN_JOURNAL  # a transient (unsaved) ORM quest has no server default yet
+
+    @validator("fail_is_final", "is_party", pre=True, always=True)
+    def _default_flags(cls, value):
+        return bool(value)  # FEAT-221: NULL of a transient quest = off
 
     class Config:
         orm_mode = True
@@ -1626,6 +2158,14 @@ class QuestListItem(BaseModel):
     min_level: int = 1
     is_active: bool = True
     created_at: Optional[datetime] = None
+    warnings: List[str] = []  # FEAT-219
+    stages_count: int = 0     # FEAT-220
+    time_limit_minutes: Optional[int] = None  # FEAT-221
+    is_party: bool = False                    # FEAT-221
+
+    @validator("is_party", pre=True, always=True)
+    def _default_party(cls, value):
+        return bool(value)
 
     class Config:
         orm_mode = True
@@ -1639,6 +2179,9 @@ class QuestAcceptRequest(BaseModel):
 
 class QuestCompleteRequest(BaseModel):
     character_id: int
+    # FEAT-219 §3.2 / §3.3: the NPC the quest is turned in at (NPC mode) and the picked reward variant
+    npc_id: Optional[int] = None
+    reward_option_id: Optional[int] = None
 
 class QuestAbandonRequest(BaseModel):
     character_id: int
@@ -1656,6 +2199,8 @@ class QuestAutoProgressRequest(BaseModel):
     increment: conint(ge=1, le=QUEST_PROGRESS_INCREMENT_MAX) = 1
     target_id: Optional[int] = None  # mob_template_id, location_id, npc_id, quest_id, etc.
     meta: Optional[dict] = None  # additional data (e.g. {"tier": "boss"})
+    # FEAT-219: per-event replay key (receipt in quest_event_receipts; a repeated key skips the event)
+    source_key: Optional[constr(min_length=1, max_length=QUEST_SOURCE_KEY_MAX_LENGTH)] = None
 
 
 class QuestProgressBatchRequest(BaseModel):
@@ -1667,6 +2212,7 @@ class QuestProgressBatchRequest(BaseModel):
 class QuestProgressBatchResponse(BaseModel):
     duplicate: bool = False
     updated: int = 0
+    skipped: int = 0  # FEAT-219: events skipped because their own source_key was seen before
 
 
 class ObjectiveProgressRead(BaseModel):
@@ -1680,6 +2226,7 @@ class ObjectiveProgressRead(BaseModel):
     is_completed: bool = False
     # FEAT-218: collect / deliver — how many of the item the character holds in the bag now
     held: Optional[int] = None
+    params: Optional[dict] = None  # FEAT-219: per-type parameters (UI hints)
 
 
 class QuestRewardItemRead(BaseModel):
@@ -1687,6 +2234,35 @@ class QuestRewardItemRead(BaseModel):
     quantity: int = 1
     item_name: Optional[str] = None
     item_image: Optional[str] = None
+
+
+class RewardOptionRead(BaseModel):
+    """FEAT-219: a reward variant of a quest (items enriched with name / image)."""
+    id: int
+    title: Optional[str] = None
+    sort_order: int = 0
+    reward_currency: int = 0
+    reward_exp: int = 0
+    reward_items: List[QuestRewardItemRead] = []
+
+
+class QuestStageRead(BaseModel):
+    """FEAT-220: a stage of a quest (admin). `next_stage_index` mirrors `next_stage_id` for the editor."""
+    id: int
+    title: str
+    description: Optional[str] = None
+    sort_order: int = 0
+    is_ending: bool = False
+    next_stage_id: Optional[int] = None
+    next_stage_index: Optional[int] = None
+    ending_title: Optional[str] = None
+    reward_currency: int = 0
+    reward_exp: int = 0
+    reward_items: List[QuestRewardItemRead] = []
+    fail_conditions: Optional[List[dict]] = None  # FEAT-221
+
+
+QuestRead.update_forward_refs(RewardOptionRead=RewardOptionRead, QuestStageRead=QuestStageRead)
 
 
 class RewardGrantRead(BaseModel):
@@ -1727,6 +2303,14 @@ class AdminProgressObjectiveRead(BaseModel):
     is_completed: bool
     # `collect`: the live bag count (current_count / is_completed are derived from it)
     held: Optional[int] = None
+    stage_id: Optional[int] = None  # FEAT-220
+
+
+class AdminQuestPartyParticipantRead(BaseModel):
+    """FEAT-221: a participant of a holder's party run (admin progress panel)."""
+    character_id: int
+    name: Optional[str] = None
+    status: str
 
 
 class AdminQuestHolderRead(BaseModel):
@@ -1735,6 +2319,40 @@ class AdminQuestHolderRead(BaseModel):
     character_name: Optional[str] = None
     accepted_at: Optional[datetime] = None
     objectives: List[AdminProgressObjectiveRead] = []
+    # FEAT-220: the holder's stage (None = stageless quest)
+    current_stage_id: Optional[int] = None
+    current_stage_title: Optional[str] = None
+    # FEAT-221: deadline (UTC, None = no limit) and the party run of the row: every participant of the run
+    # with the status of his row (active / completed / failed) and the party's current leader
+    deadline_at: Optional[datetime] = None
+    party_run_id: Optional[int] = None
+    party_leader_character_id: Optional[int] = None
+    party_participants: List[AdminQuestPartyParticipantRead] = []
+
+
+ADMIN_FAIL_SCOPES = ("character", "party")
+
+
+class AdminQuestFailRequest(BaseModel):
+    """FEAT-221 §3.2.3: fail a holder's quest by hand. `reason` = the text the player sees (None = «Провалено
+    администрацией»); `scope` 'party' fails the whole party run (ignored for solo rows)."""
+    reason: Optional[constr(strip_whitespace=True, max_length=255)] = None
+    scope: Literal["character", "party"] = "party"
+
+
+class AdminQuestFailResponse(BaseModel):
+    failed_character_quest_ids: List[int] = []
+
+
+class AdminStageMoveRequest(BaseModel):
+    """FEAT-220: move a holder of a staged quest to a stage (stuck players)."""
+    stage_id: int = Field(..., ge=1)
+
+
+class AdminStageMoveResponse(BaseModel):
+    character_quest_id: int
+    current_stage_id: Optional[int] = None
+    current_stage_title: Optional[str] = None
 
 
 class AdminQuestProgressPage(BaseModel):
@@ -1744,6 +2362,67 @@ class AdminQuestProgressPage(BaseModel):
 
 class AdminProgressToggleRequest(BaseModel):
     completed: bool
+
+class QuestEndingRead(BaseModel):
+    """FEAT-220: the ending a staged quest reached / will reach (`ending_title`, else the stage title)."""
+    stage_id: int
+    title: Optional[str] = None
+
+
+class QuestCurrentStageRead(BaseModel):
+    """FEAT-220 §3.7: the holder's current stage (journal). `number` = position on the holder's own path
+    (passed stages + 1) — future stages / how many remain are never sent. `awaiting_choice` = a fork (waits
+    for a dialogue choice). Ending only: `ending_title` + the ending bonus (added to the base reward and the
+    chosen option at turn-in)."""
+    id: int
+    number: int = 1
+    title: str
+    description: Optional[str] = None
+    is_ending: bool = False
+    ending_title: Optional[str] = None
+    awaiting_choice: bool = False
+    reward_currency: int = 0
+    reward_exp: int = 0
+    reward_items: List[QuestRewardItemRead] = []
+
+
+class QuestPastStageRead(BaseModel):
+    """FEAT-220: a passed stage of the holder's path. `choice_text` = the dialogue answer given ON this
+    stage (the one that took the player out of it), None when it was left by objectives / admin."""
+    stage_id: int
+    title: str
+    choice_text: Optional[str] = None
+    entered_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+
+
+class QuestFailConditionRead(BaseModel):
+    """FEAT-221 decision 21: a fail condition as the player sees it («Провал, если: <text>»)."""
+    kind: str
+    text: str
+
+
+class QuestPartyParticipantRead(BaseModel):
+    """FEAT-221 §3.7: a participant of a party run; `active` False = dropped out (left / failed / overdue);
+    `status` = his row's status (active / completed / failed)."""
+    character_id: int
+    name: Optional[str] = None
+    avatar: Optional[str] = None
+    active: bool = True
+    status: Optional[str] = None
+
+
+class QuestPartyRead(BaseModel):
+    """FEAT-221 §3.7: the party block of a journal entry (None for solo quests). `leader_character_id` = the
+    party's CURRENT leader; `can_turn_in` = the viewer may turn the run in (the current leader when he is still
+    a participant, else any active participant — decision 14)."""
+    run_id: int
+    party_id: Optional[int] = None
+    leader_character_id: Optional[int] = None
+    is_leader: bool = False
+    can_turn_in: bool = False
+    participants: List[QuestPartyParticipantRead] = []
+
 
 class ActiveQuestRead(BaseModel):
     id: int
@@ -1758,19 +2437,147 @@ class ActiveQuestRead(BaseModel):
     reward_exp: int = 0
     reward_items: Optional[List[QuestRewardItemRead]] = None
     objectives: List[ObjectiveProgressRead] = []
+    # FEAT-219 §3.2: EFFECTIVE turn-in place ('npc' only while that NPC is alive and placed; otherwise the
+    # quest falls back to the journal) and the reward variants (§3.3)
+    turn_in_mode: str = 'journal'
+    turn_in_npc_id: Optional[int] = None
+    turn_in_npc_name: Optional[str] = None
+    turn_in_location_id: Optional[int] = None
+    turn_in_location_name: Optional[str] = None
+    can_turn_in_from_journal: bool = True
+    reward_options: List[RewardOptionRead] = []
+    # FEAT-220: stages. Stageless: has_stages False, at_ending True, current_stage None, past_stages [];
+    # `objectives` = the current stage's objectives only (stageless: all). Turn-in-able = objectives done
+    # AND at_ending.
+    has_stages: bool = False
+    at_ending: bool = True
+    current_stage: Optional[QuestCurrentStageRead] = None
+    past_stages: List[QuestPastStageRead] = []
+    # FEAT-221: timer (deadline in UTC + seconds left at the moment of the response; None = no limit), fail
+    # conditions of the quest + the current stage, the party block (task #3; None = solo)
+    deadline_at: Optional[datetime] = None
+    seconds_left: Optional[int] = None
+    time_limit_minutes: Optional[int] = None
+    fail_conditions: List[QuestFailConditionRead] = []
+    party: Optional[QuestPartyRead] = None
 
     class Config:
         orm_mode = True
 
+class QuestPartyRewardRead(BaseModel):
+    """FEAT-221 §3.4.5: the full quest reward one participant of a party run received."""
+    character_id: int
+    name: Optional[str] = None
+    reward_currency: int = 0
+    reward_exp: int = 0
+
+
 class QuestCompleteResponse(BaseModel):
     success: bool
     message: str
+    # FEAT-219: totals — base reward + the chosen option
     reward_currency: int = 0
     reward_exp: int = 0
     reward_items: Optional[List[QuestRewardItemRead]] = None
     new_balance: Optional[int] = None
     # FEAT-218 R13: reward items not delivered yet (retry from the journal)
     pending_rewards: List[RewardGrantRead] = []
+    chosen_option: Optional[RewardOptionRead] = None  # FEAT-219 §3.3
+    ending: Optional[QuestEndingRead] = None  # FEAT-220: the ending reached (bonus already in the totals)
+    # FEAT-221 §3.4.5: a party quest — what every rewarded participant got (the caller included); [] = solo
+    party_rewards: List[QuestPartyRewardRead] = []
+
+
+# -------------------------------
+#   FEAT-219: requirements, turn-in offers, history (player)
+# -------------------------------
+class QuestRequirementRead(BaseModel):
+    kind: str  # quest_completed | min_level | reputation_tier | fame_tier
+    text: str  # Russian, without «Нужно: »
+    met: bool
+
+
+class TurnInOffer(BaseModel):
+    """§3.2: an active quest of the caller's character that is turned in at this NPC."""
+    quest_id: int
+    character_quest_id: int
+    title: str
+    ready: bool
+    missing: List[str] = []  # unfinished objectives «описание: 1/3» when not ready
+    # FEAT-220: totals include the ending bonus of the current ending stage
+    reward_currency: int = 0
+    reward_exp: int = 0
+    reward_items: List[QuestRewardItemRead] = []
+    reward_options: List[RewardOptionRead] = []
+    ending: Optional[QuestEndingRead] = None  # FEAT-220: the current stage when it is an ending
+
+
+DialogueNodeResponse.update_forward_refs(TurnInOffer=TurnInOffer)
+
+
+class CompletedQuestOption(BaseModel):
+    id: int
+    title: Optional[str] = None
+
+
+class CompletedQuestRewards(BaseModel):
+    currency: int = 0
+    exp: int = 0
+    items: List[QuestRewardItemRead] = []
+    option: Optional[CompletedQuestOption] = None
+
+
+class CompletedQuestStageRead(BaseModel):
+    title: str
+    choice_text: Optional[str] = None
+    entered_at: Optional[datetime] = None
+
+
+class CompletedQuestRead(BaseModel):
+    id: int  # character_quests.id (one entry per completion)
+    quest_id: int
+    title: str
+    description: Optional[str] = None
+    quest_type: str
+    npc_id: Optional[int] = None
+    npc_name: Optional[str] = None
+    accepted_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    rewards: CompletedQuestRewards
+    # FEAT-220: the ending reached + the stage path (`choice_text` = the answer given ON that stage)
+    ending: Optional[QuestEndingRead] = None
+    stages: List[CompletedQuestStageRead] = []
+
+
+class CompletedQuestPage(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    items: List[CompletedQuestRead] = []
+
+
+class FailedQuestRead(BaseModel):
+    """FEAT-221 «Проваленные»: one entry per failure. `fail_reason` timeout | condition | dialogue | admin |
+    abandoned | party_left | party_disbanded; `fail_text` = what the player reads; `final` = the quest is
+    closed for good; `available_again_at` = end of the retake cooldown (UTC) while it runs, else None."""
+    character_quest_id: int
+    quest_id: int
+    title: str
+    accepted_at: Optional[datetime] = None
+    failed_at: Optional[datetime] = None
+    fail_reason: Optional[str] = None
+    fail_text: Optional[str] = None
+    party: bool = False
+    available_again_at: Optional[datetime] = None
+    final: bool = False
+    stages: List[CompletedQuestStageRead] = []
+
+
+class FailedQuestPage(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    items: List[FailedQuestRead] = []
 
 class QuestAvailableRead(BaseModel):
     id: int
@@ -1782,8 +2589,8 @@ class QuestAvailableRead(BaseModel):
     reward_exp: int = 0
     reward_items: Optional[List[dict]] = None
     objectives: List[QuestObjectiveRead] = []
-    player_status: str = 'available'  # available, active, completed
-    # FEAT-218 R11: a daily quest done today — when it can be taken again (UTC)
+    player_status: str = 'available'  # available, active, completed; FEAT-221: failed_final, cooldown
+    # FEAT-218 R11: a daily quest done today — when it can be taken again (UTC); FEAT-221: end of the cooldown
     available_again_at: Optional[datetime] = None
     min_reputation_tier: Optional[str] = None
     min_fame_tier: Optional[str] = None
@@ -1791,7 +2598,21 @@ class QuestAvailableRead(BaseModel):
     # (they would leak secret factions' ids and points to every player); admins see them in QuestRead.
     # FEAT-197: «Нужна репутация: X» when the NPC or quest tier gate is not met (the quest cannot be taken)
     # FEAT-199: «Нужна слава: X» when the fame gate is not met (the reputation reason takes precedence)
+    # FEAT-219: faction gate > NPC reputation gate > «Нужно: уровень 5; задание «X»; слава: Y»
     locked_reason: Optional[str] = None
+    # FEAT-219 (documentation only — the route returns plain dicts)
+    requirements: List[QuestRequirementRead] = []
+    turn_in_mode: str = 'journal'
+    turn_in_npc_id: Optional[int] = None
+    turn_in_npc_name: Optional[str] = None
+    reward_options: List[RewardOptionRead] = []
+    has_stages: bool = False  # FEAT-220: `objectives` = the first stage only
+    # FEAT-221: time limit, retake rule, party flag, quest-level fail conditions («Провал, если: …»)
+    time_limit_minutes: Optional[int] = None
+    retry_cooldown_minutes: Optional[int] = None
+    fail_is_final: bool = False
+    is_party: bool = False
+    fail_conditions: List[QuestFailConditionRead] = []
 
 
 # -------------------------------

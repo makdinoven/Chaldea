@@ -52,6 +52,7 @@ import type { ChatMessage, ChatChannel } from '../types/chat';
 import { getMe } from '../redux/slices/userSlice';
 import { getAccessToken, refreshAccessToken } from '../api/authToken';
 import toast from 'react-hot-toast';
+import { QUEST_UPDATED_EVENT } from '../types/quests';
 import { alertPlayer } from '../utils/alertPlayer';
 import { battlePath } from '../utils/battlePath';
 import { showBattleLinkToast } from '../utils/battleLinkToast';
@@ -148,6 +149,9 @@ const bellLink = (type: string, data: BellEventData): string | undefined => {
     // FEAT-216: a customs officer noticed a suspicious caravan — «Досмотреть» waits in that location.
     case 'customs_alert':
       return typeof data.location_id === 'number' ? `/location/${data.location_id}` : undefined;
+    // FEAT-219: objective done / quest ready / new quest unlocked — the journal
+    case 'quest_update':
+      return '/profile?tab=quests';
     default:
       return undefined;
   }
@@ -598,6 +602,10 @@ const useWebSocket = (): UseWebSocketReturn => {
                   silent: data.silent,
                   sound: isBattleEvent(parsed.type) ? 'battle' : 'notification',
                 });
+              }
+              // FEAT-219: an open journal re-fetches its quests
+              if (parsed.type === 'quest_update') {
+                window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail: data ?? {} }));
               }
               if (LAW_LOCK_REFRESH_TYPES.has(parsed.type)) {
                 void dispatch(getMe());

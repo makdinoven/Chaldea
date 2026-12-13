@@ -15,5 +15,8 @@ class Settings(BaseSettings):
     SKILLS_SERVICE_URL: str = "http://skills-service:8003"
     PARTY_SERVICE_URL: str = "http://party-service:8014"
     BATTLEPASS_SERVICE_URL: str = ""
+    # FEAT-221 §3.3: background quest sweep (expiry / fail conditions); off -> failures happen lazily on reads
+    QUEST_SWEEP_ENABLED: bool = True
+    QUEST_SWEEP_SECONDS: int = 60
 
 settings = Settings()

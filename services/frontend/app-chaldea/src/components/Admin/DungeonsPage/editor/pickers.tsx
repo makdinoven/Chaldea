@@ -15,7 +15,7 @@ export interface Option {
   sub?: string;
 }
 
-export type Kind = 'item' | 'mob' | 'location' | 'npc' | 'quest' | 'district' | 'skill';
+export type Kind = 'item' | 'mob' | 'location' | 'npc' | 'quest' | 'district' | 'skill' | 'region' | 'dungeon';
 
 const TIER_LABELS: Record<string, string> = { normal: 'обычный', elite: 'элитный', boss: 'босс' };
 const SEARCH_LIMIT = 20;
@@ -24,7 +24,7 @@ const BULK_MAX = 100;
 // Names already looked up, for every picker on the page.
 const known: Record<Kind, Map<number, Option>> = {
   item: new Map(), mob: new Map(), location: new Map(), npc: new Map(), quest: new Map(), district: new Map(),
-  skill: new Map(),
+  skill: new Map(), region: new Map(), dungeon: new Map(),
 };
 const remember = (kind: Kind, options: Option[]) => options.forEach((o) => known[kind].set(o.id, o));
 
@@ -116,6 +116,54 @@ const allDistricts = (): Promise<Option[]> => {
   return districtCache;
 };
 
+// FEAT-219: regions (quest objective filters) — the lookup has no search: loaded once, filtered here.
+let regionCache: Promise<Option[]> | null = null;
+const allRegions = (): Promise<Option[]> => {
+  if (!regionCache) {
+    regionCache = axios
+      .get<DistrictRow[]>('/locations/regions/lookup')
+      .then(({ data }) => (Array.isArray(data) ? data : []).map(districtOption))
+      .catch((e) => {
+        regionCache = null;
+        throw e;
+      });
+  }
+  return regionCache;
+};
+
+interface DungeonRow {
+  id: number;
+  name: string;
+  location_id?: number;
+  is_active?: boolean;
+}
+const dungeonOption = (d: DungeonRow): Option => ({
+  id: d.id,
+  label: d.name,
+  sub: [`#${d.id}`, d.location_id ? `локация #${d.location_id}` : null, d.is_active === false ? 'выключено' : null]
+    .filter(Boolean)
+    .join(' · '),
+});
+// FEAT-219: dungeons (quest objective «Пройти подземелье») — the admin list is small: loaded once.
+let dungeonCache: Promise<Option[]> | null = null;
+const allDungeons = (): Promise<Option[]> => {
+  if (!dungeonCache) {
+    dungeonCache = axios
+      .get<DungeonRow[]>('/dungeons/admin/dungeons')
+      .then(({ data }) => (Array.isArray(data) ? data : []).map(dungeonOption))
+      .catch((e) => {
+        dungeonCache = null;
+        throw e;
+      });
+  }
+  return dungeonCache;
+};
+
+const filterCached = async (all: Promise<Option[]>, q: string): Promise<Option[]> => {
+  const needle = q.trim().toLowerCase();
+  return (await all).filter((o) => String(o.id) === needle || o.label.toLowerCase().includes(needle)).slice(0, SEARCH_LIMIT);
+};
+
 const isId = (q: string) => /^\d+$/.test(q.trim());
 
 const search: Record<Kind, (q: string) => Promise<Option[]>> = {
@@ -178,6 +226,8 @@ const search: Record<Kind, (q: string) => Promise<Option[]>> = {
       .filter((o) => String(o.id) === needle || o.label.toLowerCase().includes(needle))
       .slice(0, SEARCH_LIMIT);
   },
+  region: (q) => filterCached(allRegions(), q),
+  dungeon: (q) => filterCached(allDungeons(), q),
 };
 
 /** Names for ids picked earlier (saved configs come with ids only). */
@@ -205,6 +255,8 @@ const lookup: Record<Kind, (ids: number[]) => Promise<Option[]>> = {
     )).filter((o): o is Option => o !== null),
   quest: async (ids) => (await allQuests()).filter((o) => ids.includes(o.id)),
   district: async (ids) => (await allDistricts()).filter((o) => ids.includes(o.id)),
+  region: async (ids) => (await allRegions()).filter((o) => ids.includes(o.id)),
+  dungeon: async (ids) => (await allDungeons()).filter((o) => ids.includes(o.id)),
   skill: async (ids) =>
     (await Promise.all(
       ids.map((id) => axios.get<SkillRow>(`/skills/admin/skills/${id}`).then(({ data }) => skillOption(data)).catch(() => null)),
@@ -244,10 +296,23 @@ const PLACEHOLDERS: Record<Kind, string> = {
   quest: 'Квест: название или id',
   district: 'Район: название или id',
   skill: 'Навык: название или id',
+  region: 'Регион: название или id',
+  dungeon: 'Подземелье: название или id',
 };
 
 /** A search box with a list of what it found; picking one hands its id over. */
-export const SearchBox = ({ kind, onPick, autoFocus }: { kind: Kind; onPick: (o: Option) => void; autoFocus?: boolean }) => {
+export const SearchBox = ({
+  kind,
+  onPick,
+  autoFocus,
+  exclude,
+}: {
+  kind: Kind;
+  onPick: (o: Option) => void;
+  autoFocus?: boolean;
+  /** Ids that must not be offered (e.g. the quest being edited) */
+  exclude?: number[];
+}) => {
   const [query, setQuery] = useState('');
   const debounced = useDebounce(query, 300) as string;
   const [results, setResults] = useState<Option[]>([]);
@@ -269,7 +334,7 @@ export const SearchBox = ({ kind, onPick, autoFocus }: { kind: Kind; onPick: (o:
       .then((found) => {
         if (!alive) return;
         remember(kind, found);
-        setResults(found);
+        setResults(exclude?.length ? found.filter((o) => !exclude.includes(o.id)) : found);
       })
       .catch(() => alive && setError('Не удалось выполнить поиск'))
       .finally(() => alive && setLoading(false));
@@ -377,11 +442,14 @@ export const EntityListPicker = ({
   ids,
   onChange,
   repeats = false,
+  exclude,
 }: {
   kind: Kind;
   ids: number[];
   onChange: (ids: number[]) => void;
   repeats?: boolean;
+  /** Ids that must not be offered in the search */
+  exclude?: number[];
 }) => {
   const name = useNames(kind, ids);
   return (
@@ -395,6 +463,7 @@ export const EntityListPicker = ({
       )}
       <SearchBox
         kind={kind}
+        exclude={exclude}
         onPick={(o) => {
           if (!repeats && ids.includes(o.id)) return;
           onChange([...ids, o.id]);

@@ -436,6 +436,9 @@ services:
       INVENTORY_SERVICE_URL: http://inventory-service:8004
       BATTLEPASS_SERVICE_URL: http://battle-pass-service:8012
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-dev-internal-token-change-me}
+      # FEAT-221: фоновая проверка квестов (истёкший срок / условия провала) раз в минуту (0 = выключена)
+      QUEST_SWEEP_ENABLED: ${QUEST_SWEEP_ENABLED:-1}
+      QUEST_SWEEP_SECONDS: ${QUEST_SWEEP_SECONDS:-60}
     depends_on:
       mysql:
         condition: service_healthy

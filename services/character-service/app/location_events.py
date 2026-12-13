@@ -18,12 +18,18 @@ runs on a background thread with a short timeout, and a failed post is only logg
 Known limit: arrivals recorded inside a SAVEPOINT that is rolled back while the outer transaction commits are still
 reported. No location write in this service runs inside a savepoint (they are all plain reads), so this is accepted.
 
+FEAT-219: the same after-commit plumbing carries other quest events. :func:`note_quest_event` queues a ready event
+(``escort_caravan`` from ``caravan_escort_crud.reward_one``, ``deliver_cargo`` from ``sea_cargo.charge_freight``) on
+the session; the commit sends arrivals **and** queued events in one batch (chunks of 500), a rollback drops both. These
+events carry a stable per-event ``source_key`` (see :func:`stamp`), so a replayed pass is a no-op in locations-service.
+
 Tests: ``tests/conftest.py`` replaces :data:`_dispatch` with a recorder (no HTTP from the test suite).
 """
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, Iterable, List, Optional, Tuple
+from datetime import datetime
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import httpx
 from sqlalchemy import event, inspect
@@ -37,6 +43,8 @@ logger = logging.getLogger("character-service.location_events")
 
 # session.info key: {character_id: (first_old_location_id, final_location_id)}
 SESSION_KEY = "feat218_quest_arrivals"
+# session.info key: [event dict, ...] queued by note_quest_event (FEAT-219)
+QUEST_EVENTS_KEY = "feat219_quest_events"
 
 EVENT_TYPE = "visit_location"
 BATCH_PATH = "/locations/quests/internal/auto-progress/batch"
@@ -44,6 +52,8 @@ MAX_EVENTS_PER_BATCH = 500  # the batch route accepts 1..500 events
 # Fire-and-forget: short timeouts, the caller never waits for them anyway.
 HTTP_TIMEOUT = httpx.Timeout(5.0, connect=2.0)
 MAX_WORKERS = 2
+SOURCE_KEY_MAX_LENGTH = 128   # locations-service QuestAutoProgressRequest.source_key
+STAMP_DIGITS = 14             # YYYYMMDDHHMMSS
 
 _executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="location-events")
 
@@ -102,6 +112,34 @@ def note_arrivals(db: Session, character_ids: Iterable[int], location_id) -> Non
         logger.exception("location_events: failed to note raw arrivals")
 
 
+def stamp(value: Any) -> str:
+    """``YYYYMMDDHHMMSS`` of a row timestamp for per-event source keys (FEAT-218 review rule: a key never rests on an
+    AUTO_INCREMENT id alone). Accepts a datetime or the string a raw SELECT returns on SQLite; unknown → ``0``."""
+    if isinstance(value, datetime):
+        return value.strftime("%Y%m%d%H%M%S")
+    digits = "".join(ch for ch in str(value or "") if ch.isdigit())[:STAMP_DIGITS]
+    return digits or "0"
+
+
+def note_quest_event(db: Session, event: Dict[str, Any]) -> None:
+    """FEAT-219: queue one quest event (``{character_id, event_type, target_id?, increment?, meta?, source_key?}``)
+    to be posted after the session's root transaction commits; dropped on rollback. Never raises."""
+    try:
+        cid = _as_int(event.get("character_id"))
+        if cid is None or not event.get("event_type"):
+            return
+        item: Dict[str, Any] = {"character_id": cid, "event_type": str(event["event_type"]),
+                                "target_id": _as_int(event.get("target_id")),
+                                "increment": max(1, _as_int(event.get("increment")) or 1)}
+        if event.get("meta") is not None:
+            item["meta"] = dict(event["meta"])
+        if event.get("source_key"):
+            item["source_key"] = str(event["source_key"])[:SOURCE_KEY_MAX_LENGTH]
+        db.info.setdefault(QUEST_EVENTS_KEY, []).append(item)
+    except Exception:
+        logger.exception("location_events: failed to queue a quest event")
+
+
 # =====================================================================================================================
 # transaction boundaries (registered on every Session: SessionLocal, scheduler factories, test sessionmakers)
 # =====================================================================================================================
@@ -114,26 +152,30 @@ def _is_root(transaction) -> bool:
 def _after_commit(session):
     try:
         pending = session.info.pop(SESSION_KEY, None)
-        if not pending:
-            return
-        events = build_events(pending)
+        queued = session.info.pop(QUEST_EVENTS_KEY, None)
+        events = (build_events(pending) if pending else []) + list(queued or [])
         if events:
             _dispatch(events)
     except Exception:
-        logger.exception("location_events: failed to hand off arrivals")
+        logger.exception("location_events: failed to hand off quest events")
+
+
+def _drop_pending(session) -> None:
+    session.info.pop(SESSION_KEY, None)
+    session.info.pop(QUEST_EVENTS_KEY, None)
 
 
 @event.listens_for(Session, "after_soft_rollback")
 def _after_soft_rollback(session, previous_transaction):
     if _is_root(previous_transaction):
-        session.info.pop(SESSION_KEY, None)
+        _drop_pending(session)
 
 
 @event.listens_for(Session, "after_transaction_end")
 def _after_transaction_end(session, transaction):
-    # after_commit has already popped committed arrivals; whatever is left here was never committed.
+    # after_commit has already popped committed events; whatever is left here was never committed.
     if _is_root(transaction):
-        session.info.pop(SESSION_KEY, None)
+        _drop_pending(session)
 
 
 def build_events(pending: Dict[int, Tuple[Optional[int], Optional[int]]]) -> List[dict]:
@@ -161,10 +203,10 @@ def _post_batch(events: List[dict]) -> None:
                                   timeout=HTTP_TIMEOUT)
             if response.status_code != 200:
                 logger.warning(f"location_events: quest batch answered {response.status_code} "
-                               f"({len(chunk)} visit events lost)")
+                               f"({len(chunk)} quest events lost)")
         except Exception as e:
             logger.warning(f"location_events: quest batch failed ({type(e).__name__}; "
-                           f"{len(chunk)} visit events lost)")
+                           f"{len(chunk)} quest events lost)")
 
 
 def _submit(events: List[dict]) -> None:

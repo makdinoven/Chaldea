@@ -2,11 +2,12 @@
 // (journal on the left / detail on the right; single column below `lg`).
 // Same locations-service API as the former QuestLogTab.
 // FEAT-166 — «Задания» / «Детали» panels, 392px journal column, shared primitives.
-import { useCallback, useEffect, useMemo, useState } from 'react';
+// FEAT-221 — timers (re-fetch on expiry), «Проваленные» tab, abandon confirmation in a modal.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
-import { BookOpen, Scroll } from 'lucide-react';
+import { AlertTriangle, BookOpen, CheckCircle2, Scroll, XCircle } from 'lucide-react';
 import { BASE_URL } from '../../../api/api';
 import { apiErrorMessage } from '../../../api/errors';
 import PanelShell, { PANEL_DESKTOP_HEIGHT_CLASS } from '../PanelShell';
@@ -17,20 +18,44 @@ import LoadingState from '../shared/LoadingState';
 import PanelCounter from '../shared/PanelCounter';
 import PanelScrollArea from '../shared/PanelScrollArea';
 import PanelToolbar from '../shared/PanelToolbar';
+import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import QuestJournalList from './QuestJournalList';
 import QuestDetail from './QuestDetail';
 import PendingRewardsBanner from './PendingRewardsBanner';
+import QuestHistoryList from './QuestHistoryList';
+import QuestFailedList from './QuestFailedList';
+import useQuestTurnIn from './useQuestTurnIn';
 import {
-  type ActiveQuest,
+  type ActiveQuestWithPlace,
   type PendingRewardGrant,
-  type QuestCompleteResult,
   type RewardRetryResult,
+  abandonCountsAsFailure,
+  endingBonus,
+  endingTitle,
   isQuestComplete,
+  mergeRewardItems,
+  withCountdown,
 } from './questModel';
+import {
+  QUEST_UPDATED_EVENT,
+  type QuestAbandonResponse,
+  type QuestUpdateEventDetail,
+} from '../../../types/quests';
 
 interface QuestsTabProps {
   characterId: number;
 }
+
+type QuestsView = 'active' | 'done' | 'failed';
+
+const VIEWS: { key: QuestsView; label: string }[] = [
+  { key: 'active', label: 'Активные' },
+  { key: 'done', label: 'Выполненные' },
+  { key: 'failed', label: 'Проваленные' },
+];
+
+/** Two timers (row chip + detail) may hit zero together — one re-fetch is enough */
+const EXPIRE_REFETCH_COOLDOWN_MS = 3000;
 
 const TYPE_FILTERS: FilterChipItem[] = [
   { key: 'all', label: 'Все' },
@@ -49,13 +74,18 @@ const readyText = (n: number): string => {
 };
 
 const QuestsTab = ({ characterId }: QuestsTabProps) => {
-  const [quests, setQuests] = useState<ActiveQuest[]>([]);
+  const [view, setView] = useState<QuestsView>('active');
+  const [quests, setQuests] = useState<ActiveQuestWithPlace[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState('all');
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [completing, setCompleting] = useState(false);
   const [abandoning, setAbandoning] = useState(false);
+  // FEAT-221: the quest whose refusal waits for confirmation (in-app modal)
+  const [abandonTarget, setAbandonTarget] = useState<ActiveQuestWithPlace | null>(null);
+  // FEAT-221: bumped on a quest push — «Проваленные» reloads
+  const [failedRefreshKey, setFailedRefreshKey] = useState(0);
+  const lastExpireRefetch = useRef(0);
   // FEAT-218 (R13): reward items that did not reach the bag
   const [pendingRewards, setPendingRewards] = useState<PendingRewardGrant[]>([]);
   const [retrying, setRetrying] = useState(false);
@@ -63,10 +93,10 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
 
   const fetchQuests = useCallback(async () => {
     try {
-      const res = await axios.get<ActiveQuest[]>(`${BASE_URL}/locations/quests/active`, {
+      const res = await axios.get<ActiveQuestWithPlace[]>(`${BASE_URL}/locations/quests/active`, {
         params: { character_id: characterId },
       });
-      setQuests(res.data);
+      setQuests(withCountdown(Array.isArray(res.data) ? res.data : []));
       setError(null);
     } catch (err) {
       const message = apiErrorMessage(err, 'Не удалось загрузить активные задания');
@@ -92,9 +122,43 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
     fetchQuests();
   }, [fetchQuests]);
 
+  // FEAT-221: a timer hit zero — the server fails the quest on read and it moves to «Проваленные»
+  const handleTimerExpire = useCallback(() => {
+    const now = Date.now();
+    if (now - lastExpireRefetch.current < EXPIRE_REFETCH_COOLDOWN_MS) return;
+    lastExpireRefetch.current = now;
+    void fetchQuests();
+    setFailedRefreshKey((k) => k + 1);
+  }, [fetchQuests]);
+
   useEffect(() => {
     fetchPendingRewards();
   }, [fetchPendingRewards]);
+
+  // FEAT-219: a `quest_update` push (objective done / ready / unlocked) refreshes the open journal
+  useEffect(() => {
+    const onQuestUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<QuestUpdateEventDetail>).detail;
+      if (detail?.character_id != null && detail.character_id !== characterId) return;
+      void fetchQuests();
+      // FEAT-221: failed / party_accepted / party_completed / … — the failure history may have changed too
+      setFailedRefreshKey((k) => k + 1);
+    };
+    window.addEventListener(QUEST_UPDATED_EVENT, onQuestUpdated);
+    return () => window.removeEventListener(QUEST_UPDATED_EVENT, onQuestUpdated);
+  }, [characterId, fetchQuests]);
+
+  const { startTurnIn, turningInId, modal: rewardChoiceModal } = useQuestTurnIn({
+    characterId,
+    onSuccess: async () => {
+      setSelectedId(null);
+      await Promise.all([fetchQuests(), fetchPendingRewards()]);
+    },
+    // 400 «Не хватает предметов…», 409 «только у НПС…», stale variants — reload what the server says now
+    onError: async () => {
+      await fetchQuests();
+    },
+  });
 
   const filteredQuests = useMemo(
     () =>
@@ -109,41 +173,36 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
 
   const readyCount = useMemo(() => quests.filter(isQuestComplete).length, [quests]);
 
-  const handleComplete = async (quest: ActiveQuest) => {
-    setCompleting(true);
-    try {
-      const res = await axios.post<QuestCompleteResult>(`${BASE_URL}/locations/quests/${quest.quest_id}/complete`, {
-        character_id: characterId,
-      });
-      const pending = res.data?.pending_rewards ?? [];
-      if (pending.length > 0) {
-        // FEAT-218: the quest is done but some items did not arrive — say so and offer the retry.
-        toast.error(
-          res.data?.message || 'Квест выполнен, но часть наград не выдана — повторите выдачу в журнале',
-          { duration: 8000 },
-        );
-      } else {
-        toast.success(res.data?.message || 'Задание выполнено! Награда получена');
-      }
-      setSelectedId(null);
-      await Promise.all([fetchQuests(), fetchPendingRewards()]);
-    } catch (err) {
-      // 400 «Не хватает предметов: … (N из M)» and the like come as is
-      toast.error(apiErrorMessage(err, 'Не удалось сдать задание'));
-      await fetchQuests();
-    } finally {
-      setCompleting(false);
-    }
+  const handleComplete = (quest: ActiveQuestWithPlace) => {
+    // FEAT-220: the ending bonus is paid together with the base reward
+    const bonus = endingBonus(quest);
+    const stage = quest.current_stage;
+    startTurnIn({
+      questId: quest.quest_id,
+      title: quest.title,
+      rewardCurrency: quest.reward_currency + (bonus?.reward_currency ?? 0),
+      rewardExp: quest.reward_exp + (bonus?.reward_exp ?? 0),
+      rewardItems: mergeRewardItems(quest.reward_items, bonus?.reward_items),
+      rewardOptions: quest.reward_options ?? [],
+      endingTitle: quest.has_stages && stage?.is_ending ? endingTitle(stage) : null,
+    });
   };
 
-  const handleAbandon = async (quest: ActiveQuest) => {
-    if (!window.confirm('Отказаться от задания? Прогресс будет потерян.')) return;
+  const handleAbandon = async (quest: ActiveQuestWithPlace) => {
     setAbandoning(true);
     try {
-      await axios.post(`${BASE_URL}/locations/quests/${quest.quest_id}/abandon`, {
-        character_id: characterId,
-      });
-      toast.success('Вы отказались от задания');
+      const res = await axios.post<QuestAbandonResponse>(
+        `${BASE_URL}/locations/quests/${quest.quest_id}/abandon`,
+        { character_id: characterId },
+      );
+      // FEAT-221: a timed / conditioned quest (or a party row) — the refusal counts as a failure
+      if (res.data?.failed) {
+        toast.error(res.data.detail || 'Задание провалено (вы отказались)', { duration: 6000 });
+        setFailedRefreshKey((k) => k + 1);
+      } else {
+        toast.success(res.data?.detail || 'Вы отказались от задания');
+      }
+      setAbandonTarget(null);
       setSelectedId(null);
       await fetchQuests();
     } catch (err) {
@@ -229,6 +288,7 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
         quests={filteredQuests}
         selectedId={selectedId}
         onSelect={setSelectedId}
+        onExpire={handleTimerExpire}
       />
     );
   };
@@ -248,6 +308,53 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
         dismissingId={dismissingId}
       />
 
+      {/* FEAT-219: «Активные» / «Выполненные» */}
+      <div role="tablist" className="lg:col-span-2 flex items-center gap-2 min-w-0 overflow-x-auto gold-scrollbar">
+        {VIEWS.map((v) => {
+          const active = view === v.key;
+          return (
+            <button
+              key={v.key}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setView(v.key)}
+              className={`shrink-0 px-4 py-2 rounded-full border text-xs sm:text-[13px] font-medium uppercase tracking-[0.04em] transition-colors duration-200 ease-site ${
+                active
+                  ? 'border-gold/60 bg-gold/[0.12] text-gold'
+                  : 'border-white/15 text-white/60 hover:text-white hover:border-white/35'
+              }`}
+            >
+              {v.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {view === 'failed' ? (
+        <PanelShell
+          title="Проваленные"
+          icon={<XCircle size={18} strokeWidth={1.8} className="text-gold shrink-0" />}
+          className={`${PANEL_DESKTOP_HEIGHT_CLASS} lg:col-span-2`}
+          bodyClassName="flex-1 min-h-0 flex flex-col"
+        >
+          <PanelScrollArea>
+            <QuestFailedList characterId={characterId} refreshKey={failedRefreshKey} />
+          </PanelScrollArea>
+        </PanelShell>
+      ) : view === 'done' ? (
+        <PanelShell
+          title="Выполненные"
+          icon={<CheckCircle2 size={18} strokeWidth={1.8} className="text-gold shrink-0" />}
+          className={`${PANEL_DESKTOP_HEIGHT_CLASS} lg:col-span-2`}
+          bodyClassName="flex-1 min-h-0 flex flex-col"
+        >
+          <PanelScrollArea>
+            <QuestHistoryList characterId={characterId} />
+          </PanelScrollArea>
+        </PanelShell>
+      ) : (
+      <>
       {/* Journal panel: filters in the toolbar, list in the scroll area */}
       <PanelShell
         title="Задания"
@@ -284,10 +391,11 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
           <QuestDetail
             key={selectedQuest.id}
             quest={selectedQuest}
-            completing={completing}
+            completing={turningInId === selectedQuest.quest_id}
             abandoning={abandoning}
             onComplete={() => handleComplete(selectedQuest)}
-            onAbandon={() => handleAbandon(selectedQuest)}
+            onAbandon={() => setAbandonTarget(selectedQuest)}
+            onExpire={handleTimerExpire}
           />
         ) : (
           <EmptyState
@@ -297,6 +405,63 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
           />
         )}
       </PanelShell>
+      </>
+      )}
+      {rewardChoiceModal}
+
+      {/* FEAT-221: refusal confirmation — warns when it counts as a failure */}
+      <ModalShell
+        open={abandonTarget !== null}
+        onClose={() => setAbandonTarget(null)}
+        title="Отказ от задания"
+        icon={<AlertTriangle size={18} strokeWidth={1.8} className="text-gold shrink-0" />}
+        size="sm"
+        dismissible={!abandoning}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-line w-full sm:w-auto"
+              onClick={() => setAbandonTarget(null)}
+              disabled={abandoning}
+            >
+              Отмена
+            </button>
+            <button
+              type="button"
+              className="btn-blue w-full sm:w-auto flex items-center justify-center gap-2"
+              onClick={() => abandonTarget && void handleAbandon(abandonTarget)}
+              disabled={abandoning}
+            >
+              {abandoning && <LoadingState size="xs" />}
+              Отказаться
+            </button>
+          </>
+        }
+      >
+        {abandonTarget && (
+          <div className="flex flex-col gap-3 text-sm leading-relaxed">
+            <p className="text-white/85 break-words">
+              Отказаться от задания «{abandonTarget.title}»? Прогресс будет потерян.
+            </p>
+            {abandonTarget.party ? (
+              <p className="text-gold-light">
+                Это групповое задание: вы выйдете из него, у остальных участников оно продолжится. Награду за
+                него вы не получите.
+              </p>
+            ) : abandonCountsAsFailure(abandonTarget) ? (
+              <p className="text-site-red">
+                У задания есть лимит времени или условия провала — отказ засчитается как провал. Задание попадёт
+                в «Проваленные», и взять его снова можно будет только после отката (если провал не окончательный).
+              </p>
+            ) : (
+              <p className="text-white/55 text-xs">
+                Если у задания задан откат после провала, отказ засчитается как провал.
+              </p>
+            )}
+          </div>
+        )}
+      </ModalShell>
     </motion.div>
   );
 };

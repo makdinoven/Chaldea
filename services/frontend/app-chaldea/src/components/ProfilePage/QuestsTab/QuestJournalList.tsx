@@ -1,10 +1,12 @@
 // FEAT-151 — QuestsTab journal list (left master column of the master-detail layout).
 // FEAT-166 — rows are ProfileCards with GoldIconFrame + ProgressBar.
+// FEAT-221 — timer chip and party mark.
 import { motion } from 'motion/react';
-import { Check, Scroll } from 'lucide-react';
+import { Check, Scroll, Users } from 'lucide-react';
 import { MotionProfileCard } from '../shared/ProfileCard';
 import GoldIconFrame from '../shared/GoldIconFrame';
 import ProgressBar from '../shared/ProgressBar';
+import QuestTimer from './QuestTimer';
 import {
   type ActiveQuest,
   QUEST_TYPE_LABELS,
@@ -17,9 +19,11 @@ interface QuestJournalListProps {
   quests: ActiveQuest[];
   selectedId: number | null;
   onSelect: (id: number) => void;
+  /** FEAT-221: a timer hit zero — re-fetch the journal */
+  onExpire?: () => void;
 }
 
-const QuestJournalList = ({ quests, selectedId, onSelect }: QuestJournalListProps) => {
+const QuestJournalList = ({ quests, selectedId, onSelect, onExpire }: QuestJournalListProps) => {
   return (
     <motion.div
       initial="hidden"
@@ -56,15 +60,37 @@ const QuestJournalList = ({ quests, selectedId, onSelect }: QuestJournalListProp
               </GoldIconFrame>
 
               <span className="flex flex-col gap-1.5 flex-1 min-w-0">
-                <span className="text-white text-[13.5px] font-medium leading-tight truncate">
-                  {quest.title}
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-white text-[13.5px] font-medium leading-tight truncate">
+                    {quest.title}
+                  </span>
+                  {quest.party && (
+                    <Users
+                      size={13}
+                      strokeWidth={2}
+                      className="text-rarity-epic shrink-0"
+                      aria-label="Групповое задание"
+                    />
+                  )}
                 </span>
+                {/* FEAT-221: time left */}
+                {quest.ends_at_ms != null && (
+                  <span className="flex min-w-0">
+                    <QuestTimer quest={quest} variant="chip" onExpire={onExpire} />
+                  </span>
+                )}
                 <span className="flex items-center gap-2 min-w-0">
                   <span
                     className={`text-[10px] font-medium uppercase tracking-[0.05em] shrink-0 ${typeColor}`}
                   >
                     {typeLabel}
                   </span>
+                  {/* FEAT-220: the stage number of a staged quest */}
+                  {quest.has_stages && quest.current_stage && (
+                    <span className="text-[10px] text-white/50 shrink-0">
+                      этап {quest.current_stage.number}
+                    </span>
+                  )}
                   <ProgressBar
                     value={pct}
                     max={100}

@@ -3,7 +3,7 @@ interface Tab {
   label: string;
 }
 
-const TABS: Tab[] = [
+export const TABS: Tab[] = [
   { key: 'character', label: 'Персонаж' },
   { key: 'skills', label: 'Навыки' },
   { key: 'perks', label: 'Перки' },

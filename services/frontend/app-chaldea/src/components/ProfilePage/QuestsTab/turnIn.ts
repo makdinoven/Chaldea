@@ -1,0 +1,69 @@
+// FEAT-219 — the one way the player turns a quest in (journal, NPC quest board, NPC dialogue).
+// POST /locations/quests/{id}/complete {character_id, npc_id?, reward_option_id?}
+import axios from 'axios';
+import toast from 'react-hot-toast';
+import { BASE_URL } from '../../../api/api';
+import { apiErrorMessage } from '../../../api/errors';
+import type { QuestCompleteResult } from './questModel';
+
+export interface TurnInRequest {
+  questId: number;
+  characterId: number;
+  /** The NPC the quest is handed in at (NPC-mode quests) */
+  npcId?: number | null;
+  /** The picked reward variant (quests with reward options) */
+  optionId?: number | null;
+}
+
+export const turnInQuest = async ({
+  questId,
+  characterId,
+  npcId,
+  optionId,
+}: TurnInRequest): Promise<QuestCompleteResult> => {
+  const body: Record<string, number> = { character_id: characterId };
+  if (npcId != null) body.npc_id = npcId;
+  if (optionId != null) body.reward_option_id = optionId;
+  const res = await axios.post<QuestCompleteResult>(
+    `${BASE_URL}/locations/quests/${questId}/complete`,
+    body,
+  );
+  return res.data ?? {};
+};
+
+/**
+ * Russian text of a failed turn-in. The server's own texts come as they are:
+ * 409 «Сдать задание можно только у НПС «X» (локация)», 403 «Нужен пост-намерение
+ * «Диалог с НПС»…», 400 «Выберите награду» / «Варианты награды изменились — выберите снова»,
+ * 400 «Не хватает предметов: …», 404 «Активный квест не найден» (already turned in);
+ * FEAT-220: 400 «Задание ещё не завершено: текущий этап «S»», 409 when the stage changed meanwhile.
+ * FEAT-221: 409 «Время на задание вышло», 409 «Задание провалено: …», 409 «Задание уже сдано»,
+ * 403 «Групповое задание сдаёт лидер отряда».
+ */
+export const turnInErrorMessage = (err: unknown): string =>
+  apiErrorMessage(err, 'Не удалось сдать задание');
+
+/** The success toast (or the «part of the items did not arrive» warning). */
+export const announceTurnIn = (result: QuestCompleteResult): void => {
+  const pending = result.pending_rewards ?? [];
+  if (pending.length > 0) {
+    toast.error(
+      result.message || 'Квест выполнен, но часть наград не выдана — повторите выдачу в журнале',
+      { duration: 8000 },
+    );
+    return;
+  }
+  const chosen = result.chosen_option?.title;
+  const base = result.message || 'Задание выполнено! Награда получена';
+  const parts = [base];
+  // FEAT-220: the ending reached (its bonus is already in the paid totals)
+  if (result.ending?.title && !base.includes(result.ending.title)) parts.push(`Концовка: «${result.ending.title}».`);
+  if (chosen) parts.push(`Выбрано: «${chosen}»`);
+  // FEAT-221: a party quest — every participant got the full reward
+  const party = result.party_rewards ?? [];
+  if (party.length > 1) {
+    const names = party.map((p) => p.name || `#${p.character_id}`).join(', ');
+    parts.push(`Награду получил каждый участник отряда (${party.length}): ${names}.`);
+  }
+  toast.success(parts.join(' '), party.length > 1 ? { duration: 7000 } : undefined);
+};
