@@ -92,7 +92,7 @@ interface ParsedRow {
 const MAX_PRICE = 1_000_000_000;
 const MAX_STOCK = 100_000;
 const DEFAULT_RESTOCK_TARGET = 10;
-const DEFAULT_BUY_PRICE = 100;
+const DEFAULT_BUY_PRICE = 10;
 /** Prefill of the sell price = floor(price × 0.5) (3.8). */
 const SELL_PREFILL_SHARE = 0.5;
 

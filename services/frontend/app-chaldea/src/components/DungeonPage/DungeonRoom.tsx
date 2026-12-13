@@ -422,7 +422,7 @@ const RestRoomContent = ({ cfg, session, isLeader, busy, onInteract }: RoomCtx) 
   const healPercent = (cfg.heal_percent as number | undefined) ?? 30;
   const waitSeconds = (cfg.wait_seconds as number | undefined) ?? 60;
   const goldCost = (cfg.gold_cost as number | undefined) ?? 0;
-  const reviveCost = (cfg.revive_gold_cost as number | undefined) ?? 500;
+  const reviveCost = (cfg.revive_gold_cost as number | undefined) ?? 40; // dungeon-service DEFAULT_REVIVE_COST
   const restUsed = cfg.rest_used === true;
   const restStartedAt = cfg.rest_started_at as number | undefined; // unix seconds
 

@@ -57,8 +57,8 @@ const DEFAULTS: Record<NumKey, number> = {
   cargo_capacity: 2,
   boarding_minutes: 30,
   zone_minutes: 10,
-  fare_base: 10,
-  fare_per_zone: 5,
+  fare_base: 2,
+  fare_per_zone: 1,
 };
 
 /** FEAT-217 hull / guard fields (absent on an older backend → hidden). */

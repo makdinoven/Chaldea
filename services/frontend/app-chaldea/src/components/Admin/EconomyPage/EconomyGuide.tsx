@@ -535,11 +535,15 @@ const EconomyGuide = ({
     // A backend without the FEAT-193 params yet behaves as with the defaults (orders on).
     const enabled = (p.guild_enabled ?? 1) === 1;
     const cap = p.guild_xp_daily_cap ?? 200;
+    const marksCap = p.guild_marks_daily_cap ?? 40;
     const lines = [
       enabled
         ? `Заказы гильдии включены: надбавка ${formatDecimal(p.guild_markup_pct ?? 20)} %, порог ${formatDecimal(p.guild_open_threshold_pct ?? 80)} % нормы`
         : 'Заказы гильдии выключены — новые не открываются',
       cap > 0 ? `Опыт за сдачу: до ${cap} в сутки на персонажа` : 'Опыт за сдачу в гильдию выключен (лимит 0)',
+      marksCap > 0
+        ? `Выплаты за сдачу: до ${format(marksCap)} в сутки на персонажа`
+        : 'Выплаты за сдачу в гильдию не ограничены (лимит 0)',
       'Представителей гильдии в регионах проверьте во вкладке «Гильдия»',
     ];
     const tone: Tone = enabled ? 'info' : 'warn';

@@ -105,7 +105,7 @@ LEADER_AFK_SECONDS = 600                # leadership passes after 10 min idle + 
 SWEEP_INTERVAL_SECONDS = 300            # background sweeper period
 ESCAPE_LOSS_CHANCE = 0.5                # each loot stack is lost with this chance
 REVIVE_HP_FRACTION = 0.25
-DEFAULT_REVIVE_COST = 500
+DEFAULT_REVIVE_COST = 40                 # FEAT-226: economy rescale (was 500)
 MAX_TELEPORT_CHAIN = 3                  # teleport -> teleport -> ... guard
 # Portals: a blue one is a door the party may step through when it likes; a red
 # one is a trap — on entry the party rolls, and a failure throws it into one of

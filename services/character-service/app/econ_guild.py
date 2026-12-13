@@ -7,7 +7,7 @@
   ``floor(cheapest ask x 0.5)`` of an item a merchant of the region sells, never below the best merchant bid;
 * :func:`refusal` — why an item is not accepted (first failing rule);
 * :func:`accept` — how many pieces are taken (whole pieces while the order still needs anything, the last one may
-  overshoot; bounded by the money) and who pays (purse first, the treasury tops up food only);
+  overshoot; bounded by the money and, FEAT-226, by the character's daily marks cap) and who pays (purse first, the treasury tops up food only);
 * :func:`guild_xp` — XP for a hand-in (10 % / 5 % of the marks, daily cap in base XP, the quest XP book after it).
 
 Money is int (floored), units are 3-decimal floats (``econ_region_goods.stock`` is DECIMAL(16,3)).
@@ -46,6 +46,7 @@ REFUSE_NOT_WORTH = "not_worth"            # unit price <= 0
 # why fewer pieces than requested were accepted
 LIMIT_VOLUME = "volume"
 LIMIT_MONEY = "money"
+LIMIT_DAILY_CAP = "daily_cap"             # FEAT-226: the character's daily guild marks cap
 
 MAX_QUANTITY = 10_000                     # one request / one offer row
 
@@ -208,23 +209,50 @@ def pieces_by_money(price: int, purse_left: int, treasury_left: int, is_food: bo
     return money // price
 
 
+def marks_left(daily_cap: int, used_today: int) -> Optional[int]:
+    """FEAT-226: marks the guild may still pay a character today; None = no limit (cap 0)."""
+    cap = int(daily_cap or 0)
+    if cap <= 0:
+        return None
+    return max(0, cap - max(0, int(used_today or 0)))
+
+
+def pieces_by_cap(price: int, cap_left: Optional[int]) -> Optional[int]:
+    """``floor(cap_left / price)`` whole pieces the daily cap still pays for; None = no limit."""
+    if cap_left is None:
+        return None
+    price = int(price)
+    if price <= 0:
+        return 0
+    return max(0, int(cap_left)) // price
+
+
 def max_accept(have: int, units_left, units_per_piece, price: int, purse_left: int, treasury_left: int,
-               is_food: bool) -> int:
-    """View hint: ``min(have, by_volume, by_money, MAX_QUANTITY)``."""
+               is_food: bool, cap_left: Optional[int] = None) -> int:
+    """View hint: ``min(have, by_volume, by_money, by_cap, MAX_QUANTITY)``."""
+    by_cap = pieces_by_cap(price, cap_left)
     return max(0, min(int(have), pieces_by_volume(units_left, units_per_piece),
-                      pieces_by_money(price, purse_left, treasury_left, is_food), MAX_QUANTITY))
+                      pieces_by_money(price, purse_left, treasury_left, is_food), MAX_QUANTITY,
+                      MAX_QUANTITY if by_cap is None else by_cap))
 
 
 def accept(quantity: int, units_left, units_per_piece, price: int, purse_left: int, treasury_left: int,
-           is_food: bool) -> Acceptance:
-    """How many of ``quantity`` pieces the guild takes now and who pays (3.6 step 7). ``accepted = 0`` -> nothing."""
+           is_food: bool, cap_left: Optional[int] = None) -> Acceptance:
+    """How many of ``quantity`` pieces the guild takes now and who pays (3.6 step 7). ``accepted = 0`` -> nothing.
+    ``cap_left`` (FEAT-226) — marks the character may still earn today (None = no limit): only the pieces it pays
+    for in full are taken."""
     quantity = max(0, int(quantity))
     by_volume = pieces_by_volume(units_left, units_per_piece)
     by_money = pieces_by_money(price, purse_left, treasury_left, is_food)
+    by_cap = pieces_by_cap(price, cap_left)
     accepted = min(quantity, by_volume, by_money)
+    if by_cap is not None:
+        accepted = min(accepted, by_cap)
     limited_by = None
     if accepted < quantity:
         limited_by = LIMIT_VOLUME if by_volume <= by_money else LIMIT_MONEY
+        if by_cap is not None and by_cap < min(by_volume, by_money):
+            limited_by = LIMIT_DAILY_CAP
     if accepted <= 0:
         return Acceptance(0, 0, 0, 0, by_volume, by_money, limited_by)
     total = accepted * int(price)

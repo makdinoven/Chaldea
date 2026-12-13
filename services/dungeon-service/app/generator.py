@@ -43,7 +43,8 @@ DIFFICULTY_FACTOR = {"easy": 0.8, "normal": 1.0, "hard": 1.25}
 CHECK_BASE, CHECK_PER_LEVEL = 8, 3.5
 # Damage of a failed check: a few per cent of a character's health at the level.
 DAMAGE_BASE, DAMAGE_PER_LEVEL = 8, 2
-GOLD_BASE, GOLD_PER_LEVEL = 10, 4
+# FEAT-226 economy rescale: about L/2 marks per gold room (was 10 + 4 x level).
+GOLD_BASE, GOLD_PER_LEVEL = 1, 0.5
 CHECK_STATS = ("strength", "agility", "intelligence", "endurance")
 
 STAMINA_CORRIDOR = 3
@@ -98,7 +99,7 @@ EPIC_FROM_LEVEL = 25
 GEAR_LEVELS_BELOW = 8
 ITEM_LEVELS_ABOVE = 2
 MERCHANT_MARKUP = 1.5
-MERCHANT_PRICE_PER_LEVEL = 5
+MERCHANT_PRICE_PER_LEVEL = 1             # FEAT-226: fallback price per level for an unpriced item (was 5)
 
 DIRS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 # Editor handles for a corridor between grid neighbours, by direction (from -> to).

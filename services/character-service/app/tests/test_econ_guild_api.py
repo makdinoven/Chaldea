@@ -226,6 +226,8 @@ def build_world(f):
 @pytest.fixture
 def world(factory, monkeypatch):
     build_world(factory)
+    # FEAT-226: these tests pay more than 40 marks a day; the daily marks cap has its own tests (cap 0 = no limit)
+    set_params(factory, guild_marks_daily_cap=0)
 
     def override_get_db():
         session = factory()

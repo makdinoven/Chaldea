@@ -328,3 +328,40 @@ def test_room_spread_looks_like_a_dungeon():
             counts[r.room_type] += 1
     assert counts["battle"] == max(counts.values())
     assert counts["merchant"] > 0 and counts["event"] > 0 and counts["trap"] > 0
+
+
+# ---------------------------------------------------------------------------
+#  FEAT-226: the economy rescale (marks ÷8–10)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("level", [1, 10, 20, 40])
+def test_room_gold_is_on_the_rescaled_scale(level):
+    builder = generator._Builder(GenParams(seed=7, floors=1, rooms_per_floor=4, level=level, party_size=1), CATALOG)
+    top = max(1, round((1 + 0.5 * level) * 1.3))
+    golds = [builder.gold() for _ in range(200)]
+    assert all(1 <= g <= top for g in golds)
+    assert max(golds) < 10 + 4 * level * 0.7  # far below the old 10 + 4 x level
+
+
+def test_merchant_prices_follow_item_prices_with_the_markup():
+    by_id = {i["id"]: i for i in ITEMS}
+    seen = 0
+    for _params, plan in _plans():
+        for room in plan.rooms:
+            for ware in room.config.get("items", []) if room.room_type == "merchant" else []:
+                item = by_id[ware["item_id"]]
+                assert ware["price"] == max(1, round(item["price"] * generator.MERCHANT_MARKUP))
+                seen += 1
+    assert seen > 0
+
+
+def test_unpriced_merchant_item_falls_back_to_one_mark_per_level():
+    unpriced = Catalog(mobs=MOBS, items=[{**i, "price": None} for i in ITEMS])
+    plan = generate(GenParams(seed=3, floors=3, rooms_per_floor=14, level=20, party_size=2), unpriced)
+    wares = [w for r in plan.rooms if r.room_type == "merchant" for w in r.config.get("items", [])]
+    assert wares and all(w["price"] == round(1 * 20 * generator.MERCHANT_MARKUP) for w in wares)
+
+
+def test_default_revive_cost_is_rescaled():
+    import gameplay
+    assert gameplay.DEFAULT_REVIVE_COST == 40

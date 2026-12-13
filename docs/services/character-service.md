@@ -1497,8 +1497,9 @@ econ_caravans (asc id) → econ_mint_seasons → npc_shop_items (asc id) → eco
 
 Сдача — одна транзакция (роутер коммитит): `econ_regions` FOR UPDATE → повтор `guild:{character}:{request_id}` (409
 «Операция уже выполнена») → правила → `econ_region_goods(группа)` → открытая строка заказа по `open_key` → цена →
+строка дня (`econ_guild_xp_days`) FOR UPDATE — FEAT-226: до приёма, в ней счётчик марок → дневной лимит выплат (ниже) →
 деньги (`min(бюджет, баланс)`, без блокировки счетов) → `accept`: целые штуки, пока заказу что-то нужно (последняя
-может перекрыть), не больше денег; 0 → 409 «У жителей сейчас нет денег…» → строка дня опыта FOR UPDATE → списание
+может перекрыть), не больше денег и не больше остатка дневного лимита; 0 → 409 «У жителей сейчас нет денег…» → списание
 из `character_inventory` (проверка «не хватает» — по запрошенному числу) → `stock += штуки × units_per_item`, заказ
 уменьшается (0 → `filled`), бюджеты уменьшаются → проводка `guild_order` (последний денежный шаг; `InsufficientFunds`
 → 409 «Деньги жителей изменились…») → `character_attributes.passive_experience += опыт` → COMMIT → проверка уровня.
@@ -1507,6 +1508,17 @@ econ_caravans (asc id) → econ_mint_seasons → npc_shop_items (asc id) → eco
 опыта квестов (`XP_SOURCE_QUEST`) умножает после лимита; множитель берётся по HTTP **до** транзакции (fail-open 1.0).
 Нет строки `character_attributes` → опыт 0, сдача проходит. Всё — в одной транзакции с проводкой (повтор / сбой
 откатывает и опыт).
+
+**Дневной лимит выплат (FEAT-226).** Персонаж получает от заказов гильдии не больше `guild_marks_daily_cap` марок за
+игровые сутки (UTC-день = с 03:00 МСК, как ежедневные задания; по умолчанию 40, 0 = без лимита). Счётчик —
+`econ_guild_xp_days.marks` (та же строка дня, что и опыт, блокируется до приёма → две параллельные сдачи одного
+персонажа не потратят один остаток дважды; растёт и при лимите 0). Приём ограничен `floor(остаток / цена штуки)` целыми
+штуками — гильдия не платит за штуку частично, остальное остаётся в сумке: частичный приём — 200 с причиной «дневной
+лимит выплат гильдии (N марок) исчерпан до 03:00 МСК»; остаток 0 → 409 «Гильдия сегодня больше не платит вам:
+дневной лимит N исчерпан. Новые сутки — в 03:00 МСК.»; остаток меньше цены одной штуки → 409 «Гильдия сегодня может
+заплатить вам ещё только N — этого не хватит даже на 1 шт. (цена M)…». Окно гильдии отдаёт
+`payout {daily_cap, used_today, left_today|null}`, а `offers[].max_accept` учитывает остаток. Изменение параметра
+действует сразу (в т.ч. в текущих сутках).
 
 Кросс-владение: character-service пишет `character_inventory` (inventory-service) и
 `character_attributes.passive_experience` (character-attributes-service) напрямую SQL — прецеденты чеканки и
@@ -1519,7 +1531,8 @@ econ_caravans (asc id) → econ_mint_seasons → npc_shop_items (asc id) → eco
 
 `econ_core.GUILD_OP_TYPES` ⊂ `OP_TYPES`, не источник, без комментария. Метаданные: `order_id, npc_id, item_id,
 item_name, group, quantity, requested, unit_price, units, price_mult, markup_pct, best_bid, cheapest_ask, paid_purse,
-paid_treasury, xp_base, xp, xp_rate, xp_multiplier`. battle-pass считает её «заработанным золотом».
+paid_treasury, xp_base, xp, xp_rate, xp_multiplier, marks_daily_cap, marks_used_before` (два последних — FEAT-226).
+battle-pass считает её «заработанным золотом».
 
 ### Таблицы (миграция `036_econ_guild_orders`, без FK, без ENUM, перезапускаемая)
 - `econ_guild_orders` — одно «открытие» заказа: `region_id, group_code, open_key` (`r<регион>:<группа>` пока
@@ -1527,15 +1540,17 @@ paid_treasury, xp_base, xp, xp_rate, xp_multiplier`. battle-pass считает 
   `close_reason filled|no_shortage|no_money|disabled|region_left`, `units_total / units_left / units_filled`,
   `price_mult, markup_pct` (снимок), `pieces, paid_total, paid_treasury, hand_ins`, `opened/last/closed_run_id`,
   `opened_at, updated_at, closed_at`.
-- `econ_guild_xp_days (character_id, day)` PK, `xp` — базовый опыт гильдии за UTC-день.
+- `econ_guild_xp_days (character_id, day)` PK, `xp` — базовый опыт гильдии за UTC-день; `marks` INT NOT NULL DEFAULT 0
+  — марки, выплаченные заказами гильдии за этот день (FEAT-226, миграция `057_guild_marks_daily_cap`; она же
+  дописывает `guild_marks_daily_cap: 40` в `econ_sim_settings.params`, если ключа нет; откат — удалить колонку и ключ).
 - `econ_regions.guild_budget`, `guild_food_budget` BIGINT NOT NULL DEFAULT 0.
 - Откат: удалить две колонки и обе таблицы (проводки и выданный опыт остаются).
 
 ### Параметры (`econ_sim_settings.params`, `PUT /admin/economy/sim`, право `economy:settings`)
 `guild_enabled` (1, 0…1), `guild_markup_pct` (20, 0…200), `guild_open_threshold_pct` (80, 1…100),
 `guild_min_order_value` (50, 1…1e6), `guild_purse_share` (0.25, 0…1), `guild_treasury_food_share` (0.25, 0…1),
-`guild_xp_per_mark` (0.1, 0…10), `guild_xp_per_mark_merchant_items` (0.05, 0…10), `guild_xp_daily_cap` (200, 0…1e6;
-0 = без опыта). Наценка и множитель цены берутся из снимка заказа — изменение наценки действует со следующего пересчёта.
+`guild_xp_per_mark` (0.1, 0…10; на проде с FEAT-226 — 0.8), `guild_xp_per_mark_merchant_items` (0.05, 0…10; на проде — 0.4), `guild_xp_daily_cap` (200, 0…1e6;
+0 = без опыта), `guild_marks_daily_cap` (FEAT-226: 40, 0…1e6, целое; 0 = без лимита). Наценка и множитель цены берутся из снимка заказа — изменение наценки действует со следующего пересчёта.
 
 ### Порядок блокировок (3.7, заменяет FEAT-192 3.9)
 `econ_regions (asc region_id) → econ_region_goods (asc region_id, group_code) → econ_region_events (asc id) →
@@ -2604,7 +2619,7 @@ FEAT-203 как есть: кулдаун бегства в этой локаци
 
 ### Миграция `046_faction_economy` (revises `045_factions_core`; шаги защищены `information_schema`, без ENUM)
 - `faction_ranks` + `reward_marks` (0..1 000 000), `qm_discount_pct` (0..50);
-- `faction_settings` + `donation_marks_per_point` (10), `donation_points_daily_cap` (50), `econ_enabled` (1),
+- `faction_settings` + `donation_marks_per_point` (10; на проде с FEAT-226 выставлено 1 через админку), `donation_points_daily_cap` (50), `econ_enabled` (1),
   `econ_purse_share_pct` (2), `econ_treasury_share_pct` (1), `members_leave_pct` (5), `members_grow_pct` (1),
   `qm_take_share_pct` (5);
 - `faction_econ_templates` (сид: `order` «Орден», `merchants_guild` «Гильдия торговцев», `dark_guild` «Тёмная

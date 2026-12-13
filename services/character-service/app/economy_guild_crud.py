@@ -16,7 +16,8 @@ Lock order (3.7, global): ``econ_regions → econ_region_goods → econ_region_e
 econ_guild_orders (asc id) → econ_guild_xp_days → econ_mint_seasons → npc_shop_items (asc id) → econ_banks →
 bank_deposits → bank_loans → character_inventory (asc id) → characters (asc id) → econ_accounts (asc id) →
 character_attributes``. Hand-in: ``econ_regions → econ_region_goods(group) → econ_guild_orders(open row) →
-econ_guild_xp_days(character, day) → character_inventory → characters → econ_accounts → character_attributes``; the
+econ_guild_xp_days(character, day; FEAT-226: locked before the acceptance — it carries the daily marks counter) →
+character_inventory → characters → econ_accounts → character_attributes``; the
 merchants' ``npc_shop_items`` / ``characters`` rows are read without locks. Order rows are INSERTed only by the region
 step under the region's ``econ_regions`` lock; ``ensure_xp_day_row`` INSERTs run in their own short transaction.
 
@@ -82,9 +83,14 @@ MSG_DUPLICATE = "Операция уже выполнена"
 MSG_RETRY = "Не удалось выполнить операцию, попробуйте ещё раз"
 MSG_RETRY_MONEY = "Деньги жителей изменились во время сделки, попробуйте ещё раз"
 MSG_UNKNOWN_GROUP = "Неизвестная группа товаров"
+# FEAT-226 daily marks cap (the game day starts at 00:00 UTC = 03:00 MSK, like daily quests)
+MSG_CAP_EXHAUSTED = "Гильдия сегодня больше не платит вам: дневной лимит {cap} исчерпан. Новые сутки — в 03:00 МСК."
+MSG_CAP_TOO_LOW = ("Гильдия сегодня может заплатить вам ещё только {left} — этого не хватит даже на 1 шт. "
+                   "(цена {price}). Новые сутки — в 03:00 МСК.")
 
 WHY_VOLUME = "заказ почти закрыт"
 WHY_MONEY = "у жителей не хватает денег"
+WHY_DAILY_CAP = "дневной лимит выплат гильдии ({cap}) исчерпан до 03:00 МСК"
 
 # closed reasons (MSG_GUILD_CLOSED / view closed_reason)
 REASON_NOT_PARTICIPATING = "регион не участвует в экономике"
@@ -468,6 +474,17 @@ def xp_used_today(db: Session, character_id: int, day: date) -> int:
                          {"c": int(character_id), "d": day}).scalar())
 
 
+def marks_used_today(db: Session, character_id: int, day: date) -> int:
+    """FEAT-226: marks paid to the character by guild orders on this UTC day (the daily cap counter)."""
+    return _i(db.execute(text("SELECT marks FROM econ_guild_xp_days WHERE character_id = :c AND day = :d"),
+                         {"c": int(character_id), "d": day}).scalar())
+
+
+def payout_info(params: econ_sim.SimParams, used: int) -> dict:
+    cap = max(0, _i(params.guild_marks_daily_cap))
+    return {"daily_cap": cap, "used_today": max(0, int(used)), "left_today": econ_guild.marks_left(cap, used)}
+
+
 def money_left(db: Session, region: "models.EconRegion") -> Tuple[int, int]:
     """(purse_left, treasury_left): the stored budgets bounded by the live balances (no account locks)."""
     purse = _balance(db, core.AccountRef.purse(int(region.region_id)))
@@ -503,6 +520,7 @@ def build_view(db: Session, ctx: GuildContext, *, xp_multiplier: float = 1.0,
         reason = reputation_lock                                 # FEAT-197: no orders shown to a locked character
     used = xp_used_today(db, ctx.character_id, today_utc(now))
     cap = _i(params.guild_xp_daily_cap)
+    payout = payout_info(params, marks_used_today(db, ctx.character_id, today_utc(now)))
     view = {
         "npc_id": ctx.npc_id,
         "npc_name": ctx.npc_name,
@@ -521,6 +539,7 @@ def build_view(db: Session, ctx: GuildContext, *, xp_multiplier: float = 1.0,
             "left_today": max(0, cap - used),
             "multiplier": float(xp_multiplier or 1.0),
         },
+        "payout": payout,
         "wallet": _wallet(db, ctx.character_id),
         "reputation_lock": reputation_lock,
     }
@@ -587,7 +606,7 @@ def build_view(db: Session, ctx: GuildContext, *, xp_multiplier: float = 1.0,
             "unit_price": int(price),
             "units_per_item": round(per_item, 3),
             "max_accept": econ_guild.max_accept(bag.get(item_id, 0), order.units_left, per_item, price,
-                                                purse_left, treasury_left, is_food),
+                                                purse_left, treasury_left, is_food, payout["left_today"]),
             "capped_by_merchants": bool(capped),
             "xp_rate": xp_rate(params, quote),
         })
@@ -668,9 +687,25 @@ def hand_in(db: Session, ctx: GuildContext, body, *, xp_multiplier: float = 1.0,
     if per_item <= 0 or price <= 0:
         raise EconomyApiError(400, MSG_NOT_WORTH)
 
+    # 5a. FEAT-226 the character's day row (XP + marks counters) — locked BEFORE the acceptance so two parallel
+    # hand-ins of one character cannot both spend the same daily marks allowance (lock order: orders -> xp_days)
+    xp_day = _lock_one(db, db.query(models.EconGuildXpDay).filter(
+        models.EconGuildXpDay.character_id == ctx.character_id, models.EconGuildXpDay.day == day))
+    marks_cap = max(0, _i(params.guild_marks_daily_cap))
+    if marks_cap > 0 and xp_day is None:
+        logger.warning("guild hand-in without a day row: character=%s day=%s", ctx.character_id, day)
+        raise EconomyApiError(409, MSG_RETRY)
+    marks_used = _i(xp_day.marks) if xp_day is not None else 0
+    cap_left = econ_guild.marks_left(marks_cap, marks_used)
+    if cap_left is not None and econ_guild.pieces_by_cap(price, cap_left) <= 0:
+        if cap_left <= 0:
+            raise EconomyApiError(409, MSG_CAP_EXHAUSTED.format(cap=_fmt(db, marks_cap)))
+        raise EconomyApiError(409, MSG_CAP_TOO_LOW.format(left=_fmt(db, cap_left), price=_fmt(db, price)))
+
     # 6-7. money (plain reads, no account pre-lock) and acceptance
     purse_left, treasury_left = money_left(db, region)
-    acc = econ_guild.accept(quantity, order.units_left, per_item, price, purse_left, treasury_left, is_food)
+    acc = econ_guild.accept(quantity, order.units_left, per_item, price, purse_left, treasury_left, is_food,
+                            cap_left)
     if acc.accepted <= 0:
         raise EconomyApiError(409, MSG_NO_MONEY)
     accepted = acc.accepted
@@ -699,8 +734,6 @@ def hand_in(db: Session, ctx: GuildContext, body, *, xp_multiplier: float = 1.0,
     rate = xp_rate(params, quote)
     has_attributes = db.execute(text("SELECT 1 FROM character_attributes WHERE character_id = :c"),
                                 {"c": ctx.character_id}).first() is not None
-    xp_day = _lock_one(db, db.query(models.EconGuildXpDay).filter(
-        models.EconGuildXpDay.character_id == ctx.character_id, models.EconGuildXpDay.day == day))
     used = _i(xp_day.xp) if xp_day is not None else 0
     xp = econ_guild.guild_xp(acc.total, rate, _i(params.guild_xp_daily_cap), used, xp_multiplier)
     if not has_attributes or xp_day is None:
@@ -710,6 +743,8 @@ def hand_in(db: Session, ctx: GuildContext, body, *, xp_multiplier: float = 1.0,
         xp = econ_guild.GuildXp(0, 0, xp.capped)
     if xp_day is not None and xp.base > 0:
         xp_day.xp = used + xp.base
+    if xp_day is not None:
+        xp_day.marks = marks_used + acc.total                # FEAT-226 counter (counted even with no cap set)
     db.flush()
 
     # 10. the posting — the LAST money step
@@ -727,7 +762,8 @@ def hand_in(db: Session, ctx: GuildContext, body, *, xp_multiplier: float = 1.0,
                       "best_bid": quote.best_bid, "cheapest_ask": quote.cheapest_ask,
                       "paid_purse": acc.paid_purse, "paid_treasury": acc.paid_treasury,
                       "xp_base": xp.base, "xp": xp.granted, "xp_rate": rate,
-                      "xp_multiplier": float(xp_multiplier or 1.0)},
+                      "xp_multiplier": float(xp_multiplier or 1.0),
+                      "marks_daily_cap": marks_cap, "marks_used_before": marks_used},
         )
     except core.DuplicateOperation:
         raise EconomyApiError(409, MSG_DUPLICATE)
@@ -752,7 +788,10 @@ def hand_in(db: Session, ctx: GuildContext, body, *, xp_multiplier: float = 1.0,
     total_fmt = _fmt(db, acc.total)
     partial = accepted < quantity
     if partial:
-        why = WHY_VOLUME if acc.limited_by == econ_guild.LIMIT_VOLUME else WHY_MONEY
+        if acc.limited_by == econ_guild.LIMIT_DAILY_CAP:
+            why = WHY_DAILY_CAP.format(cap=_fmt(db, marks_cap))
+        else:
+            why = WHY_VOLUME if acc.limited_by == econ_guild.LIMIT_VOLUME else WHY_MONEY
         message = MSG_PARTIAL.format(accepted=accepted, requested=quantity, why=why, total=total_fmt)
     else:
         message = MSG_SUCCESS.format(name=name, accepted=accepted, total=total_fmt)
@@ -849,6 +888,7 @@ def params_out(params: econ_sim.SimParams) -> dict:
         "guild_xp_per_mark": float(params.guild_xp_per_mark),
         "guild_xp_per_mark_merchant_items": float(params.guild_xp_per_mark_merchant_items),
         "guild_xp_daily_cap": int(params.guild_xp_daily_cap),
+        "guild_marks_daily_cap": int(params.guild_marks_daily_cap),
     }
 
 

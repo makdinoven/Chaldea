@@ -769,7 +769,7 @@ const MerchantConfig = ({
         <button
           type="button"
           onClick={() =>
-            onChange({ ...config, items: [...items, { item_id: 0, price: 100, stock: 5 }] })
+            onChange({ ...config, items: [...items, { item_id: 0, price: 10, stock: 5 }] })
           }
           className="text-[10px] text-site-blue hover:text-white transition-colors"
         >

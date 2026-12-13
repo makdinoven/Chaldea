@@ -1344,13 +1344,15 @@ class EconGuildOrder(Base):
 
 
 class EconGuildXpDay(Base):
-    """Base guild XP granted to a character on one UTC day (the daily cap counter)."""
+    """Per character and UTC day (= from 03:00 MSK): base guild XP granted (the XP daily cap counter) and, since
+    FEAT-226 (migration 057), the marks paid by guild orders (the marks daily cap counter)."""
 
     __tablename__ = "econ_guild_xp_days"
 
     character_id = Column(Integer, primary_key=True, autoincrement=False)
     day = Column(Date, primary_key=True)
     xp = Column(Integer, nullable=False, default=0, server_default="0")
+    marks = Column(Integer, nullable=False, default=0, server_default="0")
 
 
 # --------------------------------------------------------------------------- FEAT-197 reputation (migration 038)

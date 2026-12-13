@@ -47,6 +47,14 @@ const GUILD_PARAMS: GuildParamDef[] = [
     max: 10,
   },
   { key: 'guild_xp_daily_cap', label: 'Лимит опыта в сутки', def: 200, min: 0, max: 1_000_000, integer: true },
+  {
+    key: 'guild_marks_daily_cap',
+    label: 'Лимит выплат персонажу в сутки, денег',
+    def: 40,
+    min: 0,
+    max: 1_000_000,
+    integer: true,
+  },
 ];
 
 const ENABLED_DEF = { def: 1, min: 0, max: 1 };

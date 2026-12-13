@@ -29,7 +29,7 @@ ALL_PERMS = ["economy:read", "economy:emit", "economy:adjust", "economy:settings
 GUILD_PARAMS = {
     "guild_enabled": 1, "guild_markup_pct": 20.0, "guild_open_threshold_pct": 80.0, "guild_min_order_value": 50,
     "guild_purse_share": 0.25, "guild_treasury_food_share": 0.25, "guild_xp_per_mark": 0.1,
-    "guild_xp_per_mark_merchant_items": 0.05, "guild_xp_daily_cap": 200,
+    "guild_xp_per_mark_merchant_items": 0.05, "guild_xp_daily_cap": 200, "guild_marks_daily_cap": 40,
 }
 
 
@@ -195,7 +195,8 @@ def test_sim_put_accepts_the_nine_guild_params_without_emit(world):
     c = TestClient(app)
     values = {"guild_enabled": 0, "guild_markup_pct": 35.5, "guild_open_threshold_pct": 60.0,
               "guild_min_order_value": 120, "guild_purse_share": 0.4, "guild_treasury_food_share": 0.1,
-              "guild_xp_per_mark": 0.2, "guild_xp_per_mark_merchant_items": 0.02, "guild_xp_daily_cap": 500}
+              "guild_xp_per_mark": 0.2, "guild_xp_per_mark_merchant_items": 0.02, "guild_xp_daily_cap": 500,
+              "guild_marks_daily_cap": 25}
     resp = _put_sim(c, **values)
     assert resp.status_code == 200, resp.text
     assert {k: resp.json()["params"][k] for k in values} == values
@@ -207,7 +208,8 @@ def test_sim_put_accepts_the_nine_guild_params_without_emit(world):
     ("guild_open_threshold_pct", 0.5), ("guild_open_threshold_pct", 101), ("guild_min_order_value", 0),
     ("guild_min_order_value", 1_000_001), ("guild_purse_share", 1.01), ("guild_treasury_food_share", -0.5),
     ("guild_xp_per_mark", 10.5), ("guild_xp_per_mark_merchant_items", -1), ("guild_xp_daily_cap", -1),
-    ("guild_xp_daily_cap", 1_000_001),
+    ("guild_xp_daily_cap", 1_000_001), ("guild_marks_daily_cap", -1), ("guild_marks_daily_cap", 1_000_001),
+    ("guild_marks_daily_cap", 2.5),
 ])
 def test_sim_put_guild_bounds(world, key, value):
     _as(ALL_PERMS, role="admin")

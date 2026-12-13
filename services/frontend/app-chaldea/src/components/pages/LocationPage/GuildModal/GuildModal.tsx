@@ -103,6 +103,12 @@ const GuildModal = ({ npcId, npcName, npcAvatar, onClose }: GuildModalProps) => 
   const accepted = selected ? Math.min(qty, selected.max_accept) : 0;
   const marks = selected ? accepted * selected.unit_price : 0;
   const xpInfo = view?.xp ?? null;
+  const payout = view?.payout ?? null;
+  const payoutCapped = Boolean(payout && payout.daily_cap > 0 && payout.left_today !== null);
+  /** FEAT-226: the daily marks cap (not the residents' money) is why the selected item is not taken now. */
+  const capBlocksSelected = Boolean(
+    selected && payoutCapped && (payout?.left_today ?? 0) < selected.unit_price,
+  );
   const xpOn = Boolean(xpInfo && xpInfo.daily_cap > 0);
   const xpGain = selected && xpInfo ? guildXpPreview(marks, selected.xp_rate, xpInfo) : 0;
   const lowerXpRate = Boolean(selected && xpInfo && selected.xp_rate < xpInfo.per_mark);
@@ -229,6 +235,30 @@ const GuildModal = ({ npcId, npcName, npcAvatar, onClose }: GuildModalProps) => 
             </div>
           )}
 
+          {/* FEAT-226: daily allowance of guild marks */}
+          {view.working && payout && payoutCapped && (
+            <div
+              className={`rounded-card border px-3 py-2 text-xs sm:text-sm ${
+                (payout.left_today ?? 0) <= 0
+                  ? 'border-gold/30 bg-gold/[0.06] text-white/80'
+                  : 'border-white/15 bg-white/[0.03] text-white/70'
+              }`}
+            >
+              {(payout.left_today ?? 0) <= 0 ? (
+                <span>
+                  Гильдия сегодня больше не платит вам: дневной лимит {format(payout.daily_cap)} исчерпан. Новые
+                  сутки — в 03:00 МСК.
+                </span>
+              ) : (
+                <span>
+                  Сегодня гильдия заплатит вам ещё до{' '}
+                  <span className="text-gold font-medium">{format(payout.left_today ?? 0)}</span> (лимит{' '}
+                  {format(payout.daily_cap)} в сутки, новые сутки — в 03:00 МСК).
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Orders */}
           {view.working && (
             <section className="flex flex-col gap-2">
@@ -328,7 +358,9 @@ const GuildModal = ({ npcId, npcName, npcAvatar, onClose }: GuildModalProps) => 
 
               {selected.max_accept === 0 && (
                 <p className="text-white/50 text-xs">
-                  Сейчас гильдия не может принять этот товар — у жителей не хватает денег. Загляните после пересчёта.
+                  {capBlocksSelected
+                    ? `Остатка дневного лимита выплат гильдии (${format(payout?.left_today ?? 0)}) не хватит даже на 1 шт. Новые сутки — в 03:00 МСК.`
+                    : 'Сейчас гильдия не может принять этот товар — у жителей не хватает денег. Загляните после пересчёта.'}
                 </p>
               )}
               {selected.max_accept > 0 && qty > selected.max_accept && (

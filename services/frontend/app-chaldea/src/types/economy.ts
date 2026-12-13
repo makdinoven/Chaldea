@@ -648,6 +648,8 @@ export interface EconSimParams {
   guild_xp_per_mark: number;
   guild_xp_per_mark_merchant_items: number;
   guild_xp_daily_cap: number;
+  /** FEAT-226: max marks one character earns from guild orders per day (from 03:00 MSK); 0 = no limit */
+  guild_marks_daily_cap: number;
   /* FEAT-194 social classes and the wealth norm (feature file 3.14) — older backends may not send them yet */
   classes_enabled: number;
   class_norm_days_poor: number;
@@ -1708,6 +1710,15 @@ export interface GuildXpInfo {
   multiplier: number;
 }
 
+/** FEAT-226: the character's daily allowance of guild-order marks (the day starts at 03:00 MSK). */
+export interface GuildPayoutInfo {
+  /** 0 = no limit */
+  daily_cap: number;
+  used_today: number;
+  /** null when there is no limit */
+  left_today: number | null;
+}
+
 export interface GuildView {
   npc_id: number;
   npc_name: string;
@@ -1720,6 +1731,8 @@ export interface GuildView {
   offers: GuildOffer[];
   refused: GuildRefused[];
   xp: GuildXpInfo;
+  /** FEAT-226 — older backends may not send it */
+  payout?: GuildPayoutInfo | null;
   wallet: number;
   /** FEAT-197: NPC reputation gate / «Вне закона» (then `working` is false too) */
   reputation_lock?: string | null;
@@ -1762,6 +1775,7 @@ export interface GuildAdminParams {
   guild_xp_per_mark: number;
   guild_xp_per_mark_merchant_items: number;
   guild_xp_daily_cap: number;
+  guild_marks_daily_cap: number;
 }
 
 export interface GuildAdminTotals {

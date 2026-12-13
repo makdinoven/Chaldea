@@ -147,8 +147,8 @@ class ShipCreate(BaseModel):
     crew_slots: int = Field(2, ge=_R.CREW_SLOTS_RANGE[0], le=_R.CREW_SLOTS_RANGE[1])
     boarding_minutes: int = Field(30, ge=_R.BOARDING_MINUTES_RANGE[0], le=_R.BOARDING_MINUTES_RANGE[1])
     zone_minutes: int = Field(10, ge=_R.ZONE_MINUTES_RANGE[0], le=_R.ZONE_MINUTES_RANGE[1])
-    fare_base: int = Field(10, ge=_R.FARE_RANGE[0], le=_R.FARE_RANGE[1])
-    fare_per_zone: int = Field(5, ge=_R.FARE_RANGE[0], le=_R.FARE_RANGE[1])
+    fare_base: int = Field(2, ge=_R.FARE_RANGE[0], le=_R.FARE_RANGE[1])        # FEAT-226: was 10
+    fare_per_zone: int = Field(1, ge=_R.FARE_RANGE[0], le=_R.FARE_RANGE[1])    # FEAT-226: was 5
     is_loop: bool = False
     is_active: bool = True
     stops: List[StopIn] = Field(..., min_items=_R.STOPS_RANGE[0], max_items=_R.STOPS_RANGE[1])

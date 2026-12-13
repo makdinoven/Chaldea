@@ -2166,6 +2166,7 @@ ECON_SIM_PARAM_BOUNDS: Dict[str, tuple] = {
     "guild_xp_per_mark": (0.0, 10.0),
     "guild_xp_per_mark_merchant_items": (0.0, 10.0),
     "guild_xp_daily_cap": (0, 1_000_000),
+    "guild_marks_daily_cap": (0, 1_000_000),
     # FEAT-194 social classes and the wealth norm
     "classes_enabled": (0, 1),
     "class_norm_days_poor": (0.0, 365.0),
@@ -2207,7 +2208,7 @@ ECON_SIM_INT_PARAMS = frozenset({
     "caravan_sea_wait_hours", "caravan_no_path_abstract",
     "customs_enabled", "customs_inspection_minutes", "customs_caravan_stealth", "customs_alert_minutes",
     "customs_seizure_fame", "customs_smuggling_wanted_points",
-    "guild_enabled", "guild_min_order_value", "guild_xp_daily_cap",
+    "guild_enabled", "guild_min_order_value", "guild_xp_daily_cap", "guild_marks_daily_cap",
     "classes_enabled",
 })
 
@@ -2653,6 +2654,7 @@ class EconSimParamsIn(BaseModel):
     guild_xp_per_mark: Optional[float] = None
     guild_xp_per_mark_merchant_items: Optional[float] = None
     guild_xp_daily_cap: Optional[int] = None
+    guild_marks_daily_cap: Optional[int] = None
     classes_enabled: Optional[int] = None
     class_norm_days_poor: Optional[float] = None
     class_norm_days_middling: Optional[float] = None
@@ -3780,6 +3782,13 @@ class GuildXpInfo(BaseModel):
     multiplier: float                            # quest XP book
 
 
+class GuildPayoutInfo(BaseModel):
+    """FEAT-226: per-character daily cap on guild-order marks (UTC day = from 03:00 MSK)."""
+    daily_cap: int                               # 0 = no limit
+    used_today: int
+    left_today: Optional[int]                    # null when there is no limit
+
+
 class GuildView(BaseModel):
     npc_id: int
     npc_name: str
@@ -3792,6 +3801,7 @@ class GuildView(BaseModel):
     offers: List[GuildOfferOut]
     refused: List[GuildRefusedOut]
     xp: GuildXpInfo
+    payout: Optional[GuildPayoutInfo] = None     # FEAT-226
     wallet: int
     reputation_lock: Optional[str] = None        # FEAT-197 NPC gate / «Вне закона» (then working = false)
 
@@ -3820,6 +3830,7 @@ class GuildParamsOut(BaseModel):
     guild_xp_per_mark: float
     guild_xp_per_mark_merchant_items: float
     guild_xp_daily_cap: int
+    guild_marks_daily_cap: int
 
 
 class GuildTotalsOut(BaseModel):

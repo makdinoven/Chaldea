@@ -210,6 +210,8 @@ class SimParams:
     guild_xp_per_mark: float = 0.1            # XP per mark paid for an item no merchant of the region sells
     guild_xp_per_mark_merchant_items: float = 0.05  # XP per mark paid for an item a merchant of the region sells
     guild_xp_daily_cap: int = 200             # max base guild XP per character per UTC day; 0 = guild XP off
+    # FEAT-226: max marks one character earns from guild orders per UTC day (= 03:00 MSK); 0 = no limit
+    guild_marks_daily_cap: int = 40
     # FEAT-194 social classes and the wealth norm (3.14). Not in a seed either.
     classes_enabled: int = 1                  # 0 = the whole class layer off (pre-FEAT-194 math, norm = purse_start_days)
     class_norm_days_poor: float = 3.0         # wealth norm of a resident: days of his class's needs at base prices
