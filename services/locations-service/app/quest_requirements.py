@@ -8,8 +8,9 @@ and ``quest_prerequisites`` (``quest_requirements``); dialogue options store the
 Kinds (params):
     quest_completed  {quest_id}                         — at least one ``completed`` row of that quest
     min_level        {level}                            — ``characters.level`` >= level
-    reputation_tier  {tier, region_id?, npc_id?}        — reputation tier in the region (no region_id: the
-                                                          region of ``npc_id``'s location = the quest giver)
+    reputation_tier  {tier, region_id?, npc_id?, board_id?} — reputation tier in the region (no region_id: the
+                                                          region of the quest anchor = ``npc_id``'s location,
+                                                          else ``board_id``'s location, FEAT-222)
     fame_tier        {tier}                             — fame tier (fame never decays)
   dialogue conditions only (FEAT-220):
     quest_active     {quest_id}                         — an ``active`` row of that quest
@@ -48,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import fame_read
 import party_read
+import quest_anchor
 import reputation_core as rc
 import reputation_read
 
@@ -183,6 +185,10 @@ class RequirementContext:
         self._rep_tiers: Optional[List[rc.Tier]] = None
         self._rep_values: Dict[int, int] = {}
         self._npc_regions: Dict[int, Optional[int]] = {}
+        self._board_regions: Dict[int, Optional[int]] = {}  # FEAT-222
+        self._anchor_regions: Dict[tuple, Optional[int]] = {}  # FEAT-223 (by AnchorRef)
+        self._location: Optional[int] = None
+        self._location_read = False
         # FEAT-220 (dialogue conditions)
         self._active: Optional[Dict[int, Tuple[int, Optional[int]]]] = None
         self._endings: Optional[set] = None
@@ -349,6 +355,43 @@ class RequirementContext:
             self._npc_regions[npc_id] = await reputation_read.location_region(self.session, location_id)
         return self._npc_regions[npc_id]
 
+    async def quest_region(self, npc_id: Optional[int], board_id: Optional[int] = None) -> Optional[int]:
+        """FEAT-222 D5: region of the quest anchor — the NPC's region when an NPC is given (exactly
+        `npc_region`), else the board location's region (cached per board), else None."""
+        if npc_id:
+            return await self.npc_region(npc_id)
+        if not board_id:
+            return None
+        board_id = int(board_id)
+        if board_id not in self._board_regions:
+            location_id = await quest_anchor.anchor_location_id(self.session, None, board_id)
+            self._board_regions[board_id] = await reputation_read.location_region(self.session, location_id)
+        return self._board_regions[board_id]
+
+    async def character_location(self) -> Optional[int]:
+        """FEAT-223: the character's current location (read once)."""
+        if not self._location_read:
+            row = (await self.session.execute(
+                text("SELECT current_location_id FROM characters WHERE id = :id"),
+                {"id": self.character_id})).first()
+            self._location = int(row[0]) if row is not None and row[0] is not None else None
+            self._location_read = True
+        return self._location
+
+    async def anchor_region(self, params: dict) -> Optional[int]:
+        """FEAT-223 D15: region of the quest anchor carried by the params — item / place quests through
+        ``quest_anchor.AnchorRef`` (an item quest turned in from the journal and not taken yet judges the
+        character's current location), everything else exactly as ``quest_region`` (FEAT-222)."""
+        ref = quest_anchor.ref_from_params(params)
+        if ref is None:
+            return await self.quest_region(params.get("npc_id"), params.get("board_id"))
+        if quest_anchor.item_needs_row_anchor(ref) and ref.row_anchor_location_id is None:
+            ref = ref._replace(row_anchor_location_id=await self.character_location())
+        if ref not in self._anchor_regions:
+            location_id = await quest_anchor.anchor_location(self.session, ref)
+            self._anchor_regions[ref] = await reputation_read.location_region(self.session, location_id)
+        return self._anchor_regions[ref]
+
 
 def _naive_utc(value) -> Optional[datetime]:
     """A DATETIME column value (aiomysql: datetime; SQLite: ISO string) as naive UTC, None when unreadable."""
@@ -474,7 +517,7 @@ async def _eval_reputation_tier(ctx: RequirementContext, params: dict, dialogue:
     code = params.get("tier")
     if not code:
         return None
-    region_id = params.get("region_id") or await ctx.npc_region(params.get("npc_id"))
+    region_id = params.get("region_id") or await ctx.anchor_region(params)
     if not region_id:
         return None  # a quest giver / dialogue NPC without a region = no reputation gate (FEAT-197)
     tiers = await ctx.reputation_tiers()
@@ -587,8 +630,13 @@ def quest_requirements(quest, prerequisite_ids: Sequence[int]) -> List[Requireme
     requirements = [Requirement(REQ_MIN_LEVEL, {"level": quest.min_level or MIN_LEVEL_FLOOR})]
     requirements += [Requirement(REQ_QUEST_COMPLETED, {"quest_id": int(q)}) for q in prerequisite_ids]
     if quest.min_reputation_tier:
+        # FEAT-223 D15: the anchor of every source (npc / board params unchanged)
+        anchor = quest_anchor.ref_params(quest_anchor.anchor_ref(quest))
         requirements.append(Requirement(REQ_REPUTATION_TIER, {"tier": quest.min_reputation_tier,
-                                                              "npc_id": quest.npc_id}))
+                                                              "npc_id": quest.npc_id,
+                                                              "board_id": getattr(quest, "board_id", None),
+                                                              **{k: v for k, v in anchor.items()
+                                                                 if k not in ("npc_id", "board_id")}}))
     if quest.min_fame_tier:
         requirements.append(Requirement(REQ_FAME_TIER, {"tier": quest.min_fame_tier}))
     return requirements

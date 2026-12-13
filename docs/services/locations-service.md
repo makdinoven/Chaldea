@@ -376,6 +376,10 @@ character-attributes-service, inventory-service и skills-service:
 | GET | `/locations/quests/active` | Журнал заданий и прогресс целей. Гейт владельца |
 | GET | `/locations/quests/completed` | FEAT-219. История выполненных заданий (страницы). Гейт владельца |
 | GET | `/locations/npcs/{npc_id}/turn-ins` | FEAT-219. Что персонаж может сдать этому НПС. Гейт владельца |
+| GET | `/locations/{location_id}/boards`, `/locations/boards/{board_id}/quests`, `/locations/boards/{board_id}/turn-ins` | FEAT-222. Доски объявлений, заметки и сдача у доски для персонажа. Гейт владельца |
+| GET | `/locations/quests/readable-items`, `/locations/quests/items/{item_id}/read`, `/locations/{location_id}/discoveries` | FEAT-223. Записки, которые открывают задания, чтение записки (только держателю — предмет в сумке), находки локации. Гейт владельца |
+| GET | `/locations/quests/offers` | FEAT-224. Предложения заданий от ГМа («Летописец»). Гейт владельца |
+| POST | `/locations/quests/{character_quest_id}/objectives/{objective_id}/answer` | FEAT-225. Ответ на загадку — JWT + владелец персонажа (см. «Книги и загадки») |
 | GET | `/locations/action-gate/status` | Открытые гейты персонажа на локации (какие посты-намерения он уже написал). Раньше маршрут был помечен «Public (FEAT-145 v2)» — теперь гейт владельца |
 | GET | `/locations/npcs/{npc_id}/dialogue` | Без `character_id` дерево диалога публично. С `character_id` проверка гейта отвечает «есть ли у этого персонажа пост-намерение» — гейт владельца. **FEAT-218:** для своего персонажа ответ содержит `deliveries[]` (доставки по заданиям этому НПС). **FEAT-220:** ответы с условиями / веткой — только с `character_id` (скрыты или `locked` + `locked_reason`) |
 | POST | `/locations/npcs/{npc_id}/dialogue/{node_id}/action` | FEAT-218. Выполняет действие реплики на сервере (см. «Ремонт квестов — действия диалога») |
@@ -497,6 +501,13 @@ Country -> Region -> District -> Location
   - **Вытеснение:** после каждой вставки `evict_drafts` оставляет персонажу 10 самых свежих строк по `updated_at`, остальные удаляет. Вытеснить может и живой черновик другой локации — это корректно: он по определению самый давно не трогавшийся из десяти.
   - Удаление локации уносит её черновики каскадом; удаление персонажа — через D7 (FK на `characters` в этом сервисе нет ни у одной таблицы).
 - **quests** (FEAT-197, миграция `054_reputation_gates`) — добавлены `reputation_reward` INT NULL и `min_reputation_tier` VARCHAR(20) NULL; FEAT-199 (миграция `056_quest_fame`) — `min_fame_tier` VARCHAR(20) NULL и `fame_reward` INT NULL (см. «Слава»); **house_plots** — `min_reputation_tier` VARCHAR(20) NULL (см. «Региональная репутация»)
+- **quest_boards** (FEAT-222, миграция `068_quest_boards`) - id INT PK AI, location_id BIGINT NOT NULL (FK `Locations.id` **CASCADE** `fk_quest_boards_location`), name VARCHAR(100), description VARCHAR(500) NULL, is_active TINYINT(1) DEFAULT 1, access_conditions JSON NULL (условия доступа в формате условий диалога, NULL = открыта), faction_id / min_faction_rank_id INT NULL (таблицы character-service, без FK), sort_order INT DEFAULT 0, created_at; индекс `ix_quest_boards_location (location_id, sort_order)`. **quests** + `source_type` VARCHAR(10) DEFAULT 'npc', `board_id` INT NULL (`ix_quests_board` держит `fk_quests_board` → quest_boards **SET NULL**), `customer_text` VARCHAR(120) NULL, `customer_npc_id` INT NULL (без FK), `notice_style` / `seal_color` VARCHAR(10) NULL; `npc_id` стал NULL-able (см. «Доски объявлений»)
+- **FEAT-223, миграция `069_quest_items_places`**: **quests** + `consume_source_item` TINYINT(1) DEFAULT 1, `place_location_id` BIGINT NULL (`ix_quests_place_location` держит `fk_quests_place_location` → Locations **SET NULL**), `discovery_text` TEXT NULL, `discovery_hidden_until_met` TINYINT(1) DEFAULT 1, `turn_in_board_id` INT NULL (`ix_quests_turn_in_board` держит `fk_quests_turn_in_board` → quest_boards **SET NULL**); **character_quests** + `anchor_location_id` BIGINT NULL, `source_item_id` INT NULL (без FK); **quest_source_items** (id, quest_id → quests CASCADE `ix_quest_source_items_quest`, item_id INT UNIQUE `uq_quest_source_items_item`, без FK на items); **character_quest_discoveries** (PK character_id + quest_id → quests CASCADE, `ix_cqd_quest`, notified_at, dismissed_at); **quest_item_takes** (журнал «забрать записку»: op_key CHAR(36) UNIQUE, character_id, quest_id без FK, item_id, status, character_quest_id, last_error, created_at, updated_at; `ix_qit_character_status`). См. «Задания из предметов и мест»
+- **FEAT-225, миграция `071_riddle_attempts`**: **character_quest_progress** + `attempts_used` INT NOT NULL DEFAULT 0,
+  `last_attempt_at` DATETIME NULL (попытки загадки; групповой прогон считает на строке с наименьшим id). Откат:
+  цели `riddle` → `custom` (params с ответами стираются, модератор отмечает вручную), обе колонки удаляются.
+  См. «Книги и загадки»
+- **FEAT-224, миграция `070_quest_assignments`**: **quest_assignments** (выдачи ГМа = предложения + аудит: id BIGINT, quest_id BIGINT NULL → quests **SET NULL** `fk_qa_quest` / `ix_qa_quest`, quest_title VARCHAR(255) — снимок, character_id INT (цель; групповое — лидер), requested_character_id INT NULL (кого выбрал ГМ при переадресации лидеру), mode VARCHAR(10) offer|direct, ignore_requirements TINYINT(1), message VARCHAR(500) NULL, status VARCHAR(20) offered|accepted|declined|revoked|failed_to_assign, fail_reason VARCHAR(255) NULL, character_quest_id BIGINT NULL, assigned_by_user_id INT, revoked_by_user_id INT NULL, created_at / responded_at / revoked_at DATETIME (naive UTC), open_slot — STORED-колонка (1 пока `offered`) + `UNIQUE uq_quest_assignments_open (character_id, quest_id, open_slot)` = одно открытое предложение на пару; `ix_qa_character_status`, `ix_qa_created`; FK на персонажей/пользователей нет); **character_quests** + `assignment_id` BIGINT NULL (без FK, `ix_cq_assignment`). Откат выключает персональные задания (`is_active = 0`). См. «Персональные задания от ГМа»
 - **npc_shop_items** - id, npc_id (cross-service, без FK), item_id (без FK), buy_price, sell_price, stock (NULL = без ограничений), is_active, created_at, **restock_target**, **origin** (admin/player), **updated_at**; `UNIQUE (npc_id, item_id)` (FEAT-183, миграция 053 — см. «Торговцы НПС»)
 - **gathering_nodes** (FEAT-128) - id, location_id (FK Locations CASCADE), node_name, category enum(ore/herb/wood/ingredient; ingredient — FEAT-165, миграция 043), result_item_id (cross-service, no FK), result_quantity_per_gather, stamina_per_gather, daily_bank_max, current_bank, allow_concurrent_gather, depleted_at, restore_at (= depleted_at+24h), is_enabled, created_at, updated_at
 - **gathering_sessions** (FEAT-128) - id, node_id (FK gathering_nodes CASCADE), character_id, tool_inventory_item_id (nullable, no FK), tool_item_id, tool_durability_at_start, started_at, complete_at, effective_speed/double/stamina_bonus_pct (snapshot), stamina_paid, base_quantity, skill_slug, status enum(active/completed/cancelled/interrupted_by_battle/inventory_full), finished_at, result_quantity, xp_awarded, rank_up_to
@@ -1677,7 +1688,7 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
   | Тип | Ключи `params` |
   |---|---|
   | `kill_mob`, `kill_mob_any`, `kill_mob_tier`, `defeat_npc`, `defeat_any` | `location_id` **или** `region_id` (не оба) |
-  | `rp_post` | `min_chars` 300..20000 (по умолчанию 300, сохраняется всегда), `intent` ∈ намерения поста (`combat`, `pvp`, `gathering`, `dungeon`, `npc_dialogue`, `caravan`), `intent_target_id` (только вместе с `intent`, не проверяется на существование) |
+  | `rp_post` | `min_chars` 300..20000 (по умолчанию 300, сохраняется всегда), `intent` ∈ намерения поста (`combat`, `pvp`, `gathering`, `dungeon`, `npc_dialogue`, `caravan`, `board` — FEAT-222, без цели), `intent_target_id` (только вместе с `intent`, не проверяется на существование) |
   | `craft_item` | `profession_id` |
   | `gather_resource` | `skill_slug` ∈ `mining` / `herbalism` / `woodcutting` / `foraging` |
   | `escort_caravan` | `from_region_id`, `to_region_id` |
@@ -2102,3 +2113,273 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
   **Админ** (`GET /admin/quests/{id}/progress`): у держателя + `party_leader_character_id`, `party_participants:
   [{character_id, name, status}]`.
 - Тесты: `tests/test_quest_party.py`.
+
+## Доски объявлений — фундамент (FEAT-222, миграция 068, задача #1)
+
+- **Миграция `068_quest_boards`** (revises `067_quest_fail_party_c`, идемпотентна, без бэкфилла): таблица
+  `quest_boards` (см. «Таблицы БД»), `quests.npc_id` → NULL (индекс `ix_quests_npc_id` сохранён), новые колонки
+  `quests.source_type` ('npc' | 'board', DEFAULT 'npc' — все существующие задания остаются заданиями жителей),
+  `board_id` (+ `ix_quests_board`, FK `fk_quests_board` SET NULL — только на MySQL), `customer_text`,
+  `customer_npc_id`, `notice_style` ('plain' | 'wanted' | 'seal', NULL = по умолчанию при чтении), `seal_color`
+  (палитра `red|black|green|blue|gold|purple`, NULL = красная). Без ENUM. `turn_in_mode` VARCHAR(10) вмещает
+  `'board'`. Откат (с потерями): `turn_in_mode 'board'` → `'journal'`, задания без выдающего НПС получают
+  `npc_id = 0` (осиротевшие, невидимые), FK → индекс → колонки, `npc_id` снова NOT NULL, таблица досок удаляется.
+- **Источник задания** (D1): `source_type='npc'` ⇒ `npc_id` обязателен, доски и заказчика нет; `source_type='board'`
+  ⇒ `npc_id` принудительно NULL, `board_id` = доска (NULL только после удаления доски — «без источника»).
+  Заказчик (`customer_text` ≤120 + необязательный `customer_npc_id`, только ссылка) — только у заданий с доски.
+- **Якорь задания** — `app/quest_anchor.py`: `anchor_location_id(session, npc_id, board_id)` (локация выдающего
+  НПС, иначе локация доски — даже выключенной, иначе None) и `anchor_region_id`. Через него считаются регион
+  требования `min_reputation_tier` (`RequirementContext.quest_region`, параметр `board_id` у записи
+  `reputation_tier`), регион условий провала по репутации (`quest_failure.*(…, board_id)`), казна, из которой
+  платится золото (`main._quest_reward_location`), и регион репутации за задание
+  (`reputation_read.quest_reward_region(…, board_id=)`; без якоря — локация персонажа, как раньше).
+- **Сдача `'board'`** (D6, только у заданий с доски): `resolve_turn_ins` возвращает `mode='board'`, пока доска
+  задания существует и включена (`board_id`, `board_name`, `location_id/_name` = локация доски), иначе — журнал
+  (`available=False`, подсказка админу). Задание с доски в режиме «у НПС» обязано иметь `turn_in_npc_id`; без него —
+  журнал (никакого `int(None)`). `journal_turn_in_fields` + `turn_in_board_id/_name`; `turn_in_wrong_place_message`
+  для доски: «Сдать это задание можно на доске «X» (Локация)». Проверка места при сдаче у доски — задача #2.
+- **Админка заданий** (`QuestCreate` / `QuestUpdate`): `source_type`, `npc_id` (в PUT — перенос к другому жителю),
+  `board_id`, `customer_text`, `customer_npc_id`, `notice_style` (''/null = авто), `seal_color`. Перекрёстные
+  проверки в crud по **итоговому** состоянию (PUT = сохранённое + правка), 400 по-русски: «Укажите жителя, который
+  выдаёт задание», «Житель, выдающий задание, не найден» (только при смене жителя), «Укажите доску объявлений» /
+  «Доска объявлений не найдена» (при создании / переносе), «У задания жителя не бывает доски…», «Заказчик
+  указывается только у задания с доски», «Житель-заказчик не найден», «Сдача у доски возможна только для задания с
+  доски», «Для задания с доски укажите НПС для сдачи», «Для задания с доски укажите получателя доставки» (`deliver`
+  без `target_npc_id`, включая задачи этапов). `QuestRead` + `source_type, board_id, board_name, customer_*,
+  notice_style, seal_color, effective_notice_style` (вид по умолчанию: `wanted`, если главная цель — `kill_mob` с
+  конкретным мобом; главная цель = первая задача первого этапа или бесэтапного задания); `QuestListItem` +
+  `source_type, board_id, board_name, customer_text`. `GET /admin/quests` + фильтры `board_id`, `source=npc|board|none`
+  (`none` — задания с доски без доски). Подсказки: «Доска удалена — задание без источника, игрокам не видно»,
+  «Доска выключена — задание не видно игрокам» (при сдаче у доски — «…взятые задания сдаются из журнала»),
+  «Сдача у НПС: не выбран НПС для сдачи», «Выдаётся в диалоге жителя — после переноса на доску действие «выдать
+  задание» не сработает» (D10; само действие `give_quest` по-прежнему только для заданий этого жителя).
+- **Админка досок** (доска — объект локации, новых разрешений нет):
+  `GET /locations/admin/locations/{location_id}/boards` (`locations:read`, включая выключенные, + `quests_count`,
+  `active_quests_count`), `POST /locations/admin/locations/{location_id}/boards` (`locations:update`,
+  `QuestBoardWrite`; 404 «Локация не найдена»), `PUT /locations/admin/boards/{board_id}` (`locations:update`,
+  `QuestBoardUpdate` — частичное), `DELETE /locations/admin/boards/{board_id}` (`locations:update`) →
+  `{"detail": "Доска удалена", "detached_quests": n}`: задания доски остаются (`board_id = NULL`), взятые сдаются из
+  журнала. Условия доступа — до 10 записей формата условий диалога (дубли схлопываются, `[]` = NULL, ссылки на
+  задания / этапы / предметы / регионы проверяются, 422); фракция + звание — как у заданий (FEAT-205).
+- **Журнал / история** (аддитивно): `ActiveQuestRead.npc_id` NULL-able + `source_type, board_id, board_name,
+  board_location_id, board_location_name, customer_text, turn_in_board_id, turn_in_board_name`;
+  `CompletedQuestRead` + `source_type, board_name, customer_text`; `TurnInOffer` + `board_id, board_name`.
+- **Уведомления** (`quest_notify`): без `int(None)` для заданий без выдающего НПС; «можно сдать» у доски — «Задание
+  «X» можно сдать на доске «Д» (Локация)»; «Доступно новое задание «X» — на доске «Д» (Локация)» (задание с
+  выключенной / удалённой доски не объявляется).
+  Тесты фундамента: `tests/test_quest_boards_foundation.py`.
+
+## Доски объявлений — игровая сторона (FEAT-222, задача #2, без миграции)
+
+- **Намерение поста `board` («Изучить доску»)** — **без цели**, на всю локацию (D7): `crud.GATED_POST_TYPES`,
+  `GATE_SYMBOL_COST["board"] = 500`, `GATE_LABELS["board"] = "изучения доски"`, `crud.TARGETLESS_GATE_TYPES =
+  {"board"}`. `normalize_gates` / путь правки поста (`crud.gate_targets`) отбрасывают присланные цели → `targets: []`,
+  `validate_gate_shape` не требует цели, стоимость `500 × max(1, 0) = 500`, `create_action_gates` пишет одну строку
+  `action_gates(action_type='board', target_ref=NULL)`. Свежесть — как у всех гейтов (открыт, пока персонаж в
+  локации), гейт проверяется и **не расходуется**. Повторная заявка на `board` к посту, где он уже есть / ждёт
+  модерации, → 400 «Гейт на эту цель уже есть в посте». Очередь модерации (`_GATE_TARGET_KIND["board"] = None`)
+  показывает цель «Все доски объявлений локации — без цели». `schemas.QUEST_RP_POST_INTENTS` += `board`
+  (`rp_post` с `intent: board` и `intent_target_id` → 400 «У этого намерения нет цели»). Статус для UI —
+  существующий `GET /action-gate/status` (`{"board": [null]}`). Других списков намерений в backend нет
+  (character-service знает только константу `npc_dialogue`).
+- **Доступ к доске** (D4) — `crud.board_access(session, character_id, boards)` → `{board_id: BoardAccess(locked,
+  locked_reason, requirements)}`: сначала гейт фракции (`faction_read.quest_faction_gates`; секретная фракция —
+  только «Закрыто», без имени), затем `access_conditions` движком условий диалога (`evaluate(..., dialogue=True)`;
+  `reputation_tier` без `region_id` судится по региону локации доски). Закрытая доска видна с замком, заметок не
+  отдаёт.
+- **Карточки** — `crud._quest_cards` (вынесено из `get_available_quests_for_npc`, вывод списка НПС не изменился);
+  карточка доски = карточка НПС + `source_type`, `board_id`, `customer {text, npc_id, npc_name}` (`text` = подпись:
+  `customer_text` → имя НПС-заказчика → имя доски), `notice {style, style_is_default, seal_color, wanted}` (стиль —
+  сохранённый или авто D3; `seal_color` только у `seal`, NULL = `red`; `wanted {mob_id, name, avatar, tier}` из
+  `mob_templates` одним запросом, только у `wanted` с главной целью `kill_mob`), `turn_in_board_id/_name`,
+  `turn_in_location_id/_name`.
+
+| Метод | Путь | Контракт |
+|-------|------|----------|
+| GET | `/locations/{location_id}/boards?character_id=` | Гейт владельца (+ `_refresh_quests`). `{location_id, gate_open, boards: [{id, name, description, sort_order, locked, locked_reason, requirements: [{kind, text, met}], notes_count, ready_turn_ins}]}` — только включённые доски (`sort_order`, id). `notes_count` = заметки, которые доска покажет персонажу (секретные фракционные скрыты); `ready_turn_ins` = готовые к сдаче у этой доски. 404 «Локация не найдена» |
+| GET | `/locations/boards/{board_id}/quests?character_id=` | Гейт владельца. `{board: <как в списке>, location_id, location_name, gate_open, quests: [карточка доски]}`; `quests = []` без поста «Изучить доску» или на закрытой доске. 404 «Доска не найдена» (нет / выключена) |
+| GET | `/locations/boards/{board_id}/turn-ins?character_id=` | Гейт владельца. `List[TurnInOffer]` (+ `board_id`, `board_name`) — активные задания персонажа со сдачей у этой доски (готовые и что не хватает). Без проверки гейта. 404 «Доска не найдена» |
+| POST | `/locations/quests/{quest_id}/accept` | Тело `{character_id, board_id?}`. Задание с доски: доска удалена / выключена / задание неактивно → 404 «Квест не найден или неактивен»; без `board_id` или другая доска → 409 «Это задание берут на доске «X» (Локация)»; персонаж не в локации доски → 403 «Вы не у этой доски»; нет поста → 403 «Нужен пост-намерение «Изучить доску» в этой локации»; доступ к доске → 403 (текст фракции / «Закрыто» / «Нужно: …»). Проверяется у вызывающего (для группового — лидер; не-лидер у доски → 403 «Групповое задание берёт лидер отряда»), участники отряда — как раньше. `board_id` у задания жителя → 409 «Это задание выдаёт житель». Задание жителя без `board_id` — без изменений |
+| POST | `/locations/quests/{quest_id}/complete` | Тело + `board_id?`. Действующая сдача `board`: `board_id` ≠ доска задания → 409 «Сдать это задание можно на доске «X» (Локация)», затем `_require_board_gate` (403 «Вы не у этой доски» / «Нужен пост-намерение…»); условия доступа доски **не** перепроверяются. Выключенная / удалённая доска → сдача из журнала |
+| GET | `/locations/{location_id}/client/details` | + `boards: [{id, name, description}]` — включённые доски (публично, без контекста персонажа), по ним фронт показывает вкладку «Доска» |
+
+  Тесты: `tests/test_quest_boards_player.py`.
+
+## Задания из предметов и мест (FEAT-223, миграция 069, задача #1)
+
+Ещё два источника заданий кроме жителя и доски: **предмет** (`source_type='item'`, «записка») и **место**
+(`'place'`, «находка»). Вся механика заданий (требования, цепочки, этапы, сроки, провал, групповые, награды на
+выбор, сдача) работает без изменений. Новый модуль `quest_sources.py` — игровая сторона; HTTP к inventory-service
+остаётся в `main` (`_take_items_from_bag`, `_give_item_to_bag`) и передаётся туда функциями.
+
+- **Источник — явный выбор из 4** (`schemas.QUEST_SOURCES`, ошибка схемы «Источник: npc, board, item или place»);
+  нигде больше нет «всё, что не житель, — доска». `crud.validate_quest_source` проверяет итоговое состояние (create
+  и слитый PUT): **item** — ≥1 предмет (`source_item_ids`, ≤20, дубли схлопываются; 400 «Выберите хотя бы один
+  предмет», «Предмет #N не найден», «Предмет «X» уже открывает задание «Y»» — один предмет открывает одно задание,
+  `quest_source_items.item_id UNIQUE`); **place** — локация (400 «Выберите локацию находки» / «Локация находки не
+  найдена») и текст сцены (400 «Опишите, что замечает персонаж», ≤2000). У item / place `npc_id`, `board_id`,
+  заказчик, вид записки принудительно NULL. Переключение источника чистит данные старого (ссылки на предметы
+  удаляются, место / текст сбрасываются, флаг скрытности → 1); взятые строки не трогаются.
+- **Сдача у доски для любого источника** (`quests.turn_in_board_id`): действующая доска сдачи =
+  `turn_in_board_id`, иначе собственная доска задания с доски (`crud.effective_turn_in_board_id`, SQL
+  `crud.EFFECTIVE_TURN_IN_BOARD_SQL`). Режим `board` требует доску (400 «Выберите доску для сдачи», «Доска для
+  сдачи не найдена»; задание с доски без своей доски по-прежнему редактируется как есть); `turn_in_board_id`
+  хранится только в режиме `board`. Сдача у НПС у задания без жителя требует `turn_in_npc_id` (400 «Для задания без
+  жителя-источника укажите НПС для сдачи»), доставка — получателя («…укажите получателя доставки»). Удаление доски
+  обнуляет `turn_in_board_id` (взятые сдаются из журнала). Используется в `resolve_turn_ins`, офферах доски,
+  `ready_turn_ins`, проверке сдачи и пуше «можно сдать».
+- **Якорь края** (`quest_anchor.AnchorRef` / `anchor_ref` / `anchor_location` / `anchor_region`): житель / доска —
+  как раньше; место — `place_location_id`; предмет — локация НПС сдачи / доски сдачи, при сдаче из журнала —
+  `character_quests.anchor_location_id` (локация персонажа, у группы — лидера, **в момент взятия**; до взятия —
+  текущая локация). Через якорь идут: гейт `min_reputation_tier` (`RequirementContext.anchor_region`), условия
+  провала по репутации (`quest_failure`, SQL читает новые поля), казна золота (`main._quest_reward_location`),
+  край репутации за сдачу (`reputation_read.quest_reward_region(..., anchor=)`).
+- **Взятие закрыто** (`main._require_source_take`): обычный `POST /quests/{id}/accept` для item → 409 «Это задание
+  можно взять, только прочитав записку», для place → 409 «Это задание можно взять только на месте находки» (и с
+  `board_id`). Житель без `board_id` — без изменений. Общий хвост взятия — `main._accept_and_notify` (ответ
+  `{detail, character_quest_id, party}` у всех маршрутов одинаковый).
+- **Записка, журнал «забрать записку»** (`quest_item_takes`): `POST /quests/items/{item_id}/take` → владелец,
+  блокировка активности, добор незавершённых возвратов, предмет в сумке (404 «Предмет не найден в сумке» —
+  проверяется первым, одинаково для связанных и несвязанных предметов), связь (404 «Эта записка не открывает
+  задания»), `crud.accept_preflight` (обычные отказы не трогают записку); если
+  `consume_source_item` — строка `taking` (коммит) → забрать 1 шт. ключом `quest_item_take:{op_key}` (нехватка →
+  `not_taken` + 400; 502 → строка остаётся `taking`) → `accept_quest` (пишет `source_item_id` строке взявшего и
+  `anchor_location_id`) → `accepted`; любая ошибка после забора → вернуть ключом `quest_item_refund:{op_key}` →
+  `refunded` / `refund_failed` и исходная ошибка. `quest_sources.retry_item_refunds` (в начале чтения, списка
+  записок, взятия и `GET /quests/active`): `refund_failed` — вернуть снова тем же ключом; `taking` старше 5 минут —
+  `accepted`, если есть строка задания с этой запиской, принятая не раньше записи журнала (с запасом в секунду:
+  `accepted_at` — целые секунды, `created_at` в MySQL округляется) и не занятая другой строкой журнала (берётся
+  самая ранняя), иначе повторить забор тем же
+  ключом (replay / забор / 409 = не забирали) и вернуть. Предмет никогда не выдаётся, если не был забран.
+- **Место** — единый предикат `quest_sources.visible_discoveries`: активное задание-место этой локации, персонаж
+  стоит в ней, статус карточки `available` (не активное, не выполненное, не откат, не провал навсегда), не скрыто
+  фракцией, и при `discovery_hidden_until_met` — требования выполнены (виртуальное «лидер отряда» не прячет —
+  не-лидер видит замок). «Пройти мимо» = `character_quest_discoveries.dismissed_at` до следующего прихода:
+  событие `visit_location` в `POST /quests/internal/auto-progress/batch` сбрасывает его
+  (`crud.clear_discovery_dismissals`, без записи, если в локации нет находок) и передаёт приход в фоновую
+  `quest_notify.notify_discoveries`. Сам блок от хука не зависит (считается при каждом чтении).
+- **Уведомление** `kind: "discovered"` («В локации «L» вы что-то заметили», категория «Прогресс»,
+  `ws_data.location_id`): один раз на пару (персонаж, задание) навсегда (`notified_at`, условный UPDATE), одно
+  сообщение на приход; только для взятых-сейчас-можно находок. Источники: приход, первое выполнение
+  предыдущего задания, пока персонаж стоит на месте (вместо «Доступно новое задание»), и тихий захват при `GET
+  /discoveries`. Задания из предметов в «Доступно новое задание» не попадают вообще; находка никогда не
+  объявляется вне своей локации. `client/details` данных о находках не отдаёт.
+
+| Метод | Путь | Контракт |
+|-------|------|----------|
+| GET | `/locations/quests/readable-items?character_id=` | Гейт владельца. `{"item_ids": [...]}` — предметы сумки, открывающие активное задание (UI объединяет с `has_read_text` предмета) |
+| GET | `/locations/quests/items/{item_id}/read?character_id=` | Гейт владельца, `response_model=ItemReadView`. `{item_id, item_name, item_image, pages: [{title, text}], text_is_description, consume_item, bag_hint, quest, active_riddles}` (FEAT-225: вместо `text` — страницы книги `items.read_pages` → одна страница из описания (`text_is_description`) → одна страница «Текст не разобрать.»; `active_riddles` — открытые загадки задания, см. «Книги и загадки»); `quest` = карточка (как у доски, `+ source_type: "item"`) или null. 404 «Предмет не найден в сумке» одинаково для связанных и несвязанных предметов. Где угодно, без поста |
+| POST | `/locations/quests/items/{item_id}/take` | Тело `{character_id}`. Ответ как у accept. 404 «Предмет не найден в сумке» (не в сумке — проверяется первым, без подсказки о связи) / «Эта записка не открывает задания» (в сумке, но задания нет); ошибки accept без изменений; 400 «Не хватает предметов: …»; 502 «Не удалось забрать предметы, попробуйте ещё раз» |
+| GET | `/locations/{location_id}/discoveries?character_id=` | Гейт владельца. `{location_id, location_name, discoveries: [{quest: карточка + source_type "place", discovery_text}]}`; персонаж не здесь → `[]`; 404 «Локация не найдена» |
+| POST | `/locations/{location_id}/discoveries/{quest_id}/take` | Тело `{character_id}`. Ответ как у accept. 404 «Находка не найдена» (не здесь / скрыта / нет такой — один ответ) |
+| POST | `/locations/{location_id}/discoveries/{quest_id}/dismiss` | Тело `{character_id}`. 200 `{"detail": "Вы прошли мимо"}` (повторно — тоже 200); 404 «Находка не найдена» для всего, что персонаж здесь сейчас не видит (не здесь / скрыта / взята / нет такой — тот же предикат и ответ, что у take). Без проверки занятости |
+
+- **Админка** (`get_admin_user`, новых разрешений нет): `QuestCreate/QuestUpdate` + `source_item_ids`,
+  `consume_source_item`, `place_location_id`, `discovery_text`, `discovery_hidden_until_met`, `turn_in_board_id`;
+  `QuestRead` + `consume_source_item`, `source_items [{item_id, name, image, has_read_text, exists}]`,
+  `place_location_id/_name`, `discovery_text`, `discovery_hidden_until_met`, `turn_in_board_id/_name`;
+  `QuestListItem` + `source_items_count`, `place_location_id/_name`, `turn_in_board_id`. `GET /admin/quests` +
+  `item_id`, `place_location_id`, `source=item|place`; `source=none` = доска без доски / предмет без предметов /
+  место без локации. Подсказки: «Не привязан ни один предмет…», «Предмет #N удалён», «У предмета «X» нет текста для
+  чтения…», «Локация находки удалена…», «Доска сдачи удалена / выключена…», «Скрытая находка в цепочке…»,
+  выдача в диалоге жителя для любого не-жительского источника.
+- **Журнал / история** (аддитивно): `ActiveQuestRead`, `CompletedQuestRead`, `FailedQuestRead` + `source_item_id`,
+  `source_item_name` (прочитанная записка → первый привязанный предмет → «записка»), `source_location_id`,
+  `source_location_name`; `FailedQuestRead` + `source_type`.
+- `items.read_pages` (FEAT-225; раньше `read_text`) читается прямым SQL из общей БД (inventory-миграция 040
+  деплоится вместе с locations 071).
+- Откат 069: задания item / place выключаются (`is_active = 0`), сдача «у чужой доски» → журнал, три таблицы и
+  семь колонок удаляются (FK раньше индексов).
+
+  Тесты: `tests/test_quest_sources_routes.py`.
+
+
+## Персональные задания от ГМа (FEAT-224, миграция 070, задача #1)
+
+- **Источник `personal`** (`schemas.QUEST_SOURCE_PERSONAL`, 5-й в `QUEST_SOURCES`): задание нигде не висит —
+  только из рук ГМа. Создание / PUT: `npc_id`, `board_id`, заказчик, вид записки, `place_*`, `discovery_text`
+  принудительно NULL, привязки предметов удаляются, `consume_source_item` / `discovery_hidden_until_met` — по
+  умолчанию. Проверки «без жителя» как у доски/предмета/места (сдача у НПС требует `turn_in_npc_id`, доставка —
+  получателя). Фильтр админки `GET /admin/quests?source=personal` (в `none` не попадает); `QuestRead` /
+  `QuestListItem` + `open_offers_count`, `assignments_count`.
+- **Закрыто для самостоятельного взятия**: `POST /quests/{id}/accept` → 409 «Это задание выдаёт только Летописец»
+  (с `board_id` и без); списки НПС/досок, записки, находки, `give_quest` в диалоге его не видят;
+  «Доступно новое задание» (`build_unlock_messages`) персональные пропускает. `_require_source_take(via='gm')`
+  возвращается сразу для любого источника — пути ГМа не проверяют доску/записку/место.
+- **Игнор требований** (`crud._take_block(..., bypass_requirements=True)`, протянуто через `accept_preflight`,
+  `accept_quest`, `_accept_party_quest`, `main._accept_and_notify`; по умолчанию выключено): остаётся только
+  «уже взято». Правило лидера отряда и минимум участников не обходятся. Передаёт `True` только `quest_assign.py`
+  и только если в строке выдачи `ignore_requirements = 1`. Для групповых — и для участников тоже.
+- **Якорь** (`quest_anchor`): `personal` = правило предметов — место сдачи (НПС/доска), иначе
+  `character_quests.anchor_location_id` (место взявшего / лидера при принятии). Задания других источников,
+  выданные ГМом, сохраняют свой якорь.
+- **Админка** (`require_permission("quests:assign")`, право сеет user-service 0037):
+  | Метод | Путь | Описание |
+  |---|---|---|
+  | POST | `/locations/admin/quests/{quest_id}/assign` | `{character_ids: 1..50, mode: offer\|direct = offer, ignore_requirements = false, message ≤500 \| null}` → `{quest_id, results: [{character_id, character_name, status: offered\|assigned\|failed, reason, assignment_id, delivered_to: {character_id, name} \| null}]}`. 404 «Квест не найден», 400 «Задание выключено — включите его перед выдачей», 422 валидация. По каждому персонажу независимо; групповое — лидеру отряда (не в отряде → отказ; два участника одного отряда → одна выдача). `offer`: открытое предложение уже есть → «Уже предложено»; `accept_preflight` → причина отказа; иначе строка `offered` + уведомление. `direct`: строка сначала, потом взятие без проверок занятости/места; успех → `accepted` + `character_quest_id` (открытое предложение той же пары → `revoked`), отказ → `failed_to_assign` + причина. Каждая попытка пишет строку (кроме «Персонаж не найден» и схлопывания на лидера) |
+  | GET | `/locations/admin/quest-assignments` | `quest_id?`, `character_id?` (цель или выбранный), `status?`, `page`, `page_size ≤50` → `{items: [{id, quest_id, quest_title, character_id, character_name (NULL = удалён), requested_character_id, requested_character_name, mode, ignore_requirements, message, status, fail_reason, assigned_by: {user_id, username}, revoked_by, created_at, responded_at, revoked_at, character_quest_id}], total, page, page_size}`, новые сверху — журнал/аудит |
+  | POST | `/locations/admin/quest-assignments/{id}/revoke` | Только `offered` → `revoked` (404 «Выдача не найдена», 409 «Отозвать можно только непринятое предложение»); строка журнала в ответе; игроку пуш не шлётся |
+  | GET | `/locations/admin/quest-assign/characters` | `q` (≤100: цифры = id, иначе часть имени, LIKE с экранированием, ≤20) или `ids` (через запятую ≤100) → `[{id, name, level, avatar, location_name, user_id}]`, только игроки (`is_npc = 0`) |
+- **Игрок**:
+  | Метод | Путь | Описание |
+  |---|---|---|
+  | GET | `/locations/quests/offers?character_id=` | Гейт владельца. `{offers: [{assignment_id, offered_at, message, signature: "Летописец", ignore_requirements, available, unavailable_reason, quest_id, quest_title, quest: карточка \| null}]}` — открытые предложения, новые сверху (удалённый персонаж — пусто). Карточка как у доски (+ `source_type`); при игноре требований `locked_reason` = null; фракционно-скрытое задание показывается. Недоступно: «Задание больше недоступно» (удалено/выключено, `quest` = null, название из снимка) или «Задание уже взято» |
+  | POST | `/locations/quests/offers/{id}/accept` `{character_id}` | JWT + владелец + блокировка активности. 404 «Предложение не найдено» (чужое/неизвестное/закрытое — одна фраза), 409 «Задание больше недоступно», ошибки обычного взятия без изменений (предложение остаётся). Ответ как у взятия `{detail, character_quest_id, party}`; строка → `accepted` (принятие побеждает одновременный отзыв) |
+  | POST | `/locations/quests/offers/{id}/decline` `{character_id}` | JWT + владелец. `{"detail": "Вы отказались от задания"}`; 404 как выше. Убирает и недоступные |
+- **Журнал**: `ActiveQuestRead` / `CompletedQuestRead` / `FailedQuestRead` + `assigned_by_gm`, `gm_signature`
+  («Летописец»), `gm_message` — по `character_quests.assignment_id` (любой источник, все строки группового прогона).
+  Модератор игроку не раскрывается нигде (ни в ответах, ни в уведомлениях).
+- **Уведомления** (`quest_notify.notify_assignment`, категория «Прогресс», `ws_type=quest_update`,
+  `ws_data={character_id, quest_id, kind, assignment_id}`): `offered` «Летописец предлагает вам задание «X»»,
+  `assigned` «Летописец выдал вам задание «X»»; с сообщением + `: «…»`. На отзыв / отказ пушей нет.
+- **Тесты**: `app/tests/test_quest_assign_routes.py`.
+
+
+## Книги и загадки (FEAT-225, миграция 071, задача #2)
+
+- **Книги**: `GET /locations/quests/items/{item_id}/read` отдаёт `pages: [{title|null, text}]` (≥ 1).
+  `crud.parse_read_pages` читает `items.read_pages` (JSON, владелец — inventory-service, миграция 040) защитно:
+  не-список / битые записи / страницы без текста пропускаются, заголовок ≤ 120 и текст ≤ 3000 обрезаются, не больше
+  50 страниц. Пусто → одна страница из описания (`text_is_description: true`) → одна страница «Текст не
+  разобрать.». `has_read_text` в админке (`crud.item_rows`) = есть хотя бы одна страница с текстом.
+- **Цель `riddle`** («Ответить на загадку», `schemas.QUEST_OBJECTIVE_RIDDLE`): `target_id` NULL, `target_count`
+  принудительно 1, событиями не двигается (`QUEST_EVENTS_IGNORED`) и внутренним `POST /quests/internal/progress/update` тоже (404), можно в групповых и на любом этапе.
+  `params`: `question` (≤ 1000, необязательно — вопрос может быть в записке/книге/диалоге), `answers` (1..20
+  строк ≤ 200, хранятся обрезанными, дубли по нормализованной форме схлопываются, ответ, пустой после очистки →
+  422 «Ответ «…» пустой после очистки»), `max_attempts` 1..100 (нет = без ограничения), `cooldown_minutes`
+  1..10080 (нет = без отката), `fail_on_exhaust` (хранится только `true`; только вместе с `max_attempts`, иначе
+  422 «Провал при исчерпании попыток — только при ограниченном числе попыток»).
+- **Нормализация** `schemas.normalize_riddle_answer`: NFKC → casefold → ё→е → пробелы схлопнуты → по краям
+  срезаются знаки препинания (категория Unicode `P*`) и пробелы; внутренние знаки сохраняются
+  («мост-ловушка» ≠ «мост ловушка»). Верно ⇔ нормализованный ответ ∈ нормализованных `answers`.
+- **Секретность**: ответы не уходят игрокам никогда. Журнал (`_objective_state`) пропускает params через
+  `schemas.public_objective_params` (у загадки — `null`) и вместо них отдаёт блок `riddle`; карточки заданий
+  (`_quest_cards`) params не содержат вовсе. Ответы и догадки не логируются (только id и вердикт). Админский
+  `QuestRead` отдаёт params полностью.
+- **Журнал** `GET /locations/quests/active`: `objectives[].riddle` (только у загадок, иначе null) =
+  `{question, max_attempts, attempts_used, attempts_left (null = без ограничения), cooldown_minutes, retry_at (UTC,
+  пока идёт откат / пауза 5 с, иначе null), fail_on_exhaust, exhausted}`; `objectives[].params` у загадки = null.
+- **Книга**: `active_riddles: [{character_quest_id, objective_id, description, …блок riddle}]` — нерешённые
+  загадки активной (не просроченной) строки персонажа по заданию записки на текущем этапе; пусто, если задание не
+  взято / карточки нет.
+- **Ответ** `POST /locations/quests/{character_quest_id}/objectives/{objective_id}/answer`, тело
+  `{character_id ≥ 1, answer: 1..200 после обрезки}` (лишние ключи → 422). `{character_quest_id}` = `id` записи
+  журнала. Порядок (`quest_riddles.answer_riddle`): JWT → владелец (403) → `_refresh_quests` → синхронизация
+  отряда → поиск строки (своя, активная, не просроченная, цель этого задания, тип `riddle`, текущий этап) — иначе
+  **404 «Загадка не найдена»** (одна фраза на всё) → решена → 409 «Загадка уже разгадана» → попытки кончились →
+  409 «Попытки закончились» → атомарный захват попытки одним условным UPDATE на строке прогона с наименьшим id
+  (`is_completed = 0`, `attempts_used < max`, `last_attempt_at <= now − max(откат, 5 с)`); не прошёл по времени →
+  **429** «Следующая попытка — после HH:MM (МСК)» (другой день — «ДД.ММ HH:MM (МСК)»), попытка не тратится.
+  Счётчик копируется на остальные строки прогона (для отображения). Верно → `SQL_ADVANCE_PROGRESS` на всех строках
+  прогона + продвижение этапа в той же транзакции, уведомления после коммита. Неверно и это была последняя
+  попытка с `fail_on_exhaust` → `quest_failure.fail_rows` всего прогона, причина `condition`, текст «Провал:
+  Загадка не разгадана» (штрафная: откат повторного взятия / окончательный провал по правилам задания).
+  Ответ `{correct, detail: «Верно!» | «Неверно» | «Неверно. Попытки закончились» | «Задание провалено: Загадка не
+  разгадана», attempts_used, attempts_left, retry_at, quest_failed}` — неверный ответ ничего не говорит об ответе.
+  Без блокировки активности и проверки места. Nginx: зона `riddle_limit` (задача #3).
+- **Админка**: ручная отметка `POST /admin/quests/progress/{progress_id}` (`quests:progress`) принимает и
+  загадки (400 «Вручную отмечаются только задачи «Особое» и «Загадка»»); `AdminProgressObjectiveRead +
+  attempts_used`. Правка вопроса / ответов / лимитов загадки, которая остаётся загадкой, прогресс и попытки не
+  сбрасывает; смена типа сбрасывает прогресс и попытки. Подсказка «Загадка без текста вопроса — убедитесь, что
+  вопрос есть в записке, книге или диалоге».
+- **Тесты**: `app/tests/test_quest_riddles.py`.

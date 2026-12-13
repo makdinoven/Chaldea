@@ -13,6 +13,8 @@ import {
   MIN_POST_LENGTH,
   stripHtmlTags,
   requiredSymbolsForGates,
+  TARGETLESS_GATES,
+  toWireGate,
   type GateOptions,
   type PostGate,
 } from './gateConstants';
@@ -113,7 +115,7 @@ const PostEditModal = ({
     () =>
       Object.entries(selectedGates)
         .filter(([, ids]) => ids.length > 0)
-        .map(([action_type, targets]) => ({ action_type, targets })),
+        .map(([action_type, targets]) => toWireGate(action_type, targets)),
     [selectedGates],
   );
   const hasNewGates = newGates.length > 0;
@@ -138,7 +140,8 @@ const PostEditModal = ({
     };
     lockedEntries.forEach(([at, count]) => add(at, count));
     pendingEntries.forEach(([at, count]) => add(at, count));
-    newGates.forEach((g) => add(g.action_type, g.targets.length));
+    // FEAT-222: a targetless intent is one gate (targets: [] on the wire)
+    newGates.forEach((g) => add(g.action_type, TARGETLESS_GATES.has(g.action_type) ? 1 : g.targets.length));
     return Object.entries(totals).map(([action_type, count]) => ({
       action_type,
       targets: Array.from({ length: count }, (_, i) => i),
@@ -153,8 +156,14 @@ const PostEditModal = ({
 
   /** Which action types still have something to pick on this location. */
   const pickableTypes = useMemo(
-    () => GATE_ORDER.filter((at) => (gateOptions[at]?.length ?? 0) > 0),
-    [gateOptions],
+    () =>
+      GATE_ORDER.filter(
+        (at) =>
+          (gateOptions[at]?.length ?? 0) > 0 &&
+          // FEAT-222: a targetless intent the post already holds cannot be added twice
+          !(TARGETLESS_GATES.has(at) && ((post.gates?.[at] ?? 0) > 0 || (post.pending_gates?.[at] ?? 0) > 0)),
+      ),
+    [gateOptions, post.gates, post.pending_gates],
   );
   const showGatePicker = canAddGates && !hasPendingRequest && pickableTypes.length > 0;
 
@@ -331,7 +340,9 @@ const PostEditModal = ({
                   >
                     <span className="text-[11.5px] text-white/80 flex items-center gap-1.5 flex-wrap">
                       {gateStyle(at).icon} {gateLabel(at)}{' '}
-                      <span className="text-white/35">· {gateCost(at)} симв./цель</span>
+                      <span className="text-white/35">
+                        · {gateCost(at)} {TARGETLESS_GATES.has(at) ? 'симв.' : 'симв./цель'}
+                      </span>
                     </span>
                     <div className="flex flex-wrap gap-1.5">
                       {opts.map((o) => {

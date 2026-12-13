@@ -150,7 +150,10 @@ const bellLink = (type: string, data: BellEventData): string | undefined => {
     case 'customs_alert':
       return typeof data.location_id === 'number' ? `/location/${data.location_id}` : undefined;
     // FEAT-219: objective done / quest ready / new quest unlocked — the journal
+    // FEAT-223: «В локации «…» вы что-то заметили» — the «Вы замечаете…» block waits in that location
+    // FEAT-224: «Летописец предлагает / выдал…» (kind offered / assigned) — the journal («Предложенные задания»)
     case 'quest_update':
+      if (data.kind === 'discovered' && typeof data.location_id === 'number') return `/location/${data.location_id}`;
       return '/profile?tab=quests';
     default:
       return undefined;
@@ -604,6 +607,7 @@ const useWebSocket = (): UseWebSocketReturn => {
                 });
               }
               // FEAT-219: an open journal re-fetches its quests
+              // (FEAT-223: and an open location page its «Вы замечаете…» block — kind 'discovered')
               if (parsed.type === 'quest_update') {
                 window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail: data ?? {} }));
               }

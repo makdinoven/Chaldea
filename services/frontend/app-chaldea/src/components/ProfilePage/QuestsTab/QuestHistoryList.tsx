@@ -14,6 +14,8 @@ import {
   type CompletedQuest,
   type CompletedQuestPage,
   QUEST_HISTORY_PAGE_SIZE,
+  questFoundSourceText,
+  questGmText,
 } from '../../../types/quests';
 import { QUEST_TYPE_LABELS, QUEST_TYPE_TEXT_COLORS } from './questModel';
 
@@ -102,8 +104,23 @@ const QuestHistoryList = ({ characterId }: QuestHistoryListProps) => {
                   <span className={QUEST_TYPE_TEXT_COLORS[q.quest_type] ?? 'text-white/60'}>
                     {QUEST_TYPE_LABELS[q.quest_type] ?? q.quest_type}
                   </span>
-                  {q.npc_name ? ` · ${q.npc_name}` : ''}
+                  {q.source_type === 'personal'
+                    ? ''
+                    : q.npc_name
+                    ? ` · ${q.npc_name}`
+                    : q.source_type === 'board'
+                      ? ` · ${q.customer_text || (q.board_name ? `доска «${q.board_name}»` : 'доска объявлений')}`
+                      : questFoundSourceText(q)
+                        ? ` · ${questFoundSourceText(q)}`
+                        : ''}
+                  {/* FEAT-224: given by a GM */}
+                  {questGmText(q) ? ` · ${questGmText(q)}` : ''}
                 </span>
+                {q.gm_message && (
+                  <span className="text-[11px] italic text-gold-light/75 whitespace-pre-wrap break-words">
+                    «{q.gm_message}»
+                  </span>
+                )}
               </div>
               {date && (
                 <span className="text-[11px] text-stat-energy/80 shrink-0 flex items-center gap-1">

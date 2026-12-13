@@ -16,6 +16,8 @@ import {
   failReasonLabel,
   formatServerDateTime,
   parseServerTime,
+  questFoundSourceText,
+  questGmText,
 } from '../../../types/quests';
 
 interface QuestFailedListProps {
@@ -134,6 +136,18 @@ const QuestFailedList = ({ characterId, refreshKey = 0 }: QuestFailedListProps) 
                     </span>
                   )}
                 </h4>
+                {questFoundSourceText(q) && (
+                  <span className="text-[11px] text-white/50 break-words">{questFoundSourceText(q)}</span>
+                )}
+                {/* FEAT-224: given by a GM */}
+                {questGmText(q) && (
+                  <span className="text-[11px] text-white/50 break-words">{questGmText(q)}</span>
+                )}
+                {q.gm_message && (
+                  <span className="text-[11px] italic text-gold-light/75 whitespace-pre-wrap break-words">
+                    «{q.gm_message}»
+                  </span>
+                )}
                 <span className="text-[11px] text-site-red/90 break-words">{reason}</span>
               </div>
               {failedAt && (

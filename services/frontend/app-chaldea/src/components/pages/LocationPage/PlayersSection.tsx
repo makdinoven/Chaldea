@@ -6,6 +6,8 @@ import { NPC_ROLE_LABELS, NPC_ROLE_ICONS } from '../../../constants/npc';
 import useNpcAttack from '../../../hooks/useNpcAttack';
 import NpcProfileModal from './NpcProfileModal';
 import PlayerActionsMenu from './PlayerActionsMenu';
+import QuestBoardModal, { BOARD_GATE_HINT } from './QuestBoardModal/QuestBoardModal';
+import type { LocationBoardBrief } from '../../../types/quests';
 
 interface PlayersSectionProps {
   players: Player[];
@@ -25,9 +27,15 @@ interface PlayersSectionProps {
   parties: PartyOnLocation[];
   partiesError: string | null;
   onRetryParties: () => void;
+  /** FEAT-222: switched-on quest boards of the location — the «Доска» tab exists only when there are some */
+  boards?: LocationBoardBrief[];
+  /** FEAT-222: the character has an open «Изучить доску» post here */
+  boardGateOpen?: boolean;
+  /** FEAT-222: re-read the gate status (the board answered «нужен пост») */
+  onBoardGatesStale?: () => void;
 }
 
-type WhoTab = 'players' | 'npcs';
+type WhoTab = 'players' | 'npcs' | 'board';
 
 /** A player as rendered inside a group frame. */
 interface GroupMember extends Player {
@@ -255,9 +263,13 @@ const NpcCard = ({ npc, onClick, currentCharacterId, isCharacterHere = false }: 
  * squad, plus a trailing «Вне отряда» frame. Squads arrive as props; the fetch
  * lives in LocationPage (which also supplies the retry handler).
  */
-const PlayersSection = ({ players, npcs, currentUserId, currentCharacterId, currentCharacterLevel = 0, locationId, locationMarkerType = 'safe', isCharacterHere = false, talkableNpcIds = [], npcGateStaff = false, parties, partiesError, onRetryParties }: PlayersSectionProps) => {
+const PlayersSection = ({ players, npcs, currentUserId, currentCharacterId, currentCharacterLevel = 0, locationId, locationMarkerType = 'safe', isCharacterHere = false, talkableNpcIds = [], npcGateStaff = false, parties, partiesError, onRetryParties, boards = [], boardGateOpen = false, onBoardGatesStale }: PlayersSectionProps) => {
   const [selectedNpcId, setSelectedNpcId] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<WhoTab>('players');
+  // FEAT-222: the board opened over the page
+  const [openBoardId, setOpenBoardId] = useState<number | null>(null);
+  // a location without boards never keeps the «Доска» tab selected (e.g. after moving)
+  const shownTab: WhoTab = activeTab === 'board' && boards.length === 0 ? 'players' : activeTab;
 
   const playerGroups = useMemo(() => buildPlayerGroups(players, parties), [players, parties]);
 
@@ -265,6 +277,7 @@ const PlayersSection = ({ players, npcs, currentUserId, currentCharacterId, curr
   const tabs: { key: WhoTab; label: string; count: number }[] = [
     { key: 'players', label: 'Игроки', count: players.length },
     { key: 'npcs', label: 'НПС', count: npcs.length },
+    ...(boards.length > 0 ? [{ key: 'board' as const, label: 'Доска', count: boards.length }] : []),
   ];
 
   return (
@@ -289,11 +302,11 @@ const PlayersSection = ({ players, npcs, currentUserId, currentCharacterId, curr
                 key={tab.key}
                 type="button"
                 onClick={() => setActiveTab(tab.key)}
-                className={`chip-outline ${activeTab === tab.key ? 'chip-outline-active' : ''} rounded-full px-3 py-1 text-[11px] font-medium flex items-center gap-1.5`}
+                className={`chip-outline ${shownTab === tab.key ? 'chip-outline-active' : ''} rounded-full px-2.5 sm:px-3 py-1 text-[11px] font-medium flex items-center gap-1.5`}
               >
                 {tab.label}
                 <span className={`text-[9px] font-bold px-1.5 py-px rounded-full ${
-                  activeTab === tab.key ? 'bg-black/30' : 'bg-white/10'
+                  shownTab === tab.key ? 'bg-black/30' : 'bg-white/10'
                 }`}>
                   {tab.count}
                 </span>
@@ -303,7 +316,37 @@ const PlayersSection = ({ players, npcs, currentUserId, currentCharacterId, curr
         </div>
 
         {/* Tab content */}
-        {activeTab === 'players' ? (
+        {shownTab === 'board' ? (
+          <div className="flex-1 min-h-0 max-h-[320px] sm:max-h-none overflow-y-auto gold-scrollbar flex flex-col gap-3 p-3 sm:p-4">
+            <p className={`text-xs leading-snug break-words ${boardGateOpen ? 'text-stat-energy/90' : 'text-gold/80'}`}>
+              {boardGateOpen ? 'Вы изучаете доски этой локации — объявления можно читать.' : BOARD_GATE_HINT}
+            </p>
+            {boards.map((board) => (
+              <div
+                key={board.id}
+                className="shrink-0 flex flex-col gap-2 p-3 rounded-card border border-gold-dark/25 bg-gold/[0.04] min-w-0"
+              >
+                <span className="text-gold text-sm font-medium break-words">{board.name}</span>
+                {board.description && (
+                  <span className="text-white/60 text-xs leading-snug break-words line-clamp-3">{board.description}</span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (currentCharacterId == null) {
+                      toast.error('Выберите персонажа, чтобы читать объявления');
+                      return;
+                    }
+                    setOpenBoardId(board.id);
+                  }}
+                  className="btn-blue text-xs px-4 py-1.5 self-start"
+                >
+                  Подойти к доске
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : shownTab === 'players' ? (
           <div className="flex-1 min-h-0 max-h-[320px] sm:max-h-none overflow-y-auto gold-scrollbar flex flex-col gap-3 p-3 sm:p-4">
             {/* Squads failed to load — visible inline (CLAUDE.md: no silent failures).
                 Rendered ABOVE the frames; players still render below it. */}
@@ -411,6 +454,18 @@ const PlayersSection = ({ players, npcs, currentUserId, currentCharacterId, curr
           </div>
         )}
       </section>
+
+      {openBoardId !== null && currentCharacterId != null && (
+        <QuestBoardModal
+          locationId={locationId}
+          boards={boards}
+          initialBoardId={openBoardId}
+          characterId={currentCharacterId}
+          isCharacterHere={isCharacterHere}
+          onClose={() => setOpenBoardId(null)}
+          onGatesStale={onBoardGatesStale}
+        />
+      )}
 
       {selectedNpcId !== null && (
         <NpcProfileModal

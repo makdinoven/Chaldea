@@ -143,6 +143,40 @@ export const issueItem = async (characterId: number, itemId: number, quantity: n
   } as IssueItemPayload);
 };
 
+/* ── FEAT-225: the pages a player reads on an item (a book / note; was FEAT-223 `read_text`) ── */
+
+/** inventory `schemas.READ_PAGES_MAX`, `READ_PAGE_TEXT_MAX`, `READ_PAGE_TITLE_MAX` */
+export const READ_PAGES_MAX = 50;
+export const READ_PAGE_TEXT_MAX = 3000;
+export const READ_PAGE_TITLE_MAX = 120;
+
+/** One page of `items.read_pages` (plain text, never HTML) */
+export interface ItemReadPage {
+  title: string | null;
+  text: string;
+}
+
+export interface ItemReadPagesResponse {
+  item_id: number;
+  read_pages: ItemReadPage[] | null;
+  has_read_text: boolean;
+}
+
+/**
+ * Sets (or clears with `null` / `[]`) only `items.read_pages` (`items:update`). Used by the quest editor;
+ * the item form sends `read_pages` with the item instead. Errors come normalised (`ApiError.status` 403 / 404,
+ * 422 with the Russian page message).
+ */
+export const setItemReadPages = async (
+  itemId: number,
+  readPages: ItemReadPage[] | null,
+): Promise<ItemReadPagesResponse> => {
+  const { data } = await client.put<ItemReadPagesResponse>(`/admin/items/${itemId}/read-pages`, {
+    read_pages: readPages,
+  });
+  return data;
+};
+
 /* ── FEAT-210: admin list + «Готов» mark ── */
 
 /** A row of `GET /inventory/admin/items` (slim, whole catalogue, `items:read`). */

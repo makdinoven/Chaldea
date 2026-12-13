@@ -85,7 +85,8 @@ class TestMigration067:
             m = _load_migration(name)
             revs.add(m.revision)
             downs.add(m.down_revision)
-        assert revs - downs == {REV}
+        assert revs - downs == {"071_riddle_attempts"}  # FEAT-225 moved the head; 067 stays a parent
+        assert REV in downs
 
     def test_upgrade_twice_then_downgrade(self, tmp_path):
         mod = _load_migration(REV)

@@ -2132,3 +2132,246 @@ class TestQuestProgressPermission:
         _run_0036(mig, rbac_db, "upgrade")
         perms, role_ids = _quest_progress_rows(rbac_db)
         assert len(perms) == 1 and role_ids == [3]
+
+
+# ---------------------------------------------------------------------------
+# 17. FEAT-224: quests:assign permission (migration 0037)
+# ---------------------------------------------------------------------------
+#
+# Seeded explicitly (CLAUDE.md §10.13): TestAdminAutoPermissions never reads
+# the migration tree, so the new `permissions` row is not covered by it.
+# Own fixture, so TestQuestProgressPermission.test_quests_module_has_one
+# (which counts the quests module in its own fixture) stays unchanged.
+
+QUEST_ASSIGN_PERMISSIONS = [
+    ("quests", "assign"),
+]
+
+# Mirrors ROLE_ACTIONS from migration 0037. Admin (4) gets it automatically;
+# editor (2) gets nothing (FEAT-224 D13).
+QUEST_ASSIGN_ROLE_ACTIONS = {
+    3: ["assign"],  # Moderator
+}
+
+
+def _seed_quest_assign_permission(db):
+    """Seed quests:assign and its role grants (mirrors 0037)."""
+    perm_objects = []
+    for module, action in QUEST_ASSIGN_PERMISSIONS:
+        perm = models.Permission(module=module, action=action,
+                                 description=f"Quests: {action}")
+        db.add(perm)
+        perm_objects.append(perm)
+    db.flush()
+
+    for perm in perm_objects:
+        for role_id, actions in QUEST_ASSIGN_ROLE_ACTIONS.items():
+            if perm.action in actions:
+                db.add(models.RolePermission(role_id=role_id, permission_id=perm.id))
+    db.commit()
+    return perm_objects
+
+
+@pytest.fixture()
+def rbac_db_with_quest_assign(rbac_db):
+    """Base RBAC seed + quests:assign (0037)."""
+    _seed_quest_assign_permission(rbac_db)
+    return rbac_db
+
+
+def _load_migration_0037():
+    import importlib.util
+    from pathlib import Path
+    path = (Path(__file__).resolve().parents[1] / "alembic" / "versions"
+            / "0037_quest_assign_perm.py")
+    spec = importlib.util.spec_from_file_location("mig_0037", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    return mig
+
+
+def _quest_assign_rows(db):
+    perms = db.query(models.Permission).filter(
+        models.Permission.module == "quests",
+        models.Permission.action == "assign",
+    ).all()
+    ids = [p.id for p in perms]
+    grants = db.query(models.RolePermission).filter(
+        models.RolePermission.permission_id.in_(ids)).all() if ids else []
+    return perms, sorted(g.role_id for g in grants)
+
+
+class TestQuestAssignPermission:
+    """FEAT-224: quests:assign (GM gives personal / any quest to chosen characters)."""
+
+    def test_seed_mirrors_the_migration(self):
+        """Migration 0037 lists exactly quests:assign, moderator only."""
+        mig = _load_migration_0037()
+        assert [(m, a) for m, a, _ in mig.PERMISSIONS] == QUEST_ASSIGN_PERMISSIONS
+        assert mig.ROLE_ACTIONS == QUEST_ASSIGN_ROLE_ACTIONS
+        assert mig.revision == "0037" and mig.down_revision == "0036"
+        assert len(mig.revision) <= 32  # alembic_version column limit
+
+    def test_quests_module_has_one(self, rbac_db_with_quest_assign):
+        db = rbac_db_with_quest_assign
+        assert db.query(models.Permission).filter(
+            models.Permission.module == "quests").count() == 1
+
+    def test_admin_gets_it(self, rbac_db_with_quest_assign):
+        db = rbac_db_with_quest_assign
+        admin = _make_user(db, id=860, username="qaadmin", email="qaadmin@test.com",
+                           role_id=4, role_str="admin")
+        perms = get_effective_permissions(db, admin)
+        assert "quests:assign" in perms
+        # 8 base + 1 quests:assign = 9
+        assert len(perms) == 9
+
+    def test_moderator_gets_it(self, rbac_db_with_quest_assign):
+        db = rbac_db_with_quest_assign
+        mod = _make_user(db, id=861, username="qamod", email="qamod@test.com",
+                         role_id=3, role_str="moderator")
+        perms = get_effective_permissions(db, mod)
+        assert "quests:assign" in perms
+        # 4 base items:* + 1 quests:assign = 5
+        assert len(perms) == 5
+
+    def test_editor_and_user_do_not(self, rbac_db_with_quest_assign):
+        db = rbac_db_with_quest_assign
+        editor = _make_user(db, id=862, username="qaeditor", email="qaeditor@test.com",
+                            role_id=2, role_str="editor")
+        user = _make_user(db, id=863, username="qauser", email="qauser@test.com",
+                          role_id=1, role_str="user")
+        assert "quests:assign" not in get_effective_permissions(db, editor)
+        assert len(get_effective_permissions(db, editor)) == 2  # base *:read
+        assert get_effective_permissions(db, user) == []
+
+    def test_require_permission_matrix(self, rbac_db_with_quest_assign):
+        db = rbac_db_with_quest_assign
+        admin = _make_user(db, id=864, username="qaadmin2", email="qaadmin2@test.com",
+                           role_id=4, role_str="admin")
+        mod = _make_user(db, id=865, username="qamod2", email="qamod2@test.com",
+                         role_id=3, role_str="moderator")
+        editor = _make_user(db, id=866, username="qaeditor2", email="qaeditor2@test.com",
+                            role_id=2, role_str="editor")
+        user = _make_user(db, id=867, username="qauser2", email="qauser2@test.com",
+                          role_id=1, role_str="user")
+        require_permission(db, admin, "quests:assign")
+        require_permission(db, mod, "quests:assign")
+        for blocked in (editor, user):
+            with pytest.raises(HTTPException) as exc_info:
+                require_permission(db, blocked, "quests:assign")
+            assert exc_info.value.status_code == 403
+
+    def test_can_be_granted_and_revoked_per_person(self, rbac_db_with_quest_assign):
+        db = rbac_db_with_quest_assign
+        perm = db.query(models.Permission).filter(
+            models.Permission.module == "quests",
+            models.Permission.action == "assign",
+        ).one()
+        mod = _make_user(db, id=868, username="qamod3", email="qamod3@test.com",
+                         role_id=3, role_str="moderator")
+        editor = _make_user(db, id=869, username="qaeditor3", email="qaeditor3@test.com",
+                            role_id=2, role_str="editor")
+        db.add(models.UserPermission(user_id=mod.id, permission_id=perm.id, granted=False))
+        db.add(models.UserPermission(user_id=editor.id, permission_id=perm.id, granted=True))
+        db.commit()
+        assert "quests:assign" not in get_effective_permissions(db, mod)
+        with pytest.raises(HTTPException) as exc_info:
+            require_permission(db, mod, "quests:assign")
+        assert exc_info.value.status_code == 403
+        assert "quests:assign" in get_effective_permissions(db, editor)
+        require_permission(db, editor, "quests:assign")
+
+    def test_with_quest_progress(self, rbac_db_with_quest_assign):
+        """Combined with quests:progress (0036): the quests module holds exactly two rows."""
+        db = rbac_db_with_quest_assign
+        _seed_quest_progress_permission(db)
+        assert db.query(models.Permission).filter(
+            models.Permission.module == "quests").count() == 2
+        admin = _make_user(db, id=870, username="qaadmin3", email="qaadmin3@test.com",
+                           role_id=4, role_str="admin")
+        perms = get_effective_permissions(db, admin)
+        # 8 base + quests:assign + quests:progress = 10
+        assert len(perms) == 10
+        assert {"quests:assign", "quests:progress"} <= set(perms)
+        mod = _make_user(db, id=871, username="qamod4", email="qamod4@test.com",
+                         role_id=3, role_str="moderator")
+        perms = get_effective_permissions(db, mod)
+        # 4 base items:* + quests:assign + quests:progress = 6
+        assert len(perms) == 6
+        assert {"quests:assign", "quests:progress"} <= set(perms)
+        editor = _make_user(db, id=872, username="qaeditor4", email="qaeditor4@test.com",
+                            role_id=2, role_str="editor")
+        assert not {"quests:assign", "quests:progress"} & set(
+            get_effective_permissions(db, editor))
+
+    def test_progress_and_assign_are_independent(self, rbac_db_with_quest_assign):
+        """Revoking one quests:* grant from a moderator leaves the other intact."""
+        db = rbac_db_with_quest_assign
+        _seed_quest_progress_permission(db)
+        perm = db.query(models.Permission).filter(
+            models.Permission.module == "quests",
+            models.Permission.action == "assign",
+        ).one()
+        mod = _make_user(db, id=873, username="qamod5", email="qamod5@test.com",
+                         role_id=3, role_str="moderator")
+        db.add(models.UserPermission(user_id=mod.id, permission_id=perm.id, granted=False))
+        db.commit()
+        perms = get_effective_permissions(db, mod)
+        assert "quests:assign" not in perms
+        assert "quests:progress" in perms
+
+    # -- the real migration code, executed on SQLite --------------------------
+
+    def test_migration_upgrade_is_idempotent(self, rbac_db):
+        mig = _load_migration_0037()
+        _run_0036(mig, rbac_db, "upgrade")
+        _run_0036(mig, rbac_db, "upgrade")
+        perms, role_ids = _quest_assign_rows(rbac_db)
+        assert len(perms) == 1
+        assert perms[0].description == "Задания: выдача заданий персонажам"
+        assert role_ids == [3]  # moderator only; admin is automatic
+        admin = _make_user(rbac_db, id=874, username="qaadmin4", email="qaadmin4@test.com",
+                           role_id=4, role_str="admin")
+        assert "quests:assign" in get_effective_permissions(rbac_db, admin)
+
+    def test_migration_repairs_a_missing_grant(self, rbac_db):
+        """A half-applied state (row present, moderator grant missing) is completed, not duplicated."""
+        rbac_db.add(models.Permission(module="quests", action="assign", description="pre-existing"))
+        rbac_db.commit()
+        mig = _load_migration_0037()
+        _run_0036(mig, rbac_db, "upgrade")
+        perms, role_ids = _quest_assign_rows(rbac_db)
+        assert len(perms) == 1 and perms[0].description == "pre-existing"
+        assert role_ids == [3]
+
+    def test_migration_downgrade_then_upgrade(self, rbac_db):
+        mig = _load_migration_0037()
+        _run_0036(mig, rbac_db, "upgrade")
+        perm = _quest_assign_rows(rbac_db)[0][0]
+        user = _make_user(rbac_db, id=875, username="qauser3", email="qauser3@test.com",
+                          role_id=1, role_str="user")
+        rbac_db.add(models.UserPermission(user_id=user.id, permission_id=perm.id, granted=True))
+        rbac_db.commit()
+
+        _run_0036(mig, rbac_db, "downgrade")
+        assert _quest_assign_rows(rbac_db) == ([], [])
+        assert rbac_db.query(models.UserPermission).filter(
+            models.UserPermission.user_id == user.id).count() == 0
+        # the base seed is untouched
+        assert rbac_db.query(models.Permission).count() == 8
+
+        _run_0036(mig, rbac_db, "upgrade")
+        perms, role_ids = _quest_assign_rows(rbac_db)
+        assert len(perms) == 1 and role_ids == [3]
+
+    def test_downgrade_leaves_quests_progress_alone(self, rbac_db):
+        """0037 downgrade removes only quests:assign; 0036's row and grant survive."""
+        mig36 = _load_migration_0036()
+        mig37 = _load_migration_0037()
+        _run_0036(mig36, rbac_db, "upgrade")
+        _run_0036(mig37, rbac_db, "upgrade")
+        _run_0036(mig37, rbac_db, "downgrade")
+        assert _quest_assign_rows(rbac_db) == ([], [])
+        perms, role_ids = _quest_progress_rows(rbac_db)
+        assert len(perms) == 1 and role_ids == [3]

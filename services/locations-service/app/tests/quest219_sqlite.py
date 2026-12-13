@@ -65,7 +65,7 @@ _DDL = (
     "passive_experience INTEGER NOT NULL DEFAULT 0, active_experience INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, "
     "item_id INTEGER, quantity INTEGER)",
-    "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, image TEXT)",
+    "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, image TEXT, read_pages TEXT, description TEXT)",
     "CREATE TABLE mob_templates (id INTEGER PRIMARY KEY)",
     "CREATE TABLE dungeons (id INTEGER PRIMARY KEY)",
     "CREATE TABLE professions (id INTEGER PRIMARY KEY)",
@@ -81,7 +81,11 @@ _MODELS = (models.Quest, models.QuestObjective, models.CharacterQuest, models.Ch
            # FEAT-220: stages / stage path; dialogue options are scanned for quest references
            models.QuestStage, models.CharacterQuestStage, models.DialogueTree, models.DialogueNode, models.DialogueOption,
            # FEAT-221: party runs
-           models.QuestPartyRun)
+           models.QuestPartyRun,
+           # FEAT-223: item links, per-character discoveries, the note-take ledger
+           models.QuestSourceItem, models.CharacterQuestDiscovery, models.QuestItemTake,
+           # FEAT-224: GM assignments (offers + audit)
+           models.QuestAssignment)
 
 
 @pytest.fixture()
@@ -122,7 +126,7 @@ async def build_schema(engine):
             {"a": NPC, "b": NPC_B, "d": NPC_DEAD, "u": NPC_UNPLACED, "la": LOC_A, "lb": LOC_B})
         for cid in (CHAR, OTHER_CHAR):
             await conn.execute(text("INSERT INTO character_attributes VALUES (:c, :xp, 0)"), {"c": cid, "xp": START_XP})
-        await conn.execute(text("INSERT INTO items VALUES (31, 'Трава', 'herb.png'), (32, 'Меч', NULL), "
+        await conn.execute(text("INSERT INTO items (id, name, image) VALUES (31, 'Трава', 'herb.png'), (32, 'Меч', NULL), "
                                 "(33, 'Кольцо', 'ring.png')"))
         await conn.execute(text("INSERT INTO mob_templates VALUES (4)"))
         await conn.execute(text("INSERT INTO dungeons VALUES (3)"))

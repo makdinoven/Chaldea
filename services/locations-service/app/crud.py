@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List, NamedTuple, Optional, Dict, Tuple
 from sqlalchemy.orm import selectinload
-from sqlalchemy import text, delete, func as sa_func
+from sqlalchemy import text, delete, and_, or_, func as sa_func
 from sqlalchemy.exc import IntegrityError
 import os
 from config import settings
@@ -27,6 +27,7 @@ import sea_read
 import quest_requirements
 import quest_stages
 import quest_failure
+import quest_anchor
 import quest_party
 import party_read
 from econ_ledger import AccountRef, InsufficientFunds, Leg
@@ -44,7 +45,10 @@ def _internal_token_headers() -> dict:
 logger = logging.getLogger(__name__)
 
 MIN_POST_LENGTH = 300  # characters after stripping HTML (general minimum)
-GATED_POST_TYPES = {"combat", "pvp", "gathering", "dungeon", "npc_dialogue", "caravan"}
+GATED_POST_TYPES = {"combat", "pvp", "gathering", "dungeon", "npc_dialogue", "caravan", "board"}
+# FEAT-222 D7: intents without a target — one gate (`target_ref` NULL) covers the whole location
+# («Изучить доску» opens every quest board there). Targets sent for them are dropped.
+TARGETLESS_GATE_TYPES = {"board"}
 # Symbol cost per gate TARGET (FEAT-145 v2): combat is cheap (1 mob / 200 chars);
 # other intents cost 500 per target. A post's required length is the sum across
 # all its gate targets, floored at the general 300-char minimum.
@@ -52,6 +56,8 @@ GATE_SYMBOL_COST = {
     "combat": 200, "pvp": 500, "gathering": 500, "dungeon": 500, "npc_dialogue": 500,
     # FEAT-211: a raid on a physical caravan is a heavy action, priced like PvP.
     "caravan": 500,
+    # FEAT-222: «Изучить доску» — targetless, priced like a dialogue with one NPC.
+    "board": 500,
 }
 
 # --- Черновики ролевых постов (FEAT-156) ---
@@ -73,11 +79,19 @@ def normalize_gates(post_type, targets, gates) -> list:
             at = g.get("action_type") if isinstance(g, dict) else getattr(g, "action_type", None)
             tg = g.get("targets") if isinstance(g, dict) else getattr(g, "targets", [])
             if at in GATED_POST_TYPES:
-                out.append({"action_type": at, "targets": [int(t) for t in (tg or [])]})
+                out.append({"action_type": at, "targets": gate_targets(at, tg)})
         return out
     if post_type and post_type != "regular" and post_type in GATED_POST_TYPES:
-        out.append({"action_type": post_type, "targets": [int(t) for t in (targets or [])]})
+        out.append({"action_type": post_type, "targets": gate_targets(post_type, targets)})
     return out
+
+
+def gate_targets(action_type, targets) -> list:
+    """Canonical target list of one gate: ints; FEAT-222 D7 — always [] for a targetless intent (any
+    targets the client sent are dropped, the gate is stored as one row with `target_ref` NULL)."""
+    if action_type in TARGETLESS_GATE_TYPES:
+        return []
+    return [int(t) for t in (targets or [])]
 
 
 def merge_gate_lists(*gate_lists) -> list:
@@ -134,12 +148,14 @@ GATE_LABELS = {
     "combat": "нападения на мобов", "npc_dialogue": "диалога с НПС",
     "gathering": "сбора", "dungeon": "входа в подземелье", "pvp": "PvP",
     "caravan": "налёта на караван",
+    "board": "изучения доски",
 }
 
 
 def validate_gate_shape(gate_list) -> None:
     """FEAT-145 v2: every gate must name a known action type and at least one
-    target. Raises 400 with the wording both post paths use.
+    target (FEAT-222 D7: except a targetless intent, ``TARGETLESS_GATE_TYPES``).
+    Raises 400 with the wording both post paths use.
 
     Shape only — the symbol budget is checked separately, because the create
     path charges for the post's own gates while the edit path charges for the
@@ -148,6 +164,8 @@ def validate_gate_shape(gate_list) -> None:
     for g in gate_list:
         if g["action_type"] not in GATED_POST_TYPES:
             raise HTTPException(status_code=400, detail="Неизвестный тип гейта")
+        if g["action_type"] in TARGETLESS_GATE_TYPES:
+            continue
         if not g["targets"]:
             raise HTTPException(
                 status_code=400,
@@ -1808,7 +1826,7 @@ async def edit_post(
         else:
             at, tg = getattr(g, "action_type", None), getattr(g, "targets", None)
         requested_gates.append(
-            {"action_type": at, "targets": [int(t) for t in (tg or [])]}
+            {"action_type": at, "targets": gate_targets(at, tg)}
         )
     # Unknown action type / no target — the same wording the create path uses.
     validate_gate_shape(requested_gates)
@@ -1848,6 +1866,12 @@ async def edit_post(
             for g in merge_gate_lists(existing_gates, pending_gates)
         }
         for g in requested_gates:
+            # FEAT-222 D7: a targetless intent the post already holds (or has requested) is a re-buy too
+            if g["action_type"] in TARGETLESS_GATE_TYPES and g["action_type"] in already:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Гейт на эту цель уже есть в посте",
+                )
             seen = set()
             for t in g["targets"]:
                 if t in seen:
@@ -2823,6 +2847,9 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
             pass
         gathering_nodes = []
 
+    # FEAT-222: switched-on quest boards (public — no character context; drives the «Доска» tab)
+    boards = await client_location_boards(session, location_id)
+
     return {
         "id": loc.id,
         "name": loc.name,
@@ -2865,7 +2892,21 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
         "posts": detailed_posts,
         "loot": loot_items,
         "gathering_nodes": gathering_nodes,
+        "boards": boards,
     }
+
+
+async def client_location_boards(session: AsyncSession, location_id: int) -> List[dict]:
+    """FEAT-222: [{id, name, description}] of the location's switched-on boards, ordered (sort_order, id).
+    Best effort: a read failure gives [] (the page must not break over the board tab)."""
+    try:
+        rows = (await session.execute(
+            text("SELECT id, name, description FROM quest_boards WHERE location_id = :l AND is_active = 1 "
+                 "ORDER BY sort_order, id"), {"l": location_id})).fetchall()
+        return [{"id": int(r[0]), "name": r[1], "description": r[2]} for r in rows]
+    except Exception as exc:
+        logger.warning("Failed to read quest boards of location %s: %s", location_id, exc)
+        return []
 
 async def get_post_details(post: Post) -> dict:
     """
@@ -4028,7 +4069,10 @@ _GATE_TARGET_KIND = {
     "gathering": "gathering_node",
     "dungeon": "dungeon",
     "caravan": "caravan",   # FEAT-211: an econ_caravans row (character-service table)
+    "board": None,          # FEAT-222 D7: targetless — the whole location's quest boards
 }
+GATE_TARGETLESS_NAME = "Все доски объявлений локации"
+GATE_TARGETLESS_STATE = "без цели — вся локация"
 
 
 async def _resolve_gate_targets(session: AsyncSession, items: List[dict]) -> List[dict]:
@@ -4145,6 +4189,11 @@ async def _resolve_gate_targets(session: AsyncSession, items: List[dict]) -> Lis
             at = g.get("action_type")
             kind = _GATE_TARGET_KIND.get(at)
             bucket = resolved.setdefault(at, [])
+            if at in TARGETLESS_GATE_TYPES:  # FEAT-222 D7: nothing to look up
+                if not bucket:
+                    bucket.append({"id": None, "name": GATE_TARGETLESS_NAME,
+                                   "state": GATE_TARGETLESS_STATE})
+                continue
             for t in (g.get("targets") or []):
                 if t is None:
                     bucket.append({"id": None, "name": None, "state": "цель не указана"})
@@ -6223,8 +6272,8 @@ LIVE_OBJECTIVE_TYPES = frozenset({"collect"})
 # objectives whose item is shown as `held` in the journal
 HELD_OBJECTIVE_TYPES = frozenset({"collect", "deliver"})
 # FEAT-218 R5/R7/R8: events of these types never advance anything (collect is live, deliver is
-# handed over at the NPC, custom is ticked by a moderator)
-QUEST_EVENTS_IGNORED = frozenset({"collect", "deliver", "custom"})
+# handed over at the NPC, custom is ticked by a moderator; FEAT-225: a riddle is answered by the player)
+QUEST_EVENTS_IGNORED = frozenset({"collect", "deliver", "custom", "riddle"})
 # events that advance exactly their own objective type
 QUEST_DIRECT_EVENTS = frozenset({
     "visit_location", "write_posts", "write_post_in_location", "write_chars",
@@ -7128,15 +7177,505 @@ async def quest_stage_counts(session: AsyncSession, quest_ids) -> Dict[int, int]
     return {int(r[0]): int(r[1]) for r in rows}
 
 
+# -------------------------------
+#   FEAT-222: quest sources (NPC / board), notice look, boards (admin side)
+# -------------------------------
+MSG_SOURCE_NPC_REQUIRED = "Укажите жителя, который выдаёт задание"
+MSG_SOURCE_NPC_NOT_FOUND = "Житель, выдающий задание, не найден"
+MSG_SOURCE_BOARD_REQUIRED = "Укажите доску объявлений"
+MSG_SOURCE_BOARD_NOT_FOUND = "Доска объявлений не найдена"
+MSG_SOURCE_NPC_NO_BOARD = "У задания жителя не бывает доски — выберите источник «доска»"
+MSG_CUSTOMER_ONLY_BOARD = "Заказчик указывается только у задания с доски"
+MSG_CUSTOMER_NPC_NOT_FOUND = "Житель-заказчик не найден"
+# FEAT-223 D13: «у доски» is allowed for every source and needs an effective turn-in board (the legacy constant
+# name of FEAT-222 is kept as an alias)
+MSG_TURN_IN_BOARD_REQUIRED = "Выберите доску для сдачи"
+MSG_TURN_IN_BOARD_ONLY_BOARD = MSG_TURN_IN_BOARD_REQUIRED
+MSG_TURN_IN_BOARD_NOT_FOUND = "Доска для сдачи не найдена"
+MSG_TURN_IN_BOARD_NEEDS_NPC = "Для задания без жителя-источника укажите НПС для сдачи"
+MSG_DELIVER_NEEDS_TARGET = "Для задания без жителя-источника укажите получателя доставки"
+# FEAT-223 D1 / D2 / D8: item and place sources
+MSG_SOURCE_UNKNOWN = "Источник: npc, board, item, place или personal"
+MSG_SOURCE_ITEMS_REQUIRED = "Выберите хотя бы один предмет"
+MSG_SOURCE_ITEM_NOT_FOUND = "Предмет #{item_id} не найден"
+MSG_SOURCE_ITEM_TAKEN = "Предмет «{item}» уже открывает задание «{quest}»"
+MSG_SOURCE_PLACE_REQUIRED = "Выберите локацию находки"
+MSG_SOURCE_PLACE_NOT_FOUND = "Локация находки не найдена"
+MSG_DISCOVERY_TEXT_REQUIRED = "Опишите, что замечает персонаж"
+WARN_ITEMS_NONE = "Не привязан ни один предмет — задание никому не попадётся"
+WARN_ITEM_DELETED = "Предмет #{item_id} удалён"
+WARN_ITEM_NO_TEXT = "У предмета «{item}» нет текста для чтения — при чтении покажется описание"
+WARN_PLACE_DELETED = "Локация находки удалена — задание никому не попадётся"
+WARN_TURN_IN_BOARD_GONE = "Доска сдачи удалена / выключена — взятые сдаются из журнала"
+WARN_HIDDEN_PLACE_IN_CHAIN = "Скрытая находка в цепочке: о ней не придёт «Доступно новое задание»"
+MSG_BOARD_NOT_FOUND_ADMIN = "Доска не найдена"
+MSG_BOARD_LOCATION_NOT_FOUND = "Локация не найдена"
+WARN_BOARD_DELETED = "Доска удалена — задание без источника, игрокам не видно"
+WARN_BOARD_INACTIVE = "Доска выключена — задание не видно игрокам"
+WARN_BOARD_INACTIVE_TURN_IN = "Доска выключена — взятые задания сдаются из журнала"
+WARN_TURN_IN_NPC_MISSING = "Сдача у НПС: не выбран НПС для сдачи"
+WARN_GIVE_QUEST_ON_BOARD = ("Выдаётся в диалоге жителя — после переноса на доску действие «выдать задание» "
+                            "не сработает")
+WARN_GIVE_QUEST_NOT_NPC = ("Выдаётся в диалоге жителя — у задания другой источник, действие «выдать задание» "
+                           "не сработает")
+DELIVER_OBJECTIVE_TYPE = "deliver"
+KILL_MOB_OBJECTIVE_TYPE = "kill_mob"
+
+
+def default_notice_style(main_objective_type: Optional[str], main_target_id: Optional[int]) -> str:
+    """D3: 'wanted' when the main objective is «убить конкретного моба», else 'plain'."""
+    if main_objective_type == KILL_MOB_OBJECTIVE_TYPE and main_target_id is not None:
+        return schemas.QUEST_NOTICE_WANTED
+    return schemas.QUEST_NOTICE_PLAIN
+
+
+async def main_objectives(session: AsyncSession, quest_ids) -> Dict[int, Tuple[str, Optional[int]]]:
+    """D3: {quest_id: (objective_type, target_id)} of the MAIN objective — the first objective (sort_order, id)
+    of the first stage (sort_order, id), or of the whole stageless quest. Quests without one are absent.
+    Two queries for any number of quests."""
+    ids = sorted({int(q) for q in quest_ids})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("mo", ids)
+    first_stage: Dict[int, Tuple[int, int]] = {}
+    for qid, sid, order in (await session.execute(
+            text(f"SELECT quest_id, id, sort_order FROM quest_stages WHERE quest_id IN ({placeholders})"),
+            params)).fetchall():
+        key = (int(order or 0), int(sid))
+        if int(qid) not in first_stage or key < first_stage[int(qid)]:
+            first_stage[int(qid)] = key
+    best: Dict[int, Tuple[Tuple[int, int], str, Optional[int]]] = {}
+    for qid, oid, otype, target, order, stage_id in (await session.execute(
+            text(f"SELECT quest_id, id, objective_type, target_id, sort_order, stage_id FROM quest_objectives "
+                 f"WHERE quest_id IN ({placeholders})"), params)).fetchall():
+        qid = int(qid)
+        stage = first_stage.get(qid)
+        if stage is not None and (stage_id is None or int(stage_id) != stage[1]):
+            continue
+        key = (int(order or 0), int(oid))
+        if qid not in best or key < best[qid][0]:
+            best[qid] = (key, otype, int(target) if target is not None else None)
+    return {qid: (v[1], v[2]) for qid, v in best.items()}
+
+
+async def effective_notice_styles(session: AsyncSession, quests) -> Dict[int, str]:
+    """D3: {quest_id: style} — the stored `notice_style`, else the read-time default."""
+    quests = list(quests)
+    auto = [q.id for q in quests if not getattr(q, "notice_style", None)]
+    mains = await main_objectives(session, auto) if auto else {}
+    out: Dict[int, str] = {}
+    for q in quests:
+        style = getattr(q, "notice_style", None)
+        if not style:
+            style = default_notice_style(*mains.get(int(q.id), (None, None)))
+        out[int(q.id)] = style
+    return out
+
+
+async def board_rows(session: AsyncSession, board_ids) -> Dict[int, dict]:
+    """{board_id: {id, name, location_id, location_name, is_active}} (one query; a missing id = deleted)."""
+    ids = sorted({int(b) for b in board_ids if b})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("bd", ids)
+    rows = (await session.execute(
+        text(f"SELECT b.id, b.name, b.location_id, l.name, b.is_active FROM quest_boards b "
+             f"LEFT JOIN Locations l ON l.id = b.location_id WHERE b.id IN ({placeholders})"), params,
+    )).fetchall()
+    return {int(r[0]): {"id": int(r[0]), "name": r[1], "location_id": int(r[2]) if r[2] is not None else None,
+                        "location_name": r[3], "is_active": bool(r[4])} for r in rows}
+
+
+def _source_400(message: str) -> HTTPException:
+    return HTTPException(status_code=400, detail=message)
+
+
+EFFECTIVE_TURN_IN_BOARD_SQL = (
+    "COALESCE(q.turn_in_board_id, CASE WHEN q.source_type = 'board' THEN q.board_id END)")
+
+
+def effective_turn_in_board_id(quest) -> Optional[int]:
+    """FEAT-223 D13: the board a quest is turned in at with turn_in_mode 'board' — `turn_in_board_id`, else a
+    board quest's own board (FEAT-222). Works on ORM quests and on row refs (a ref without `source_type` keeps
+    the FEAT-222 reading: `board_id` is only ever set on board quests)."""
+    turn_in_board = getattr(quest, "turn_in_board_id", None)
+    if turn_in_board:
+        return int(turn_in_board)
+    source = getattr(quest, "source_type", None)
+    if source is not None and source != schemas.QUEST_SOURCE_BOARD:
+        return None
+    board = getattr(quest, "board_id", None)
+    return int(board) if board else None
+
+
+async def row_anchor_location(session: AsyncSession, character_quest_id, quest=None) -> Optional[int]:
+    """FEAT-223 D15: `character_quests.anchor_location_id` of a row (None = none / unknown row). With `quest`
+    given, read only when that quest's anchor depends on it (item quest turned in from the journal)."""
+    if character_quest_id is None:
+        return None
+    if quest is not None and not quest_anchor.item_needs_row_anchor(quest_anchor.anchor_ref(quest)):
+        return None
+    value = (await session.execute(
+        text("SELECT anchor_location_id FROM character_quests WHERE id = :id"),
+        {"id": int(character_quest_id)})).scalar()
+    return int(value) if value is not None else None
+
+
+async def location_names(session: AsyncSession, location_ids) -> Dict[int, Optional[str]]:
+    ids = sorted({int(i) for i in location_ids if i})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("ln", ids)
+    return {int(r[0]): r[1] for r in (await session.execute(
+        text(f"SELECT id, name FROM Locations WHERE id IN ({placeholders})"), params)).fetchall()}
+
+
+async def source_item_links(session: AsyncSession, quest_ids) -> Dict[int, List[int]]:
+    """FEAT-223 D2: {quest_id: [item_id]} of item-source links (ordered by link id)."""
+    ids = sorted({int(q) for q in quest_ids})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("si", ids)
+    out: Dict[int, List[int]] = {}
+    for qid, item_id in (await session.execute(
+            text(f"SELECT quest_id, item_id FROM quest_source_items WHERE quest_id IN ({placeholders}) "
+                 f"ORDER BY id"), params)).fetchall():
+        out.setdefault(int(qid), []).append(int(item_id))
+    return out
+
+
+async def item_rows(session: AsyncSession, item_ids) -> Dict[int, dict]:
+    """FEAT-223: {item_id: {name, image, has_read_text}} from the shared `items` table (inventory-owned;
+    FEAT-225: `read_pages` JSON = inventory migration 040, deployed together with locations 071). A missing id =
+    deleted."""
+    ids = sorted({int(i) for i in item_ids if i})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("it", ids)
+    rows = (await session.execute(
+        text(f"SELECT id, name, image, read_pages FROM items WHERE id IN ({placeholders})"), params)).fetchall()
+    return {int(r[0]): {"name": r[1], "image": r[2], "has_read_text": bool(parse_read_pages(r[3]))} for r in rows}
+
+
+def parse_read_pages(raw) -> List[dict]:
+    """FEAT-225 D4: `items.read_pages` read defensively — [{title, text}] with a non-blank text (non-list / bad
+    entries skipped, title / text clipped to the D2 limits, at most READ_PAGES_MAX pages)."""
+    value = _parse_json(raw)
+    if not isinstance(value, list):
+        return []
+    pages: List[dict] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        body = entry.get("text")
+        body = body.strip() if isinstance(body, str) else ""
+        if not body:
+            continue
+        title = entry.get("title")
+        title = title.strip()[:schemas.READ_PAGE_TITLE_MAX] if isinstance(title, str) else ""
+        pages.append({"title": title or None, "text": body[:schemas.READ_PAGE_TEXT_MAX]})
+        if len(pages) >= schemas.READ_PAGES_MAX:
+            break
+    return pages
+
+
+async def validate_source_items(session: AsyncSession, quest_id: Optional[int], item_ids: List[int]) -> None:
+    """FEAT-223 D2: every item exists and is not linked to ANOTHER quest. 400."""
+    if not item_ids:
+        raise _source_400(MSG_SOURCE_ITEMS_REQUIRED)
+    placeholders, params = _in_params("vi", item_ids)
+    found = {int(r[0]): r[1] for r in (await session.execute(
+        text(f"SELECT id, name FROM items WHERE id IN ({placeholders})"), params)).fetchall()}
+    for item_id in item_ids:
+        if item_id not in found:
+            raise _source_400(MSG_SOURCE_ITEM_NOT_FOUND.format(item_id=item_id))
+    taken = (await session.execute(
+        text(f"SELECT l.item_id, q.title FROM quest_source_items l JOIN quests q ON q.id = l.quest_id "
+             f"WHERE l.item_id IN ({placeholders}) AND l.quest_id <> :own ORDER BY l.id"),
+        {**params, "own": int(quest_id) if quest_id is not None else 0})).first()
+    if taken is not None:
+        raise _source_400(MSG_SOURCE_ITEM_TAKEN.format(item=found.get(int(taken[0])) or f"#{taken[0]}",
+                                                       quest=taken[1]))
+
+
+async def replace_source_items(session: AsyncSession, quest_id: int, item_ids: List[int]) -> None:
+    """FEAT-223 D2: the quest's item links = `item_ids` (delete + insert, no commit)."""
+    await session.execute(text("DELETE FROM quest_source_items WHERE quest_id = :q"), {"q": int(quest_id)})
+    await session.flush()
+    for item_id in item_ids:
+        session.add(models.QuestSourceItem(quest_id=int(quest_id), item_id=int(item_id)))
+    await session.flush()
+
+
+async def validate_quest_source(
+    session: AsyncSession, *, source_type: str, npc_id: Optional[int], board_id: Optional[int],
+    customer_npc_id: Optional[int], turn_in_mode: str, turn_in_npc_id: Optional[int],
+    objectives: List[dict], check_npc: bool, check_board: bool,
+    turn_in_board_id: Optional[int] = None, check_turn_in_board: bool = False,
+    place_location_id: Optional[int] = None, discovery_text: Optional[str] = None, check_place: bool = False,
+) -> None:
+    """FEAT-222 D1 / D2 / D6 / D13 + FEAT-223 D1 / D8 / D13 / D14 on the state the quest will END UP in (create
+    payload or merged PUT). 400. Explicit 4-way branch on the source — no `else = board`.
+
+    `check_npc` / `check_board` / `check_place` = the giver NPC / the board / the place location is new (created
+    / moved) — only then its existence is checked (a stored quest whose NPC / board / location was deleted stays
+    editable as it is). `check_turn_in_board` = `turn_in_board_id` is new. `objectives` = [{objective_type,
+    target_npc_id}] as they will end up. Item links are validated separately (`validate_source_items`)."""
+    async def _check_turn_in_board() -> None:
+        # D13: «у доски» for every source — needs an effective board (turn_in_board_id, else a board quest's own;
+        # an orphaned board quest — board deleted — stays editable as it is)
+        if turn_in_mode != schemas.QUEST_TURN_IN_BOARD:
+            return
+        own_board = board_id if source_type == schemas.QUEST_SOURCE_BOARD else None
+        if turn_in_board_id is None and own_board is None and (
+                source_type != schemas.QUEST_SOURCE_BOARD or check_board):
+            raise _source_400(MSG_TURN_IN_BOARD_REQUIRED)
+        if turn_in_board_id is not None and check_turn_in_board and not await _row_exists(
+                session, "SELECT id FROM quest_boards WHERE id = :id", {"id": turn_in_board_id}):
+            raise _source_400(MSG_TURN_IN_BOARD_NOT_FOUND)
+
+    if source_type == schemas.QUEST_SOURCE_NPC:
+        if npc_id is None:
+            raise _source_400(MSG_SOURCE_NPC_REQUIRED)
+        if check_npc and not await _row_exists(
+                session, "SELECT id FROM characters WHERE id = :id AND is_npc = 1", {"id": npc_id}):
+            raise _source_400(MSG_SOURCE_NPC_NOT_FOUND)
+        await _check_turn_in_board()
+        return
+    if source_type == schemas.QUEST_SOURCE_BOARD:
+        if board_id is None and check_board:
+            raise _source_400(MSG_SOURCE_BOARD_REQUIRED)
+        if board_id is not None and check_board and not await _row_exists(
+                session, "SELECT id FROM quest_boards WHERE id = :id", {"id": board_id}):
+            raise _source_400(MSG_SOURCE_BOARD_NOT_FOUND)
+        if customer_npc_id is not None and not await _row_exists(
+                session, "SELECT id FROM characters WHERE id = :id AND is_npc = 1", {"id": customer_npc_id}):
+            raise _source_400(MSG_CUSTOMER_NPC_NOT_FOUND)
+    elif source_type == schemas.QUEST_SOURCE_PLACE:
+        if place_location_id is None and check_place:
+            raise _source_400(MSG_SOURCE_PLACE_REQUIRED)
+        if place_location_id is not None and check_place and not await _row_exists(
+                session, "SELECT id FROM Locations WHERE id = :id", {"id": place_location_id}):
+            raise _source_400(MSG_SOURCE_PLACE_NOT_FOUND)
+        if not (discovery_text or "").strip():
+            raise _source_400(MSG_DISCOVERY_TEXT_REQUIRED)
+    elif source_type not in (schemas.QUEST_SOURCE_ITEM, schemas.QUEST_SOURCE_PERSONAL):
+        # FEAT-224 D1: a personal quest has nothing source-specific — only the giver-less tail below
+        raise _source_400(MSG_SOURCE_UNKNOWN)
+    await _check_turn_in_board()
+    # every giver-less source (board / item / place / personal): NPC turn-in names its NPC, deliveries name the recipient
+    if turn_in_mode == schemas.QUEST_TURN_IN_NPC and turn_in_npc_id is None:
+        raise _source_400(MSG_TURN_IN_BOARD_NEEDS_NPC)
+    for obj in objectives:
+        if obj.get("objective_type") == DELIVER_OBJECTIVE_TYPE and obj.get("target_npc_id") is None:
+            raise _source_400(MSG_DELIVER_NEEDS_TARGET)
+
+
+def _check_npc_source_payload(data: dict) -> None:
+    """D1 / D2: an NPC quest carries no board and no customer (explicit values in the payload = 400)."""
+    if data.get("board_id") is not None:
+        raise _source_400(MSG_SOURCE_NPC_NO_BOARD)
+    if data.get("customer_text") or data.get("customer_npc_id") is not None:
+        raise _source_400(MSG_CUSTOMER_ONLY_BOARD)
+
+
+async def quest_source_warnings(session: AsyncSession, quests,
+                                prereqs: Optional[Dict[int, List[int]]] = None) -> Dict[int, List[str]]:
+    """FEAT-222 admin hints of board quests: board deleted / switched off (+ turn-in fallback), NPC turn-in
+    without an NPC (defensive), a `give_quest` dialogue action that no longer works after the move (D10).
+    FEAT-223 D17: item quests (no / deleted items, item without read text), place quests (location deleted, a
+    hidden «находка» in a chain), a turn-in board (`turn_in_board_id`) deleted / switched off — any source."""
+    def _source(q) -> str:
+        return getattr(q, "source_type", None) or schemas.QUEST_SOURCE_NPC
+
+    checked = [q for q in quests if _source(q) != schemas.QUEST_SOURCE_NPC or getattr(q, "turn_in_board_id", None)]
+    if not checked:
+        return {}
+    prereqs = prereqs or {}
+    boards = await board_rows(session, [q.board_id for q in checked if q.board_id]
+                              + [q.turn_in_board_id for q in checked if getattr(q, "turn_in_board_id", None)])
+    item_quests = [q for q in checked if _source(q) == schemas.QUEST_SOURCE_ITEM]
+    links = await source_item_links(session, [q.id for q in item_quests]) if item_quests else {}
+    items = await item_rows(session, [i for ids in links.values() for i in ids]) if links else {}
+    given_in_dialogue = set()
+    if any(_source(q) != schemas.QUEST_SOURCE_NPC for q in checked):
+        for (raw,) in (await session.execute(
+                text("SELECT action_data FROM dialogue_nodes WHERE action_type = 'give_quest'"))).fetchall():
+            data = _parse_json(raw)
+            if isinstance(data, dict) and _int_or_none(data.get("quest_id")) is not None:
+                given_in_dialogue.add(_int_or_none(data.get("quest_id")))
+    out: Dict[int, List[str]] = {}
+    for q in checked:
+        qid = int(q.id)
+        source = _source(q)
+        if source == schemas.QUEST_SOURCE_BOARD:
+            board = boards.get(int(q.board_id)) if q.board_id else None
+            if board is None:
+                out.setdefault(qid, []).append(WARN_BOARD_DELETED)
+            elif not board["is_active"]:
+                out.setdefault(qid, []).append(
+                    WARN_BOARD_INACTIVE_TURN_IN
+                    if q.turn_in_mode == schemas.QUEST_TURN_IN_BOARD and not getattr(q, "turn_in_board_id", None)
+                    else WARN_BOARD_INACTIVE)
+        elif source == schemas.QUEST_SOURCE_ITEM:
+            linked = links.get(qid, [])
+            if not linked:
+                out.setdefault(qid, []).append(WARN_ITEMS_NONE)
+            for item_id in linked:
+                item = items.get(item_id)
+                if item is None:
+                    out.setdefault(qid, []).append(WARN_ITEM_DELETED.format(item_id=item_id))
+                elif not item["has_read_text"]:
+                    out.setdefault(qid, []).append(WARN_ITEM_NO_TEXT.format(item=item["name"] or f"#{item_id}"))
+        elif source == schemas.QUEST_SOURCE_PLACE:
+            if not getattr(q, "place_location_id", None):
+                out.setdefault(qid, []).append(WARN_PLACE_DELETED)
+            if getattr(q, "discovery_hidden_until_met", True) is not False and prereqs.get(qid):
+                out.setdefault(qid, []).append(WARN_HIDDEN_PLACE_IN_CHAIN)
+        turn_in_board = getattr(q, "turn_in_board_id", None)
+        if q.turn_in_mode == schemas.QUEST_TURN_IN_BOARD and turn_in_board:
+            board = boards.get(int(turn_in_board))
+            if board is None or not board["is_active"]:
+                out.setdefault(qid, []).append(WARN_TURN_IN_BOARD_GONE)
+        if source != schemas.QUEST_SOURCE_NPC:
+            if q.turn_in_mode == schemas.QUEST_TURN_IN_NPC and not q.turn_in_npc_id:
+                out.setdefault(qid, []).append(WARN_TURN_IN_NPC_MISSING)
+            if qid in given_in_dialogue:
+                out.setdefault(qid, []).append(
+                    WARN_GIVE_QUEST_ON_BOARD if source == schemas.QUEST_SOURCE_BOARD else WARN_GIVE_QUEST_NOT_NPC)
+    return out
+
+
+# --- boards (admin CRUD, D4 / D12) ------------------------------------------------------------------------
+async def _validate_board_fields(session: AsyncSession, data: dict) -> None:
+    """D4: faction + rank (as quests, FEAT-205) and the references of the access conditions. 422."""
+    await validate_quest_faction_fields(session, data.get("faction_id"), data.get("min_faction_rank_id"), None)
+    for k, cond in enumerate(data.get("access_conditions") or []):
+        await _validate_condition_refs(session, cond, ["access_conditions", k])
+
+
+async def _board_counts(session: AsyncSession, board_ids) -> Dict[int, Tuple[int, int]]:
+    """{board_id: (quests, active quests)}."""
+    ids = sorted({int(b) for b in board_ids})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("bc", ids)
+    rows = (await session.execute(
+        text(f"SELECT board_id, COUNT(*), SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) FROM quests "
+             f"WHERE board_id IN ({placeholders}) GROUP BY board_id"), params)).fetchall()
+    return {int(r[0]): (int(r[1] or 0), int(r[2] or 0)) for r in rows}
+
+
+def _board_admin_dict(board: "models.QuestBoard", counts: Tuple[int, int]) -> dict:
+    conditions = _parse_json(board.access_conditions)
+    conditions = [c for c in conditions if isinstance(c, dict)] if isinstance(conditions, list) else []
+    return {
+        "id": board.id, "location_id": board.location_id, "name": board.name, "description": board.description,
+        "is_active": bool(board.is_active),
+        "access_conditions": conditions or None,
+        "faction_id": board.faction_id, "min_faction_rank_id": board.min_faction_rank_id,
+        "sort_order": board.sort_order or 0, "created_at": board.created_at,
+        "quests_count": counts[0], "active_quests_count": counts[1],
+    }
+
+
+async def list_location_boards_admin(session: AsyncSession, location_id: int) -> List[dict]:
+    """Every board of the location (inactive included), ordered (sort_order, id)."""
+    boards = (await session.execute(
+        select(models.QuestBoard).where(models.QuestBoard.location_id == location_id)
+        .order_by(models.QuestBoard.sort_order, models.QuestBoard.id))).scalars().all()
+    counts = await _board_counts(session, [b.id for b in boards])
+    return [_board_admin_dict(b, counts.get(int(b.id), (0, 0))) for b in boards]
+
+
+async def board_admin_view(session: AsyncSession, board: "models.QuestBoard") -> dict:
+    counts = await _board_counts(session, [board.id])
+    return _board_admin_dict(board, counts.get(int(board.id), (0, 0)))
+
+
+async def create_board(session: AsyncSession, location_id: int, data: dict) -> "models.QuestBoard":
+    if not await _row_exists(session, "SELECT id FROM Locations WHERE id = :id", {"id": location_id}):
+        raise HTTPException(status_code=404, detail=MSG_BOARD_LOCATION_NOT_FOUND)
+    await _validate_board_fields(session, data)
+    board = models.QuestBoard(
+        location_id=location_id, name=data["name"], description=data.get("description"),
+        is_active=True if data.get("is_active") is None else bool(data["is_active"]),
+        access_conditions=data.get("access_conditions") or None,
+        faction_id=data.get("faction_id"), min_faction_rank_id=data.get("min_faction_rank_id"),
+        sort_order=data.get("sort_order") or 0,
+    )
+    session.add(board)
+    await session.commit()
+    await session.refresh(board)
+    return board
+
+
+async def get_board(session: AsyncSession, board_id: int) -> Optional["models.QuestBoard"]:
+    return (await session.execute(
+        select(models.QuestBoard).where(models.QuestBoard.id == board_id))).scalars().first()
+
+
+async def update_board(session: AsyncSession, board_id: int, data: dict) -> "models.QuestBoard":
+    """Partial update: absent = unchanged; nullable fields cleared by an explicit null. Faction fields are
+    validated as they will end up."""
+    board = await get_board(session, board_id)
+    if board is None:
+        raise HTTPException(status_code=404, detail=MSG_BOARD_NOT_FOUND_ADMIN)
+    merged = {
+        "faction_id": data["faction_id"] if "faction_id" in data else board.faction_id,
+        "min_faction_rank_id": data["min_faction_rank_id"] if "min_faction_rank_id" in data
+        else board.min_faction_rank_id,
+        "access_conditions": data.get("access_conditions") if "access_conditions" in data else None,
+    }
+    await _validate_board_fields(session, merged)
+    if data.get("name") is not None:
+        board.name = data["name"]
+    if "description" in data:
+        board.description = data["description"]
+    if data.get("is_active") is not None:
+        board.is_active = bool(data["is_active"])
+    if "access_conditions" in data:
+        board.access_conditions = data["access_conditions"] or None
+    if "faction_id" in data:
+        board.faction_id = data["faction_id"]
+    if "min_faction_rank_id" in data:
+        board.min_faction_rank_id = data["min_faction_rank_id"]
+    if data.get("sort_order") is not None:
+        board.sort_order = data["sort_order"]
+    await session.commit()
+    await session.refresh(board)
+    return board
+
+
+async def delete_board(session: AsyncSession, board_id: int) -> int:
+    """D12: detach the board's quests (they stay, `board_id` NULL = «без источника»), then delete the board.
+    Returns the number of detached quests. 404 for an unknown board."""
+    board = await get_board(session, board_id)
+    if board is None:
+        raise HTTPException(status_code=404, detail=MSG_BOARD_NOT_FOUND_ADMIN)
+    detached = (await session.execute(
+        text("UPDATE quests SET board_id = NULL WHERE board_id = :id"), {"id": board_id})).rowcount or 0
+    # FEAT-223 D13: quests turned in at this board fall back to the journal (FK SET NULL on MySQL as well)
+    await session.execute(
+        text("UPDATE quests SET turn_in_board_id = NULL WHERE turn_in_board_id = :id"), {"id": board_id})
+    await session.delete(board)
+    await session.commit()
+    return int(detached)
+
+
 async def quest_admin_warnings(session: AsyncSession, quests, prereqs: Dict[int, List[int]]) -> Dict[int, List[str]]:
     """FEAT-219 §3.2: admin hints per quest — turn-in NPC deleted / dead / not placed, inactive previous quest."""
     out: Dict[int, List[str]] = {}
-    npc_mode = [q for q in quests if q.turn_in_mode == schemas.QUEST_TURN_IN_NPC]
+    # FEAT-222: a board quest has no giver — an NPC turn-in without `turn_in_npc_id` is a source warning, never
+    # int(None)
+    npc_mode = [q for q in quests if q.turn_in_mode == schemas.QUEST_TURN_IN_NPC and (q.turn_in_npc_id or q.npc_id)]
     states = await npc_turn_in_states(session, [q.turn_in_npc_id or q.npc_id for q in npc_mode])
     for q in npc_mode:
         warning = turn_in_npc_warning(states.get(int(q.turn_in_npc_id or q.npc_id)))
         if warning:
             out.setdefault(int(q.id), []).append(warning)
+    for qid, source_warnings in (await quest_source_warnings(session, quests, prereqs)).items():
+        out.setdefault(qid, []).extend(source_warnings)
     required = sorted({r for reqs in prereqs.values() for r in reqs})
     if required:
         placeholders, params = _in_params("rq", required)
@@ -7151,7 +7690,44 @@ async def quest_admin_warnings(session: AsyncSession, quests, prereqs: Dict[int,
     # FEAT-221: fail-condition hints (NPC deleted / already dead, rival = itself, dangling references)
     for qid, fail_warnings in (await fail_condition_warnings(session, [q.id for q in quests])).items():
         out.setdefault(int(qid), []).extend(fail_warnings)
+    # FEAT-225 D13: a riddle without a question (fine when the book / note / dialogue asks it)
+    for qid in await riddles_without_question(session, [q.id for q in quests]):
+        out.setdefault(int(qid), []).append(WARN_RIDDLE_NO_QUESTION)
     return out
+
+
+WARN_RIDDLE_NO_QUESTION = "Загадка без текста вопроса — убедитесь, что вопрос есть в записке, книге или диалоге"
+
+
+async def riddles_without_question(session: AsyncSession, quest_ids) -> List[int]:
+    """FEAT-225: ids of the quests (among `quest_ids`) with a riddle objective whose params have no question
+    (one warning per quest)."""
+    ids = sorted({int(q) for q in quest_ids if q})
+    if not ids:
+        return []
+    placeholders, params = _in_params("rq", ids)
+    rows = (await session.execute(
+        text(f"SELECT quest_id, params FROM quest_objectives WHERE quest_id IN ({placeholders}) "
+             f"AND objective_type = :riddle ORDER BY quest_id, id"),
+        {**params, "riddle": schemas.QUEST_OBJECTIVE_RIDDLE})).fetchall()
+    out: List[int] = []
+    for qid, raw in rows:
+        parsed = _parse_json(raw)
+        question = parsed.get("question") if isinstance(parsed, dict) else None
+        if not (isinstance(question, str) and question.strip()) and int(qid) not in out:
+            out.append(int(qid))
+    return out
+
+
+async def assignment_counts(session: AsyncSession, quest_ids) -> Dict[int, Tuple[int, int]]:
+    """FEAT-224: {quest_id: (open offers, every assignment row)} (one query; absent = (0, 0))."""
+    ids = sorted({int(q) for q in quest_ids})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("ac", ids)
+    return {int(r[0]): (int(r[1] or 0), int(r[2] or 0)) for r in (await session.execute(
+        text(f"SELECT quest_id, SUM(CASE WHEN status = 'offered' THEN 1 ELSE 0 END), COUNT(*) "
+             f"FROM quest_assignments WHERE quest_id IN ({placeholders}) GROUP BY quest_id"), params)).fetchall()}
 
 
 async def quest_admin_view(session: AsyncSession, quest: Quest) -> dict:
@@ -7161,7 +7737,30 @@ async def quest_admin_view(session: AsyncSession, quest: Quest) -> dict:
     warnings = await quest_admin_warnings(session, [quest], prereqs)
     stage_warnings = await quest_stage_warnings(session, [quest.id])  # FEAT-220
     data = {c.name: getattr(quest, c.name) for c in Quest.__table__.columns}
+    # FEAT-222: the board's name + the effective note look of a board quest (stored or the read-time default)
+    boards = await board_rows(session, [quest.board_id, getattr(quest, "turn_in_board_id", None)])
+    board = boards.get(int(quest.board_id)) if quest.board_id else None
+    # FEAT-223 D17: linked items, the place, the turn-in board
+    source_items = []
+    if quest.source_type == schemas.QUEST_SOURCE_ITEM:
+        linked = (await source_item_links(session, [quest.id])).get(int(quest.id), [])
+        infos = await item_rows(session, linked)
+        source_items = [{"item_id": i, "name": (infos.get(i) or {}).get("name"),
+                         "image": (infos.get(i) or {}).get("image"),
+                         "has_read_text": bool((infos.get(i) or {}).get("has_read_text")), "exists": i in infos}
+                        for i in linked]
+    place_id = getattr(quest, "place_location_id", None)
+    turn_in_board = boards.get(int(quest.turn_in_board_id)) if getattr(quest, "turn_in_board_id", None) else None
+    offers_count, assigned_count = (await assignment_counts(session, [quest.id])).get(int(quest.id), (0, 0))
     data.update(
+        open_offers_count=offers_count,  # FEAT-224
+        assignments_count=assigned_count,
+        source_items=source_items,
+        place_location_name=(await location_names(session, [place_id])).get(int(place_id)) if place_id else None,
+        turn_in_board_name=turn_in_board["name"] if turn_in_board else None,
+        board_name=board["name"] if board else None,
+        effective_notice_style=(await effective_notice_styles(session, [quest]))[int(quest.id)]
+        if quest.source_type == schemas.QUEST_SOURCE_BOARD else None,
         turn_in_mode=quest.turn_in_mode or schemas.QUEST_TURN_IN_JOURNAL,
         objectives=list(quest.objectives),
         prerequisite_quest_ids=prereqs.get(int(quest.id), []),
@@ -7180,12 +7779,29 @@ async def quest_admin_list_view(session: AsyncSession, quests) -> List[dict]:
     # FEAT-220: stage counts + stage / dialogue hints (the dialogue scan runs only if a quest has stages)
     counts = await quest_stage_counts(session, [q.id for q in quests])
     stage_warnings = await quest_stage_warnings(session, list(counts)) if counts else {}
+    boards = await board_rows(session, [q.board_id for q in quests if getattr(q, "board_id", None)])  # FEAT-222
+    # FEAT-223: item link counts, place names
+    item_counts = {qid: len(ids) for qid, ids in (await source_item_links(
+        session, [q.id for q in quests if getattr(q, "source_type", None) == schemas.QUEST_SOURCE_ITEM])).items()}
+    places = await location_names(session, [getattr(q, "place_location_id", None) for q in quests])
+    assigned = await assignment_counts(session, [q.id for q in quests])  # FEAT-224
     return [
         {"id": q.id, "npc_id": q.npc_id, "title": q.title, "quest_type": q.quest_type, "min_level": q.min_level,
          "is_active": q.is_active, "created_at": q.created_at,
          "warnings": warnings.get(int(q.id), []) + stage_warnings.get(int(q.id), []),
          "stages_count": counts.get(int(q.id), 0),
-         "time_limit_minutes": q.time_limit_minutes, "is_party": bool(q.is_party)}
+         "time_limit_minutes": q.time_limit_minutes, "is_party": bool(q.is_party),
+         "source_type": getattr(q, "source_type", None) or schemas.QUEST_SOURCE_NPC,
+         "board_id": getattr(q, "board_id", None),
+         "board_name": (boards.get(int(q.board_id)) or {}).get("name") if getattr(q, "board_id", None) else None,
+         "customer_text": getattr(q, "customer_text", None),
+         "source_items_count": item_counts.get(int(q.id), 0),
+         "place_location_id": getattr(q, "place_location_id", None),
+         "place_location_name": places.get(int(q.place_location_id)) if getattr(q, "place_location_id", None)
+         else None,
+         "turn_in_board_id": getattr(q, "turn_in_board_id", None),
+         "open_offers_count": assigned.get(int(q.id), (0, 0))[0],
+         "assignments_count": assigned.get(int(q.id), (0, 0))[1]}
         for q in quests
     ]
 
@@ -7216,8 +7832,48 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
     validate_fail_settings(bool(data.get("fail_is_final")), data.get("retry_cooldown_minutes"))
     validate_party_objectives(bool(data.get("is_party")), objectives_data)
     await validate_fail_conditions(session, data.get("fail_conditions"), stages_payload)
+    # FEAT-222 D1 / D2 / D6 / D13 + FEAT-223 D1 / D2 / D8 / D13: the source (NPC giver, board, item, place) and
+    # what depends on it — explicit 4-way, the other sources' fields forced off
+    source_type = data.get("source_type") or schemas.QUEST_SOURCE_NPC
+    npc_id = board_id = customer_text = customer_npc_id = place_location_id = discovery_text = None
+    source_item_ids: List[int] = []
+    if source_type == schemas.QUEST_SOURCE_NPC:
+        _check_npc_source_payload(data)
+        npc_id = data.get("npc_id")
+    elif source_type == schemas.QUEST_SOURCE_BOARD:
+        board_id = data.get("board_id")
+        customer_text, customer_npc_id = data.get("customer_text"), data.get("customer_npc_id")
+    elif source_type == schemas.QUEST_SOURCE_ITEM:
+        source_item_ids = list(dict.fromkeys(int(i) for i in data.get("source_item_ids") or []))
+        await validate_source_items(session, None, source_item_ids)
+    elif source_type == schemas.QUEST_SOURCE_PLACE:
+        place_location_id, discovery_text = data.get("place_location_id"), data.get("discovery_text")
+    # FEAT-224 D1: a personal quest keeps nothing of the other sources (every source field stays NULL)
+    is_personal = source_type == schemas.QUEST_SOURCE_PERSONAL
+    keeps_note_look = source_type not in (schemas.QUEST_SOURCE_ITEM, schemas.QUEST_SOURCE_PLACE,
+                                          schemas.QUEST_SOURCE_PERSONAL)  # note look kept
+    turn_in_board_id = data.get("turn_in_board_id") if turn_in_mode == schemas.QUEST_TURN_IN_BOARD else None
+    await validate_quest_source(
+        session, source_type=source_type, npc_id=npc_id, board_id=board_id, customer_npc_id=customer_npc_id,
+        turn_in_mode=turn_in_mode, turn_in_npc_id=data.get("turn_in_npc_id"), objectives=objectives_data,
+        check_npc=True, check_board=True, turn_in_board_id=turn_in_board_id, check_turn_in_board=True,
+        place_location_id=place_location_id, discovery_text=discovery_text, check_place=True)
     quest = Quest(
-        npc_id=data["npc_id"],
+        npc_id=npc_id,
+        source_type=source_type,
+        board_id=board_id,
+        customer_text=customer_text,
+        customer_npc_id=customer_npc_id,
+        notice_style=(data.get("notice_style") or None) if keeps_note_look else None,
+        seal_color=(data.get("seal_color") or None) if keeps_note_look else None,
+        # FEAT-223
+        consume_source_item=True if is_personal or data.get("consume_source_item") is None
+        else bool(data["consume_source_item"]),
+        place_location_id=place_location_id,
+        discovery_text=discovery_text,
+        discovery_hidden_until_met=True if is_personal or data.get("discovery_hidden_until_met") is None
+        else bool(data["discovery_hidden_until_met"]),
+        turn_in_board_id=turn_in_board_id,
         title=data["title"],
         description=data.get("description"),
         quest_type=data.get("quest_type", "standard"),
@@ -7264,6 +7920,8 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         await set_quest_prerequisites(session, quest.id, prerequisite_ids)
     if reward_options:
         await sync_quest_reward_options(session, quest.id, reward_options)
+    if source_item_ids:  # FEAT-223 D2
+        await replace_source_items(session, quest.id, source_item_ids)
 
     await session.commit()
     await session.refresh(quest)
@@ -7277,15 +7935,41 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
     return result.scalars().first()
 
 
+QUEST_SOURCE_FILTER_NONE = "none"  # FEAT-222 admin list filter: board quests without a board
+QUEST_SOURCE_FILTERS = schemas.QUEST_SOURCES + (QUEST_SOURCE_FILTER_NONE,)
+
+
 async def get_quests_admin(
     session: AsyncSession,
     npc_id: Optional[int] = None,
     quest_type: Optional[str] = None,
+    board_id: Optional[int] = None,
+    source: Optional[str] = None,
+    item_id: Optional[int] = None,
+    place_location_id: Optional[int] = None,
 ) -> List[Quest]:
-    """List all quests with optional filters."""
+    """List all quests with optional filters. FEAT-222: `board_id`; `source` = npc | board | none (board quests
+    whose board was deleted — «без источника»). FEAT-223 D17: `source` item | place; `none` also = an item quest
+    without any linked item / a place quest without a location; `item_id` = quests linked to the item;
+    `place_location_id`."""
+    linked = select(models.QuestSourceItem.quest_id)
     stmt = select(Quest).options(selectinload(Quest.objectives))
     if npc_id is not None:
         stmt = stmt.where(Quest.npc_id == npc_id)
+    if board_id is not None:
+        stmt = stmt.where(Quest.board_id == board_id)
+    if item_id is not None:
+        stmt = stmt.where(Quest.id.in_(linked.where(models.QuestSourceItem.item_id == item_id)))
+    if place_location_id is not None:
+        stmt = stmt.where(Quest.place_location_id == place_location_id)
+    if source == QUEST_SOURCE_FILTER_NONE:
+        stmt = stmt.where(or_(
+            and_(Quest.source_type == schemas.QUEST_SOURCE_BOARD, Quest.board_id.is_(None)),
+            and_(Quest.source_type == schemas.QUEST_SOURCE_ITEM, Quest.id.notin_(linked)),
+            and_(Quest.source_type == schemas.QUEST_SOURCE_PLACE, Quest.place_location_id.is_(None)),
+        ))
+    elif source is not None:
+        stmt = stmt.where(Quest.source_type == source)
     if quest_type is not None:
         stmt = stmt.where(Quest.quest_type == quest_type)
     stmt = stmt.order_by(Quest.id.asc())
@@ -7378,11 +8062,14 @@ async def _sync_quest_objectives(session: AsyncSession, quest: Quest, payload: L
             quest.objectives.append(obj)
             added.append(obj)
             continue
-        # FEAT-219: a params change (location / region filter, min_chars, ...) is a goal change too
+        # FEAT-219: a params change (location / region filter, min_chars, ...) is a goal change too.
+        # FEAT-225 D13: not for a riddle that stays a riddle — new answers / question / limits keep a solved
+        # riddle solved and the attempts spent
+        riddle_kept = obj.objective_type == p["objective_type"] == schemas.QUEST_OBJECTIVE_RIDDLE
         goal_changed = (obj.objective_type != p["objective_type"]
                         or obj.target_id != p.get("target_id")
                         or obj.target_npc_id != p.get("target_npc_id")
-                        or (obj.params or None) != (p.get("params") or None))
+                        or (not riddle_kept and (obj.params or None) != (p.get("params") or None)))
         if goal_changed:
             resets.append(obj.id)
         elif obj.target_count != target_count:
@@ -7401,8 +8088,9 @@ async def _sync_quest_objectives(session: AsyncSession, quest: Quest, payload: L
 
     for oid in resets:
         await session.execute(
-            text(f"UPDATE character_quest_progress SET is_completed = 0, current_count = 0 "
-                 f"WHERE {_ACTIVE_PROGRESS_OF_OBJECTIVE}"),
+            # FEAT-225: a goal change also restarts the riddle attempts
+            text(f"UPDATE character_quest_progress SET is_completed = 0, current_count = 0, attempts_used = 0, "
+                 f"last_attempt_at = NULL WHERE {_ACTIVE_PROGRESS_OF_OBJECTIVE}"),
             {"oid": oid},
         )
     for oid, target_count in clamps:
@@ -7479,6 +8167,56 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
     else:
         turn_in_npc_id = quest.turn_in_npc_id if turn_in_mode == schemas.QUEST_TURN_IN_NPC else None
     await validate_quest_turn_in(session, turn_in_mode, turn_in_npc_id)
+    # FEAT-222 D1 / D2 / D6 / D11 / D13 + FEAT-223 D1 / D2 / D8 / D13 on the merged state (stored + patch);
+    # moving between sources is a PUT. Explicit 4-way; switching away clears the old source's data.
+    stored_source = quest.source_type or schemas.QUEST_SOURCE_NPC
+    source_type = data.get("source_type") or stored_source
+    npc_id = board_id = customer_text = customer_npc_id = place_location_id = discovery_text = None
+    check_npc = check_board = check_place = False
+    source_item_ids: Optional[List[int]] = None  # None = links unchanged
+    if source_type == schemas.QUEST_SOURCE_NPC:
+        _check_npc_source_payload(data)
+        npc_id = data["npc_id"] if data.get("npc_id") is not None else quest.npc_id
+        check_npc = stored_source != source_type or npc_id != quest.npc_id
+    elif source_type == schemas.QUEST_SOURCE_BOARD:
+        board_id = data["board_id"] if "board_id" in data else quest.board_id
+        customer_text = data["customer_text"] if "customer_text" in data else quest.customer_text
+        customer_npc_id = data["customer_npc_id"] if "customer_npc_id" in data else quest.customer_npc_id
+        # a new / moved board must exist; an orphaned board quest (board deleted) stays editable as it is
+        check_board = stored_source != source_type or board_id != quest.board_id
+    elif source_type == schemas.QUEST_SOURCE_ITEM:
+        if data.get("source_item_ids") is not None:
+            source_item_ids = list(dict.fromkeys(int(i) for i in data["source_item_ids"]))
+            await validate_source_items(session, quest_id, source_item_ids)
+        elif stored_source != source_type:
+            raise _source_400(MSG_SOURCE_ITEMS_REQUIRED)  # moving to «предмет» needs the items
+    elif source_type == schemas.QUEST_SOURCE_PLACE:
+        place_location_id = data["place_location_id"] if "place_location_id" in data else (
+            quest.place_location_id if stored_source == source_type else None)
+        discovery_text = data["discovery_text"] if "discovery_text" in data else (
+            quest.discovery_text if stored_source == source_type else None)
+        # a new / moved location must exist; a place quest whose location was deleted stays editable as it is
+        check_place = stored_source != source_type or place_location_id != quest.place_location_id
+    # FEAT-224 D1: `personal` — nothing source-specific; every source field above stays NULL
+    if stored_source == schemas.QUEST_SOURCE_ITEM and source_type != schemas.QUEST_SOURCE_ITEM:
+        source_item_ids = []  # switching away from «предмет» drops the links
+    # D13: the turn-in board is stored only with turn-in mode 'board'
+    if turn_in_mode == schemas.QUEST_TURN_IN_BOARD:
+        turn_in_board_id = data["turn_in_board_id"] if "turn_in_board_id" in data else quest.turn_in_board_id
+    else:
+        turn_in_board_id = None
+    check_turn_in_board = turn_in_board_id is not None and turn_in_board_id != quest.turn_in_board_id
+    if objectives_payload is not None:
+        source_objectives = objectives_payload
+    else:
+        source_objectives = [{"objective_type": o.objective_type, "target_npc_id": o.target_npc_id}
+                             for o in quest.objectives]
+    await validate_quest_source(
+        session, source_type=source_type, npc_id=npc_id, board_id=board_id, customer_npc_id=customer_npc_id,
+        turn_in_mode=turn_in_mode, turn_in_npc_id=turn_in_npc_id, objectives=source_objectives,
+        check_npc=check_npc, check_board=check_board, turn_in_board_id=turn_in_board_id,
+        check_turn_in_board=check_turn_in_board, place_location_id=place_location_id,
+        discovery_text=discovery_text, check_place=check_place)
 
     # FEAT-220: the stage plan is validated as it will end up (payload stages or the stored ones)
     stages_payload = data.get("stages")
@@ -7564,6 +8302,33 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
     # FEAT-219
     quest.turn_in_mode = turn_in_mode
     quest.turn_in_npc_id = turn_in_npc_id
+    # FEAT-222: source + customer as validated above; note look — absent = unchanged, null / '' = automatic
+    quest.source_type = source_type
+    quest.npc_id = npc_id
+    quest.board_id = board_id
+    quest.customer_text = customer_text
+    quest.customer_npc_id = customer_npc_id
+    if source_type in (schemas.QUEST_SOURCE_ITEM, schemas.QUEST_SOURCE_PLACE, schemas.QUEST_SOURCE_PERSONAL):
+        quest.notice_style = None  # FEAT-223 D1 / FEAT-224 D1: no note look without a board / NPC
+        quest.seal_color = None
+    else:
+        if "notice_style" in data:
+            quest.notice_style = data["notice_style"] or None
+        if "seal_color" in data:
+            quest.seal_color = data["seal_color"] or None
+    # FEAT-223: item / place config, turn-in board (absent flag = unchanged; leaving «место» resets the place)
+    quest.place_location_id = place_location_id
+    quest.discovery_text = discovery_text
+    if source_type == schemas.QUEST_SOURCE_PLACE:
+        if data.get("discovery_hidden_until_met") is not None:
+            quest.discovery_hidden_until_met = bool(data["discovery_hidden_until_met"])
+    else:
+        quest.discovery_hidden_until_met = True
+    if source_type == schemas.QUEST_SOURCE_PERSONAL:
+        quest.consume_source_item = True  # FEAT-224 D1: back to the default
+    elif data.get("consume_source_item") is not None:
+        quest.consume_source_item = bool(data["consume_source_item"])
+    quest.turn_in_board_id = turn_in_board_id
     # FEAT-221: nullable limits (explicit null clears; a new limit applies to new accepts only), flags
     if "time_limit_minutes" in data:
         quest.time_limit_minutes = data["time_limit_minutes"]
@@ -7611,6 +8376,8 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         await set_quest_prerequisites(session, quest_id, prerequisite_ids)
     if reward_options is not None:
         await sync_quest_reward_options(session, quest_id, reward_options)
+    if source_item_ids is not None:  # FEAT-223 D2: replace (or drop when leaving «предмет»)
+        await replace_source_items(session, quest_id, source_item_ids)
 
     await session.commit()
     # Re-fetch with objectives (populate_existing: the identity map holds the pre-save collection)
@@ -7657,6 +8424,8 @@ async def delete_quest(session: AsyncSession, quest_id: int) -> bool:
 #   FEAT-219: player side — requirements, turn-in at an NPC, reward choice, history (task #2)
 # -------------------------------
 MSG_TURN_IN_WRONG_PLACE = "Сдать задание можно только у НПС «{npc}» ({location})"
+MSG_TURN_IN_WRONG_BOARD = "Сдать это задание можно на доске «{board}» ({location})"  # FEAT-222
+TURN_IN_BOARD_FALLBACK_NAME = "доска объявлений"
 MSG_CHOOSE_REWARD = "Выберите награду"
 MSG_REWARD_OPTIONS_CHANGED = "Варианты награды изменились — выберите снова"
 TURN_IN_NPC_FALLBACK_NAME = "НПС"
@@ -7670,7 +8439,10 @@ class _TurnInRef(NamedTuple):
     id: int
     turn_in_mode: Optional[str]
     turn_in_npc_id: Optional[int]
-    npc_id: int
+    npc_id: Optional[int]
+    board_id: Optional[int] = None  # FEAT-222
+    turn_in_board_id: Optional[int] = None  # FEAT-223 D13
+    source_type: Optional[str] = None
 
 
 async def quest_requirement_results(
@@ -7693,34 +8465,61 @@ async def quest_requirement_results(
 
 
 async def resolve_turn_ins(session: AsyncSession, quests) -> Dict[int, dict]:
-    """§3.2: where each quest is turned in — {quest_id: {configured_mode, mode, npc_id, npc_name, location_id,
-    location_name, available}}. `quests` = objects with id / turn_in_mode / turn_in_npc_id / npc_id.
+    """§3.2: where each quest is turned in — {quest_id: {configured_mode, mode, npc_id, npc_name, board_id,
+    board_name, location_id, location_name, available}}. `quests` = objects with id / turn_in_mode /
+    turn_in_npc_id / npc_id (/ board_id, FEAT-222).
 
     `mode` is the EFFECTIVE mode: 'npc' only when the turn-in NPC (turn_in_npc_id, NULL = the quest giver)
-    exists, is an NPC, is alive and stands in a location; otherwise the quest falls back to the journal
-    (players are never stuck; the admin sees a warning). One query for all quests."""
+    exists, is an NPC, is alive and stands in a location; FEAT-222: 'board' only while the quest's own board
+    (FEAT-223 D13: the EFFECTIVE turn-in board — `turn_in_board_id`, else a board quest's own) exists and is
+    switched on. Otherwise the quest falls back to the journal (players are never stuck; the
+    admin sees a warning). A board quest in NPC mode without `turn_in_npc_id` has no NPC -> journal. One query
+    per kind for all quests."""
     quests = list(quests)
-    npc_mode = {int(q.id): int(q.turn_in_npc_id or q.npc_id) for q in quests
-                if (q.turn_in_mode or schemas.QUEST_TURN_IN_JOURNAL) == schemas.QUEST_TURN_IN_NPC}
+    npc_mode: Dict[int, Optional[int]] = {}
+    board_mode: Dict[int, Optional[int]] = {}
+    for q in quests:
+        mode = q.turn_in_mode or schemas.QUEST_TURN_IN_JOURNAL
+        if mode == schemas.QUEST_TURN_IN_NPC:
+            npc = q.turn_in_npc_id or q.npc_id
+            npc_mode[int(q.id)] = int(npc) if npc else None
+        elif mode == schemas.QUEST_TURN_IN_BOARD:
+            board_mode[int(q.id)] = effective_turn_in_board_id(q)  # FEAT-223 D13
     rows = {}
-    if npc_mode:
-        placeholders, params = _in_params("ti", sorted(set(npc_mode.values())))
+    npc_ids = sorted({n for n in npc_mode.values() if n is not None})
+    if npc_ids:
+        placeholders, params = _in_params("ti", npc_ids)
         rows = {int(r[0]): r for r in (await session.execute(
             text(f"""
                 SELECT c.id, c.name, c.is_npc, c.npc_status, c.current_location_id, l.name
                 FROM characters c LEFT JOIN Locations l ON l.id = c.current_location_id
                 WHERE c.id IN ({placeholders})
             """), params)).fetchall()}
+    boards = await board_rows(session, [b for b in board_mode.values() if b is not None])
     out: Dict[int, dict] = {}
     for q in quests:
         qid = int(q.id)
+        if qid in board_mode:
+            board = boards.get(board_mode[qid]) if board_mode[qid] is not None else None
+            available = bool(board and board["is_active"])
+            out[qid] = {
+                "configured_mode": schemas.QUEST_TURN_IN_BOARD,
+                "mode": schemas.QUEST_TURN_IN_BOARD if available else schemas.QUEST_TURN_IN_JOURNAL,
+                "npc_id": None, "npc_name": None,
+                "board_id": board["id"] if available else None,
+                "board_name": board["name"] if available else None,
+                "location_id": board["location_id"] if available else None,
+                "location_name": board["location_name"] if available else None,
+                "available": available,
+            }
+            continue
         if qid not in npc_mode:
             out[qid] = {"configured_mode": schemas.QUEST_TURN_IN_JOURNAL, "mode": schemas.QUEST_TURN_IN_JOURNAL,
-                        "npc_id": None, "npc_name": None, "location_id": None, "location_name": None,
-                        "available": True}
+                        "npc_id": None, "npc_name": None, "board_id": None, "board_name": None,
+                        "location_id": None, "location_name": None, "available": True}
             continue
         npc_id = npc_mode[qid]
-        row = rows.get(npc_id)
+        row = rows.get(npc_id) if npc_id is not None else None
         state = None if row is None else {
             "is_npc": bool(row[2]), "dead": row[3] == NPC_STATUS_DEAD, "location_id": row[4]}
         available = turn_in_npc_warning(state) is None
@@ -7729,6 +8528,7 @@ async def resolve_turn_ins(session: AsyncSession, quests) -> Dict[int, dict]:
             "mode": schemas.QUEST_TURN_IN_NPC if available else schemas.QUEST_TURN_IN_JOURNAL,
             "npc_id": npc_id if available else None,
             "npc_name": row[1] if available else None,
+            "board_id": None, "board_name": None,
             "location_id": int(row[4]) if available else None,
             "location_name": row[5] if available else None,
             "available": available,
@@ -7741,6 +8541,10 @@ async def resolve_turn_in(session: AsyncSession, quest) -> dict:
 
 
 def turn_in_wrong_place_message(turn_in: dict) -> str:
+    if turn_in.get("mode") == schemas.QUEST_TURN_IN_BOARD:  # FEAT-222
+        return MSG_TURN_IN_WRONG_BOARD.format(
+            board=turn_in.get("board_name") or TURN_IN_BOARD_FALLBACK_NAME,
+            location=turn_in.get("location_name") or TURN_IN_LOCATION_FALLBACK_NAME)
     return MSG_TURN_IN_WRONG_PLACE.format(npc=turn_in.get("npc_name") or TURN_IN_NPC_FALLBACK_NAME,
                                           location=turn_in.get("location_name") or TURN_IN_LOCATION_FALLBACK_NAME)
 
@@ -7754,6 +8558,9 @@ def journal_turn_in_fields(turn_in: dict) -> dict:
         "turn_in_location_id": turn_in["location_id"],
         "turn_in_location_name": turn_in["location_name"],
         "can_turn_in_from_journal": turn_in["mode"] == schemas.QUEST_TURN_IN_JOURNAL,
+        # FEAT-222: the turn-in board (effective 'board' mode; its location = turn_in_location_*)
+        "turn_in_board_id": turn_in.get("board_id"),
+        "turn_in_board_name": turn_in.get("board_name"),
     }
 
 
@@ -7852,6 +8659,14 @@ async def get_npc_turn_in_offers(session: AsyncSession, character_id: int, npc_i
         return []
     turn_ins = await resolve_turn_ins(session, [_TurnInRef(r[1], r[3], r[4], r[5]) for r in rows])
     rows = [r for r in rows if turn_ins[int(r[1])]["mode"] == schemas.QUEST_TURN_IN_NPC]
+    return await _turn_in_offers(session, character_id, rows)
+
+
+async def _turn_in_offers(session: AsyncSession, character_id: int, rows, boards: Optional[Dict[int, dict]] = None
+                          ) -> List[dict]:
+    """`TurnInOffer`s of already filtered rows (cq.id, q.id, q.title, q.turn_in_mode, q.turn_in_npc_id, q.npc_id,
+    q.reward_currency, q.reward_exp, q.reward_items, cq.current_stage_id[, q.board_id]). FEAT-222: with `boards`
+    ({board_id: board row}) the offer carries `board_id` / `board_name` of column 10."""
     if not rows:
         return []
     cq_ids = [int(r[0]) for r in rows]
@@ -7909,7 +8724,46 @@ async def get_npc_turn_in_offers(session: AsyncSession, character_id: int, npc_i
             "reward_options": options.get(int(r[1]), []),
             "ending": ending_ref(stage),
         })
+        if boards is not None:  # FEAT-222: a board offer
+            board = boards.get(int(r[10])) if r[10] is not None else None
+            offers[-1]["board_id"] = board["id"] if board else None
+            offers[-1]["board_name"] = board["name"] if board else None
     return offers
+
+
+async def get_board_turn_in_offers(session: AsyncSession, character_id: int, board_ids) -> Dict[int, List[dict]]:
+    """FEAT-222 §3.3: {board_id: [TurnInOffer]} — the character's active quests whose EFFECTIVE turn-in is one of
+    these boards (turn-in mode 'board', the board exists and is switched on). Same readiness rule as the NPC
+    offers; an overdue row is not offered."""
+    ids = sorted({int(b) for b in board_ids})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("tb", ids)
+    rows = (await session.execute(
+        text(f"""
+            SELECT cq.id, q.id, q.title, q.turn_in_mode, q.turn_in_npc_id, q.npc_id,
+                   q.reward_currency, q.reward_exp, q.reward_items, cq.current_stage_id,
+                   {EFFECTIVE_TURN_IN_BOARD_SQL}
+            FROM character_quests cq JOIN quests q ON q.id = cq.quest_id
+            WHERE cq.character_id = :cid AND cq.status = 'active' AND q.turn_in_mode = :mode
+              AND {EFFECTIVE_TURN_IN_BOARD_SQL} IN ({placeholders})
+              AND {quest_stages.NOT_OVERDUE_SQL}
+            ORDER BY cq.accepted_at ASC, cq.id ASC
+        """),
+        {"cid": character_id, "mode": schemas.QUEST_TURN_IN_BOARD, **params,
+         quest_stages.DEADLINE_NOW_PARAM: _utcnow()},
+    )).fetchall()
+    if not rows:
+        return {}
+    # column 10 is already the EFFECTIVE turn-in board (FEAT-223 D13)
+    turn_ins = await resolve_turn_ins(session, [_TurnInRef(r[1], r[3], r[4], r[5], r[10]) for r in rows])
+    rows = [r for r in rows if turn_ins[int(r[1])]["mode"] == schemas.QUEST_TURN_IN_BOARD]
+    boards = await board_rows(session, [r[10] for r in rows])
+    offers = await _turn_in_offers(session, character_id, rows, boards)
+    out: Dict[int, List[dict]] = {}
+    for r, offer in zip(rows, offers):
+        out.setdefault(int(r[10]), []).append(offer)
+    return out
 
 
 MSG_STAGE_NOT_FINAL = "текущий этап «{stage}» ещё не финальный"
@@ -7947,7 +8801,8 @@ async def get_completed_quests(session: AsyncSession, character_id: int, page: i
         text(f"""
             SELECT cq.id, cq.quest_id, q.title, q.description, q.quest_type, q.npc_id, c.name,
                    cq.accepted_at, cq.completed_at, cq.reward_snapshot,
-                   q.reward_currency, q.reward_exp, q.reward_items, cq.ending_stage_id
+                   q.reward_currency, q.reward_exp, q.reward_items, cq.ending_stage_id,
+                   q.source_type, q.board_id, q.customer_text, cq.source_item_id, q.place_location_id
             FROM character_quests cq
             JOIN quests q ON q.id = cq.quest_id
             LEFT JOIN characters c ON c.id = q.npc_id
@@ -7975,6 +8830,9 @@ async def get_completed_quests(session: AsyncSession, character_id: int, page: i
     # path) and the stage path — one query each for the page
     paths = await quest_stages.stage_paths(session, [r[0] for r in rows])
     ending_stages = await quest_stages.stage_details(session, [r[13] for r in rows if r[13] is not None])
+    boards = await board_rows(session, [r[15] for r in rows if r[15]])  # FEAT-222
+    source_extras = await quest_source_extras(session, [(r[0], r[14], r[1], r[17], r[18]) for r in rows])
+    gm_fields = await gm_journal_fields(session, [r[0] for r in rows])  # FEAT-224 D10
     items = []
     for r in rows:
         rewards = rewards_by_cq[int(r[0])]
@@ -7987,6 +8845,12 @@ async def get_completed_quests(session: AsyncSession, character_id: int, page: i
             "ending": _history_ending(_parse_json(r[9]), r[13], ending_stages, path),
             "stages": [{"title": p["title"], "choice_text": p["choice_text"],
                         "entered_at": _as_datetime(p["entered_at"])} for p in _past_stage_entries(path, False)],
+            # FEAT-222: board quests show the board / customer instead of the (absent) giver
+            "source_type": r[14] or schemas.QUEST_SOURCE_NPC,
+            "board_name": (boards.get(int(r[15])) or {}).get("name") if r[15] else None,
+            "customer_text": r[16],
+            **source_extras[r[0]],  # FEAT-223 D16
+            **gm_fields[int(r[0])],  # FEAT-224 D10
         })
     return {"total": total, "page": page, "page_size": page_size, "items": items}
 
@@ -8045,6 +8909,35 @@ async def get_available_quests_for_npc(
     reputation gate (unchanged texts), else «Нужно: …» of the unmet requirements.
     """
     now = _utcnow()
+    # Get all active quests for this NPC
+    stmt = (
+        select(Quest)
+        .options(selectinload(Quest.objectives))
+        .where(Quest.npc_id == npc_id, Quest.is_active == True)
+        .order_by(Quest.id.asc())
+    )
+    result = await session.execute(stmt)
+    all_quests = result.scalars().all()
+
+    # FEAT-197: the NPC's own reputation gate comes first (unchanged text) — FEAT-222: the card building is
+    # shared with the quest boards (`_quest_cards`)
+    npc_gate_message = None
+    if all_quests:
+        npc_gate_message = await reputation_read.npc_gate_failure(session, character_id, npc_id)
+    return await _quest_cards(session, all_quests, character_id, now, npc_gate_text=npc_gate_message)
+
+
+async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now: datetime, *,
+                       npc_gate_text: Optional[str] = None, board_fields: bool = False,
+                       gm_offer: bool = False, bypass_requirements: bool = False) -> List[dict]:
+    """FEAT-222 D14: the quest cards of an NPC list / a quest board (extracted unchanged from
+    `get_available_quests_for_npc`). `all_quests` = active quests with `objectives` loaded, in display order.
+    `npc_gate_text` = the NPC reputation gate text (it comes right after the faction gate in `locked_reason`).
+    `board_fields` adds the turn-in board / location keys (board cards only — the NPC output stays identical).
+    A faction-hidden quest the character does not hold is left out.
+    FEAT-224: `gm_offer` = the card of a GM offer — a faction-hidden quest is shown anyway (the GM addressed it to
+    this character); `bypass_requirements` (offer with «игнорировать требования») = never `locked_reason`
+    (requirements still listed for information)."""
     # Get IDs of quests this character currently has active (FEAT-221: an overdue row is not active)
     active_result = await session.execute(
         text(f"""
@@ -8058,24 +8951,12 @@ async def get_available_quests_for_npc(
     last_failed = await quest_failure.last_failures(session, character_id)  # FEAT-221 §3.1.2
     day_start = quest_day_start(now)
 
-    # Get all active quests for this NPC
-    stmt = (
-        select(Quest)
-        .options(selectinload(Quest.objectives))
-        .where(Quest.npc_id == npc_id, Quest.is_active == True)
-        .order_by(Quest.id.asc())
-    )
-    result = await session.execute(stmt)
-    all_quests = result.scalars().all()
-
-    # FEAT-197: the NPC's own reputation gate comes first (unchanged text); FEAT-219: then the quest's
-    # requirements (level, previous quests, reputation in the giver's region, fame) — one context, one read
-    # per kind for the whole list
-    npc_gate_message = None
+    # FEAT-219: the quest's requirements (level, previous quests, reputation in the giver's region, fame) —
+    # one context, one read per kind for the whole list
+    npc_gate_message = npc_gate_text
     requirement_results: Dict[int, list] = {}
     ctx = quest_requirements.RequirementContext(session, character_id, now)
     if all_quests:
-        npc_gate_message = await reputation_read.npc_gate_failure(session, character_id, npc_id)
         requirement_results = await quest_requirement_results(session, character_id, all_quests, ctx)
         # FEAT-221 §3.4.2: a party quest shows the virtual «лидер отряда (от 2 участников)» requirement
         party_quests = [q for q in all_quests if q.is_party]
@@ -8111,13 +8992,14 @@ async def get_available_quests_for_npc(
             status = 'available'
         faction_gate = faction_gates.gate(q.faction_id, q.min_faction_rank_id)
         if status in ('available', quest_failure.PLAYER_STATUS_COOLDOWN, quest_failure.PLAYER_STATUS_FAILED_FINAL) \
-                and faction_gate.hidden:
+                and faction_gate.hidden and not gm_offer:
             continue  # a secret faction's quest is invisible to non-members
         # FEAT-221 decision 21: the quest-level fail conditions the player sees before taking it
         fail_conditions = []
         if q.fail_conditions:
             fail_conditions = await quest_failure.condition_texts(
-                ctx, quest_failure.parse_conditions(q.fail_conditions), q.npc_id)
+                ctx, quest_failure.parse_conditions(q.fail_conditions), q.npc_id, q.board_id,
+                quest_anchor.anchor_ref(q))  # FEAT-223 D15 (npc / board: unchanged)
         available.append({
             "id": q.id,
             "title": q.title,
@@ -8141,7 +9023,7 @@ async def get_available_quests_for_npc(
             "locked_reason": (
                 faction_gate.reason or npc_gate_message
                 or quest_requirements.locked_reason(requirement_results.get(int(q.id), []))
-            ) if status == 'available' else None,
+            ) if status == 'available' and not bypass_requirements else None,
             # FEAT-219 §3.1 / §3.2 / §3.3
             "requirements": [r.as_dict() for r in requirement_results.get(int(q.id), [])],
             "turn_in_mode": turn_ins[int(q.id)]["mode"],
@@ -8155,8 +9037,231 @@ async def get_available_quests_for_npc(
             "is_party": bool(q.is_party),
             "fail_conditions": fail_conditions,
         })
+        if board_fields:  # FEAT-222: where a board card is turned in
+            available[-1].update({
+                "turn_in_board_id": turn_ins[int(q.id)].get("board_id"),
+                "turn_in_board_name": turn_ins[int(q.id)].get("board_name"),
+                "turn_in_location_id": turn_ins[int(q.id)]["location_id"],
+                "turn_in_location_name": turn_ins[int(q.id)]["location_name"],
+            })
 
     return available
+
+
+# -------------------------------
+#   FEAT-222: quest boards — player side (access, notes, turn-ins)
+# -------------------------------
+MSG_BOARD_NOT_FOUND = "Доска не найдена"
+MSG_LOCATION_NOT_FOUND = "Локация не найдена"
+
+
+class BoardAccess(NamedTuple):
+    locked: bool
+    locked_reason: Optional[str]
+    requirements: List[dict]
+
+
+def board_conditions(board) -> List["quest_requirements.Requirement"]:
+    """D4: the board's access conditions as requirements (dialogue-condition kinds); a `reputation_tier` record
+    without `region_id` judges the board location's region (`board_id` param -> the quest anchor)."""
+    raw = _parse_json(getattr(board, "access_conditions", None))
+    out = []
+    for record in (raw if isinstance(raw, list) else []):
+        requirement = quest_requirements.requirement_from_dict(record, quest_requirements.DIALOGUE_CONDITION_KINDS)
+        if requirement is None:
+            continue
+        if requirement.kind == quest_requirements.REQ_REPUTATION_TIER and not requirement.params.get("region_id"):
+            requirement = quest_requirements.Requirement(
+                requirement.kind, {**requirement.params, "board_id": int(board.id)})
+        out.append(requirement)
+    return out
+
+
+async def board_access(session: AsyncSession, character_id: int, boards,
+                       ctx: Optional["quest_requirements.RequirementContext"] = None) -> Dict[int, BoardAccess]:
+    """D4: {board_id: BoardAccess(locked, locked_reason, requirements)} — the faction gate first (a secret
+    faction is only «Закрыто», its name is not leaked), then the access conditions («Нужно: …»). One requirement
+    context and one faction read for all boards."""
+    boards = list(boards)
+    ctx = ctx or quest_requirements.RequirementContext(session, character_id)
+    faction_gates = await faction_read.quest_faction_gates(
+        session, character_id, [(b.faction_id, b.min_faction_rank_id) for b in boards])
+    out: Dict[int, BoardAccess] = {}
+    for board in boards:
+        results = await quest_requirements.evaluate(ctx, board_conditions(board), dialogue=True)
+        gate = faction_gates.gate(board.faction_id, board.min_faction_rank_id)
+        reason = faction_read.LABEL_CLOSED if gate.hidden else gate.reason
+        reason = reason or quest_requirements.locked_reason(results)
+        out[int(board.id)] = BoardAccess(reason is not None, reason, [r.as_dict() for r in results])
+    return out
+
+
+async def active_board_quests(session: AsyncSession, board_ids) -> List[Quest]:
+    """Active quests of these boards (objectives loaded), ordered by id like the NPC list."""
+    ids = sorted({int(b) for b in board_ids})
+    if not ids:
+        return []
+    return list((await session.execute(
+        select(Quest).options(selectinload(Quest.objectives))
+        .where(Quest.board_id.in_(ids), Quest.is_active == True,  # noqa: E712
+               Quest.source_type == schemas.QUEST_SOURCE_BOARD)
+        .order_by(Quest.id.asc()))).scalars().all())
+
+
+async def _wanted_mobs(session: AsyncSession, mob_ids) -> Dict[int, dict]:
+    """D3 «Разыскивается»: {mob_template_id: {mob_id, name, avatar, tier}} — one read of the shared
+    `mob_templates` table (character-service), no HTTP."""
+    ids = sorted({int(m) for m in mob_ids})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("wm", ids)
+    rows = (await session.execute(
+        text(f"SELECT id, name, avatar, tier FROM mob_templates WHERE id IN ({placeholders})"), params)).fetchall()
+    return {int(r[0]): {"mob_id": int(r[0]), "name": r[1], "avatar": r[2], "tier": r[3]} for r in rows}
+
+
+async def _board_card_extras(session: AsyncSession, quests, boards: Dict[int, "models.QuestBoard"]
+                             ) -> Dict[int, dict]:
+    """{quest_id: {source_type, board_id, customer, notice}} — the note look of each board quest.
+
+    `customer.text` = what the note is signed with: `customer_text`, else the customer NPC's name, else the board
+    name. `notice.style` = stored style or the read-time default (`style_is_default`); `seal_color` only for
+    `seal` (NULL stored = red); `wanted` only for `wanted` with a `kill_mob` main objective (None = no portrait,
+    e.g. the mob was deleted)."""
+    quests = list(quests)
+    styles = await effective_notice_styles(session, quests)
+    wanted_ids = [q.id for q in quests if styles[int(q.id)] == schemas.QUEST_NOTICE_WANTED]
+    mains = await main_objectives(session, wanted_ids) if wanted_ids else {}
+    mob_of = {qid: target for qid, (otype, target) in mains.items()
+              if otype == KILL_MOB_OBJECTIVE_TYPE and target is not None}
+    mobs = await _wanted_mobs(session, mob_of.values())
+    customer_names = await _character_names(session, [q.customer_npc_id for q in quests if q.customer_npc_id])
+    out: Dict[int, dict] = {}
+    for q in quests:
+        qid = int(q.id)
+        style = styles[qid]
+        board = boards.get(int(q.board_id)) if q.board_id else None
+        npc_name = customer_names.get(int(q.customer_npc_id)) if q.customer_npc_id else None
+        out[qid] = {
+            "source_type": schemas.QUEST_SOURCE_BOARD,
+            "board_id": q.board_id,
+            "customer": {
+                "text": q.customer_text or npc_name or (board.name if board else None),
+                "npc_id": q.customer_npc_id,
+                "npc_name": npc_name,
+            },
+            "notice": {
+                "style": style,
+                "style_is_default": not q.notice_style,
+                "seal_color": (q.seal_color or schemas.QUEST_SEAL_COLOR_DEFAULT)
+                if style == schemas.QUEST_NOTICE_SEAL else None,
+                "wanted": mobs.get(mob_of[qid]) if style == schemas.QUEST_NOTICE_WANTED and qid in mob_of else None,
+            },
+        }
+    return out
+
+
+async def board_gate_open(session: AsyncSession, character_id: int, location_id: int) -> bool:
+    """D7: an open «Изучить доску» gate of the character in the location (any — the intent is targetless)."""
+    return await check_action_gate(session, character_id, location_id, "board", None)
+
+
+def _board_summary(board, access: BoardAccess, notes_count: int, ready_turn_ins: int) -> dict:
+    return {
+        "id": int(board.id), "name": board.name, "description": board.description,
+        "sort_order": int(board.sort_order or 0),
+        "locked": access.locked, "locked_reason": access.locked_reason, "requirements": access.requirements,
+        "notes_count": notes_count, "ready_turn_ins": ready_turn_ins,
+    }
+
+
+async def _board_views(session: AsyncSession, character_id: int, boards) -> Tuple[List[dict], Dict[int, list]]:
+    """([board summary], {board_id: [quest card]}) of switched-on boards — the cards are built once for all
+    boards (`_quest_cards`, faction-hidden quests already left out), so `notes_count` is exactly what the board
+    would show."""
+    boards = list(boards)
+    now = _utcnow()
+    ctx = quest_requirements.RequirementContext(session, character_id, now)
+    access = await board_access(session, character_id, boards, ctx)
+    quests = await active_board_quests(session, [b.id for b in boards])
+    cards = await _quest_cards(session, quests, character_id, now, board_fields=True)
+    by_id = {int(q.id): q for q in quests}
+    cards_by_board: Dict[int, list] = {}
+    for card in cards:
+        cards_by_board.setdefault(int(by_id[int(card["id"])].board_id), []).append(card)
+    offers = await get_board_turn_in_offers(session, character_id, [b.id for b in boards])
+    summaries = [
+        _board_summary(b, access[int(b.id)], len(cards_by_board.get(int(b.id), [])),
+                       sum(1 for o in offers.get(int(b.id), []) if o["ready"]))
+        for b in boards
+    ]
+    if quests:
+        extras = await _board_card_extras(session, quests, {int(b.id): b for b in boards})
+        for card in cards:
+            card.update(extras[int(card["id"])])
+    return summaries, cards_by_board
+
+
+async def _active_boards_of_location(session: AsyncSession, location_id: int) -> List["models.QuestBoard"]:
+    return list((await session.execute(
+        select(models.QuestBoard)
+        .where(models.QuestBoard.location_id == location_id, models.QuestBoard.is_active == True)  # noqa: E712
+        .order_by(models.QuestBoard.sort_order, models.QuestBoard.id))).scalars().all())
+
+
+async def get_location_boards(session: AsyncSession, location_id: int, character_id: int) -> dict:
+    """§3.3 `GET /{location_id}/boards`: {location_id, gate_open, boards: [summary]} — switched-on boards only.
+    404 «Локация не найдена»."""
+    if not await _row_exists(session, "SELECT id FROM Locations WHERE id = :id", {"id": location_id}):
+        raise HTTPException(status_code=404, detail=MSG_LOCATION_NOT_FOUND)
+    boards = await _active_boards_of_location(session, location_id)
+    summaries, _cards = await _board_views(session, character_id, boards) if boards else ([], {})
+    return {
+        "location_id": int(location_id),
+        "gate_open": await board_gate_open(session, character_id, location_id),
+        "boards": summaries,
+    }
+
+
+async def quest_source(session: AsyncSession, quest_id: int) -> Optional[str]:
+    """FEAT-223 D5: the quest's `source_type` ('npc' for a legacy NULL), None for an unknown quest."""
+    row = (await session.execute(
+        text("SELECT source_type FROM quests WHERE id = :id"), {"id": quest_id})).first()
+    if row is None:
+        return None
+    return row[0] or schemas.QUEST_SOURCE_NPC
+
+
+async def quest_is_board_sourced(session: AsyncSession, quest_id: int) -> bool:
+    """D9: is the quest a board quest (`source_type = 'board'`)? False for an unknown quest."""
+    return await quest_source(session, quest_id) == schemas.QUEST_SOURCE_BOARD
+
+
+async def get_active_board(session: AsyncSession, board_id: int) -> Optional["models.QuestBoard"]:
+    board = await get_board(session, board_id)
+    return board if board is not None and board.is_active else None
+
+
+async def get_board_quests(session: AsyncSession, board_id: int, character_id: int) -> dict:
+    """§3.3 `GET /boards/{board_id}/quests`: {board, location_id, location_name, gate_open, quests}. `quests` is
+    [] without the «Изучить доску» gate or on a locked board (the note texts are not leaked). 404 «Доска не
+    найдена» for an unknown / switched-off board."""
+    board = await get_active_board(session, board_id)
+    if board is None:
+        raise HTTPException(status_code=404, detail=MSG_BOARD_NOT_FOUND)
+    location_id = int(board.location_id)
+    summaries, cards = await _board_views(session, character_id, [board])
+    summary = summaries[0]
+    gate_open = await board_gate_open(session, character_id, location_id)
+    location_name = (await session.execute(
+        text("SELECT name FROM Locations WHERE id = :id"), {"id": location_id})).scalar()
+    return {
+        "board": summary,
+        "location_id": location_id,
+        "location_name": location_name,
+        "gate_open": gate_open,
+        "quests": cards.get(int(board.id), []) if gate_open and not summary["locked"] else [],
+    }
 
 
 MSG_PARTY_NOT_LEADER = "Групповое задание берёт лидер отряда"
@@ -8166,11 +9271,17 @@ MSG_PARTY_SKIP_HIDDEN = "задание недоступно"
 PARTY_SKIPPED_JOINER = "; "
 
 
-async def _take_block(session: AsyncSession, quest: Quest, character_id: int, now: datetime) -> Optional[HTTPException]:
+async def _take_block(session: AsyncSession, quest: Quest, character_id: int, now: datetime, *,
+                      bypass_requirements: bool = False) -> Optional[HTTPException]:
     """Why this character may not take the quest now (the error the accept answers), None = may take it:
     faction gate (404 secret / 403), NPC reputation gate + requirements (403 «Нужно: …»), already active (400),
-    completed / daily done today (400), retake cooldown / final failure (400, FEAT-221 §3.1.2)."""
+    completed / daily done today (400), retake cooldown / final failure (400, FEAT-221 §3.1.2).
+
+    FEAT-224 D3: `bypass_requirements=True` (only the GM paths of `quest_assign`, an assignment with
+    «игнорировать требования») checks «уже активно» alone — everything else is the GM's decision."""
     quest_id = int(quest.id)
+    if bypass_requirements:
+        return await _active_block(session, character_id, quest_id)
     # FEAT-205 §3.9: faction quest — secret faction & non-member -> 404, else members (from the rank) only -> 403
     if quest.faction_id:
         faction_gates = await faction_read.quest_faction_gates(
@@ -8191,13 +9302,9 @@ async def _take_block(session: AsyncSession, quest: Quest, character_id: int, no
     if locked:
         return HTTPException(status_code=reputation_read.GATE_STATUS, detail=locked)
 
-    active = (await session.execute(
-        text("SELECT id FROM character_quests "
-             "WHERE character_id = :cid AND quest_id = :qid AND status = 'active' LIMIT 1"),
-        {"cid": character_id, "qid": quest_id},
-    )).first()
-    if active:
-        return HTTPException(status_code=400, detail=MSG_QUEST_ALREADY_ACCEPTED)
+    active = await _active_block(session, character_id, quest_id)
+    if active is not None:
+        return active
     last = await _last_completions(session, character_id, quest_id)
     if quest_id in last and _completed_blocks(quest.quest_type, last[quest_id], quest_day_start()):
         detail = MSG_DAILY_DONE_TODAY if quest.quest_type == QUEST_TYPE_DAILY else MSG_QUEST_ALREADY_DONE
@@ -8208,6 +9315,18 @@ async def _take_block(session: AsyncSession, quest: Quest, character_id: int, no
         (await quest_failure.last_failures(session, character_id, [quest_id])).get(quest_id), now)
     if retake is not None:
         return HTTPException(status_code=400, detail=quest_failure.retake_message(retake))
+    return None
+
+
+async def _active_block(session: AsyncSession, character_id: int, quest_id: int) -> Optional[HTTPException]:
+    """400 «already accepted» when the character holds an active row of the quest, else None."""
+    active = (await session.execute(
+        text("SELECT id FROM character_quests "
+             "WHERE character_id = :cid AND quest_id = :qid AND status = 'active' LIMIT 1"),
+        {"cid": character_id, "qid": quest_id},
+    )).first()
+    if active:
+        return HTTPException(status_code=400, detail=MSG_QUEST_ALREADY_ACCEPTED)
     return None
 
 
@@ -8222,9 +9341,12 @@ async def _character_names(session: AsyncSession, character_ids) -> Dict[int, Op
 
 
 async def _new_character_quest(session: AsyncSession, quest: Quest, character_id: int, now: datetime,
-                               party_run_id: Optional[int] = None) -> CharacterQuest:
+                               party_run_id: Optional[int] = None, anchor_location_id: Optional[int] = None,
+                               source_item_id: Optional[int] = None,
+                               assignment_id: Optional[int] = None) -> CharacterQuest:
     """One `character_quests` row + its progress rows + the first stage (FEAT-220). Flushes, no commit;
-    an IntegrityError (`uq_character_quest_active`) propagates."""
+    an IntegrityError (`uq_character_quest_active`) propagates. FEAT-223: `anchor_location_id` (item quests —
+    D15) and `source_item_id` (the note read — D16). FEAT-224: `assignment_id` (given by a GM)."""
     objective_ids = [objective.id for objective in quest.objectives]
     cq = CharacterQuest(
         character_id=character_id,
@@ -8233,6 +9355,9 @@ async def _new_character_quest(session: AsyncSession, quest: Quest, character_id
         # FEAT-221 §3.1: the limit covers the whole quest, fixed at accept (admin edits apply to new accepts)
         deadline_at=now + timedelta(minutes=int(quest.time_limit_minutes)) if quest.time_limit_minutes else None,
         party_run_id=party_run_id,
+        anchor_location_id=anchor_location_id,
+        source_item_id=source_item_id,
+        assignment_id=assignment_id,
     )
     session.add(cq)
     await session.flush()
@@ -8250,9 +9375,44 @@ async def _new_character_quest(session: AsyncSession, quest: Quest, character_id
     return cq
 
 
+async def _accept_anchor(session: AsyncSession, quest: Quest, character_id: int) -> Optional[int]:
+    """FEAT-223 D15: the anchor written on the rows of an item (FEAT-224 D11: or personal) quest — the taker's
+    (party: the leader's) current location at accept (used by journal turn-in; NPC / board turn-in resolve their
+    own place). None otherwise."""
+    if (quest.source_type or schemas.QUEST_SOURCE_NPC) not in quest_anchor.ROW_ANCHOR_SOURCES:
+        return None
+    value = (await session.execute(
+        text("SELECT current_location_id FROM characters WHERE id = :id"), {"id": int(character_id)})).scalar()
+    return int(value) if value is not None else None
+
+
+async def accept_preflight(session: AsyncSession, quest_id: int, character_id: int, *,
+                           bypass_requirements: bool = False) -> Quest:
+    """FEAT-223 D6: the checks `accept_quest` does for the CALLER before writing anything — the quest exists and
+    is active (404), the character exists (404), a party quest: the caller leads a party (403), `_take_block`
+    for the caller — so the common refusals never touch a note. Raises the same HTTPExceptions as
+    `accept_quest`; returns the quest. (The refresh of the caller's rows runs in `accept_quest` itself.)
+    FEAT-224 D3: `bypass_requirements` is passed to `_take_block` (the party-leader rule is never bypassed)."""
+    now = _utcnow()
+    quest = await get_quest_by_id(session, quest_id)
+    if not quest or not quest.is_active:
+        raise HTTPException(status_code=404, detail="Квест не найден или неактивен")
+    if not await _row_exists(session, "SELECT id FROM characters WHERE id = :id", {"id": character_id}):
+        raise HTTPException(status_code=404, detail="Персонаж не найден")
+    if quest.is_party:
+        party = await party_read.party_of(session, character_id)
+        if party is None or int(party.leader_character_id) != int(character_id):
+            raise HTTPException(status_code=403, detail=MSG_PARTY_NOT_LEADER)
+    block = await _take_block(session, quest, character_id, now, bypass_requirements=bypass_requirements)
+    if block is not None:
+        raise block
+    return quest
+
+
 async def accept_quest(
     session: AsyncSession, quest_id: int, character_id: int, failures_out: Optional[list] = None,
-    party_out: Optional[dict] = None,
+    party_out: Optional[dict] = None, source_item_id: Optional[int] = None,
+    bypass_requirements: bool = False, assignment_id: Optional[int] = None,
 ) -> CharacterQuest:
     """Accept a quest. Creates character_quest and progress entries.
 
@@ -8264,7 +9424,10 @@ async def accept_quest(
     failures go to `failures_out` for the after-commit notification — so it neither blocks nor counts);
     a penalising failure closes the quest for good (`fail_is_final`) or until the cooldown ends (400); a timed
     quest gets `deadline_at = now + time_limit_minutes`. A party quest (`is_party`) goes to
-    `_accept_party_quest` (`party_out` gets the run, participants and skipped members)."""
+    `_accept_party_quest` (`party_out` gets the run, participants and skipped members).
+
+    FEAT-224 D3: `bypass_requirements` (GM assignment with «игнорировать требования») keeps only «уже активно»
+    from `_take_block`; `assignment_id` is written on every taken row. Both default off = unchanged."""
     now = _utcnow()
     failures = await quest_failure.refresh_character(session, character_id, now)
     if failures_out is not None:
@@ -8281,14 +9444,18 @@ async def accept_quest(
         raise HTTPException(status_code=404, detail="Персонаж не найден")
 
     if quest.is_party:
-        return await _accept_party_quest(session, quest, character_id, now, failures_out, party_out)
+        return await _accept_party_quest(session, quest, character_id, now, failures_out, party_out,
+                                         source_item_id=source_item_id, bypass_requirements=bypass_requirements,
+                                         assignment_id=assignment_id)
 
-    block = await _take_block(session, quest, character_id, now)
+    block = await _take_block(session, quest, character_id, now, bypass_requirements=bypass_requirements)
     if block is not None:
         raise block
 
     try:
-        cq = await _new_character_quest(session, quest, character_id, now)
+        cq = await _new_character_quest(session, quest, character_id, now,
+                                        anchor_location_id=await _accept_anchor(session, quest, character_id),
+                                        source_item_id=source_item_id, assignment_id=assignment_id)
         await session.commit()
     except IntegrityError:
         await session.rollback()
@@ -8299,9 +9466,12 @@ async def accept_quest(
 
 async def _accept_party_quest(
     session: AsyncSession, quest: Quest, leader_id: int, now: datetime, failures_out: Optional[list],
-    party_out: Optional[dict],
+    party_out: Optional[dict], source_item_id: Optional[int] = None,
+    bypass_requirements: bool = False, assignment_id: Optional[int] = None,
 ) -> CharacterQuest:
     """FEAT-221 §3.4.2: the party leader takes a party quest for the party.
+    FEAT-224 D3: `bypass_requirements` applies to the leader and the members alike (never to the leader rule
+    nor to the participant minimum); `assignment_id` goes on every participant row.
 
     403 «Групповое задание берёт лидер отряда» (not in a party / not its leader); the leader passes every
     check of a solo accept (raised as is); every other accepted member is refreshed and checked the same way —
@@ -8313,7 +9483,7 @@ async def _accept_party_quest(
     party = await party_read.party_of(session, leader_id)
     if party is None or int(party.leader_character_id) != int(leader_id):
         raise HTTPException(status_code=403, detail=MSG_PARTY_NOT_LEADER)
-    block = await _take_block(session, quest, leader_id, now)
+    block = await _take_block(session, quest, leader_id, now, bypass_requirements=bypass_requirements)
     if block is not None:
         raise block
     names = await _character_names(session, party.members | {int(leader_id)})
@@ -8323,7 +9493,7 @@ async def _accept_party_quest(
         member_failures = await quest_failure.refresh_character(session, member_id, now)
         if failures_out is not None:
             failures_out.extend(member_failures)
-        member_block = await _take_block(session, quest, member_id, now)
+        member_block = await _take_block(session, quest, member_id, now, bypass_requirements=bypass_requirements)
         if member_block is None:
             participants.append(member_id)
             continue
@@ -8337,6 +9507,7 @@ async def _accept_party_quest(
                 f"{s['name'] or s['character_id']} — {s['reason']}" for s in skipped)
         raise HTTPException(status_code=400, detail=detail)
 
+    anchor = await _accept_anchor(session, quest, leader_id)  # FEAT-223 D15: the leader's, on every row
     run = models.QuestPartyRun(quest_id=quest.id, party_id=int(party.party_id), leader_character_id=int(leader_id),
                                status=quest_party.RUN_ACTIVE, created_at=now)
     session.add(run)
@@ -8344,7 +9515,9 @@ async def _accept_party_quest(
         await session.flush()
         rows = {}
         for cid in sorted(participants):  # ascending: one insert / lock order for concurrent accepts
-            rows[cid] = await _new_character_quest(session, quest, cid, now, party_run_id=int(run.id))
+            rows[cid] = await _new_character_quest(
+                session, quest, cid, now, party_run_id=int(run.id), anchor_location_id=anchor,
+                source_item_id=source_item_id if cid == int(leader_id) else None, assignment_id=assignment_id)
         await session.commit()
     except IntegrityError:
         await session.rollback()
@@ -8363,12 +9536,12 @@ async def _accept_party_quest(
 async def _objective_rows(session: AsyncSession, where: str, params: dict) -> list:
     """Objectives of character quests with their progress (a missing progress row reads as 0 / not done).
     Columns: cq_id, objective_id, progress_id, current_count, is_completed, description, objective_type,
-    target_id, target_count, target_npc_id, params (FEAT-219)."""
+    target_id, target_count, target_npc_id, params (FEAT-219), attempts_used, last_attempt_at (FEAT-225)."""
     return (await session.execute(
         text(f"""
             SELECT cq.id, qo.id, cqp.id, cqp.current_count, cqp.is_completed,
                    qo.description, qo.objective_type, qo.target_id, qo.target_count, qo.target_npc_id,
-                   qo.params
+                   qo.params, cqp.attempts_used, cqp.last_attempt_at
             FROM character_quests cq
             JOIN quest_objectives qo ON qo.quest_id = cq.quest_id
             LEFT JOIN character_quest_progress cqp
@@ -8381,7 +9554,9 @@ async def _objective_rows(session: AsyncSession, where: str, params: dict) -> li
 
 
 def _objective_state(row, held: Dict[int, int]) -> dict:
-    """One objective as the player sees it: stored progress, or the live bag count for `collect`."""
+    """One objective as the player sees it: stored progress, or the live bag count for `collect`.
+    FEAT-225 D7 / D12: params go through `schemas.public_objective_params` (a riddle's answers never reach a
+    player — its params are None) and a riddle carries its `riddle` state block instead."""
     otype, target_id, target_count = row[6], row[7], int(row[8])
     current, done = int(row[3] or 0), bool(row[4])
     held_now = None
@@ -8400,8 +9575,18 @@ def _objective_state(row, held: Dict[int, int]) -> dict:
         "current_count": current,
         "is_completed": done,
         "held": held_now,
-        "params": _parse_json(row[10]) if len(row) > 10 else None,  # FEAT-219: UI hints
+        # FEAT-219: UI hints — whitelisted per type (FEAT-225: riddle -> None)
+        "params": schemas.public_objective_params(otype, _parse_json(row[10])) if len(row) > 10 else None,
+        "riddle": _riddle_state_of(row, done) if otype == schemas.QUEST_OBJECTIVE_RIDDLE else None,
     }
+
+
+def _riddle_state_of(row, done: bool) -> Optional[dict]:
+    """FEAT-225 D12: the riddle block of an `_objective_rows` row (columns 10-12)."""
+    import quest_riddles  # lazy: quest_riddles imports crud
+    if len(row) <= 12:
+        return None
+    return quest_riddles.riddle_state(row[10], row[11], row[12], done, _utcnow())
 
 
 def _past_stage_entries(path: List[dict], current_open: bool) -> List[dict]:
@@ -8466,7 +9651,8 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
                    q.reward_currency, q.reward_exp, q.reward_items, q.turn_in_mode, q.turn_in_npc_id,
                    cq.current_stage_id,
                    cq.deadline_at, q.time_limit_minutes, q.fail_conditions, qs.fail_conditions,
-                   cq.party_run_id
+                   cq.party_run_id, q.board_id, q.source_type, q.customer_text,
+                   q.turn_in_board_id, q.place_location_id, cq.source_item_id, cq.anchor_location_id
             FROM character_quests cq
             JOIN quests q ON cq.quest_id = q.id
             LEFT JOIN quest_stages qs ON qs.id = cq.current_stage_id AND qs.quest_id = cq.quest_id
@@ -8495,10 +9681,16 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
     item_infos = await get_item_infos(
         session, [ri["item_id"] for items in reward_lists.values() for ri in items])
     # FEAT-219 §3.2 / §3.3: where each quest is turned in + its reward variants
-    turn_ins = await resolve_turn_ins(session, [_TurnInRef(row[1], row[11], row[12], row[7]) for row in rows])
+    turn_ins = await resolve_turn_ins(
+        session, [_TurnInRef(row[1], row[11], row[12], row[7], row[19], row[22], row[20]) for row in rows])
+    # FEAT-222: the board a board quest came from (+ its location), even when switched off
+    source_boards = await board_rows(session, [row[19] for row in rows if row[19]])
     reward_options = await reward_options_by_quest(session, [row[1] for row in rows])
     stage_fields = await _journal_stage_fields(session, rows)
     timer_fields = await _journal_failure_fields(session, character_id, rows, now)
+    # FEAT-223 D16: the note read / the place of the «находка»
+    source_extras = await quest_source_extras(session, [(row[0], row[20], row[1], row[24], row[23]) for row in rows])
+    gm_fields = await gm_journal_fields(session, [row[0] for row in rows])  # FEAT-224 D10
 
     return [{
         **timer_fields[int(row[0])],
@@ -8517,7 +9709,75 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
         "reward_exp": row[9],
         "reward_items": _enrich_reward_list(reward_lists[row[0]], item_infos),
         "objectives": by_cq.get(row[0], []),
+        **_journal_source_fields(row[20], row[19], row[21], source_boards),
+        **source_extras[row[0]],
+        **gm_fields[int(row[0])],
     } for row in rows]
+
+
+SOURCE_ITEM_FALLBACK_NAME = "записка"
+
+
+async def quest_source_extras(session: AsyncSession, entries) -> Dict:
+    """FEAT-223 D16: {key: {source_item_id, source_item_name, source_location_id, source_location_name}} for
+    `entries` = [(key, source_type, quest_id, source_item_id, place_location_id)]. Item quests: the note read at
+    take (else the first linked item, else «записка»); place quests: the location of the «находка»."""
+    entries = list(entries)
+    item_quests = [e[2] for e in entries if e[1] == schemas.QUEST_SOURCE_ITEM and not e[3]]
+    links = await source_item_links(session, item_quests) if item_quests else {}
+    item_ids = [e[3] for e in entries if e[1] == schemas.QUEST_SOURCE_ITEM and e[3]] + \
+        [ids[0] for ids in links.values() if ids]
+    infos = await get_item_infos(session, item_ids) if item_ids else {}
+    places = await location_names(session, [e[4] for e in entries if e[1] == schemas.QUEST_SOURCE_PLACE and e[4]])
+    out: Dict = {}
+    for key, source_type, quest_id, source_item_id, place_id in entries:
+        extra = {"source_item_id": None, "source_item_name": None,
+                 "source_location_id": None, "source_location_name": None}
+        if source_type == schemas.QUEST_SOURCE_ITEM:
+            item_id = int(source_item_id) if source_item_id else (links.get(int(quest_id)) or [None])[0]
+            name = infos.get(int(item_id), (None, None))[0] if item_id else None
+            extra.update(source_item_id=int(item_id) if item_id else None,
+                         source_item_name=name or SOURCE_ITEM_FALLBACK_NAME)
+        elif source_type == schemas.QUEST_SOURCE_PLACE and place_id:
+            extra.update(source_location_id=int(place_id), source_location_name=places.get(int(place_id)))
+        out[key] = extra
+    return out
+
+
+async def gm_journal_fields(session: AsyncSession, character_quest_ids) -> Dict[int, dict]:
+    """FEAT-224 D10: {cq_id: {assigned_by_gm, gm_signature, gm_message}} for every id — rows taken through a GM
+    assignment (`character_quests.assignment_id`, any source) carry the constant signature «Летописец» and the
+    GM's message. Never the moderator's identity. One query."""
+    ids = sorted({int(i) for i in character_quest_ids})
+    out = {i: {"assigned_by_gm": False, "gm_signature": None, "gm_message": None} for i in ids}
+    if not ids:
+        return out
+    placeholders, params = _in_params("gm", ids)
+    linked = {int(r[0]): int(r[1]) for r in (await session.execute(
+        text(f"SELECT id, assignment_id FROM character_quests WHERE id IN ({placeholders}) "
+             f"AND assignment_id IS NOT NULL"), params)).fetchall()}
+    if not linked:
+        return out  # the common case: nothing given by a GM — the assignments table is not read
+    a_placeholders, a_params = _in_params("ga", sorted(set(linked.values())))
+    messages = {int(r[0]): r[1] for r in (await session.execute(
+        text(f"SELECT id, message FROM quest_assignments WHERE id IN ({a_placeholders})"), a_params)).fetchall()}
+    for cq_id, assignment_id in linked.items():
+        out[cq_id] = {"assigned_by_gm": True, "gm_signature": schemas.GM_SIGNATURE,
+                      "gm_message": messages.get(assignment_id)}
+    return out
+
+
+def _journal_source_fields(source_type, board_id, customer_text, boards: Dict[int, dict]) -> dict:
+    """FEAT-222 journal fields: where a board quest came from (board + its location) and the customer."""
+    board = boards.get(int(board_id)) if board_id else None
+    return {
+        "source_type": source_type or schemas.QUEST_SOURCE_NPC,
+        "board_id": int(board_id) if board_id else None,
+        "board_name": board["name"] if board else None,
+        "board_location_id": board["location_id"] if board else None,
+        "board_location_name": board["location_name"] if board else None,
+        "customer_text": customer_text,
+    }
 
 
 async def _journal_failure_fields(session: AsyncSession, character_id: int, rows, now: datetime) -> Dict[int, dict]:
@@ -8535,7 +9795,11 @@ async def _journal_failure_fields(session: AsyncSession, character_id: int, rows
         texts: List[dict] = []
         if conditions:
             ctx = ctx or quest_requirements.RequirementContext(session, character_id, now)
-            texts = await quest_failure.condition_texts(ctx, conditions, r[7])
+            anchor = None  # FEAT-223 D15: item / place quests (the row's accept-time anchor); FEAT-224: personal
+            if len(r) > 25 and r[20] in quest_anchor.SOURCELESS_ANCHOR_SOURCES:
+                anchor = quest_anchor.AnchorRef(r[20], None, None, r[23], r[11], r[12], r[22], r[25])
+            texts = await quest_failure.condition_texts(
+                ctx, conditions, r[7], r[19] if len(r) > 19 else None, anchor)  # FEAT-222: board anchor
         out[int(r[0])] = {
             "deadline_at": quest_failure.as_utc(deadline),
             "seconds_left": max(0, int((deadline - now).total_seconds())) if deadline is not None else None,
@@ -8575,13 +9839,17 @@ async def update_quest_progress(
             JOIN quest_objectives qo ON qo.id = cqp.objective_id
             WHERE cq.character_id = :cid AND cq.quest_id = :qid AND cq.status = 'active'
               AND cqp.objective_id = :oid
+              AND qo.objective_type <> :riddle
               AND {quest_stages.STAGE_SCOPE_SQL}
               AND {quest_stages.NOT_OVERDUE_SQL}
         """),
-        {"cid": character_id, "qid": quest_id, "oid": objective_id, quest_stages.DEADLINE_NOW_PARAM: _utcnow()},
+        {"cid": character_id, "qid": quest_id, "oid": objective_id, quest_stages.DEADLINE_NOW_PARAM: _utcnow(),
+         "riddle": schemas.QUEST_OBJECTIVE_RIDDLE},
     )).first()
     if not row:
-        return None  # also: an objective of another stage than the current one (FEAT-220) / overdue (FEAT-221)
+        # also: an objective of another stage than the current one (FEAT-220) / overdue (FEAT-221);
+        # FEAT-225: a riddle is solved only by the player's answer (answer route) or a moderator tick
+        return None
     progress_id, target_count, cq_id, was_done = row[0], int(row[1]), row[2], bool(row[3])
 
     # FEAT-221 §3.4.3: a party row mirrors the write to the same objective of every active row of its run
@@ -9114,8 +10382,26 @@ async def _claim_event_key(session: AsyncSession, key: str) -> bool:
     return result.rowcount == 1
 
 
+VISIT_LOCATION_EVENT = "visit_location"
+
+
+async def clear_discovery_dismissals(session: AsyncSession, character_id: int, location_id: int) -> int:
+    """FEAT-223 D10: an arrival in L clears «Пройти мимо» of the character's place quests of L (no commit;
+    portable SQL). Skipped — no write at all — when the location has no place quest (the common case)."""
+    if (await session.execute(
+            text("SELECT id FROM quests WHERE source_type = :place AND place_location_id = :l LIMIT 1"),
+            {"l": int(location_id), "place": schemas.QUEST_SOURCE_PLACE})).first() is None:
+        return 0
+    result = await session.execute(text(
+        "UPDATE character_quest_discoveries SET dismissed_at = NULL "
+        "WHERE character_id = :c AND dismissed_at IS NOT NULL AND quest_id IN "
+        "(SELECT id FROM quests WHERE source_type = :place AND place_location_id = :l)"),
+        {"c": int(character_id), "l": int(location_id), "place": schemas.QUEST_SOURCE_PLACE})
+    return int(result.rowcount or 0)
+
+
 async def process_quest_event_batch(session: AsyncSession, source_key: Optional[str], events,
-                                    transitions: Optional[list] = None) -> dict:
+                                    transitions: Optional[list] = None, arrivals: Optional[list] = None) -> dict:
     """FEAT-218: many quest events in ONE transaction. With a `source_key` (e.g. "battle:123") the
     receipt row is written first — a replay (or a concurrent duplicate, which waits on the PK) finds it
     and changes nothing: {"duplicate": True, "updated": 0, "skipped": 0}.
@@ -9123,7 +10409,10 @@ async def process_quest_event_batch(session: AsyncSession, source_key: Optional[
     FEAT-219: an event with its own `source_key` is counted once (receipt per event; a repeated key ->
     the event is skipped, `skipped` counts them). `transitions` (optional list) collects the objectives
     this batch completed — the caller hands it to `quest_notify` AFTER the commit.
-    FEAT-220: + the stage transitions (kind 'stage'); stages advance after each event."""
+    FEAT-220: + the stage transitions (kind 'stage'); stages advance after each event.
+    FEAT-223 D10: a `visit_location` event (an arrival) also clears the «Пройти мимо» of the place quests of that
+    location; `arrivals` (optional list) collects (character_id, location_id) for `quest_notify.notify_discoveries`
+    AFTER the commit."""
     if source_key:
         session.add(models.QuestEventReceipt(source_key=source_key))
         try:
@@ -9157,6 +10446,12 @@ async def process_quest_event_batch(session: AsyncSession, source_key: Optional[
         # FEAT-220 §3.2.1 / decision 8: advance stages after EACH event — the next events of the same
         # batch (e.g. the remaining kills of one battle) already count for the new stage
         done.extend(await _advance_stages_of(session, rows, graphs))
+        # FEAT-223 D10: an arrival — reset «Пройти мимо» here, the «вы что-то заметили» push after the commit
+        if _event_field(event, "event_type") == VISIT_LOCATION_EVENT and _event_field(event, "target_id"):
+            arrival = (int(_event_field(event, "character_id")), int(_event_field(event, "target_id")))
+            await clear_discovery_dismissals(session, *arrival)
+            if arrivals is not None and arrival not in arrivals:
+                arrivals.append(arrival)
     done.extend(_failure_transitions(party_state.get("failures") or []))
     await session.commit()
     if transitions is not None:
@@ -9232,7 +10527,8 @@ async def get_failed_quests(session: AsyncSession, character_id: int, page: int 
     rows = (await session.execute(
         text(f"""
             SELECT cq.id, cq.quest_id, q.title, cq.accepted_at, cq.failed_at, cq.fail_reason, cq.fail_text,
-                   cq.party_run_id, q.fail_is_final, q.retry_cooldown_minutes
+                   cq.party_run_id, q.fail_is_final, q.retry_cooldown_minutes,
+                   q.source_type, cq.source_item_id, q.place_location_id
             FROM character_quests cq
             JOIN quests q ON q.id = cq.quest_id
             WHERE {where}
@@ -9243,6 +10539,8 @@ async def get_failed_quests(session: AsyncSession, character_id: int, page: int 
     )).fetchall()
     paths = await quest_stages.stage_paths(session, [r[0] for r in rows])
     latest = await quest_failure.last_failures(session, character_id, [r[1] for r in rows])
+    source_extras = await quest_source_extras(session, [(r[0], r[10], r[1], r[11], r[12]) for r in rows])
+    gm_fields = await gm_journal_fields(session, [r[0] for r in rows])  # FEAT-224 D10
     items = []
     for r in rows:
         failed_at = _as_datetime(r[4])
@@ -9261,6 +10559,9 @@ async def get_failed_quests(session: AsyncSession, character_id: int, page: int 
             "stages": [{"title": p["title"], "choice_text": p["choice_text"],
                         "entered_at": _as_datetime(p["entered_at"])}
                        for p in _past_stage_entries(paths.get(int(r[0]), []), False)],
+            "source_type": r[10] or schemas.QUEST_SOURCE_NPC,  # FEAT-223 D16
+            **source_extras[r[0]],
+            **gm_fields[int(r[0])],  # FEAT-224 D10
         })
     return {"total": total, "page": page, "page_size": page_size, "items": items}
 
@@ -9350,7 +10651,8 @@ async def get_quest_progress_holders(
         rows = (await session.execute(
             text(f"""
                 SELECT cqp.character_quest_id, cqp.id, qo.id, qo.description, qo.objective_type,
-                       cqp.current_count, qo.target_count, cqp.is_completed, qo.target_id, qo.stage_id
+                       cqp.current_count, qo.target_count, cqp.is_completed, qo.target_id, qo.stage_id,
+                       cqp.attempts_used
                 FROM character_quest_progress cqp
                 JOIN quest_objectives qo ON qo.id = cqp.objective_id
                 WHERE cqp.character_quest_id IN ({placeholders})
@@ -9373,7 +10675,7 @@ async def get_quest_progress_holders(
             by_cq.setdefault(r[0], []).append({
                 "progress_id": r[1], "objective_id": r[2], "description": r[3], "objective_type": r[4],
                 "current_count": current, "target_count": target, "is_completed": done, "held": held,
-                "stage_id": r[9],
+                "stage_id": r[9], "attempts_used": int(r[10] or 0),  # FEAT-225
             })
         items = [{
             "character_quest_id": h[0], "character_id": h[1], "character_name": h[2], "accepted_at": h[3],
@@ -9449,17 +10751,22 @@ async def _held_by_character(session: AsyncSession, character_ids, item_ids) -> 
     return {(int(r[0]), int(r[1])): int(r[2] or 0) for r in rows}
 
 
+# FEAT-225 D13: a moderator may also tick a riddle (rescue for an exhausted riddle without a fail)
+MANUAL_TICK_OBJECTIVE_TYPES = frozenset({"custom", "riddle"})
+MSG_MANUAL_TICK_ONLY = "Вручную отмечаются только задачи «Особое» и «Загадка»"
+
+
 async def set_custom_objective_progress(session: AsyncSession, progress_id: int, completed: bool,
                                         transitions_out: Optional[list] = None) -> dict:
-    """Tick / untick a `custom` objective of an ACTIVE quest. 404 (no such progress / quest not active),
-    400 (not a custom objective). Commits; returns the objective as the admin panel shows it.
+    """Tick / untick a `custom` (FEAT-225: or `riddle`) objective of an ACTIVE quest. 404 (no such progress /
+    quest not active), 400 (another objective type). Commits; returns the objective as the admin panel shows it.
     FEAT-220: a tick runs the stage advance in the same transaction (stage transitions -> `transitions_out`).
     Unticking never moves a holder back; a tick on another stage's objective is stored and counts when the
     holder reaches that stage."""
     row = (await session.execute(
         text("""
             SELECT cqp.id, qo.id, qo.description, qo.objective_type, qo.target_count, cq.status,
-                   cqp.is_completed, cq.id, cq.character_id, cq.quest_id, cq.deadline_at
+                   cqp.is_completed, cq.id, cq.character_id, cq.quest_id, cq.deadline_at, cqp.attempts_used
             FROM character_quest_progress cqp
             JOIN quest_objectives qo ON qo.id = cqp.objective_id
             JOIN character_quests cq ON cq.id = cqp.character_quest_id
@@ -9471,8 +10778,8 @@ async def set_custom_objective_progress(session: AsyncSession, progress_id: int,
     if not row or row[5] != QUEST_STATUS_ACTIVE or (deadline is not None and deadline <= _utcnow()):
         # FEAT-221: an overdue row is not active either
         raise HTTPException(status_code=404, detail="Активный квест с этой задачей не найден")
-    if row[3] != "custom":
-        raise HTTPException(status_code=400, detail="Вручную отмечаются только задачи «Особое»")
+    if row[3] not in MANUAL_TICK_OBJECTIVE_TYPES:
+        raise HTTPException(status_code=400, detail=MSG_MANUAL_TICK_ONLY)
     target_count = int(row[4])
     current = target_count if completed else 0
     # FEAT-221 §3.4.3: a party row — the tick / untick goes to the same objective of every active row of the run
@@ -9498,6 +10805,7 @@ async def set_custom_objective_progress(session: AsyncSession, progress_id: int,
     return {
         "progress_id": row[0], "objective_id": row[1], "description": row[2], "objective_type": row[3],
         "current_count": current, "target_count": target_count, "is_completed": bool(completed),
+        "attempts_used": int(row[11] or 0),  # FEAT-225
         # FEAT-219 notification collector (not part of the admin response model)
         "character_quest_id": row[7], "character_id": row[8], "quest_id": row[9],
         "just_completed": bool(completed) and not bool(row[6]),

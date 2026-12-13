@@ -31,6 +31,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import quest_anchor
 import quest_party
 import quest_requirements as qr
 
@@ -243,26 +244,30 @@ def parse_conditions(raw) -> List[dict]:
     return [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
 
 
-def fail_requirements(conditions: Iterable[dict], npc_id: Optional[int]) -> List["qr.Requirement"]:
+def fail_requirements(conditions: Iterable[dict], npc_id: Optional[int],
+                      board_id: Optional[int] = None, anchor=None) -> List["qr.Requirement"]:
     """Stored records -> requirements (kinds outside ``FAIL_CONDITION_KINDS`` dropped); a reputation record
-    without its own region judges the region of the quest giver `npc_id`."""
+    without its own region judges the region of the quest anchor — the giver `npc_id`, else (FEAT-222) the
+    board `board_id`; FEAT-223: `anchor` (``quest_anchor.AnchorRef``) of an item / place quest."""
+    extra = {k: v for k, v in quest_anchor.ref_params(anchor).items() if k not in ("npc_id", "board_id")}
     out = []
     for raw in conditions:
         requirement = qr.requirement_from_dict(raw, qr.FAIL_CONDITION_KINDS)
         if requirement is None:
             continue
         if requirement.kind == qr.REQ_REPUTATION_TIER and not requirement.params.get("region_id"):
-            requirement = qr.Requirement(requirement.kind, {**requirement.params, "npc_id": npc_id})
+            requirement = qr.Requirement(requirement.kind,
+                                         {**requirement.params, "npc_id": npc_id, "board_id": board_id, **extra})
         out.append(requirement)
     return out
 
 
 async def condition_texts(ctx: "qr.RequirementContext", conditions: Iterable[dict],
-                          npc_id: Optional[int]) -> List[dict]:
+                          npc_id: Optional[int], board_id: Optional[int] = None, anchor=None) -> List[dict]:
     """§3.10 / decision 21: what the player sees — «Провал, если: …» — as [{kind, text}] (the state that fails
     the quest; dialogue texts, faction quests named «секретное задание»). Conditions that can never fire (a
     deleted NPC / quest / item) and open ones (no region) are left out."""
-    results = await qr.evaluate(ctx, fail_requirements(conditions, npc_id), dialogue=True)
+    results = await qr.evaluate(ctx, fail_requirements(conditions, npc_id, board_id, anchor), dialogue=True)
     out: List[dict] = []
     for r in results:
         if r.text == qr.TEXT_UNAVAILABLE:
@@ -274,10 +279,10 @@ async def condition_texts(ctx: "qr.RequirementContext", conditions: Iterable[dic
 
 
 async def met_condition(ctx: "qr.RequirementContext", conditions: Iterable[dict],
-                        npc_id: Optional[int]) -> Optional[str]:
+                        npc_id: Optional[int], board_id: Optional[int] = None, anchor=None) -> Optional[str]:
     """Any-of: the text of the first MET fail condition, None when none is met. Unresolvable / broken records
     are never met (a failure must not come from missing data)."""
-    for r in await qr.evaluate(ctx, fail_requirements(conditions, npc_id), dialogue=True):
+    for r in await qr.evaluate(ctx, fail_requirements(conditions, npc_id, board_id, anchor), dialogue=True):
         if r.met:
             return r.text
     return None
@@ -293,7 +298,9 @@ async def check_fail_conditions(
     without it (sweep) the `limit` rows with the oldest ``fail_checked_at`` go first and get stamped
     (`stamp`). One requirement context per character. No commit."""
     now = now or _utcnow()
-    sql = ("SELECT cq.id, cq.character_id, q.npc_id, q.fail_conditions, qs.fail_conditions "
+    sql = ("SELECT cq.id, cq.character_id, q.npc_id, q.fail_conditions, qs.fail_conditions, q.board_id, "
+           "q.source_type, q.place_location_id, q.turn_in_mode, q.turn_in_npc_id, q.turn_in_board_id, "
+           "cq.anchor_location_id "
            "FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
            "LEFT JOIN quest_stages qs ON qs.id = cq.current_stage_id AND qs.quest_id = cq.quest_id "
            "WHERE cq.status = 'active' AND (q.fail_conditions IS NOT NULL OR qs.fail_conditions IS NOT NULL) "
@@ -313,13 +320,19 @@ async def check_fail_conditions(
         return []
     contexts: Dict[int, qr.RequirementContext] = {}
     to_fail: List[Tuple[int, str]] = []
-    for cq_id, cid, npc_id, quest_raw, stage_raw in rows:
+    for row in rows:
+        cq_id, cid, npc_id, quest_raw, stage_raw = row[:5]
+        board_id = row[5] if len(row) > 5 else None  # FEAT-222: region anchor of a board quest
+        anchor = None  # FEAT-223 D15: item / place quests (FEAT-224 D11: + personal)
+        if len(row) > 11 and row[6] in quest_anchor.SOURCELESS_ANCHOR_SOURCES:
+            anchor = quest_anchor.AnchorRef(row[6], None, None, row[7], row[8], row[9], row[10], row[11])
         conditions = parse_conditions(quest_raw) + parse_conditions(stage_raw)
         if not conditions:
             continue
         ctx = contexts.setdefault(int(cid), qr.RequirementContext(session, int(cid), now))
         try:
-            met = await met_condition(ctx, conditions, int(npc_id) if npc_id is not None else None)
+            met = await met_condition(ctx, conditions, int(npc_id) if npc_id is not None else None,
+                                      int(board_id) if board_id is not None else None, anchor)
         except Exception:  # a broken read must never break the player's request or the sweep
             logger.exception("Fail conditions of character quest %s could not be evaluated", cq_id)
             continue

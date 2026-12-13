@@ -4,7 +4,7 @@ import axios from 'axios';
 import { useAppDispatch, useAppSelector } from '../../redux/store';
 import { selectPermissions, selectRole } from '../../redux/slices/userSlice';
 import { fetchAdminOpenCount, selectAdminOpenCount } from '../../redux/slices/ticketSlice';
-import { hasModuleAccess } from '../../utils/permissions';
+import { hasModuleAccess, hasPermission } from '../../utils/permissions';
 import { BASE_URL_DEFAULT } from '../../api/api';
 
 interface AdminSection {
@@ -12,6 +12,8 @@ interface AdminSection {
   path: string;
   description: string;
   module: string;
+  /** A single permission the route needs (stricter than any permission of the module) */
+  permission?: string;
 }
 
 const sections: AdminSection[] = [
@@ -35,6 +37,7 @@ const sections: AdminSection[] = [
   { label: 'Игровое время', path: '/admin/game-time', description: 'Настройка внутриигрового календаря', module: 'gametime' },
   { label: 'Модерация постов', path: '/admin/moderation', description: 'Жалобы и запросы на удаление постов локаций', module: 'moderation' },
   { label: 'НПС', path: '/admin/npcs', description: 'Управление НПС: создание, редактирование, размещение на локациях', module: 'npcs' },
+  { label: 'Персональные задания', path: '/admin/personal-quests', description: 'Сюжетные задания от ГМа: создание, выдача персонажам, журнал выдач', module: 'quests', permission: 'quests:assign' },
   { label: 'Мобы', path: '/admin/mobs', description: 'Управление шаблонами мобов: создание, навыки, лут, спавн', module: 'mobs' },
   { label: 'Активные мобы', path: '/admin/active-mobs', description: 'Мониторинг активных мобов, ручное размещение и удаление', module: 'mobs' },
   { label: 'Стаи мобов', path: '/admin/mob-packs', description: 'Сборка стай из разных мобов и размещение на локациях', module: 'mobs' },
@@ -89,7 +92,9 @@ const AdminPage = () => {
   // ProtectedRoute is strict and has no admin bypass, so neither does this filter.
   // Admins receive every registered permission automatically, so they still see every tile.
   const visibleSections = sections.filter((section) =>
-    hasModuleAccess(permissions, section.module)
+    section.permission
+      ? hasPermission(permissions, section.permission)
+      : hasModuleAccess(permissions, section.module)
   );
 
   return (

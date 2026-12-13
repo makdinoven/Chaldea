@@ -82,7 +82,11 @@ const NpcExpandedPanel = ({
       case 'dialogues':
         return <DialogueEditor embedded npcId={npc.id} npcName={npc.name} onDirtyChange={onDirtyChange} />;
       case 'quests':
-        return <QuestEditor embedded npcId={npc.id} npcName={npc.name} onDirtyChange={onDirtyChange} />;
+        return <QuestEditor
+            embedded
+            source={{ kind: 'npc', npcId: npc.id, npcName: npc.name }}
+            onDirtyChange={onDirtyChange}
+          />;
       case 'shop':
         return <NpcShopEditor embedded npcId={npc.id} npcName={npc.name} onDirtyChange={onDirtyChange} />;
       case 'teleports':

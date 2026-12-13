@@ -18,6 +18,7 @@ import { parseServerDate } from '../../../utils/serverDate';
 const bellLinkLabel = (link: string): string => {
   if (link.includes('/battle')) return 'Открыть бой';
   if (link.includes('tab=quests')) return 'Открыть журнал';
+  if (link.startsWith('/location/')) return 'Перейти в локацию';
   return 'Открыть';
 };
 

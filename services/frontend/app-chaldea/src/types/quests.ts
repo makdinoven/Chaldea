@@ -3,8 +3,91 @@
   Mirrors locations-service schemas (Pydantic v1, `/locations/...`).
 */
 
-/** Where a quest is turned in: from the journal (default) or only at an NPC */
-export type QuestTurnInMode = 'journal' | 'npc';
+/** Where a quest is turned in: from the journal (default), only at an NPC, or (FEAT-222) at its own board */
+export type QuestTurnInMode = 'journal' | 'npc' | 'board';
+
+/* ── FEAT-222: quest boards ── */
+
+/** Who gives the quest: an NPC (dialogue), a notice board of a location, (FEAT-223) a note item or a place */
+export type QuestSourceType = 'npc' | 'board' | 'item' | 'place' | 'personal';
+
+/** Look of a board note; `null` in the quest = automatic (wanted for a «kill this mob» quest, else plain) */
+export type NoticeStyle = 'plain' | 'wanted' | 'seal';
+
+/** Wax seal palette (`schemas.QUEST_SEAL_COLORS`) — mapped to CSS classes through a whitelist only */
+export type SealColor = 'red' | 'black' | 'green' | 'blue' | 'gold' | 'purple';
+
+export const QUEST_SEAL_COLORS: { value: SealColor; label: string }[] = [
+  { value: 'red', label: 'Красная' },
+  { value: 'black', label: 'Чёрная' },
+  { value: 'green', label: 'Зелёная' },
+  { value: 'blue', label: 'Синяя' },
+  { value: 'gold', label: 'Золотая' },
+  { value: 'purple', label: 'Пурпурная' },
+];
+
+export const NOTICE_STYLE_LABELS: Record<NoticeStyle, string> = {
+  plain: 'Записка',
+  wanted: 'Розыск',
+  seal: 'С печатью',
+};
+
+/** Backend limits (`schemas.QUEST_CUSTOMER_TEXT_MAX`, `QUEST_BOARD_*`) */
+export const QUEST_CUSTOMER_TEXT_MAX = 120;
+export const QUEST_BOARD_NAME_MAX = 100;
+export const QUEST_BOARD_DESCRIPTION_MAX = 500;
+export const QUEST_BOARD_SORT_MAX = 1000;
+
+/* ── FEAT-223: item / place sources (admin) ── */
+
+/** Backend limits (`schemas.QUEST_SOURCE_ITEMS_MAX`, `DISCOVERY_TEXT_MAX`); item page limits — `api/items.ts` */
+export const QUEST_SOURCE_ITEMS_MAX = 20;
+export const QUEST_DISCOVERY_TEXT_MAX = 2000;
+
+/** `QuestRead.source_items` item: an item linked to an item-source quest */
+export interface QuestSourceItemAdmin {
+  item_id: number;
+  name: string | null;
+  image: string | null;
+  has_read_text: boolean;
+  /** false = the item was deleted in inventory */
+  exists: boolean;
+}
+
+/** `GET /locations/admin/locations/{id}/boards` item (`schemas.QuestBoardAdmin`) */
+export interface QuestBoardAdmin {
+  id: number;
+  location_id: number;
+  name: string;
+  description: string | null;
+  is_active: boolean;
+  /** all-of dialogue-condition records; null = open board */
+  access_conditions: DialogueCondition[] | null;
+  faction_id: number | null;
+  min_faction_rank_id: number | null;
+  sort_order: number;
+  created_at: string | null;
+  quests_count: number;
+  active_quests_count: number;
+}
+
+/** Create (POST) / partial update (PUT) body of a board */
+export interface QuestBoardWrite {
+  name?: string;
+  description?: string | null;
+  is_active?: boolean;
+  access_conditions?: DialogueCondition[] | null;
+  faction_id?: number | null;
+  min_faction_rank_id?: number | null;
+  sort_order?: number;
+}
+
+/** `DELETE /locations/admin/boards/{id}` */
+export interface QuestBoardDeleteResult {
+  detail: string;
+  /** quests left without a source («без источника») */
+  detached_quests: number;
+}
 
 /** A reward item of a reward option (player reads come enriched with name / image) */
 export interface RewardOptionItem {
@@ -38,7 +121,7 @@ export interface RewardOptionWrite {
  * Per-type objective parameters (`quest_objectives.params`). Keys allowed per type:
  * kill types — location_id | region_id (not both); rp_post — min_chars, intent, intent_target_id;
  * craft_item — profession_id; gather_resource — skill_slug; escort_caravan — from_region_id, to_region_id;
- * deliver_cargo — to_region_id.
+ * deliver_cargo — to_region_id; riddle — question, answers, max_attempts, cooldown_minutes, fail_on_exhaust.
  */
 export interface QuestObjectiveParams {
   location_id?: number;
@@ -50,7 +133,20 @@ export interface QuestObjectiveParams {
   skill_slug?: string;
   from_region_id?: number;
   to_region_id?: number;
+  /* FEAT-225: riddle (admin `QuestRead` only — players get `params: null` for riddles) */
+  question?: string;
+  answers?: string[];
+  max_attempts?: number;
+  cooldown_minutes?: number;
+  fail_on_exhaust?: boolean;
 }
+
+/** FEAT-225: riddle limits (locations `schemas.RIDDLE_*`) */
+export const RIDDLE_QUESTION_MAX = 1000;
+export const RIDDLE_ANSWERS_MAX = 20;
+export const RIDDLE_ANSWER_MAX = 200;
+export const RIDDLE_MAX_ATTEMPTS_MAX = 100;
+export const RIDDLE_COOLDOWN_MINUTES_MAX = 10080;
 
 /** A requirement line of a quest at an NPC («Нужно: …») */
 export interface QuestRequirement {
@@ -72,6 +168,9 @@ export interface TurnInOffer {
   reward_options: RewardOption[];
   /** FEAT-220: the current stage when it is an ending (totals above already include its bonus) */
   ending?: QuestEnding | null;
+  /** FEAT-222: the board of a `board`-mode offer (null for NPC offers) */
+  board_id?: number | null;
+  board_name?: string | null;
 }
 
 /** What a completed quest actually gave (`reward_snapshot`) */
@@ -82,7 +181,7 @@ export interface CompletedQuestRewards {
   option: { id: number; title: string | null } | null;
 }
 
-export interface CompletedQuest {
+export interface CompletedQuest extends QuestFoundSourceInfo, QuestGmInfo {
   id: number;
   quest_id: number;
   title: string;
@@ -97,6 +196,10 @@ export interface CompletedQuest {
   ending?: QuestEnding | null;
   /** FEAT-220: the stage path; `choice_text` = the answer given ON that stage */
   stages?: CompletedQuestStage[];
+  /** FEAT-222: a board quest — the board and the customer signature (npc_name is null) */
+  source_type?: QuestSourceType;
+  board_name?: string | null;
+  customer_text?: string | null;
 }
 
 export interface CompletedQuestPage {
@@ -126,7 +229,11 @@ export const QUEST_POST_INTENTS: { value: string; label: string }[] = [
   { value: 'gathering', label: 'Сбор ресурсов' },
   { value: 'dungeon', label: 'Вход в подземелье' },
   { value: 'caravan', label: 'Налёт на караван' },
+  { value: 'board', label: 'Изучить доску' },
 ];
+
+/** FEAT-222: intents without a target (one post opens every board of the location) */
+export const QUEST_TARGETLESS_POST_INTENTS = new Set(['board']);
 
 /** Gathering professions (`skill_slug`) of a `gather_resource` objective */
 export const QUEST_GATHER_SKILLS: { value: string; label: string }[] = [
@@ -146,7 +253,56 @@ export interface QuestTurnInPlace {
   turn_in_location_id: number | null;
   turn_in_location_name: string | null;
   can_turn_in_from_journal: boolean;
+  /** FEAT-222: effective turn-in board (`turn_in_mode` 'board'); its location = turn_in_location_* */
+  turn_in_board_id?: number | null;
+  turn_in_board_name?: string | null;
 }
+
+/** FEAT-222: where a journal quest came from (`ActiveQuestRead`); NPC quests keep source_type 'npc' */
+export interface QuestSourceInfo extends QuestFoundSourceInfo, QuestGmInfo {
+  source_type?: QuestSourceType;
+  board_id?: number | null;
+  board_name?: string | null;
+  board_location_id?: number | null;
+  board_location_name?: string | null;
+  customer_text?: string | null;
+}
+
+/** FEAT-223 (D16): a journal / history entry of an item or place quest — the note read, the place found */
+export interface QuestFoundSourceInfo {
+  source_item_id?: number | null;
+  source_item_name?: string | null;
+  source_location_id?: number | null;
+  source_location_name?: string | null;
+}
+
+/**
+ * FEAT-224 (D10): a journal / history / failed entry given by a GM (any source). Only the signature «Летописец» and
+ * the GM's message — never the moderator's identity.
+ */
+export interface QuestGmInfo {
+  assigned_by_gm?: boolean;
+  gm_signature?: string | null;
+  gm_message?: string | null;
+}
+
+/** FEAT-224: the signature players see instead of the moderator */
+export const QUEST_GM_SIGNATURE = 'Летописец';
+
+/** FEAT-224: «Выдано: Летописец» for a GM-given entry (null otherwise) */
+export const questGmText = (q: QuestGmInfo): string | null =>
+  q.assigned_by_gm ? `Выдано: ${q.gm_signature || QUEST_GM_SIGNATURE}` : null;
+
+/** FEAT-223: «Найдено: записка «X»» / «Найдено в локации «Y»» (null for NPC / board quests) */
+export const questFoundSourceText = (q: QuestFoundSourceInfo & { source_type?: QuestSourceType | string }): string | null => {
+  if (q.source_type === 'item') {
+    return q.source_item_name ? `Найдено: записка «${q.source_item_name}»` : 'Найдено: записка';
+  }
+  if (q.source_type === 'place') {
+    return q.source_location_name ? `Найдено в локации «${q.source_location_name}»` : 'Найдено в пути';
+  }
+  return null;
+};
 
 /** The window event an open journal listens to (fired by the WebSocket `quest_update` push) */
 export const QUEST_UPDATED_EVENT = 'quest-updated';
@@ -155,8 +311,23 @@ export const QUEST_UPDATED_EVENT = 'quest-updated';
 export interface QuestUpdateEventDetail {
   character_id?: number;
   quest_id?: number;
-  /** FEAT-221: + failed / party_accepted / party_completed */
-  kind?: 'objective_done' | 'ready' | 'unlocked' | 'stage' | 'failed' | 'party_accepted' | 'party_completed' | string;
+  /** FEAT-221: + failed / party_accepted / party_completed; FEAT-223: + discovered (with `location_id`) */
+  kind?:
+    | 'objective_done'
+    | 'ready'
+    | 'unlocked'
+    | 'stage'
+    | 'failed'
+    | 'party_accepted'
+    | 'party_completed'
+    | 'discovered'
+    | 'offered'
+    | 'assigned'
+    | string;
+  /** FEAT-224: the GM assignment of an `offered` / `assigned` push */
+  assignment_id?: number;
+  /** FEAT-223: the location of a `discovered` push */
+  location_id?: number;
 }
 
 /** Page size of the «Выполненные» history (server max 50) */
@@ -460,7 +631,9 @@ export const failReasonLabel = (reason: string | null | undefined): string =>
   (reason && QUEST_FAIL_REASON_LABELS[reason as QuestFailReason]) || 'Задание провалено';
 
 /** An entry of «Проваленные» (`GET /quests/failed`) */
-export interface FailedQuest {
+export interface FailedQuest extends QuestFoundSourceInfo, QuestGmInfo {
+  /** FEAT-223: where the quest came from ('npc' | 'board' | 'item' | 'place') */
+  source_type?: QuestSourceType;
   character_quest_id: number;
   quest_id: number;
   title: string;
@@ -517,3 +690,234 @@ export const formatMinutes = (minutes: number): string => {
   if (mm || parts.length === 0) parts.push(`${mm} мин`);
   return parts.join(' ');
 };
+
+/* ── FEAT-222: quest boards (player side) ── */
+
+/** A board of the location as the character sees it (`GET /locations/{id}/boards` item) */
+export interface QuestBoardSummary {
+  id: number;
+  name: string;
+  description: string | null;
+  sort_order: number;
+  /** access conditions / faction not met — no notes are returned */
+  locked: boolean;
+  /** «Нужно: …» or «Закрыто» (a secret faction) */
+  locked_reason: string | null;
+  requirements: QuestRequirement[];
+  /** notes on the board (drawn as closed backs without the post / on a locked board) */
+  notes_count: number;
+  /** the character's quests ready to be turned in at this board */
+  ready_turn_ins: number;
+}
+
+/** `GET /locations/{location_id}/boards` */
+export interface LocationBoardsView {
+  location_id: number;
+  /** an open «Изучить доску» post of the character in this location */
+  gate_open: boolean;
+  boards: QuestBoardSummary[];
+}
+
+/** The «Разыскивается» portrait (`mob_templates`); null when the mob is gone */
+export interface WantedMob {
+  mob_id: number;
+  name: string;
+  avatar: string | null;
+  tier: string | null;
+}
+
+export interface BoardNotice {
+  style: NoticeStyle;
+  style_is_default: boolean;
+  /** only for `seal` */
+  seal_color: SealColor | null;
+  wanted: WantedMob | null;
+}
+
+export interface BoardCustomer {
+  /** the signature to display */
+  text: string | null;
+  npc_id: number | null;
+  npc_name: string | null;
+}
+
+/** A first-stage objective of a quest card */
+export interface QuestCardObjective {
+  id: number;
+  description: string;
+  objective_type: string;
+  target_count: number;
+  sort_order: number;
+}
+
+/** A quest card of an NPC list / a board (`_quest_cards` item) */
+export interface QuestCard {
+  id: number;
+  title: string;
+  description: string | null;
+  quest_type: string;
+  min_level: number;
+  reward_currency: number;
+  reward_exp: number;
+  reward_items: RewardOptionItem[] | null;
+  objectives: QuestCardObjective[];
+  has_stages: boolean;
+  player_status: QuestPlayerStatus;
+  available_again_at: string | null;
+  min_reputation_tier: string | null;
+  min_fame_tier: string | null;
+  locked_reason: string | null;
+  requirements: QuestRequirement[];
+  turn_in_mode: QuestTurnInMode;
+  turn_in_npc_id: number | null;
+  turn_in_npc_name: string | null;
+  reward_options: RewardOption[];
+  time_limit_minutes: number | null;
+  retry_cooldown_minutes: number | null;
+  fail_is_final: boolean;
+  is_party: boolean;
+  fail_conditions: QuestFailConditionView[];
+}
+
+/**
+ * FEAT-223: the card `QuestOfferCard` renders — a quest card built with `board_fields` (where it is turned in) and
+ * its source. Board notes, read notes (item) and place discoveries all carry it.
+ */
+export interface QuestOfferCardData extends QuestCard {
+  source_type?: QuestSourceType;
+  turn_in_board_id?: number | null;
+  turn_in_board_name?: string | null;
+  turn_in_location_id?: number | null;
+  turn_in_location_name?: string | null;
+}
+
+/** A note of a board = the quest card + where it came from and how it looks */
+export interface BoardQuestCard extends QuestOfferCardData {
+  source_type: QuestSourceType;
+  board_id: number | null;
+  customer: BoardCustomer;
+  notice: BoardNotice;
+  turn_in_board_id: number | null;
+  turn_in_board_name: string | null;
+  turn_in_location_id: number | null;
+  turn_in_location_name: string | null;
+}
+
+/** `GET /locations/boards/{board_id}/quests`; `quests` = [] without the post or on a locked board */
+export interface BoardQuestsView {
+  board: QuestBoardSummary;
+  location_id: number;
+  location_name: string | null;
+  gate_open: boolean;
+  quests: BoardQuestCard[];
+}
+
+/** `LocationClientDetails.boards` item: switched-on boards of a location (public data) */
+export interface LocationBoardBrief {
+  id: number;
+  name: string;
+  description: string | null;
+}
+
+/* ── FEAT-223: quests from items and places (player side) ── */
+
+/** `GET /locations/quests/readable-items` — bag items that open an active quest */
+export interface ReadableItemsView {
+  item_ids: number[];
+}
+
+/** FEAT-225: one page of a readable item (plain text, never HTML) */
+export interface ReadPage {
+  title: string | null;
+  text: string;
+}
+
+/**
+ * FEAT-225 (D12): what a player sees of a riddle objective — never its answers.
+ * `attempts_left` / `max_attempts` null = unlimited; `retry_at` (UTC) = the next allowed attempt while a
+ * cooldown (or the 5 s gap) runs, else null.
+ */
+export interface RiddleState {
+  question: string | null;
+  max_attempts: number | null;
+  attempts_used: number;
+  attempts_left: number | null;
+  cooldown_minutes: number | null;
+  retry_at: string | null;
+  fail_on_exhaust: boolean;
+  exhausted: boolean;
+}
+
+/** FEAT-225 (D4): an open riddle of the quest a book opens (answered through the journal route) */
+export interface ActiveRiddle extends RiddleState {
+  character_quest_id: number;
+  objective_id: number;
+  description: string;
+}
+
+/** FEAT-225 (D11): `POST /locations/quests/{cq}/objectives/{o}/answer` — a wrong answer says nothing more */
+export interface RiddleAnswerResponse {
+  correct: boolean;
+  detail: string;
+  attempts_used: number;
+  attempts_left: number | null;
+  retry_at: string | null;
+  quest_failed: boolean;
+}
+
+/** `GET /locations/quests/items/{item_id}/read` — what the holder of the item reads */
+export interface ItemReadView {
+  item_id: number;
+  item_name: string | null;
+  item_image: string | null;
+  /** FEAT-225: ≥ 1 page — `read_pages`, else one page of the item description, else «Текст не разобрать.» */
+  pages: ReadPage[];
+  /** the item has no own text — the description is shown */
+  text_is_description: boolean;
+  /** taking the quest takes the note from the bag */
+  consume_item: boolean;
+  /** «Записка уйдёт в задание» when `consume_item` */
+  bag_hint: string | null;
+  /** the quest the note opens (null: none / switched off / hidden) */
+  quest: QuestOfferCardData | null;
+  /** FEAT-225: open riddles of the character's active row of that quest (current stage) */
+  active_riddles: ActiveRiddle[];
+}
+
+/** A «Вы замечаете…» entry of a location */
+export interface LocationDiscovery {
+  quest: QuestOfferCardData;
+  discovery_text: string | null;
+}
+
+/** `GET /locations/{location_id}/discoveries` ([] when the character is elsewhere) */
+export interface LocationDiscoveriesView {
+  location_id: number;
+  location_name: string | null;
+  discoveries: LocationDiscovery[];
+}
+
+/* ── FEAT-224: personal quests from a GM (player side) ── */
+
+/** An open GM offer of `GET /locations/quests/offers` — the signature only, never the moderator */
+export interface QuestOffer {
+  assignment_id: number;
+  offered_at: string | null;
+  /** the GM's personal message (plain text, ≤500) */
+  message: string | null;
+  /** «Летописец» */
+  signature: string;
+  ignore_requirements: boolean;
+  /** false: the quest was deleted / switched off («Задание больше недоступно») or is already taken */
+  available: boolean;
+  unavailable_reason: string | null;
+  quest_id: number | null;
+  /** the quest's title (the snapshot when the quest was deleted) */
+  quest_title: string;
+  /** the card (null when the quest is gone) */
+  quest: QuestOfferCardData | null;
+}
+
+export interface QuestOffersView {
+  offers: QuestOffer[];
+}

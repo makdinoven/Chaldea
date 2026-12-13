@@ -97,6 +97,8 @@ const GATE_BADGE_META: Record<string, { icon: string; label: string; cls: string
   pvp: { icon: '⚔', label: 'PvP', cls: 'border-gold/20 bg-gold/10 text-gold/90' },
   // FEAT-211: raid on a physical caravan
   caravan: { icon: '🐫', label: 'Налёт на караван', cls: 'border-site-red/40 bg-site-red/10 text-site-red' },
+  // FEAT-222: studying the notice boards of the location (targetless)
+  board: { icon: '📜', label: 'Изучить доску', cls: 'border-gold/40 bg-gold/10 text-gold' },
 };
 
 const NpcPostAttackButton = ({ npcId, npcName, currentCharacterId }: { npcId: number; npcName: string; currentCharacterId: number }) => {

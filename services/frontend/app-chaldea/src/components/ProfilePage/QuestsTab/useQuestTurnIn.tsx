@@ -15,6 +15,8 @@ export interface TurnInTarget {
   title: string;
   /** Set for an NPC turn-in (board / dialogue); omitted from the journal */
   npcId?: number | null;
+  /** FEAT-222: set for a turn-in at a quest board */
+  boardId?: number | null;
   rewardCurrency: number;
   rewardExp: number;
   rewardItems: QuestRewardChipItem[];
@@ -47,6 +49,7 @@ const useQuestTurnIn = ({ characterId, onSuccess, onError }: UseQuestTurnInArgs)
         questId: target.questId,
         characterId,
         npcId: target.npcId,
+        boardId: target.boardId,
         optionId,
       });
       announceTurnIn(result);

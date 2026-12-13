@@ -207,7 +207,7 @@ def _ensure_seed_result_exists(db: Session, item_in: schemas.ItemCreate, item_id
         raise HTTPException(status_code=400, detail="Предмета, который вырастет из семян, нет")
 
 
-@router.post("/items", response_model=schemas.Item, status_code=201)
+@router.post("/items", response_model=schemas.ItemAdminRead, status_code=201)
 def create_item(item_in: schemas.ItemCreate, db: Session = Depends(get_db), current_user = Depends(require_permission("items:create"))):
     """Создаёт новый предмет."""
     if db.query(models.Items).filter(models.Items.name == item_in.name).first():
@@ -392,7 +392,35 @@ def set_item_admin_ready(
     return item
 
 
-@router.get("/admin/items/{item_id}", response_model=schemas.Item)
+@router.put("/admin/items/{item_id}/read-pages", response_model=schemas.ItemReadPagesResponse)
+def set_item_read_pages(
+    item_id: int,
+    payload: schemas.ItemReadPagesUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("items:update")),
+):
+    """Страницы для чтения у предмета (FEAT-225 D3) — узкий маршрут для редактора заданий.
+
+    Меняет только `items.read_pages`; null / [] / только пустые страницы —
+    убрать текст. Страницы хранятся как есть (обрезаются только пробелы по
+    краям), выводятся клиентом как простой текст. Заменил FEAT-223
+    `/read-text` (тот так и не выкатывался).
+    """
+    item = db.query(models.Items).filter(models.Items.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Предмет не найден")
+    try:
+        item.read_pages = payload.read_pages
+        db.commit()
+        db.refresh(item)
+    except Exception:
+        db.rollback()
+        logger.exception("Setting read pages for item %s failed", item_id)
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
+    return {"item_id": item.id, "read_pages": item.read_pages, "has_read_text": item.has_read_text}
+
+
+@router.get("/admin/items/{item_id}", response_model=schemas.ItemAdminRead)
 def get_item_admin(
     item_id: int,
     db: Session = Depends(get_db),
@@ -463,7 +491,7 @@ async def _settle_wearers(deltas: dict) -> None:
         await _reconcile_perks_async(character_id)
 
 
-@router.put("/items/{item_id}", response_model=schemas.Item)
+@router.put("/items/{item_id}", response_model=schemas.ItemAdminRead)
 def update_item(item_id: int, item_in: schemas.ItemCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_user = Depends(require_permission("items:update"))):
     """Обновляет все переданные поля предмета."""
     db_item = db.query(models.Items).get(item_id)

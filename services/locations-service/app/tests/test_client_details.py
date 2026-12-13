@@ -309,6 +309,8 @@ class TestGetLocationClientDetails:
             # FEAT-152: breadcrumb fields
             "country_id", "country_name", "region_name", "district_name",
             "neighbors", "players", "npcs", "posts", "loot", "gathering_nodes",
+            # FEAT-222: switched-on quest boards
+            "boards",
         }
         assert set(data.keys()) == expected_keys
 
@@ -504,6 +506,7 @@ def _make_session(loc, hierarchy_rows):
     return session
 
 
+@patch("crud.client_location_boards", new_callable=AsyncMock, return_value=[])  # FEAT-222
 @patch("crud.fetch_gathering_nodes_with_active_sessions", new_callable=AsyncMock, return_value=[])
 @patch("crud.lazy_restore_depleted_nodes", new_callable=AsyncMock)
 @patch("crud.get_location_loot", new_callable=AsyncMock, return_value=[])
@@ -657,6 +660,7 @@ def _assert_no_orphan_name(result):
             )
 
 
+@patch("crud.client_location_boards", new_callable=AsyncMock, return_value=[])  # FEAT-222
 @patch("crud.fetch_gathering_nodes_with_active_sessions", new_callable=AsyncMock, return_value=[])
 @patch("crud.lazy_restore_depleted_nodes", new_callable=AsyncMock)
 @patch("crud.get_location_loot", new_callable=AsyncMock, return_value=[])

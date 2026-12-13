@@ -126,7 +126,7 @@ def _reputation_default_neutral(request, monkeypatch):
     monkeypatch.setattr(_reputation_read, "npc_gate", _npc_gate)
     monkeypatch.setattr(_reputation_read, "location_region", _region)
 
-    async def _quest_region(session, npc_id, character_id):
+    async def _quest_region(session, npc_id, character_id, board_id=None, anchor=None):  # FEAT-223: + anchor
         return None
 
     monkeypatch.setattr(_reputation_read, "quest_reward_region", _quest_region)

@@ -1,4 +1,5 @@
 import json
+import unicodedata
 from pydantic import BaseModel, Field, validator, root_validator, conint, constr, conlist
 from typing import Optional, List, Literal, Dict, Any
 from datetime import datetime
@@ -819,9 +820,19 @@ class LocationClientDetails(BaseModel):
     posts: List[ClientPost] = []
     loot: List[LocationLootItem] = []
     gathering_nodes: List["GatheringNodeClient"] = []
+    # FEAT-222: switched-on quest boards (public data; drives the «Доска» tab)
+    boards: List["QuestBoardClient"] = []
 
     class Config:
         orm_mode = True
+
+
+class QuestBoardClient(BaseModel):
+    """FEAT-222: a switched-on quest board in `LocationClientDetails.boards`."""
+    id: int
+    name: str
+    description: Optional[str] = None
+
 
 class MovementPostRequest(BaseModel):
     character_id: int
@@ -1717,6 +1728,8 @@ QUEST_OBJECTIVE_TYPES = (
     "complete_quest", "deliver", "custom",
     # FEAT-219 §3.4
     "rp_post", "craft_item", "gather_resource", "complete_dungeon", "escort_caravan", "deliver_cargo",
+    # FEAT-225 D5: «Ответить на загадку» — the player types an answer (never advanced by events)
+    "riddle",
 )
 # target_id is required for these ...
 QUEST_OBJECTIVE_TARGET_REQUIRED = frozenset({
@@ -1747,11 +1760,15 @@ QUEST_OBJECTIVE_PARAM_KEYS = {
     "gather_resource": frozenset({"skill_slug"}),
     "escort_caravan": frozenset({"from_region_id", "to_region_id"}),
     "deliver_cargo": frozenset({"to_region_id"}),
+    # FEAT-225 D5 (validated in the riddle branch of `validate_objective_params`)
+    "riddle": frozenset({"question", "answers", "max_attempts", "cooldown_minutes", "fail_on_exhaust"}),
 }
 QUEST_RP_POST_MIN_CHARS = 300        # the general post minimum
 QUEST_RP_POST_MAX_CHARS = 20000
 # mirrors crud.GATED_POST_TYPES (post intents); kept here so the schema has no crud import
-QUEST_RP_POST_INTENTS = ("combat", "pvp", "gathering", "dungeon", "npc_dialogue", "caravan")
+QUEST_RP_POST_INTENTS = ("combat", "pvp", "gathering", "dungeon", "npc_dialogue", "caravan", "board")
+# mirrors crud.TARGETLESS_GATE_TYPES (FEAT-222 D7): such an intent has no target to filter by
+QUEST_RP_POST_TARGETLESS_INTENTS = ("board",)
 # mirrors the values of crud._CATEGORY_TO_SKILL_SLUG (gathering professions)
 QUEST_GATHER_SKILL_SLUGS = ("mining", "herbalism", "woodcutting", "foraging")
 # id-valued params (positive ints)
@@ -1772,6 +1789,94 @@ def _param_int(key: str, value, low: int = 1, high: Optional[int] = None) -> int
     if value < low or (high is not None and value > high):
         raise ValueError(f"Параметр {key}: допустимо от {low}" + (f" до {high}" if high is not None else ""))
     return value
+
+
+# FEAT-225: riddle objectives
+QUEST_OBJECTIVE_RIDDLE = "riddle"
+RIDDLE_QUESTION_MAX = 1000
+RIDDLE_ANSWERS_MAX = 20
+RIDDLE_ANSWER_MAX = 200
+RIDDLE_MAX_ATTEMPTS_MAX = 100
+RIDDLE_COOLDOWN_MINUTES_MAX = 10080  # 7 days
+RIDDLE_MIN_INTERVAL_SECONDS = 5      # always between two attempts of one objective run (anti brute force)
+
+
+def normalize_riddle_answer(value) -> str:
+    """FEAT-225 D6: the comparable form of a riddle answer (admin save + player check): NFKC, casefold, ё -> е,
+    whitespace runs collapsed, then punctuation / whitespace stripped from both ends (inner punctuation kept:
+    «мост-ловушка» != «мост ловушка»)."""
+    s = unicodedata.normalize("NFKC", str(value or "")).casefold().replace("ё", "е")
+    s = " ".join(s.split())
+    start, end = 0, len(s)
+    while start < end and (s[start].isspace() or unicodedata.category(s[start]).startswith("P")):
+        start += 1
+    while end > start and (s[end - 1].isspace() or unicodedata.category(s[end - 1]).startswith("P")):
+        end -= 1
+    return s[start:end]
+
+
+def _riddle_params(params: dict) -> dict:
+    """FEAT-225 D5: the riddle branch of `validate_objective_params` (keys with null / "" already dropped)."""
+    out: dict = {}
+    question = params.get("question")
+    if question is not None:
+        if not isinstance(question, str):
+            raise ValueError("Вопрос загадки должен быть текстом")
+        question = question.strip()
+        if len(question) > RIDDLE_QUESTION_MAX:
+            raise ValueError(f"Вопрос загадки — не длиннее {RIDDLE_QUESTION_MAX} символов")
+        if question:
+            out["question"] = question
+    answers = params.get("answers")
+    if answers is None:
+        answers = []
+    if not isinstance(answers, list):
+        raise ValueError("Правильные ответы — список строк")
+    kept: List[str] = []
+    seen = set()
+    for answer in answers:
+        if answer is None:
+            continue
+        if not isinstance(answer, str):
+            raise ValueError("Правильные ответы — список строк")
+        answer = answer.strip()
+        if not answer:
+            continue
+        if len(answer) > RIDDLE_ANSWER_MAX:
+            raise ValueError(f"Ответ длиннее {RIDDLE_ANSWER_MAX} символов")
+        norm = normalize_riddle_answer(answer)
+        if not norm:
+            raise ValueError(f"Ответ «{answer}» пустой после очистки")
+        if norm in seen:
+            continue
+        seen.add(norm)
+        kept.append(answer)
+    if not kept:
+        raise ValueError("Укажите хотя бы один правильный ответ")
+    if len(kept) > RIDDLE_ANSWERS_MAX:
+        raise ValueError(f"Не больше {RIDDLE_ANSWERS_MAX} правильных ответов")
+    out["answers"] = kept
+    if "max_attempts" in params:
+        out["max_attempts"] = _param_int("max_attempts", params["max_attempts"], 1, RIDDLE_MAX_ATTEMPTS_MAX)
+    if "cooldown_minutes" in params:
+        out["cooldown_minutes"] = _param_int("cooldown_minutes", params["cooldown_minutes"], 1,
+                                             RIDDLE_COOLDOWN_MINUTES_MAX)
+    fail_on_exhaust = params.get("fail_on_exhaust", False)
+    if not isinstance(fail_on_exhaust, bool):
+        raise ValueError("Параметр fail_on_exhaust: нужно да / нет")
+    if fail_on_exhaust:
+        if "max_attempts" not in out:
+            raise ValueError("Провал при исчерпании попыток — только при ограниченном числе попыток")
+        out["fail_on_exhaust"] = True  # stored only when on (absent = false)
+    return out
+
+
+def public_objective_params(objective_type: Optional[str], params) -> Optional[dict]:
+    """FEAT-225 D7: the params a PLAYER may see. A riddle's params hold its answers -> None (the public part goes
+    through the dedicated `riddle` state block); every other type unchanged (UI hints)."""
+    if objective_type == QUEST_OBJECTIVE_RIDDLE:
+        return None
+    return params
 
 
 def validate_objective_params(objective_type: Optional[str], params) -> Optional[dict]:
@@ -1802,6 +1907,10 @@ def validate_objective_params(objective_type: Optional[str], params) -> Optional
             out["intent"] = intent
         if "intent_target_id" in out and "intent" not in out:
             raise ValueError("Цель намерения задаётся только вместе с намерением")
+        if "intent_target_id" in out and out.get("intent") in QUEST_RP_POST_TARGETLESS_INTENTS:
+            raise ValueError("У этого намерения нет цели")
+    if objective_type == QUEST_OBJECTIVE_RIDDLE:
+        out.update(_riddle_params(params))
     if objective_type == "gather_resource" and "skill_slug" in params:
         if params["skill_slug"] not in QUEST_GATHER_SKILL_SLUGS:
             raise ValueError("Неизвестная профессия добычи")
@@ -1845,6 +1954,8 @@ class QuestObjectiveCreate(BaseModel):
         if values.get("target_npc_id") is not None and otype != "deliver":
             raise ValueError("НПС-получатель задаётся только для задачи «Доставить»")
         values["params"] = validate_objective_params(otype, values.get("params"))
+        if otype == QUEST_OBJECTIVE_RIDDLE:
+            values["target_count"] = 1  # FEAT-225 D5: solved or not
         return values
 
 class QuestObjectiveRead(BaseModel):
@@ -1866,7 +1977,35 @@ class QuestObjectiveRead(BaseModel):
 QUEST_PREREQUISITES_MAX = 10
 QUEST_TURN_IN_JOURNAL = "journal"
 QUEST_TURN_IN_NPC = "npc"
-QUEST_TURN_IN_MODES = (QUEST_TURN_IN_JOURNAL, QUEST_TURN_IN_NPC)
+QUEST_TURN_IN_BOARD = "board"  # FEAT-222: at the quest's own board; FEAT-223: at `turn_in_board_id` (any source)
+QUEST_TURN_IN_MODES = (QUEST_TURN_IN_JOURNAL, QUEST_TURN_IN_NPC, QUEST_TURN_IN_BOARD)
+# FEAT-222: quest source, the look of a board note, wax seal palette (named — becomes a CSS class via a whitelist)
+QUEST_SOURCE_NPC = "npc"
+QUEST_SOURCE_BOARD = "board"
+QUEST_SOURCE_ITEM = "item"    # FEAT-223: opened by reading a linked item (note, map, letter)
+QUEST_SOURCE_PLACE = "place"  # FEAT-223: a «находка» noticed in a location
+QUEST_SOURCE_PERSONAL = "personal"  # FEAT-224: hangs nowhere — only a GM gives it (quest_assignments)
+QUEST_SOURCES = (QUEST_SOURCE_NPC, QUEST_SOURCE_BOARD, QUEST_SOURCE_ITEM, QUEST_SOURCE_PLACE,
+                 QUEST_SOURCE_PERSONAL)
+GM_SIGNATURE = "Летописец"  # FEAT-224 D10: what players see instead of the moderator's identity
+# FEAT-223: item / place source limits
+QUEST_SOURCE_ITEMS_MAX = 20
+DISCOVERY_TEXT_MAX = 2000
+# FEAT-225 D2: book pages of an item (`items.read_pages`, owned by inventory-service — limits mirrored here)
+READ_PAGES_MAX = 50
+READ_PAGE_TEXT_MAX = 3000
+READ_PAGE_TITLE_MAX = 120
+ITEM_TAKE_STALE_MINUTES = 5
+QUEST_NOTICE_PLAIN = "plain"
+QUEST_NOTICE_WANTED = "wanted"
+QUEST_NOTICE_SEAL = "seal"
+QUEST_NOTICE_STYLES = (QUEST_NOTICE_PLAIN, QUEST_NOTICE_WANTED, QUEST_NOTICE_SEAL)
+QUEST_SEAL_COLORS = ("red", "black", "green", "blue", "gold", "purple")
+QUEST_SEAL_COLOR_DEFAULT = "red"
+QUEST_CUSTOMER_TEXT_MAX = 120
+QUEST_BOARD_NAME_MAX = 100
+QUEST_BOARD_DESCRIPTION_MAX = 500
+QUEST_BOARD_SORT_MAX = 1000
 QUEST_REWARD_OPTIONS_MIN = 2
 QUEST_REWARD_OPTIONS_MAX = 6
 QUEST_REWARD_OPTION_ITEMS_MAX = 5
@@ -1972,8 +2111,58 @@ def validate_turn_in_mode(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
     if value not in QUEST_TURN_IN_MODES:
-        raise ValueError("Способ сдачи: journal (из журнала) или npc (у НПС)")
+        raise ValueError("Способ сдачи: journal (из журнала), npc (у НПС) или board (у доски)")
     return value
+
+
+def validate_quest_source(value: Optional[str]) -> Optional[str]:
+    """FEAT-222: None stays None (PUT: unchanged)."""
+    if value is None:
+        return None
+    if value not in QUEST_SOURCES:
+        raise ValueError("Источник: npc, board, item, place или personal")
+    return value
+
+
+def validate_notice_style(value: Optional[str]) -> Optional[str]:
+    """FEAT-222: '' / None = automatic (read-time default)."""
+    if value is None or value == "":
+        return None
+    if value not in QUEST_NOTICE_STYLES:
+        raise ValueError("Вид объявления: plain (записка), wanted (розыск) или seal (с печатью)")
+    return value
+
+
+def validate_seal_color(value: Optional[str]) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    if value not in QUEST_SEAL_COLORS:
+        raise ValueError("Неизвестный цвет печати")
+    return value
+
+
+def strip_customer_text(value: Optional[str]) -> Optional[str]:
+    value = (value or "").strip()
+    return value or None
+
+
+def validate_source_item_ids(value):
+    """FEAT-223: None stays None (PUT: unchanged); duplicates collapse, order kept."""
+    if value is None:
+        return None
+    out: List[int] = []
+    for item_id in value:
+        if item_id not in out:
+            out.append(item_id)
+    return out
+
+
+def strip_discovery_text(value: Optional[str]) -> Optional[str]:
+    """FEAT-223: '' / blanks -> None (a place quest then fails «Опишите, что замечает персонаж» in crud)."""
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
 
 
 def validate_prerequisite_ids(value):
@@ -2001,7 +2190,8 @@ def validate_reward_options(value):
 
 
 class QuestCreate(BaseModel):
-    npc_id: int
+    # FEAT-222: required for an NPC quest (source_type 'npc'), must be empty for a board quest (checked in crud)
+    npc_id: Optional[int] = None
     title: str
     description: Optional[str] = None
     quest_type: str = 'standard'
@@ -2033,7 +2223,29 @@ class QuestCreate(BaseModel):
     fail_is_final: bool = False
     fail_conditions: Optional[List[FailConditionValue]] = None
     is_party: bool = False
+    # FEAT-222: source (npc | board), the board, the customer signature (+ optional real NPC, link only), the
+    # note look ('' / None = automatic) and the seal colour. Cross-field rules are checked in crud.
+    source_type: Optional[str] = None
+    board_id: Optional[int] = Field(None, ge=1)
+    customer_text: Optional[constr(max_length=QUEST_CUSTOMER_TEXT_MAX)] = None
+    customer_npc_id: Optional[int] = Field(None, ge=1)
+    notice_style: Optional[str] = None
+    seal_color: Optional[str] = None
+    # FEAT-223: item source (linked items, take the note at accept), place source (location, scene, hidden
+    # until the requirements are met) and the turn-in board for turn_in_mode 'board' (any source)
+    source_item_ids: Optional[conlist(conint(ge=1), max_items=QUEST_SOURCE_ITEMS_MAX)] = None
+    consume_source_item: Optional[bool] = None
+    place_location_id: Optional[conint(ge=1)] = None
+    discovery_text: Optional[constr(max_length=DISCOVERY_TEXT_MAX)] = None
+    discovery_hidden_until_met: Optional[bool] = None
+    turn_in_board_id: Optional[conint(ge=1)] = None
 
+    _source = validator("source_type", allow_reuse=True)(validate_quest_source)
+    _source_items = validator("source_item_ids", allow_reuse=True)(validate_source_item_ids)
+    _discovery_text = validator("discovery_text", allow_reuse=True)(strip_discovery_text)
+    _notice_style = validator("notice_style", allow_reuse=True)(validate_notice_style)
+    _seal_color = validator("seal_color", allow_reuse=True)(validate_seal_color)
+    _customer_text = validator("customer_text", allow_reuse=True)(strip_customer_text)
     _tier = validator("min_reputation_tier", pre=True, allow_reuse=True)(validate_tier_code)
     _fame_tier = validator("min_fame_tier", pre=True, allow_reuse=True)(validate_fame_tier_code)
     _faction_points = validator("faction_points_rewards", allow_reuse=True)(validate_faction_points_rewards)
@@ -2086,7 +2298,31 @@ class QuestUpdate(BaseModel):
     fail_is_final: Optional[bool] = None  # None (PUT) = unchanged
     fail_conditions: Optional[List[FailConditionValue]] = None
     is_party: Optional[bool] = None
+    # FEAT-222: absent = unchanged; moving a quest NPC <-> board = `source_type` + `npc_id` / `board_id`
+    npc_id: Optional[int] = Field(None, ge=1)
+    # FEAT-222: source (npc | board), the board, the customer signature (+ optional real NPC, link only), the
+    # note look ('' / None = automatic) and the seal colour. Cross-field rules are checked in crud.
+    source_type: Optional[str] = None
+    board_id: Optional[int] = Field(None, ge=1)
+    customer_text: Optional[constr(max_length=QUEST_CUSTOMER_TEXT_MAX)] = None
+    customer_npc_id: Optional[int] = Field(None, ge=1)
+    notice_style: Optional[str] = None
+    seal_color: Optional[str] = None
+    # FEAT-223: item source (linked items, take the note at accept), place source (location, scene, hidden
+    # until the requirements are met) and the turn-in board for turn_in_mode 'board' (any source)
+    source_item_ids: Optional[conlist(conint(ge=1), max_items=QUEST_SOURCE_ITEMS_MAX)] = None
+    consume_source_item: Optional[bool] = None
+    place_location_id: Optional[conint(ge=1)] = None
+    discovery_text: Optional[constr(max_length=DISCOVERY_TEXT_MAX)] = None
+    discovery_hidden_until_met: Optional[bool] = None
+    turn_in_board_id: Optional[conint(ge=1)] = None
 
+    _source = validator("source_type", allow_reuse=True)(validate_quest_source)
+    _source_items = validator("source_item_ids", allow_reuse=True)(validate_source_item_ids)
+    _discovery_text = validator("discovery_text", allow_reuse=True)(strip_discovery_text)
+    _notice_style = validator("notice_style", allow_reuse=True)(validate_notice_style)
+    _seal_color = validator("seal_color", allow_reuse=True)(validate_seal_color)
+    _customer_text = validator("customer_text", allow_reuse=True)(strip_customer_text)
     _tier = validator("min_reputation_tier", pre=True, allow_reuse=True)(validate_tier_code)
     _fame_tier = validator("min_fame_tier", pre=True, allow_reuse=True)(validate_fame_tier_code)
     _faction_points = validator("faction_points_rewards", allow_reuse=True)(validate_faction_points_rewards)
@@ -2105,7 +2341,7 @@ class QuestUpdate(BaseModel):
 
 class QuestRead(BaseModel):
     id: int
-    npc_id: int
+    npc_id: Optional[int] = None  # FEAT-222: NULL for a board quest
     title: str
     description: Optional[str] = None
     quest_type: str = 'standard'
@@ -2136,8 +2372,37 @@ class QuestRead(BaseModel):
     fail_is_final: bool = False
     fail_conditions: Optional[List[dict]] = None
     is_party: bool = False
+    # FEAT-222: source, board, customer, note look (stored + the effective one after the read-time default)
+    source_type: str = QUEST_SOURCE_NPC
+    board_id: Optional[int] = None
+    board_name: Optional[str] = None
+    customer_text: Optional[str] = None
+    customer_npc_id: Optional[int] = None
+    notice_style: Optional[str] = None
+    seal_color: Optional[str] = None
+    effective_notice_style: Optional[str] = None
+    # FEAT-223: item source (linked items), place source, turn-in board
+    consume_source_item: bool = True
+    source_items: List["QuestSourceItemRead"] = []
+    place_location_id: Optional[int] = None
+    place_location_name: Optional[str] = None
+    discovery_text: Optional[str] = None
+    discovery_hidden_until_met: bool = True
+    turn_in_board_id: Optional[int] = None
+    turn_in_board_name: Optional[str] = None
+    # FEAT-224: GM assignments of the quest (open offers / every assignment row)
+    open_offers_count: int = 0
+    assignments_count: int = 0
     # admin hints: dead / deleted / unplaced turn-in NPC, inactive previous quest, stage / dialogue hints
     warnings: List[str] = []
+
+    @validator("source_type", pre=True, always=True)
+    def _default_source(cls, value):
+        return value or QUEST_SOURCE_NPC  # a transient (unsaved) ORM quest has no server default yet
+
+    @validator("consume_source_item", "discovery_hidden_until_met", pre=True, always=True)
+    def _default_on(cls, value):
+        return True if value is None else bool(value)  # FEAT-223: NULL of a transient quest = the default (on)
 
     @validator("turn_in_mode", pre=True, always=True)
     def _default_turn_in_mode(cls, value):
@@ -2152,7 +2417,7 @@ class QuestRead(BaseModel):
 
 class QuestListItem(BaseModel):
     id: int
-    npc_id: int
+    npc_id: Optional[int] = None  # FEAT-222: NULL for a board quest
     title: str
     quest_type: str = 'standard'
     min_level: int = 1
@@ -2162,6 +2427,23 @@ class QuestListItem(BaseModel):
     stages_count: int = 0     # FEAT-220
     time_limit_minutes: Optional[int] = None  # FEAT-221
     is_party: bool = False                    # FEAT-221
+    # FEAT-222
+    source_type: str = QUEST_SOURCE_NPC
+    board_id: Optional[int] = None
+    board_name: Optional[str] = None
+    customer_text: Optional[str] = None
+    # FEAT-223
+    source_items_count: int = 0
+    place_location_id: Optional[int] = None
+    place_location_name: Optional[str] = None
+    turn_in_board_id: Optional[int] = None
+    # FEAT-224
+    open_offers_count: int = 0
+    assignments_count: int = 0
+
+    @validator("source_type", pre=True, always=True)
+    def _default_source(cls, value):
+        return value or QUEST_SOURCE_NPC
 
     @validator("is_party", pre=True, always=True)
     def _default_party(cls, value):
@@ -2171,20 +2453,203 @@ class QuestListItem(BaseModel):
         orm_mode = True
 
 
+class QuestSourceItemRead(BaseModel):
+    """FEAT-223: an item linked to an item-source quest (admin view)."""
+    item_id: int
+    name: Optional[str] = None
+    image: Optional[str] = None
+    has_read_text: bool = False
+    exists: bool = True
+
+
+# -------------------------------
+#   FEAT-222: QUEST BOARDS (Admin)
+# -------------------------------
+def _board_conditions_count(value):
+    if value is not None and isinstance(value, list) and len(value) > DIALOGUE_CONDITIONS_MAX:
+        raise ValueError(f"Не больше {DIALOGUE_CONDITIONS_MAX} условий доступа")
+    return value
+
+
+def _board_conditions_plain(value):
+    """Plain dicts, exact duplicates collapsed; [] -> None (an open board)."""
+    out: List[dict] = []
+    for record in value or []:
+        if dict(record) not in out:
+            out.append(dict(record))
+    return out or None
+
+
+def _board_name(value):
+    value = (value or "").strip()
+    if not value:
+        raise ValueError("Укажите название доски")
+    return value
+
+
+def _board_description(value):
+    value = (value or "").strip()
+    return value or None
+
+
+class QuestBoardWrite(BaseModel):
+    """Create a board (POST). Access conditions = all-of dialogue-condition records (a reputation record
+    without `region_id` judges the board's region); references are existence-checked in crud."""
+    name: constr(max_length=QUEST_BOARD_NAME_MAX)
+    description: Optional[constr(max_length=QUEST_BOARD_DESCRIPTION_MAX)] = None
+    is_active: bool = True
+    access_conditions: Optional[List[DialogueConditionValue]] = None
+    faction_id: Optional[conint(ge=1)] = None
+    min_faction_rank_id: Optional[conint(ge=1)] = None
+    sort_order: conint(ge=0, le=QUEST_BOARD_SORT_MAX) = 0
+
+    _name = validator("name", allow_reuse=True)(_board_name)
+    _description = validator("description", allow_reuse=True)(_board_description)
+    _conditions_count = validator("access_conditions", pre=True, allow_reuse=True)(_board_conditions_count)
+    _conditions_plain = validator("access_conditions", allow_reuse=True)(_board_conditions_plain)
+
+    @validator("is_active", pre=True)
+    def _active_default(cls, value):
+        return True if value is None else value
+
+
+class QuestBoardUpdate(BaseModel):
+    """Partial update (PUT): absent = unchanged; nullable fields cleared by an explicit null / []."""
+    name: Optional[constr(max_length=QUEST_BOARD_NAME_MAX)] = None
+    description: Optional[constr(max_length=QUEST_BOARD_DESCRIPTION_MAX)] = None
+    is_active: Optional[bool] = None
+    access_conditions: Optional[List[DialogueConditionValue]] = None
+    faction_id: Optional[conint(ge=1)] = None
+    min_faction_rank_id: Optional[conint(ge=1)] = None
+    sort_order: Optional[conint(ge=0, le=QUEST_BOARD_SORT_MAX)] = None
+
+    _description = validator("description", allow_reuse=True)(_board_description)
+    _conditions_count = validator("access_conditions", pre=True, allow_reuse=True)(_board_conditions_count)
+    _conditions_plain = validator("access_conditions", allow_reuse=True)(_board_conditions_plain)
+
+    @validator("name")
+    def _name_required(cls, value):
+        return None if value is None else _board_name(value)
+
+
+class QuestBoardAdmin(BaseModel):
+    id: int
+    location_id: int
+    name: str
+    description: Optional[str] = None
+    is_active: bool = True
+    access_conditions: Optional[List[dict]] = None
+    faction_id: Optional[int] = None
+    min_faction_rank_id: Optional[int] = None
+    sort_order: int = 0
+    created_at: Optional[datetime] = None
+    quests_count: int = 0         # every quest of the board
+    active_quests_count: int = 0  # switched-on quests
+
+
 # -------------------------------
 #   QUEST SCHEMAS (Player)
 # -------------------------------
 class QuestAcceptRequest(BaseModel):
     character_id: int
+    # FEAT-222 D9: the board the quest is taken at (required for board quests, must be omitted for NPC ones)
+    board_id: Optional[int] = None
 
 class QuestCompleteRequest(BaseModel):
     character_id: int
     # FEAT-219 §3.2 / §3.3: the NPC the quest is turned in at (NPC mode) and the picked reward variant
     npc_id: Optional[int] = None
     reward_option_id: Optional[int] = None
+    # FEAT-222: the board the quest is turned in at (effective turn-in mode 'board')
+    board_id: Optional[int] = None
 
 class QuestAbandonRequest(BaseModel):
     character_id: int
+
+
+class ItemQuestTakeRequest(BaseModel):
+    """FEAT-223: take the quest opened by a note (POST /locations/quests/items/{item_id}/take)."""
+    character_id: int
+
+
+class DiscoveryActionRequest(BaseModel):
+    """FEAT-223: take / pass by a place «находка» (POST /locations/{location_id}/discoveries/{quest_id}/...)."""
+    character_id: int
+
+
+class ReadableItemsRead(BaseModel):
+    item_ids: List[int] = []
+
+
+class RiddleStateRead(BaseModel):
+    """FEAT-225 D12: what a player sees of a riddle objective (never its answers). `retry_at` (UTC) = the next
+    allowed attempt while a cooldown / the 5 s gap runs, else None; `attempts_left` None = unlimited."""
+    question: Optional[str] = None
+    max_attempts: Optional[int] = None
+    attempts_used: int = 0
+    attempts_left: Optional[int] = None
+    cooldown_minutes: Optional[int] = None
+    retry_at: Optional[datetime] = None
+    fail_on_exhaust: bool = False
+    exhausted: bool = False
+
+
+class ActiveRiddleRead(RiddleStateRead):
+    """FEAT-225 D4: an open riddle of the quest a book opens (answered through the same route as the journal)."""
+    character_quest_id: int
+    objective_id: int
+    description: str
+
+
+class RiddleAnswerRequest(BaseModel):
+    """FEAT-225 D10: POST /locations/quests/{character_quest_id}/objectives/{objective_id}/answer."""
+    character_id: conint(ge=1)
+    answer: constr(strip_whitespace=True, min_length=1, max_length=RIDDLE_ANSWER_MAX)
+
+    class Config:
+        extra = "forbid"
+
+
+class RiddleAnswerResponse(BaseModel):
+    """FEAT-225 D11: a wrong answer carries nothing about the answer itself."""
+    correct: bool
+    detail: str
+    attempts_used: int
+    attempts_left: Optional[int] = None  # None = unlimited
+    retry_at: Optional[datetime] = None  # UTC, the next allowed attempt when a cooldown applies
+    quest_failed: bool = False
+
+
+class ReadPageRead(BaseModel):
+    title: Optional[str] = None
+    text: str
+
+
+class ItemReadView(BaseModel):
+    """FEAT-223 D4 / FEAT-225 D4: what the holder of an item reads — `pages` (>= 1; from `items.read_pages`, else
+    one page from the description, else «Текст не разобрать.»). `quest` = the QuestAvailableRead-shaped card of
+    the linked item quest (+ `source_type`), None when the item opens no (active, visible) quest.
+    `active_riddles` = open riddles of the character's active row of that quest in its current stage."""
+    item_id: int
+    item_name: Optional[str] = None
+    item_image: Optional[str] = None
+    pages: List[ReadPageRead]
+    text_is_description: bool = False
+    consume_item: bool = False
+    bag_hint: Optional[str] = None  # «Записка уйдёт в задание» when taking consumes the note
+    quest: Optional[dict] = None
+    active_riddles: List[ActiveRiddleRead] = []
+
+
+class LocationDiscoveryRead(BaseModel):
+    quest: dict
+    discovery_text: Optional[str] = None
+
+
+class LocationDiscoveriesView(BaseModel):
+    location_id: int
+    location_name: Optional[str] = None
+    discoveries: List[LocationDiscoveryRead] = []
 
 class QuestProgressUpdateRequest(BaseModel):
     character_id: int
@@ -2226,7 +2691,8 @@ class ObjectiveProgressRead(BaseModel):
     is_completed: bool = False
     # FEAT-218: collect / deliver — how many of the item the character holds in the bag now
     held: Optional[int] = None
-    params: Optional[dict] = None  # FEAT-219: per-type parameters (UI hints)
+    params: Optional[dict] = None  # FEAT-219: per-type parameters (UI hints); FEAT-225: None for riddles
+    riddle: Optional[RiddleStateRead] = None  # FEAT-225 D12: riddle objectives only
 
 
 class QuestRewardItemRead(BaseModel):
@@ -2304,6 +2770,7 @@ class AdminProgressObjectiveRead(BaseModel):
     # `collect`: the live bag count (current_count / is_completed are derived from it)
     held: Optional[int] = None
     stage_id: Optional[int] = None  # FEAT-220
+    attempts_used: int = 0  # FEAT-225: riddle answers spent (0 for other types)
 
 
 class AdminQuestPartyParticipantRead(BaseModel):
@@ -2430,7 +2897,7 @@ class ActiveQuestRead(BaseModel):
     title: str
     description: Optional[str] = None
     quest_type: str
-    npc_id: int
+    npc_id: Optional[int] = None  # FEAT-222: NULL for a board quest
     status: str
     accepted_at: Optional[datetime] = None
     reward_currency: int = 0
@@ -2460,6 +2927,26 @@ class ActiveQuestRead(BaseModel):
     time_limit_minutes: Optional[int] = None
     fail_conditions: List[QuestFailConditionRead] = []
     party: Optional[QuestPartyRead] = None
+    # FEAT-222: where a board quest came from (the board + its location, the customer signature) and the
+    # EFFECTIVE turn-in board (turn_in_mode 'board'; its location = turn_in_location_id / _name)
+    source_type: str = QUEST_SOURCE_NPC
+    board_id: Optional[int] = None
+    board_name: Optional[str] = None
+    board_location_id: Optional[int] = None
+    board_location_name: Optional[str] = None
+    customer_text: Optional[str] = None
+    turn_in_board_id: Optional[int] = None
+    turn_in_board_name: Optional[str] = None
+    # FEAT-223: an item quest — the note read to take it; a place quest — the location of the «находка»
+    source_item_id: Optional[int] = None
+    source_item_name: Optional[str] = None
+    source_location_id: Optional[int] = None
+    source_location_name: Optional[str] = None
+    # FEAT-224 D10: given by a GM (any source) — the constant signature «Летописец» and the GM's message; never
+    # the moderator's identity
+    assigned_by_gm: bool = False
+    gm_signature: Optional[str] = None
+    gm_message: Optional[str] = None
 
     class Config:
         orm_mode = True
@@ -2510,6 +2997,9 @@ class TurnInOffer(BaseModel):
     reward_items: List[QuestRewardItemRead] = []
     reward_options: List[RewardOptionRead] = []
     ending: Optional[QuestEndingRead] = None  # FEAT-220: the current stage when it is an ending
+    # FEAT-222: the board of a `board`-mode offer (None for NPC offers)
+    board_id: Optional[int] = None
+    board_name: Optional[str] = None
 
 
 DialogueNodeResponse.update_forward_refs(TurnInOffer=TurnInOffer)
@@ -2547,6 +3037,20 @@ class CompletedQuestRead(BaseModel):
     # FEAT-220: the ending reached + the stage path (`choice_text` = the answer given ON that stage)
     ending: Optional[QuestEndingRead] = None
     stages: List[CompletedQuestStageRead] = []
+    # FEAT-222: a board quest — the board («Доска «X»») and the customer signature (npc_name is None)
+    source_type: str = QUEST_SOURCE_NPC
+    board_name: Optional[str] = None
+    customer_text: Optional[str] = None
+    # FEAT-223: «Найдено: записка «X»» / «Найдено в локации «Y»»
+    source_item_id: Optional[int] = None
+    source_item_name: Optional[str] = None
+    source_location_id: Optional[int] = None
+    source_location_name: Optional[str] = None
+    # FEAT-224 D10: given by a GM (any source) — the constant signature «Летописец» and the GM's message; never
+    # the moderator's identity
+    assigned_by_gm: bool = False
+    gm_signature: Optional[str] = None
+    gm_message: Optional[str] = None
 
 
 class CompletedQuestPage(BaseModel):
@@ -2571,6 +3075,17 @@ class FailedQuestRead(BaseModel):
     available_again_at: Optional[datetime] = None
     final: bool = False
     stages: List[CompletedQuestStageRead] = []
+    # FEAT-223: source of the quest (item / place)
+    source_type: str = QUEST_SOURCE_NPC
+    source_item_id: Optional[int] = None
+    source_item_name: Optional[str] = None
+    source_location_id: Optional[int] = None
+    source_location_name: Optional[str] = None
+    # FEAT-224 D10: given by a GM (any source) — the constant signature «Летописец» and the GM's message; never
+    # the moderator's identity
+    assigned_by_gm: bool = False
+    gm_signature: Optional[str] = None
+    gm_message: Optional[str] = None
 
 
 class FailedQuestPage(BaseModel):
@@ -2578,6 +3093,116 @@ class FailedQuestPage(BaseModel):
     page: int
     page_size: int
     items: List[FailedQuestRead] = []
+
+
+# -------------------------------
+#   FEAT-224: personal quests / GM assignments
+# -------------------------------
+QUEST_ASSIGN_MAX_CHARACTERS = 50
+QUEST_ASSIGN_MESSAGE_MAX = 500
+QUEST_ASSIGN_MODE_OFFER = "offer"
+QUEST_ASSIGN_MODE_DIRECT = "direct"
+QUEST_ASSIGNMENT_STATUSES = ("offered", "accepted", "declined", "revoked", "failed_to_assign")
+QUEST_ASSIGN_SEARCH_MAX_IDS = 100
+
+
+class QuestAssignRequest(BaseModel):
+    """POST /locations/admin/quests/{quest_id}/assign. `message` '' / blanks -> None."""
+    character_ids: conlist(conint(ge=1), min_items=1, max_items=QUEST_ASSIGN_MAX_CHARACTERS)
+    mode: constr(regex=r"^(offer|direct)$") = QUEST_ASSIGN_MODE_OFFER
+    ignore_requirements: bool = False
+    message: Optional[constr(strip_whitespace=True, max_length=QUEST_ASSIGN_MESSAGE_MAX)] = None
+
+    @validator("message")
+    def _blank_message(cls, value):
+        return value or None
+
+
+class QuestAssignTarget(BaseModel):
+    character_id: int
+    name: Optional[str] = None
+
+
+class QuestAssignResult(BaseModel):
+    """One picked character: `status` offered | assigned | failed; `delivered_to` = the party leader when a party
+    quest was redirected (None otherwise)."""
+    character_id: int
+    character_name: Optional[str] = None
+    status: str
+    reason: Optional[str] = None
+    assignment_id: Optional[int] = None
+    delivered_to: Optional[QuestAssignTarget] = None
+
+
+class QuestAssignResponse(BaseModel):
+    quest_id: int
+    results: List[QuestAssignResult] = []
+
+
+class QuestAssignmentUser(BaseModel):
+    user_id: int
+    username: Optional[str] = None
+
+
+class QuestAssignmentRead(BaseModel):
+    """Admin row (audit). `character_name` None = the character was deleted; `quest_id` None = the quest was
+    deleted (`quest_title` = snapshot)."""
+    id: int
+    quest_id: Optional[int] = None
+    quest_title: str
+    character_id: int
+    character_name: Optional[str] = None
+    requested_character_id: Optional[int] = None
+    requested_character_name: Optional[str] = None
+    mode: str
+    ignore_requirements: bool = False
+    message: Optional[str] = None
+    status: str
+    fail_reason: Optional[str] = None
+    assigned_by: QuestAssignmentUser
+    revoked_by: Optional[QuestAssignmentUser] = None
+    created_at: Optional[datetime] = None
+    responded_at: Optional[datetime] = None
+    revoked_at: Optional[datetime] = None
+    character_quest_id: Optional[int] = None
+
+
+class QuestAssignmentPage(BaseModel):
+    items: List[QuestAssignmentRead] = []
+    total: int
+    page: int
+    page_size: int
+
+
+class AssignCharacterOption(BaseModel):
+    id: int
+    name: Optional[str] = None
+    level: Optional[int] = None
+    avatar: Optional[str] = None
+    location_name: Optional[str] = None
+    user_id: Optional[int] = None
+
+
+class QuestOfferRead(BaseModel):
+    """Player side: an open offer. Never the moderator's identity — only `signature` «Летописец»."""
+    assignment_id: int
+    offered_at: Optional[datetime] = None
+    message: Optional[str] = None
+    signature: str = GM_SIGNATURE
+    ignore_requirements: bool = False
+    available: bool = True
+    unavailable_reason: Optional[str] = None
+    quest_id: Optional[int] = None
+    quest_title: str
+    quest: Optional[dict] = None
+
+
+class QuestOffersView(BaseModel):
+    offers: List[QuestOfferRead] = []
+
+
+class QuestOfferActionRequest(BaseModel):
+    character_id: conint(ge=1)
 
 class QuestAvailableRead(BaseModel):
     id: int
@@ -3157,7 +3782,7 @@ class GatheringNodeClient(BaseModel):
 
 # Resolve forward reference: `LocationClientDetails` declares
 # `gathering_nodes: List["GatheringNodeClient"]` before this class exists.
-LocationClientDetails.update_forward_refs(GatheringNodeClient=GatheringNodeClient)
+LocationClientDetails.update_forward_refs(GatheringNodeClient=GatheringNodeClient, QuestBoardClient=QuestBoardClient)
 
 
 # -------------------------------

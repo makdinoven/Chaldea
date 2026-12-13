@@ -16,6 +16,14 @@ Three kinds, all to the character's own user via RabbitMQ ``general_notification
 * ``failed``         — FEAT-221 «Задание «X» провалено: <причина>» (+ « Взять снова можно после …» /
                        « Задание закрыто навсегда.»), one message per failed row (``quest_failure`` dicts, only
                        for rows this request / sweep pass actually failed — the claim's rowcount).
+* ``discovered``     — FEAT-223 «В локации «L» вы что-то заметили» — a place quest («находка») became takeable for
+                       a character standing in its location (arrival, or a prerequisite completed there). At most
+                       once per (character, quest) ever (``character_quest_discoveries.notified_at`` claim); one
+                       message per arrival; ``ws_data.location_id`` lets the client open the location. Item quests
+                       are never announced (found by reading); a place quest never gets «Доступно новое задание».
+* ``offered`` / ``assigned`` — FEAT-224 «Летописец предлагает вам задание «X»» / «Летописец выдал вам задание
+                       «X»» (+ «: «message»» of the GM) to the target character's user; ``ws_data.assignment_id``.
+                       Personal quests are never announced by ``unlocked``.
 * ``party_accepted`` / ``party_completed`` — FEAT-221 party quests: «Лидер отряда «L» взял групповое задание
                        «X»» to the members of a new run; «Отряд сдал задание «X»: +G марок, +E опыта» to the
                        rewarded participants who did not turn it in themselves.
@@ -37,8 +45,10 @@ import crud
 import faction_read
 import quest_failure
 import quest_requirements
+import quest_sources
 import quest_stages
 import rabbitmq_publisher
+import schemas
 from database import async_session
 
 logger = logging.getLogger(__name__)
@@ -52,14 +62,26 @@ KIND_STAGE = "stage"  # FEAT-220
 KIND_FAILED = "failed"  # FEAT-221
 KIND_PARTY_ACCEPTED = "party_accepted"    # FEAT-221 §3.4.2
 KIND_PARTY_COMPLETED = "party_completed"  # FEAT-221 §3.4.5
+KIND_DISCOVERED = "discovered"  # FEAT-223 D11
+MSG_DISCOVERED = "В локации «{location}» вы что-то заметили"
+# FEAT-224 D9: a GM offered / gave a quest (signed «Летописец», never the moderator's name)
+KIND_OFFERED = "offered"
+KIND_ASSIGNED = "assigned"
+MSG_OFFERED = "{signature} предлагает вам задание «{title}»"
+MSG_ASSIGNED = "{signature} выдал вам задание «{title}»"
+MSG_GM_MESSAGE = ": «{message}»"
+# sources never announced by «Доступно новое задание» (item: found by reading; personal: only from a GM)
+NEVER_ANNOUNCED = ("item", "personal")
 
 MSG_READY = "Задание «{title}» можно сдать"
 MSG_READY_AT_NPC = " у НПС «{npc}»"
+MSG_READY_AT_BOARD = " на доске «{npc}»"  # FEAT-222 (the `_with_place` template key is `npc`)
 MSG_PLACE = " ({location})"
 MSG_OBJECTIVE_DONE = "Цель выполнена: {objectives} — «{title}»"
 MSG_OBJECTIVES_DONE = "Цели выполнены: {objectives} — «{title}»"
 MSG_UNLOCKED = "Доступно новое задание «{title}»"
 MSG_UNLOCKED_NPC = " — {npc}"
+MSG_UNLOCKED_BOARD = " — на доске «{npc}»"  # FEAT-222
 MSG_STAGE = "Задание «{title}»: новый этап — «{stage}»"
 MSG_FAILED = "Задание «{title}» провалено: {reason}"
 MSG_FAILED_RETRY = "Взять снова можно после {when}."
@@ -81,10 +103,13 @@ MSG_PARTY_REWARD_GOLD = "+{amount} марок"
 MSG_PARTY_REWARD_EXP = "+{amount} опыта"
 
 
-async def _publish(user_id: int, message: str, character_id: int, quest_id: int, kind: str) -> None:
+async def _publish(user_id: int, message: str, character_id: int, quest_id: int, kind: str,
+                   extra: Optional[dict] = None) -> None:
+    ws_data = {"character_id": int(character_id), "quest_id": int(quest_id), "kind": kind}
+    if extra:
+        ws_data.update(extra)  # FEAT-223: `location_id` of a discovery
     await rabbitmq_publisher.publish_notification(
-        user_id, message, category=QUEST_NOTIFY_CATEGORY, ws_type=QUEST_WS_TYPE,
-        ws_data={"character_id": int(character_id), "quest_id": int(quest_id), "kind": kind})
+        user_id, message, category=QUEST_NOTIFY_CATEGORY, ws_type=QUEST_WS_TYPE, ws_data=ws_data)
 
 
 async def _npc_place(session: AsyncSession, npc_ids: Iterable) -> Dict[int, dict]:
@@ -102,6 +127,20 @@ async def _npc_place(session: AsyncSession, npc_ids: Iterable) -> Dict[int, dict
     return {int(r[0]): {"name": r[1], "location_name": r[2],
                         "available": crud.turn_in_npc_warning(states.get(int(r[0]))) is None}
             for r in rows}
+
+
+async def _board_place(session: AsyncSession, board_ids: Iterable) -> Dict[int, dict]:
+    """FEAT-222: {board_id: {name, location_name, available}} — `available` = the board is switched on."""
+    ids = sorted({int(i) for i in board_ids if i})
+    if not ids:
+        return {}
+    placeholders, params = crud._in_params("bp", ids)
+    rows = (await session.execute(
+        text(f"SELECT b.id, b.name, l.name, b.is_active FROM quest_boards b "
+             f"LEFT JOIN Locations l ON l.id = b.location_id WHERE b.id IN ({placeholders})"),
+        params,
+    )).fetchall()
+    return {int(r[0]): {"name": r[1], "location_name": r[2], "available": bool(r[3])} for r in rows}
 
 
 def _with_place(text_: str, npc: Optional[dict], npc_template: str) -> str:
@@ -140,6 +179,14 @@ async def _resolve(session: AsyncSession, transition: dict) -> dict:
     return {**transition, "character_quest_id": int(row[0]), "description": row[1]}
 
 
+def _turn_in_board(row) -> Optional[int]:
+    """FEAT-223 D13: the effective turn-in board of a ready-push row (board_id 9, turn_in_board_id 10, source 11)."""
+    ref = SimpleNamespace(board_id=row[9] if len(row) > 9 else None,
+                          turn_in_board_id=row[10] if len(row) > 10 else None,
+                          source_type=row[11] if len(row) > 11 else None)
+    return crud.effective_turn_in_board_id(ref)
+
+
 async def build_transition_messages(session: AsyncSession, transitions: List[dict]) -> List[dict]:
     """Messages for freshly completed objectives: [{user_id, message, character_id, quest_id, kind}].
     Claims `ready_notified_at` (commits) — call once per batch, after the progress commit."""
@@ -163,7 +210,7 @@ async def build_transition_messages(session: AsyncSession, transitions: List[dic
     rows = (await session.execute(
         text(f"""
             SELECT cq.id, cq.character_id, cq.quest_id, q.title, q.turn_in_mode, q.turn_in_npc_id, q.npc_id,
-                   c.user_id, c.is_npc
+                   c.user_id, c.is_npc, q.board_id, q.turn_in_board_id, q.source_type
             FROM character_quests cq
             JOIN quests q ON q.id = cq.quest_id
             JOIN characters c ON c.id = cq.character_id
@@ -172,18 +219,27 @@ async def build_transition_messages(session: AsyncSession, transitions: List[dic
         params,
     )).fetchall()
     rows = [r for r in rows if r[7] is not None and not r[8]]  # NPCs / user-less characters get nothing
-    npc_mode = [int(r[5] or r[6]) for r in rows if r[4] == "npc"]
+    # FEAT-222: a board quest has no giver (npc_id NULL) — never int(None); board mode names the board
+    npc_mode = [r[5] or r[6] for r in rows if r[4] == "npc" and (r[5] or r[6])]
     places = await _npc_place(session, npc_mode) if npc_mode else {}
+    board_mode = [_turn_in_board(r) for r in rows if r[4] == "board" and _turn_in_board(r)]
+    boards = await _board_place(session, board_mode) if board_mode else {}
 
     messages: List[dict] = []
-    for cq_id, character_id, quest_id, title, mode, turn_in_npc_id, giver_id, user_id, _is_npc in rows:
+    for r in rows:
+        cq_id, character_id, quest_id, title, mode, turn_in_npc_id, giver_id, user_id, _is_npc = r[:9]
+        board_id = _turn_in_board(r)  # FEAT-223 D13: the EFFECTIVE turn-in board
         state = await crud.check_quest_completable(session, int(character_id), int(quest_id))
         if state and state["all_completed"]:
             if not await _claim_ready(session, int(cq_id)):
                 continue  # already announced; «ready» supersedes «objective done»
-            npc = places.get(int(turn_in_npc_id or giver_id)) if mode == "npc" else None
+            place, template = None, MSG_READY_AT_NPC
+            if mode == "npc" and (turn_in_npc_id or giver_id):
+                place = places.get(int(turn_in_npc_id or giver_id))
+            elif mode == "board" and board_id:
+                place, template = boards.get(int(board_id)), MSG_READY_AT_BOARD
             message = _with_place(MSG_READY.format(title=title),
-                                  npc if npc and npc["available"] else None, MSG_READY_AT_NPC)
+                                  place if place and place["available"] else None, template)
             kind = KIND_READY
         elif int(cq_id) in last_stage:
             message = MSG_STAGE.format(title=title, stage=last_stage[int(cq_id)].get("stage_title") or "")
@@ -237,7 +293,7 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
     dependents = (await session.execute(
         text("""
             SELECT q.id, q.title, q.npc_id, q.min_level, q.min_reputation_tier, q.min_fame_tier,
-                   q.faction_id, q.min_faction_rank_id
+                   q.faction_id, q.min_faction_rank_id, q.source_type, q.board_id, q.place_location_id
             FROM quest_prerequisites qp JOIN quests q ON q.id = qp.quest_id
             WHERE qp.required_quest_id = :qid AND q.is_active = 1
             ORDER BY q.id
@@ -262,24 +318,53 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
     for r in prereq_rows:
         prereqs.setdefault(int(r[0]), []).append(int(r[1]))
 
-    candidates = [d for d in dependents if int(d[0]) not in taken]
+    # FEAT-223 D12: item quests are found by reading (never announced); place quests never get «Доступно новое
+    # задание» — only the discovery push, and only while the character stands in their location
+    # FEAT-224 D2: personal quests come only from a GM — never announced either
+    candidates = [d for d in dependents if int(d[0]) not in taken and (len(d) <= 8 or d[8] not in NEVER_ANNOUNCED)]
+    messages: List[dict] = []
+    places_now = [d for d in candidates if len(d) > 8 and d[8] == "place"]
+    candidates = [d for d in candidates if not (len(d) > 8 and d[8] == "place")]
+    if places_now:
+        here = await quest_sources.character_location(session, int(character_id))
+        found = [int(d[0]) for d in places_now if here is not None and len(d) > 10 and d[10] == here]
+        if found:
+            claimed = await quest_sources.takeable_discovery_claims(session, int(character_id), here, found)
+            await session.commit()
+            if claimed:
+                name = (await session.execute(
+                    text("SELECT name FROM Locations WHERE id = :id"), {"id": here})).scalar()
+                messages.append({"user_id": int(owner[0]), "message": MSG_DISCOVERED.format(location=name or ""),
+                                 "character_id": int(character_id), "quest_id": claimed[0],
+                                 "kind": KIND_DISCOVERED, "extra": {"location_id": here}})
     if not candidates:
-        return []
+        return messages
     faction_gates = await faction_read.quest_faction_gates(
         session, int(character_id), [(d[6], d[7]) for d in candidates])
     ctx = quest_requirements.RequirementContext(session, int(character_id))
     places = await _npc_place(session, [d[2] for d in candidates])
-    messages: List[dict] = []
+    # FEAT-222: board quests — the place is the board (+ its location); no giver NPC
+    boards = await _board_place(session, [d[9] for d in candidates if len(d) > 9 and d[9]])
     for d in candidates:
         gate = faction_gates.gate(d[6], d[7])
         if gate.hidden or gate.reason:
             continue
-        quest = SimpleNamespace(min_level=d[3], npc_id=d[2], min_reputation_tier=d[4], min_fame_tier=d[5])
+        board_id = d[9] if len(d) > 9 else None
+        is_board = len(d) > 8 and d[8] == "board"
+        board = boards.get(int(board_id)) if board_id else None
+        if is_board and not (board and board["available"]):
+            continue  # a board quest without an active board cannot be taken — nothing to announce
+        quest = SimpleNamespace(min_level=d[3], npc_id=d[2], min_reputation_tier=d[4], min_fame_tier=d[5],
+                                board_id=board_id)
         results = await quest_requirements.evaluate(
             ctx, quest_requirements.quest_requirements(quest, prereqs.get(int(d[0]), [])))
         if quest_requirements.locked_reason(results) is not None:
             continue
-        message = _with_place(MSG_UNLOCKED.format(title=d[1]), places.get(int(d[2])), MSG_UNLOCKED_NPC)
+        if is_board:
+            message = _with_place(MSG_UNLOCKED.format(title=d[1]), board, MSG_UNLOCKED_BOARD)
+        else:
+            message = _with_place(MSG_UNLOCKED.format(title=d[1]),
+                                  places.get(int(d[2])) if d[2] else None, MSG_UNLOCKED_NPC)
         messages.append({"user_id": int(owner[0]), "message": message, "character_id": int(character_id),
                          "quest_id": int(d[0]), "kind": KIND_UNLOCKED})
     return messages
@@ -291,9 +376,46 @@ async def notify_unlocks(character_id: int, quest_id: int) -> None:
         async with async_session() as session:
             messages = await build_unlock_messages(session, character_id, quest_id)
         for m in messages:
-            await _publish(m["user_id"], m["message"], m["character_id"], m["quest_id"], m["kind"])
+            await _publish(m["user_id"], m["message"], m["character_id"], m["quest_id"], m["kind"], m.get("extra"))
     except Exception as exc:
         logger.warning("Quest unlock notifications failed: %s", exc)
+
+
+async def build_discovery_messages(session: AsyncSession, arrivals: Iterable) -> List[dict]:
+    """FEAT-223 D11 (a): after an arrival batch — per (character, location) the takeable discoveries there are
+    claimed (once ever per quest) and ONE «вы что-то заметили» message goes out. Player characters only.
+    Commits the claims."""
+    messages: List[dict] = []
+    for character_id, location_id in arrivals or []:
+        if not await quest_sources.place_quests(session, int(location_id)):
+            continue  # the common case: no «находка» in this location
+        owner = (await session.execute(
+            text("SELECT user_id, is_npc FROM characters WHERE id = :cid"), {"cid": int(character_id)})).first()
+        if owner is None or owner[0] is None or owner[1]:
+            continue
+        claimed = await quest_sources.takeable_discovery_claims(session, int(character_id), int(location_id))
+        await session.commit()
+        if not claimed:
+            continue
+        name = (await session.execute(
+            text("SELECT name FROM Locations WHERE id = :id"), {"id": int(location_id)})).scalar()
+        messages.append({"user_id": int(owner[0]), "message": MSG_DISCOVERED.format(location=name or ""),
+                         "character_id": int(character_id), "quest_id": claimed[0], "kind": KIND_DISCOVERED,
+                         "extra": {"location_id": int(location_id)}})
+    return messages
+
+
+async def notify_discoveries(arrivals: Optional[List]) -> None:
+    """After-commit entry of the arrival hook (`visit_location` batch). Own session; errors logged."""
+    if not arrivals:
+        return
+    try:
+        async with async_session() as session:
+            messages = await build_discovery_messages(session, arrivals)
+        for m in messages:
+            await _publish(m["user_id"], m["message"], m["character_id"], m["quest_id"], m["kind"], m.get("extra"))
+    except Exception as exc:
+        logger.warning("Quest discovery notifications failed: %s", exc)
 
 
 async def build_failure_messages(session: AsyncSession, failures: List[dict]) -> List[dict]:
@@ -403,3 +525,24 @@ async def notify_party_completed(quest_id: int, quest_title: str, rewards: List[
                                cid, quest_id, KIND_PARTY_COMPLETED)
     except Exception as exc:
         logger.warning("Party quest completion notifications failed: %s", exc)
+
+
+def assignment_message(kind: str, title: str, message: Optional[str]) -> str:
+    """FEAT-224 D9: the text of an ``offered`` / ``assigned`` push (the signature is the constant «Летописец»)."""
+    template = MSG_OFFERED if kind == KIND_OFFERED else MSG_ASSIGNED
+    text_ = template.format(signature=schemas.GM_SIGNATURE, title=title or "")
+    if message:
+        text_ += MSG_GM_MESSAGE.format(message=message)
+    return text_
+
+
+async def notify_assignment(user_id: Optional[int], character_id: int, quest_id: int, assignment_id: int,
+                            kind: str, title: str, message: Optional[str]) -> None:
+    """FEAT-224 D9: after the commit; errors logged and swallowed (a missing user = nothing to send)."""
+    if not user_id:
+        return
+    try:
+        await _publish(int(user_id), assignment_message(kind, title, message), int(character_id), int(quest_id),
+                       kind, {"assignment_id": int(assignment_id)})
+    except Exception as exc:
+        logger.warning("Quest assignment notification failed: %s", exc)

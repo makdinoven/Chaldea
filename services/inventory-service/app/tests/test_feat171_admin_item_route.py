@@ -238,11 +238,15 @@ class TestAdminItemRouteBody:
     def test_it_is_identical_to_the_internal_twin(self, body, fat_item, client):
         """Same document, two doors: services come through
         `/inventory/internal/items/{id}`, the browser through this one. If they
-        ever drift, one of the two consumers is reading a different item."""
+        ever drift, one of the two consumers is reading a different item.
+
+        FEAT-223/225: the admin body is `ItemAdminRead` = the twin + `read_pages`
+        (the pages are for the editor only; services get `has_read_text`)."""
         twin = client.get(f"/inventory/internal/items/{ITEM_ID}",
                           headers=INTERNAL_HEADERS)
         assert twin.status_code == 200, twin.text
-        assert body == twin.json()
+        assert "read_pages" in body and "read_pages" not in twin.json()
+        assert {k: v for k, v in body.items() if k != "read_pages"} == twin.json()
 
     def test_it_is_strictly_fatter_than_the_public_card(self, body, fat_item, client):
         """Guard on the guard: proves the public route really is thin, so the

@@ -74,6 +74,9 @@ import {
 import PanelTabs from "../Admin/ExpandableList/PanelTabs";
 import { useDirtyReport } from "../Admin/ExpandableList/useDirtyReport";
 import { ITEM_TAB_LABELS, isItemTabKey, itemTabsFor, type ItemTabKey } from "./itemTabKeys";
+import ItemQuestTab from "./ItemQuestTab";
+import ReadPagesEditor, { cleanReadPages, readPagesProblem, sameReadPages, toEditableReadPages } from "./ReadPagesEditor";
+import type { ItemReadPage } from "../../api/items";
 
 /* ── State ── */
 
@@ -89,6 +92,8 @@ interface ItemFormState {
   is_backpack?: boolean;
   is_mask?: boolean;
   description: string;
+  /** FEAT-225: the pages a player reads («Прочитать»); loaded from the admin read only (titles as typed) */
+  read_pages?: ItemReadPage[];
   image?: string | null;
   full_image?: string | null;
   /** Inputs store raw strings; buildItemPayload normalises them */
@@ -114,6 +119,7 @@ const initialState = (itemType: string): ItemFormState => {
     is_elite_trophy: false,
     is_home_teleport: false,
     description: "",
+    read_pages: [],
     fast_slot_bonus: 0,
     socket_count: 0,
     max_durability: DEFAULT_DURABILITY_TYPES.includes(itemType) ? DEFAULT_DURABILITY : 0,
@@ -250,6 +256,10 @@ const ItemForm = ({
   /** Re-framing the icon of an already stored original */
   const [recropping, setRecropping] = useState(false);
 
+  /** FEAT-223: the «Задание» tab was opened once (kept mounted so its unsaved edits survive a tab switch) */
+  const [questTabSeen, setQuestTabSeen] = useState(false);
+  const [questDirty, setQuestDirty] = useState(false);
+
   /** Shown when a type switch reset a rarity the new type cannot have */
   const [rarityNote, setRarityNote] = useState<string | null>(null);
 
@@ -275,6 +285,7 @@ const ItemForm = ({
           // An item saved before §3.9-bis has no rows but may carry the legacy
           // single buff — show it as one row so editing it does not drop it.
           xp_buffs: resolveXpBuffs(loaded as ItemBattleConfig),
+          read_pages: toEditableReadPages(loaded.read_pages),
         };
         setItem(next);
         setSnapshot(JSON.stringify(next));
@@ -390,8 +401,13 @@ const ItemForm = ({
 
   /* ── Tabs (FEAT-210): sections of this one form, the set follows the LIVE type ── */
 
-  const tabs = itemTabsFor(item.item_type, Boolean(item.is_food), showConversions);
+  const tabs = itemTabsFor(item.item_type, Boolean(item.is_food), showConversions, Boolean(selected));
   const activeTab: ItemTabKey = urlTab && tabs.includes(urlTab) ? urlTab : "general";
+  const questTabActive = activeTab === "quest";
+
+  useEffect(() => {
+    if (questTabActive) setQuestTabSeen(true);
+  }, [questTabActive]);
   // The set is final once the item is loaded and (for resources) the refining rules are known
   const tabsSettled =
     snapshot !== null && (!needsRefiningRules || refiningRules !== null || refiningRulesError !== null);
@@ -428,7 +444,8 @@ const ItemForm = ({
     ((snapshot !== null && JSON.stringify(item) !== snapshot) ||
       Boolean(imgFile) ||
       (recropping && crop !== null) ||
-      Boolean(showConversions && conversionsDraft?.dirty));
+      Boolean(showConversions && conversionsDraft?.dirty) ||
+      questDirty);
   useDirtyReport(dirty, onDirtyChange);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -472,11 +489,22 @@ const ItemForm = ({
       failOn("conversions", draft.invalid);
       return;
     }
+    const pagesError = readPagesProblem(item.read_pages);
+    if (pagesError) {
+      failOn("general", pagesError);
+      return;
+    }
     setSaving(true);
     setConversionsError(null);
     let saved: { id: number };
     try {
       const payload = buildItemPayload(item);
+      // FEAT-225: `read_pages` only when edited here — an explicit null clears them, an omitted key keeps the
+      // stored pages (they may have been changed meanwhile from the quest editor); the flag is response-only.
+      delete payload.has_read_text;
+      const loadedPages = snapshot ? (JSON.parse(snapshot) as ItemFormState).read_pages : undefined;
+      if (sameReadPages(item.read_pages, loadedPages)) delete payload.read_pages;
+      else payload.read_pages = cleanReadPages(item.read_pages);
       saved = editMode ? await updateItem(targetId!, payload) : await createItem(payload);
       if (imgFile) {
         await uploadItemImage(saved.id, imgFile, crop);
@@ -578,6 +606,7 @@ const ItemForm = ({
   }
 
   return (
+    <div className="flex flex-col gap-6 min-w-0">
     <form className="flex flex-col gap-6 min-w-0" onSubmit={handleSubmit} onInvalidCapture={handleInvalidCapture}>
       <PanelTabs
         tabs={tabs}
@@ -668,6 +697,17 @@ const ItemForm = ({
             className="textarea-bordered"
           />
         </Field>
+
+        {/* FEAT-225: a book / note — the pages shown by «Прочитать» in the inventory */}
+        <div className="flex flex-col gap-2 min-w-0 col-span-full">
+          <span className={labelText}>Текст для чтения (страницы)</span>
+          <ReadPagesEditor pages={item.read_pages ?? []} onChange={(pages) => setField("read_pages", pages)} />
+          <span className="text-white/40 text-xs leading-snug">
+            Если есть хотя бы одна страница — у предмета в инвентаре появляется «Прочитать», игрок листает страницы.
+            Игрокам текст виден, только когда предмет у них в сумке. Задание, которое открывает записка, — вкладка
+            «Задание» (после сохранения предмета).
+          </span>
+        </div>
       </div>
 
       {/* ── Recipe items are generated ── */}
@@ -1119,8 +1159,8 @@ const ItemForm = ({
         />
       ))}
 
-      {/* ── Buttons (one footer for every tab) ── */}
-      <div className="flex flex-wrap gap-4 pt-2 border-t border-white/10">
+      {/* ── Buttons (one footer for every form tab; the «Задание» tab saves through its own editor) ── */}
+      <div className={questTabActive ? "hidden" : "flex flex-wrap gap-4 pt-2 border-t border-white/10"}>
         <button type="submit" disabled={saving} className="btn-blue !text-base !px-8 !py-2 disabled:opacity-50">
           {saving ? "Сохранение…" : editMode ? "Сохранить" : "Создать"}
         </button>
@@ -1129,6 +1169,14 @@ const ItemForm = ({
         </button>
       </div>
     </form>
+
+    {/* FEAT-223: outside the <form> — the quest editor's own buttons must not submit the item */}
+    {selected && questTabSeen && (
+      <div className={questTabActive ? "min-w-0" : "hidden"}>
+        <ItemQuestTab itemId={selected} itemName={item.name} onDirtyChange={setQuestDirty} />
+      </div>
+    )}
+    </div>
   );
 };
 

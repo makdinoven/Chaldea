@@ -28,6 +28,10 @@ import quest_notify
 import quest_stages
 import quest_failure
 import quest_party
+import quest_anchor
+import quest_sources
+import quest_assign
+import quest_riddles
 from database import get_db, async_session
 from fastapi.middleware.cors import CORSMiddleware
 from auth_http import (
@@ -1137,6 +1141,19 @@ MSG_NPC_GATE = "Нужен пост-намерение «Диалог с НПС�
 MSG_NPC_DIALOGUE_GATE = "Нужен пост-намерение «Диалог с НПС» с этим персонажем, чтобы заговорить"
 
 
+async def _quest_reward_location(session, quest, row_anchor_location_id: Optional[int] = None) -> Optional[int]:
+    """Location whose treasury pays the quest gold: the giver NPC's location (FEAT-219, unchanged); FEAT-222 D5:
+    a board quest — the board's location (`quest_anchor`, even for a switched-off board); FEAT-223 D15: an item /
+    place quest — its `AnchorRef` (place location; item: turn-in NPC / board, else the row's accept-time
+    location). None = the caller falls back to the character's location (orphaned board quest / unplaced NPC)."""
+    ref = quest_anchor.anchor_ref(quest, row_anchor_location_id=row_anchor_location_id)
+    if quest_anchor.is_sourceless_anchor(ref):
+        return await quest_anchor.anchor_location(session, ref)
+    if quest.npc_id:
+        return await crud.get_npc_location(session, quest.npc_id)
+    return await quest_anchor.anchor_location_id(session, None, getattr(quest, "board_id", None))
+
+
 async def _require_npc_gate(session, character_id: int, npc_id: int, message: str = MSG_NPC_GATE) -> None:
     """FEAT-145: interacting with an NPC (dialogue / shop) needs an npc_dialogue
     post naming THAT NPC."""
@@ -1150,6 +1167,81 @@ async def _require_npc_gate(session, character_id: int, npc_id: int, message: st
         raise HTTPException(status_code=403, detail=message)
     # FEAT-197 D8: the NPC's reputation tier gate (region of the NPC) — 403 «Нужна репутация: X»
     await reputation_read.require_npc_tier(session, character_id, npc_id)
+
+
+MSG_BOARD_GATE = "Нужен пост-намерение «Изучить доску» в этой локации"
+MSG_BOARD_NOT_HERE = "Вы не у этой доски"
+MSG_TAKE_AT_BOARD = "Это задание берут на доске «{board}» ({location})"
+MSG_TAKEN_FROM_NPC = "Это задание выдаёт житель"
+MSG_TAKE_BY_ITEM = "Это задание можно взять, только прочитав записку"  # FEAT-223 D5
+MSG_TAKE_BY_PLACE = "Это задание можно взять только на месте находки"
+SOURCE_TAKE_VIA_ITEM = "item"
+SOURCE_TAKE_VIA_PLACE = "place"
+SOURCE_TAKE_VIA_GM = "gm"  # FEAT-224 D2: a GM assignment (offer accept / direct) — no source / place checks
+MSG_TAKE_PERSONAL = "Это задание выдаёт только Летописец"
+MSG_QUEST_NOT_FOUND_OR_INACTIVE = "Квест не найден или неактивен"
+
+
+async def _require_board_gate(session, character_id: int, board) -> None:
+    """FEAT-222 D8 (mirror of `_require_npc_gate`): the board is switched on (404 «Доска не найдена»), the
+    character stands in its location (403 «Вы не у этой доски») and has an open targetless «Изучить доску» gate
+    there (403). The gate is checked, never consumed. Access conditions are NOT checked here (the accept checks
+    them; a turn-in never re-checks them)."""
+    if board is None or not board.is_active:
+        raise HTTPException(status_code=404, detail=crud.MSG_BOARD_NOT_FOUND)
+    loc_row = (await session.execute(
+        text("SELECT current_location_id FROM characters WHERE id = :id"), {"id": character_id},
+    )).fetchone()
+    if not loc_row or loc_row[0] is None or int(loc_row[0]) != int(board.location_id):
+        raise HTTPException(status_code=403, detail=MSG_BOARD_NOT_HERE)
+    if not await crud.board_gate_open(session, character_id, int(board.location_id)):
+        raise HTTPException(status_code=403, detail=MSG_BOARD_GATE)
+
+
+async def _require_source_take(session, quest, character_id: int, board_id: Optional[int],
+                               via: Optional[str] = None) -> None:
+    """FEAT-222 D9 + FEAT-223 D5: where a quest may be taken (checked for the caller only — the party leader).
+    * npc   — `board_id` given -> 409 «Это задание выдаёт житель»; otherwise nothing (unchanged behaviour);
+    * board — only at its own switched-on board (404 orphaned / switched off, 409 no / another board), standing
+              there with the gate (D8) and passing the board access (403 «Нужно: …» / faction text / «Закрыто»);
+    * item  — only by reading the note: the generic accept (`via` None) -> 409; the item route (`via='item'`)
+              does its own checks (link, bag, ledger);
+    * place — only on the spot: the generic accept -> 409; the discovery route (`via='place'`) checks the
+              discovery predicate itself;
+    * personal (FEAT-224 D2) — only from a GM: the generic accept (with or without `board_id`) -> 409.
+    `via='gm'` (`quest_assign`: an offer accepted by its addressee / a direct GM assignment) returns at once for
+    EVERY source — no board / note / place checks."""
+    if quest is None:
+        return  # `crud.accept_quest` answers 404 as before
+    if via == SOURCE_TAKE_VIA_GM:
+        return
+    source = quest.source_type or schemas.QUEST_SOURCE_NPC
+    if source == schemas.QUEST_SOURCE_PERSONAL:
+        raise HTTPException(status_code=409, detail=MSG_TAKE_PERSONAL)
+    if source == schemas.QUEST_SOURCE_ITEM:
+        if via != SOURCE_TAKE_VIA_ITEM or board_id is not None:
+            raise HTTPException(status_code=409, detail=MSG_TAKE_BY_ITEM)
+        return
+    if source == schemas.QUEST_SOURCE_PLACE:
+        if via != SOURCE_TAKE_VIA_PLACE or board_id is not None:
+            raise HTTPException(status_code=409, detail=MSG_TAKE_BY_PLACE)
+        return
+    if source == schemas.QUEST_SOURCE_NPC:
+        if board_id is not None:
+            raise HTTPException(status_code=409, detail=MSG_TAKEN_FROM_NPC)
+        return
+    board = await crud.get_active_board(session, int(quest.board_id)) if quest.board_id else None
+    if not quest.is_active or board is None:
+        raise HTTPException(status_code=404, detail=MSG_QUEST_NOT_FOUND_OR_INACTIVE)
+    if board_id is None or int(board_id) != int(board.id):
+        location_name = (await session.execute(
+            text("SELECT name FROM Locations WHERE id = :id"), {"id": int(board.location_id)})).scalar()
+        raise HTTPException(status_code=409, detail=MSG_TAKE_AT_BOARD.format(
+            board=board.name, location=location_name or crud.TURN_IN_LOCATION_FALLBACK_NAME))
+    await _require_board_gate(session, character_id, board)
+    access = (await crud.board_access(session, character_id, [board]))[int(board.id)]
+    if access.locked:
+        raise HTTPException(status_code=403, detail=access.locked_reason)
 
 
 @router.post("/posts/", response_model=schemas.PostResponse)
@@ -4068,11 +4160,20 @@ async def create_quest(
 async def list_quests_admin(
     npc_id: Optional[int] = None,
     quest_type: Optional[str] = None,
+    board_id: Optional[int] = None,
+    source: Optional[str] = Query(None, pattern="^(npc|board|item|place|personal|none)$"),
+    item_id: Optional[int] = None,
+    place_location_id: Optional[int] = None,
     session: AsyncSession = Depends(get_db),
     admin: UserRead = Depends(get_admin_user),
 ):
-    """List all quests with optional filters (+ FEAT-219 admin `warnings`)."""
-    quests = await crud.get_quests_admin(session, npc_id=npc_id, quest_type=quest_type)
+    """List all quests with optional filters (+ FEAT-219 admin `warnings`). FEAT-222: `board_id`, `source` =
+    npc | board | none (board quests whose board was deleted). FEAT-223: `source` item | place; `none` also =
+    an item quest without links / a place quest without a location; `item_id` (quests linked to the item),
+    `place_location_id`."""
+    quests = await crud.get_quests_admin(session, npc_id=npc_id, quest_type=quest_type,
+                                         board_id=board_id, source=source, item_id=item_id,
+                                         place_location_id=place_location_id)
     return await crud.quest_admin_list_view(session, quests)
 
 
@@ -4153,6 +4254,69 @@ async def fail_quest_holder_admin(
     return {"failed_character_quest_ids": [f["character_quest_id"] for f in failures]}
 
 
+# --------------------------------------------------------------------
+# FEAT-224: GM assignments of quests (`quests:assign`)
+# --------------------------------------------------------------------
+@router.post("/admin/quests/{quest_id}/assign", response_model=schemas.QuestAssignResponse)
+async def assign_quest_admin(
+    quest_id: int,
+    body: schemas.QuestAssignRequest,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission("quests:assign")),
+):
+    """FEAT-224 D5: give the quest to 1..50 characters — `mode` offer (default) | direct, `ignore_requirements`,
+    optional `message` (≤500, signed «Летописец» for the player). Per-character results (one failure never stops
+    the others); a party quest goes to the character's party leader (`delivered_to`). 404 unknown quest, 400
+    switched off, 422 validation."""
+    return await quest_assign.assign(session, quest_id, body, admin.id, _accept_and_notify,
+                                     quest_notify.notify_assignment)
+
+
+@router.get("/admin/quest-assignments", response_model=schemas.QuestAssignmentPage)
+async def list_quest_assignments_admin(
+    quest_id: Optional[int] = Query(None, ge=1),
+    character_id: Optional[int] = Query(None, ge=1),
+    status: Optional[str] = Query(None, pattern="^(offered|accepted|declined|revoked|failed_to_assign)$"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=50),
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission("quests:assign")),
+):
+    """FEAT-224 D7: the assignment journal (audit), newest first — kому / когда / кем / режим / статус."""
+    return await quest_assign.admin_list(session, quest_id=quest_id, character_id=character_id, status=status,
+                                         page=page, page_size=page_size)
+
+
+@router.post("/admin/quest-assignments/{assignment_id}/revoke", response_model=schemas.QuestAssignmentRead)
+async def revoke_quest_assignment_admin(
+    assignment_id: int,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission("quests:assign")),
+):
+    """FEAT-224 D7: revoke an open offer (404 «Выдача не найдена», 409 when not `offered`)."""
+    return await quest_assign.revoke(session, assignment_id, admin.id)
+
+
+@router.get("/admin/quest-assign/characters", response_model=List[schemas.AssignCharacterOption])
+async def search_assign_characters_admin(
+    q: Optional[str] = Query(None, max_length=100),
+    ids: Optional[str] = Query(None, max_length=1100),
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission("quests:assign")),
+):
+    """FEAT-224 D8: player characters for the picker — `q` (id or part of the name, ≤20 results) or `ids`
+    (comma list ≤100, name lookup of picked ids)."""
+    id_list: List[int] = []
+    if ids:
+        try:
+            id_list = [int(part) for part in ids.split(",") if part.strip()]
+        except ValueError:
+            raise HTTPException(status_code=422, detail="ids: список чисел через запятую")
+        if len(id_list) > schemas.QUEST_ASSIGN_SEARCH_MAX_IDS or any(i < 1 for i in id_list):
+            raise HTTPException(status_code=422, detail="ids: не больше 100 положительных чисел")
+    return await quest_assign.search_characters(session, q, id_list)
+
+
 @router.put("/admin/quests/{quest_id}", response_model=schemas.QuestRead)
 async def update_quest_admin(
     quest_id: int,
@@ -4189,6 +4353,54 @@ async def delete_quest_admin(
 
 
 # --------------------------------------------------------------------
+# FEAT-222: QUEST BOARDS — Admin endpoints (a board is a location object: `locations:read` / `locations:update`)
+# --------------------------------------------------------------------
+@router.get("/admin/locations/{location_id}/boards", response_model=List[schemas.QuestBoardAdmin])
+async def admin_list_quest_boards(
+    location_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user=Depends(require_permission("locations:read")),
+):
+    """Every board of the location (switched-off ones included) with quest counts."""
+    return await crud.list_location_boards_admin(session, location_id)
+
+
+@router.post("/admin/locations/{location_id}/boards", response_model=schemas.QuestBoardAdmin)
+async def admin_create_quest_board(
+    location_id: int,
+    body: schemas.QuestBoardWrite,
+    session: AsyncSession = Depends(get_db),
+    current_user=Depends(require_permission("locations:update")),
+):
+    """Create a board in the location (404 unknown location; 422 faction / condition references)."""
+    board = await crud.create_board(session, location_id, body.dict())
+    return await crud.board_admin_view(session, board)
+
+
+@router.put("/admin/boards/{board_id}", response_model=schemas.QuestBoardAdmin)
+async def admin_update_quest_board(
+    board_id: int,
+    body: schemas.QuestBoardUpdate,
+    session: AsyncSession = Depends(get_db),
+    current_user=Depends(require_permission("locations:update")),
+):
+    """Partial update of a board (absent = unchanged)."""
+    board = await crud.update_board(session, board_id, body.dict(exclude_unset=True))
+    return await crud.board_admin_view(session, board)
+
+
+@router.delete("/admin/boards/{board_id}")
+async def admin_delete_quest_board(
+    board_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user=Depends(require_permission("locations:update")),
+):
+    """Delete a board. Its quests stay «без источника» (`board_id` NULL); taken ones turn in from the journal."""
+    detached = await crud.delete_board(session, board_id)
+    return {"detail": "Доска удалена", "detached_quests": detached}
+
+
+# --------------------------------------------------------------------
 # QUESTS — Player-facing endpoints
 # --------------------------------------------------------------------
 @router.get("/npcs/{npc_id}/quests")
@@ -4219,22 +4431,286 @@ async def accept_quest(
     """Accept a quest. FEAT-221: + 400 retake cooldown / final failure; a timed quest gets its deadline.
     A party quest (§3.4.2): only the party leader takes it (403 «Групповое задание берёт лидер отряда»); every
     eligible member gets it too, the others are skipped with a reason; < 2 participants -> 400. `party` =
-    {run_id, participants: [{character_id, name}], skipped: [{character_id, name, reason}]} (None for solo)."""
+    {run_id, participants: [{character_id, name}], skipped: [{character_id, name, reason}]} (None for solo).
+    FEAT-222 D9: a board quest needs `board_id` = its board (409), the caller at that board with the «Изучить
+    доску» gate (403) and the board's access (403); an orphaned / switched-off board -> 404; `board_id` on an
+    NPC quest -> 409 «Это задание выдаёт житель»."""
     await verify_character_ownership(session, body.character_id, current_user.id)
     await check_not_activity_locked(session, body.character_id)
+    # FEAT-222 D9: a board quest is taken only at its board (place + gate + board access, for the caller =
+    # the party leader); an NPC quest without `board_id` is untouched. FEAT-223 D5: item / place quests are
+    # never taken here (409) — only by reading the note / on the spot of the «находка».
+    if body.board_id is not None or (await crud.quest_source(session, quest_id)) not in (
+            None, schemas.QUEST_SOURCE_NPC):
+        await _require_source_take(session, await crud.get_quest_by_id(session, quest_id), body.character_id,
+                                   body.board_id)
+    return await _accept_and_notify(session, quest_id, body.character_id)
+
+
+async def _accept_and_notify(session: AsyncSession, quest_id: int, character_id: int,
+                             source_item_id: Optional[int] = None, *, bypass_requirements: bool = False,
+                             assignment_id: Optional[int] = None) -> dict:
+    """The common tail of every take (FEAT-223 D5): `crud.accept_quest` (refresh failures notified whatever
+    happens), the party push. Response {detail, character_quest_id, party}. FEAT-224 D3: `bypass_requirements`
+    / `assignment_id` only from `quest_assign` (default off = unchanged)."""
     failures: list = []
     party: dict = {}
     try:
-        cq = await crud.accept_quest(session, quest_id, body.character_id, failures_out=failures, party_out=party)
+        cq = await crud.accept_quest(session, quest_id, character_id, failures_out=failures, party_out=party,
+                                     source_item_id=source_item_id, bypass_requirements=bypass_requirements,
+                                     assignment_id=assignment_id)
     finally:
         await quest_notify.notify_failures(failures)  # committed by the refresh inside, whatever happens next
     if party:
         names = {p["character_id"]: p["name"] for p in party["participants"]}
         quest = await crud.get_quest_by_id(session, quest_id)
         await quest_notify.notify_party_accepted(
-            names.get(int(body.character_id)) or "", quest_id, quest.title if quest else "",
-            [cid for cid in names if cid != int(body.character_id)])
+            names.get(int(character_id)) or "", quest_id, quest.title if quest else "",
+            [cid for cid in names if cid != int(character_id)])
     return {"detail": "Квест принят", "character_quest_id": cq.id, "party": party or None}
+
+
+# --------------------------------------------------------------------
+# FEAT-223: quests from items («записка») and places («находка»)
+# --------------------------------------------------------------------
+async def _give_item_to_bag(character_id: int, item_id: int, quantity: int, operation_key: str) -> None:
+    """FEAT-223 D7: give an item back through inventory-service (exactly once per `operation_key`). Raises on any
+    failure (the ledger records it and retries later)."""
+    async with httpx.AsyncClient(timeout=QUEST_GRANT_TIMEOUT) as client:
+        resp = await client.post(
+            f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/characters/{character_id}/items",
+            json={"item_id": int(item_id), "quantity": int(quantity), "operation_key": operation_key},
+            headers=_internal_token_headers(),
+        )
+    if resp.status_code != 200:
+        raise RuntimeError(f"HTTP {resp.status_code}")
+
+
+async def _retry_item_refunds(session: AsyncSession, character_id: int) -> None:
+    """D7: settle the character's unfinished note takes (never raises)."""
+    await quest_sources.retry_item_refunds(session, character_id, _take_items_from_bag, _give_item_to_bag)
+
+
+@router.get("/quests/readable-items", response_model=schemas.ReadableItemsRead)
+async def get_readable_items(
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-223 §3.3: ids of the items in the character's bag that open an active quest (the inventory shows
+    «Прочитать» for them, OR-ed with the item's own `has_read_text`). Private — owner / staff."""
+    await visibility.require_private_access(session, character_id, current_user)
+    await _retry_item_refunds(session, character_id)
+    return {"item_ids": await quest_sources.readable_item_ids(session, character_id)}
+
+
+@router.get("/quests/items/{item_id}/read", response_model=schemas.ItemReadView)
+async def read_quest_item(
+    item_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-223 D4: read an item of the bag — {item_id, item_name, item_image, pages, text_is_description,
+    consume_item, bag_hint, quest, active_riddles} (`quest` = the card of the linked quest + source_type 'item', or
+    null; FEAT-225: `pages` = the book, `active_riddles` = open riddles of the character's row of that quest).
+    Anywhere, no post, no busy check. 404 «Предмет не найден в сумке» (same answer for linked / unlinked items).
+    Private — owner / staff."""
+    await visibility.require_private_access(session, character_id, current_user)
+    await _retry_item_refunds(session, character_id)
+    await _refresh_quests(session, character_id)
+    return await quest_sources.read_item(session, character_id, item_id)
+
+
+@router.post("/quests/{character_quest_id}/objectives/{objective_id}/answer",
+             response_model=schemas.RiddleAnswerResponse)
+async def answer_quest_riddle(
+    character_quest_id: int,
+    objective_id: int,
+    body: schemas.RiddleAnswerRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-225 D10: answer a riddle objective of the character's journal entry (`character_quest_id` = the
+    journal `id`). 403 not the owner; 404 «Загадка не найдена» (foreign / inactive / overdue entry, another stage,
+    not a riddle — one answer); 409 «Загадка уже разгадана» / «Попытки закончились»; 429 «Следующая попытка —
+    после …» (cooldown / 5 s gap — no attempt spent). Correct -> the objective is done for the whole party run
+    (+ stage advance); the last wrong answer of a `fail_on_exhaust` riddle fails the run («Загадка не
+    разгадана»). The answer is never logged nor echoed."""
+    character_id = body.character_id
+    await verify_character_ownership(session, character_id, current_user.id)
+    await _refresh_quests(session, character_id)
+    failures: list = []
+    try:
+        result, transitions, _failures = await quest_riddles.answer_riddle(
+            session, character_id, character_quest_id, objective_id, body.answer, failures_out=failures)
+    finally:
+        await quest_notify.notify_failures(failures)  # committed inside (party sync / fail on exhaust)
+    if transitions:
+        await quest_notify.notify_transitions(transitions)  # after the commit, errors swallowed inside
+    return result
+
+
+@router.post("/quests/items/{item_id}/take")
+async def take_item_quest(
+    item_id: int,
+    body: schemas.ItemQuestTakeRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-223 D6 / D7: take the quest a note opens (party quest: the leader; the leader's note is consumed
+    once). Response = the accept response {detail, character_quest_id, party}. 404 «Эта записка не открывает
+    задания» (held, opens nothing) / «Предмет не найден в сумке» (not held — checked first, the same answer for
+    linked and unlinked items); every accept error unchanged; 400 «Не хватает предметов: …» (the bag
+    changed); 502 when inventory-service is unreachable. A failed accept after the note was taken gives it
+    back (ledger `quest_item_takes`)."""
+    character_id = body.character_id
+    await verify_character_ownership(session, character_id, current_user.id)
+    await check_not_activity_locked(session, character_id)
+    await _retry_item_refunds(session, character_id)
+    # The bag first: a non-holder gets one answer whatever the item opens (no oracle over item ids); the holder
+    # may learn the link — reading the note tells them anyway.
+    if await quest_sources.bag_quantity(session, character_id, item_id) < quest_sources.TAKE_QUANTITY:
+        raise HTTPException(status_code=404, detail=quest_sources.MSG_ITEM_NOT_IN_BAG)
+    quest = await quest_sources.quest_for_item(session, item_id)
+    if quest is None:
+        raise HTTPException(status_code=404, detail=quest_sources.MSG_ITEM_NO_QUEST)
+    await _require_source_take(session, quest, character_id, None, via=SOURCE_TAKE_VIA_ITEM)
+    await _refresh_quests(session, character_id)
+    quest_id = int(quest.id)
+    consume = bool(quest.consume_source_item)
+    await crud.accept_preflight(session, quest_id, character_id)  # the common refusals never touch the note
+    entry = None
+    if consume:
+        entry = await quest_sources.start_item_take(session, character_id, quest_id, item_id)
+        try:
+            await _take_items_from_bag(session, character_id, quest_sources.take_key(entry["op_key"]),
+                                       [{"item_id": int(item_id), "quantity": quest_sources.TAKE_QUANTITY}])
+        except HTTPException as exc:
+            if exc.status_code == 400:  # shortage: nothing was taken
+                await quest_sources.mark_item_take(session, entry["id"], quest_sources.TAKE_NOT_TAKEN,
+                                                   error=str(exc.detail))
+            raise  # 502: outcome unknown — the ledger row stays `taking`, settled by the retry
+    try:
+        result = await _accept_and_notify(session, quest_id, character_id, source_item_id=int(item_id))
+    except Exception:
+        if entry is not None:
+            try:
+                await session.rollback()
+            except Exception:
+                pass
+            await quest_sources.refund_item_take(session, entry, _give_item_to_bag)
+        raise
+    if entry is not None:
+        await quest_sources.mark_item_take(session, entry["id"], quest_sources.TAKE_ACCEPTED,
+                                           character_quest_id=result["character_quest_id"])
+    return result
+
+
+@router.get("/{location_id}/discoveries")
+async def get_location_discoveries(
+    location_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-223 D9 / D11: the «Вы замечаете…» block — {location_id, location_name, discoveries: [{quest,
+    discovery_text}]} (`quest` = the quest card + source_type 'place'). [] when the character is elsewhere.
+    404 «Локация не найдена». Private — owner / staff."""
+    await visibility.require_private_access(session, character_id, current_user)
+    await _refresh_quests(session, character_id)
+    return await quest_sources.get_discoveries(session, character_id, location_id)
+
+
+@router.post("/{location_id}/discoveries/{quest_id}/take")
+async def take_location_discovery(
+    location_id: int,
+    quest_id: int,
+    body: schemas.DiscoveryActionRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-223 D9: take a «находка» standing in its location (party quest: the leader there, members anywhere).
+    No post needed. 404 «Находка не найдена» (not here / hidden / no such quest — one answer); every accept error
+    unchanged. Response = the accept response."""
+    character_id = body.character_id
+    await verify_character_ownership(session, character_id, current_user.id)
+    await check_not_activity_locked(session, character_id)
+    await _refresh_quests(session, character_id)
+    entries = await quest_sources.visible_discoveries(session, character_id, location_id, include_dismissed=True,
+                                                      quest_ids=[quest_id])
+    if not entries:
+        raise HTTPException(status_code=404, detail=quest_sources.MSG_DISCOVERY_NOT_FOUND)
+    await _require_source_take(session, entries[0]["quest"], character_id, None, via=SOURCE_TAKE_VIA_PLACE)
+    return await _accept_and_notify(session, quest_id, character_id)
+
+
+@router.post("/{location_id}/discoveries/{quest_id}/dismiss")
+async def dismiss_location_discovery(
+    location_id: int,
+    quest_id: int,
+    body: schemas.DiscoveryActionRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-223 D10: «Пройти мимо» — hidden until the next arrival in the location. 200 {"detail": "Вы прошли
+    мимо"} (idempotent); 404 «Находка не найдена» unless it is a discovery the character sees here now — the
+    same answer as the take for «not here» / «hidden» / «no such quest» (D9 predicate). No busy check."""
+    await verify_character_ownership(session, body.character_id, current_user.id)
+    await _refresh_quests(session, body.character_id)
+    return await quest_sources.dismiss_discovery(session, body.character_id, location_id, quest_id)
+
+
+# --------------------------------------------------------------------
+# FEAT-224: GM offers — player side
+# --------------------------------------------------------------------
+@router.get("/quests/offers", response_model=schemas.QuestOffersView)
+async def get_quest_offers(
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-224 D6: the character's open GM offers (newest first) with the quest card, the GM's message and the
+    signature «Летописец». Private — owner / staff."""
+    await visibility.require_private_access(session, character_id, current_user)
+    await _refresh_quests(session, character_id)
+    return await quest_assign.list_offers(session, character_id)
+
+
+@router.post("/quests/offers/{assignment_id}/accept")
+async def accept_quest_offer(
+    assignment_id: int,
+    body: schemas.QuestOfferActionRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-224 D6: accept an own open offer — the normal accept (busy checks, party leader, requirements unless
+    the GM chose to ignore them) without any board / note / place check. Response = the accept response
+    {detail, character_quest_id, party}. 404 «Предложение не найдено» (foreign / unknown / closed — one text);
+    409 «Задание больше недоступно»; accept errors unchanged (the offer stays open)."""
+    character_id = body.character_id
+    await verify_character_ownership(session, character_id, current_user.id)
+    await check_not_activity_locked(session, character_id)
+    offer = await quest_assign.open_offer(session, assignment_id, character_id)
+    await _require_source_take(session, await crud.get_quest_by_id(session, offer["quest_id"]), character_id, None,
+                               via=SOURCE_TAKE_VIA_GM)
+    result = await _accept_and_notify(session, offer["quest_id"], character_id,
+                                      bypass_requirements=offer["ignore_requirements"],
+                                      assignment_id=offer["id"])
+    await quest_assign.mark_accepted(session, offer["id"], result["character_quest_id"])
+    return result
+
+
+@router.post("/quests/offers/{assignment_id}/decline")
+async def decline_quest_offer(
+    assignment_id: int,
+    body: schemas.QuestOfferActionRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-224 D6: «Отказаться» (also clears an unavailable offer). 404 «Предложение не найдено». No busy check."""
+    await verify_character_ownership(session, body.character_id, current_user.id)
+    return await quest_assign.decline_offer(session, assignment_id, body.character_id)
 
 
 @router.get("/quests/active", response_model=List[schemas.ActiveQuestRead])
@@ -4250,6 +4726,7 @@ async def get_active_quests(
     """
     await visibility.require_private_access(session, character_id, current_user)
     await _refresh_quests(session, character_id)  # FEAT-221: a timed-out quest moves to «Проваленные»
+    await _retry_item_refunds(session, character_id)  # FEAT-223 D7: a note lost to a failed take comes back
     return await crud.get_active_quests(session, character_id)
 
 
@@ -4280,6 +4757,52 @@ async def get_failed_quests(
     await visibility.require_private_access(session, character_id, current_user)
     await _refresh_quests(session, character_id)
     return await crud.get_failed_quests(session, character_id, page, page_size)
+
+
+@router.get("/{location_id}/boards")
+async def get_location_quest_boards(
+    location_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-222 §3.3: the switched-on boards of the location for this character — {location_id, gate_open,
+    boards: [{id, name, description, sort_order, locked, locked_reason, requirements, notes_count,
+    ready_turn_ins}]}. Private (owner / staff), like `/npcs/{id}/quests`. 404 «Локация не найдена»."""
+    await visibility.require_private_access(session, character_id, current_user)
+    await _refresh_quests(session, character_id)
+    return await crud.get_location_boards(session, location_id, character_id)
+
+
+@router.get("/boards/{board_id}/quests")
+async def get_board_quests(
+    board_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-222 §3.3: one board with its notes — {board, location_id, location_name, gate_open, quests}. Each
+    quest = the NPC quest card + source_type / board_id / customer / notice (+ turn-in board / location).
+    `quests` = [] without the «Изучить доску» gate or on a locked board. 404 «Доска не найдена»."""
+    await visibility.require_private_access(session, character_id, current_user)
+    await _refresh_quests(session, character_id)
+    return await crud.get_board_quests(session, board_id, character_id)
+
+
+@router.get("/boards/{board_id}/turn-ins", response_model=List[schemas.TurnInOffer])
+async def get_board_turn_ins(
+    board_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-222 §3.3: the character's active quests turned in at this board (ready or what is missing). No gate
+    check here — `POST /quests/{id}/complete` with `board_id` checks it. 404 «Доска не найдена»."""
+    await visibility.require_private_access(session, character_id, current_user)
+    await _refresh_quests(session, character_id)
+    if await crud.get_active_board(session, board_id) is None:
+        raise HTTPException(status_code=404, detail=crud.MSG_BOARD_NOT_FOUND)
+    return (await crud.get_board_turn_in_offers(session, character_id, [board_id])).get(int(board_id), [])
 
 
 @router.get("/npcs/{npc_id}/turn-ins", response_model=List[schemas.TurnInOffer])
@@ -4601,6 +5124,13 @@ async def complete_quest(
         if body.npc_id is None or int(body.npc_id) != int(turn_in["npc_id"]):
             raise HTTPException(status_code=409, detail=crud.turn_in_wrong_place_message(turn_in))
         await _require_npc_gate(session, body.character_id, int(turn_in["npc_id"]))
+    elif turn_in["mode"] == schemas.QUEST_TURN_IN_BOARD:
+        # FEAT-222 D8: at the quest's own (switched-on) board, standing there with the «Изучить доску» gate;
+        # the board access is NOT re-checked (a taken quest never gets stuck). A switched-off / deleted board
+        # resolves to the journal above.
+        if body.board_id is None or int(body.board_id) != int(turn_in["board_id"]):
+            raise HTTPException(status_code=409, detail=crud.turn_in_wrong_place_message(turn_in))
+        await _require_board_gate(session, body.character_id, await crud.get_board(session, int(turn_in["board_id"])))
     # FEAT-219 §3.3: reward choice (0 or 2..6 variants, exactly one picked) — also before the take
     quest_options = (await crud.reward_options_by_quest(session, [quest_id])).get(int(quest_id), [])
     chosen_option = crud.pick_reward_option(quest_options, body.reward_option_id)
@@ -4690,7 +5220,8 @@ async def complete_quest(
     # (FEAT-219: base + chosen option in ONE ledger operation under the same key)
     new_balance = None
     if total_currency > 0:
-        reward_location = await crud.get_npc_location(session, quest.npc_id) if quest.npc_id else None
+        reward_location = await _quest_reward_location(
+            session, quest, await crud.row_anchor_location(session, cq_id, quest))  # FEAT-223 D15
         if reward_location is None:
             reward_location = await crud.get_character_location(session, body.character_id)
         try:
@@ -4709,7 +5240,10 @@ async def complete_quest(
     rep_region_id = None
     rep_delta = quest.reputation_reward
     if rep_delta != 0:
-        rep_region_id = await reputation_read.quest_reward_region(session, quest.npc_id, body.character_id)
+        rep_region_id = await reputation_read.quest_reward_region(
+            session, quest.npc_id, body.character_id, board_id=getattr(quest, "board_id", None),
+            anchor=quest_anchor.anchor_ref(
+                quest, row_anchor_location_id=await crud.row_anchor_location(session, cq_id, quest)))  # FEAT-223
 
     # FEAT-218 R13: reward items (base + chosen option) are recorded as `pending` grants in the same commit
     has_reward_items = bool(reward_item_list)
@@ -4867,7 +5401,8 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
         if other_cq != int(cq_id) and await crud.complete_quest_record(session, other_cq, expected_stage_id):
             completed.append((other_cq, other_char))
 
-    reward_location = await crud.get_npc_location(session, quest.npc_id) if quest.npc_id else None
+    row_anchor = await crud.row_anchor_location(session, cq_id, quest)  # FEAT-223 D15 (the leader's, on every row)
+    reward_location = await _quest_reward_location(session, quest, row_anchor)
     payouts = []
     for p_cq, p_char in completed:
         if expected_stage_id is not None:
@@ -4887,7 +5422,9 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
                 raise HTTPException(status_code=409, detail="Награда за этот квест уже получена")
         rep_region_id = None
         if quest.reputation_reward != 0:
-            rep_region_id = await reputation_read.quest_reward_region(session, quest.npc_id, p_char)
+            rep_region_id = await reputation_read.quest_reward_region(
+                session, quest.npc_id, p_char, board_id=getattr(quest, "board_id", None),
+                anchor=quest_anchor.anchor_ref(quest, row_anchor_location_id=row_anchor))
         if reward_item_list:
             await crud.create_reward_grants(session, p_cq, p_char, quest_id, reward_item_list)
         multiplier = party["multipliers"].get(p_char)
@@ -5114,9 +5651,12 @@ async def auto_progress_quests_batch_internal(
     Quest notifications go out after the commit (background task).
     """
     transitions: list = []
-    result = await crud.process_quest_event_batch(session, body.source_key, body.events, transitions)
+    arrivals: list = []  # FEAT-223 D10 / D11: (character_id, location_id) of visit_location events
+    result = await crud.process_quest_event_batch(session, body.source_key, body.events, transitions, arrivals)
     if transitions:
         background_tasks.add_task(quest_notify.notify_transitions, transitions)
+    if arrivals:
+        background_tasks.add_task(quest_notify.notify_discoveries, arrivals)
     return result
 
 

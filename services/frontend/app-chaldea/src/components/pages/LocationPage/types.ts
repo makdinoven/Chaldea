@@ -147,6 +147,8 @@ export interface LocationData {
   is_pirate_haven?: boolean;
   /** FEAT-214: a port whose sea zone is under an active storm («В море неспокойно»). */
   sea_unrest?: boolean;
+  /** FEAT-222: switched-on quest boards (drives the «Доска» tab and the «Изучить доску» intent). */
+  boards?: import('../../../types/quests').LocationBoardBrief[];
 }
 
 export type MarkerType = 'safe' | 'dangerous' | 'dungeon' | 'farm';

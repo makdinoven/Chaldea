@@ -8,6 +8,12 @@ import {
   QUEST_POST_INTENTS,
   QUEST_RP_POST_MAX_CHARS,
   QUEST_RP_POST_MIN_CHARS,
+  QUEST_TARGETLESS_POST_INTENTS,
+  RIDDLE_ANSWERS_MAX,
+  RIDDLE_ANSWER_MAX,
+  RIDDLE_COOLDOWN_MINUTES_MAX,
+  RIDDLE_MAX_ATTEMPTS_MAX,
+  RIDDLE_QUESTION_MAX,
   type QuestObjectiveParams,
 } from '../../types/quests';
 
@@ -15,6 +21,8 @@ import {
   FEAT-219 §3.4: per-type parameters of a quest objective (`quest_objectives.params`).
   The target itself (location / item / dungeon …) is picked by the objective row;
   this block edits only the extra filters the server matches events against.
+  FEAT-225: «Ответить на загадку» (`riddle`) — question, accepted answers and attempt limits (admin only;
+  the server never sends the answers to players).
 */
 
 /** Kill objectives that may be limited to one location or one region */
@@ -23,11 +31,39 @@ export const KILL_OBJECTIVE_TYPES = new Set(['kill_mob', 'kill_mob_any', 'kill_m
 /** Objective types that have a params block */
 export const hasObjectiveParams = (objectiveType: string): boolean =>
   KILL_OBJECTIVE_TYPES.has(objectiveType) ||
-  ['rp_post', 'craft_item', 'gather_resource', 'escort_caravan', 'deliver_cargo'].includes(objectiveType);
+  ['rp_post', 'craft_item', 'gather_resource', 'escort_caravan', 'deliver_cargo', 'riddle'].includes(objectiveType);
 
 /** Default params of a freshly chosen objective type */
 export const defaultObjectiveParams = (objectiveType: string): QuestObjectiveParams =>
-  objectiveType === 'rp_post' ? { min_chars: QUEST_RP_POST_MIN_CHARS } : {};
+  objectiveType === 'rp_post'
+    ? { min_chars: QUEST_RP_POST_MIN_CHARS }
+    : objectiveType === 'riddle'
+      ? { answers: [''] }
+      : {};
+
+const isIntIn = (value: number | undefined, min: number, max: number): boolean =>
+  value === undefined || (Number.isInteger(value) && value >= min && value <= max);
+
+/** FEAT-225: the riddle checks of the server (`_riddle_params`), or null */
+const riddleParamsProblem = (params: QuestObjectiveParams): string | null => {
+  if ((params.question ?? '').trim().length > RIDDLE_QUESTION_MAX) {
+    return `вопрос загадки — не длиннее ${RIDDLE_QUESTION_MAX} символов`;
+  }
+  const answers = (params.answers ?? []).map((a) => a.trim()).filter(Boolean);
+  if (!answers.length) return 'укажите хотя бы один правильный ответ';
+  if (answers.length > RIDDLE_ANSWERS_MAX) return `не больше ${RIDDLE_ANSWERS_MAX} правильных ответов`;
+  if (answers.some((a) => a.length > RIDDLE_ANSWER_MAX)) return `ответ — не длиннее ${RIDDLE_ANSWER_MAX} символов`;
+  if (!isIntIn(params.max_attempts, 1, RIDDLE_MAX_ATTEMPTS_MAX)) {
+    return `попыток — от 1 до ${RIDDLE_MAX_ATTEMPTS_MAX} (пусто — без ограничения)`;
+  }
+  if (!isIntIn(params.cooldown_minutes, 1, RIDDLE_COOLDOWN_MINUTES_MAX)) {
+    return `откат — от 1 до ${RIDDLE_COOLDOWN_MINUTES_MAX.toLocaleString('ru-RU')} минут (пусто — без отката)`;
+  }
+  if (params.fail_on_exhaust && params.max_attempts === undefined) {
+    return 'провал при исчерпании попыток — только при ограниченном числе попыток';
+  }
+  return null;
+};
 
 /** Why the params cannot be saved yet (Russian), or null */
 export const objectiveParamsProblem = (objectiveType: string, params: QuestObjectiveParams): string | null => {
@@ -41,6 +77,7 @@ export const objectiveParamsProblem = (objectiveType: string, params: QuestObjec
     }
     if (params.intent_target_id && !params.intent) return 'цель намерения задаётся только вместе с намерением';
   }
+  if (objectiveType === 'riddle') return riddleParamsProblem(params);
   return null;
 };
 
@@ -58,13 +95,23 @@ export const cleanObjectiveParams = (objectiveType: string, params: QuestObjecti
             ? ['from_region_id', 'to_region_id']
             : objectiveType === 'deliver_cargo'
               ? ['to_region_id']
-              : [];
+              : objectiveType === 'riddle'
+                ? ['question', 'answers', 'max_attempts', 'cooldown_minutes', 'fail_on_exhaust']
+                : [];
   const out: QuestObjectiveParams = {};
   allowed.forEach((key) => {
     const value = params[key];
     if (value !== undefined && value !== null && value !== '') (out as Record<string, unknown>)[key] = value;
   });
-  if (objectiveType === 'rp_post' && !out.intent) delete out.intent_target_id;
+  if (objectiveType === 'rp_post' && (!out.intent || QUEST_TARGETLESS_POST_INTENTS.has(out.intent))) delete out.intent_target_id;
+  if (objectiveType === 'riddle') {
+    // trimmed question / answers, blank answers dropped; the fail flag is stored only when on (and only with a cap)
+    const question = (out.question ?? '').trim();
+    if (question) out.question = question;
+    else delete out.question;
+    out.answers = (out.answers ?? []).map((a) => a.trim()).filter(Boolean);
+    if (!out.fail_on_exhaust || out.max_attempts === undefined) delete out.fail_on_exhaust;
+  }
   return Object.keys(out).length ? out : null;
 };
 
@@ -184,7 +231,8 @@ const RpPostEditor = ({ params, onChange }: Omit<ObjectiveParamsEditorProps, 'ob
           ))}
         </select>
       </Row>
-      {params.intent && (
+      {/* FEAT-222: «Изучить доску» has no target (one post opens every board of the location) */}
+      {params.intent && !QUEST_TARGETLESS_POST_INTENTS.has(params.intent) && (
         <Row label="Цель намерения">
           {intentPicker ? (
             <EntityPicker
@@ -248,7 +296,140 @@ const CraftProfessionEditor = ({ params, onChange }: Omit<ObjectiveParamsEditorP
   );
 };
 
+/** A number field kept as text while typing: '' = absent */
+const OptionalIntInput = ({
+  value,
+  onChange,
+  placeholder,
+}: {
+  value: number | undefined;
+  onChange: (value: number | undefined) => void;
+  placeholder: string;
+}) => {
+  const [text, setText] = useState(value == null ? '' : String(value));
+  useEffect(() => {
+    setText(value == null ? '' : String(value));
+  }, [value]);
+  return (
+    <input
+      inputMode="numeric"
+      value={text}
+      onChange={(e) => {
+        const v = e.target.value;
+        if (!/^\d*$/.test(v)) return;
+        setText(v);
+        onChange(v === '' ? undefined : Number(v));
+      }}
+      placeholder={placeholder}
+      className="input-underline !text-sm w-full"
+    />
+  );
+};
+
+const RiddleEditor = ({ params, onChange }: Omit<ObjectiveParamsEditorProps, 'objectiveType'>) => {
+  const question = params.question ?? '';
+  const answers = params.answers && params.answers.length ? params.answers : [''];
+  const setAnswers = (next: string[]) => onChange({ ...params, answers: next });
+  const limited = params.max_attempts !== undefined;
+
+  return (
+    <div className="flex flex-col gap-3 min-w-0">
+      <label className="flex flex-col gap-1.5 min-w-0">
+        <span className={LABEL}>
+          Вопрос ({question.length}/{RIDDLE_QUESTION_MAX})
+        </span>
+        <textarea
+          value={question}
+          maxLength={RIDDLE_QUESTION_MAX}
+          onChange={(e) => onChange({ ...params, question: e.target.value || undefined })}
+          rows={3}
+          placeholder="Что сильнее всего на свете?"
+          className="textarea-bordered w-full"
+        />
+        <span className="text-white/40 text-xs leading-snug">
+          Необязательно: без вопроса загадка должна быть в записке, книге или диалоге.
+        </span>
+      </label>
+
+      <div className="flex flex-col gap-1.5 min-w-0">
+        <span className={LABEL}>
+          Правильные ответы ({answers.filter((a) => a.trim()).length}/{RIDDLE_ANSWERS_MAX})
+        </span>
+        {answers.map((answer, i) => (
+          <div key={i} className="flex items-center gap-2 min-w-0">
+            <input
+              value={answer}
+              maxLength={RIDDLE_ANSWER_MAX}
+              onChange={(e) => setAnswers(answers.map((a, j) => (j === i ? e.target.value : a)))}
+              placeholder={i === 0 ? 'Время' : 'Ещё вариант ответа'}
+              className="input-underline !text-sm flex-1 min-w-0"
+            />
+            <button
+              type="button"
+              onClick={() => setAnswers(answers.filter((_, j) => j !== i))}
+              disabled={answers.length <= 1}
+              className="shrink-0 h-9 px-3 rounded-card border border-site-red/40 text-site-red text-xs hover:bg-site-red/10 transition-colors duration-200 ease-site disabled:opacity-30 disabled:hover:bg-transparent"
+              aria-label={`Удалить ответ ${i + 1}`}
+            >
+              Удалить
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          onClick={() => setAnswers([...answers, ''])}
+          disabled={answers.length >= RIDDLE_ANSWERS_MAX}
+          className="btn-line !w-auto self-start !text-xs !py-1.5 !px-4 disabled:opacity-50"
+        >
+          + Ответ
+        </button>
+        <span className="text-white/40 text-xs leading-snug">
+          Засчитывается любой из ответов. Регистр, ё/е, лишние пробелы и знаки по краям не важны.
+        </span>
+      </div>
+
+      <Row label="Попыток">
+        <OptionalIntInput
+          value={params.max_attempts}
+          onChange={(v) =>
+            onChange({
+              ...params,
+              max_attempts: v === undefined || v === 0 ? undefined : v,
+              fail_on_exhaust: v === undefined || v === 0 ? undefined : params.fail_on_exhaust,
+            })
+          }
+          placeholder="пусто — без ограничения"
+        />
+      </Row>
+      <Row label="Откат между попытками, мин">
+        <OptionalIntInput
+          value={params.cooldown_minutes}
+          onChange={(v) => onChange({ ...params, cooldown_minutes: v === undefined || v === 0 ? undefined : v })}
+          placeholder="пусто — без отката"
+        />
+      </Row>
+      <label
+        className={`flex items-start gap-2 min-w-0 ${limited ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed'}`}
+        title={limited ? undefined : 'Сначала ограничьте число попыток'}
+      >
+        <input
+          type="checkbox"
+          checked={limited && Boolean(params.fail_on_exhaust)}
+          disabled={!limited}
+          onChange={(e) => onChange({ ...params, fail_on_exhaust: e.target.checked || undefined })}
+          className="mt-0.5 w-4 h-4 accent-gold shrink-0"
+        />
+        <span className="text-white text-sm">
+          Провал задания при исчерпании попыток
+          {!limited && <span className="text-white/40 text-xs"> — только при ограниченном числе попыток</span>}
+        </span>
+      </label>
+    </div>
+  );
+};
+
 const ObjectiveParamsEditor = ({ objectiveType, params, onChange }: ObjectiveParamsEditorProps) => {
+  if (objectiveType === 'riddle') return <RiddleEditor params={params} onChange={onChange} />;
   if (KILL_OBJECTIVE_TYPES.has(objectiveType)) return <KillScopeEditor params={params} onChange={onChange} />;
   if (objectiveType === 'rp_post') return <RpPostEditor params={params} onChange={onChange} />;
   if (objectiveType === 'craft_item') return <CraftProfessionEditor params={params} onChange={onChange} />;

@@ -8,8 +8,10 @@ import type {
   QuestPartyInfo,
   QuestPartyReward,
   QuestPastStage,
+  QuestSourceInfo,
   QuestTurnInPlace,
   RewardOption,
+  RiddleState,
 } from '../../../types/quests';
 import { QUEST_GATHER_SKILLS, QUEST_POST_INTENTS } from '../../../types/quests';
 
@@ -25,8 +27,10 @@ export interface QuestObjective {
   /** FEAT-218: collect / deliver — how many of the item are in the bag now */
   held?: number | null;
   target_name?: string | null;
-  /** FEAT-219: per-type parameters (UI hints) */
+  /** FEAT-219: per-type parameters (UI hints); FEAT-225: always null for riddles */
   params?: QuestObjectiveParams | null;
+  /** FEAT-225: the public state of a riddle objective (null for other types) */
+  riddle?: RiddleState | null;
 }
 
 export interface QuestRewardItem {
@@ -113,8 +117,9 @@ export interface ActiveQuest {
   ends_at_ms?: number | null;
 }
 
-/** FEAT-219: an active quest with its effective turn-in place (fields are optional on older responses) */
-export type ActiveQuestWithPlace = ActiveQuest & Partial<QuestTurnInPlace>;
+/** FEAT-219: an active quest with its effective turn-in place (fields are optional on older responses);
+ *  FEAT-222: + where a board quest came from */
+export type ActiveQuestWithPlace = ActiveQuest & Partial<QuestTurnInPlace> & QuestSourceInfo;
 
 /** FEAT-219: may this quest be turned in right from the journal? */
 export const canTurnInFromJournal = (quest: ActiveQuestWithPlace): boolean =>
@@ -260,6 +265,7 @@ export const OBJECTIVE_TYPE_LABELS: Record<string, string> = {
   complete_dungeon: 'Пройти подземелье',
   escort_caravan: 'Сопроводить караван',
   deliver_cargo: 'Довезти груз на своём корабле',
+  riddle: 'Загадка',
 };
 
 /**

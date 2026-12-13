@@ -527,11 +527,39 @@ class NpcShopItem(Base):
     updated_at = Column(TIMESTAMP, nullable=True, server_default=func.now(), onupdate=func.now())
 
 
+class QuestBoard(Base):
+    """FEAT-222: a notice board of a location — a second quest source next to NPCs. `access_conditions` =
+    all-of dialogue-condition records ({kind, ...params, not}; NULL = open), `faction_id` /
+    `min_faction_rank_id` = a «faction board» (character-service `factions.id`, no FK)."""
+    __tablename__ = 'quest_boards'
+    __table_args__ = (
+        Index('ix_quest_boards_location', 'location_id', 'sort_order'),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    location_id = Column(BigInteger, ForeignKey('Locations.id', ondelete='CASCADE', name='fk_quest_boards_location'),
+                         nullable=False)
+    name = Column(String(100), nullable=False)
+    description = Column(String(500), nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True, server_default=text("1"))
+    access_conditions = Column(JSON(none_as_null=True), nullable=True)
+    faction_id = Column(Integer, nullable=True)
+    min_faction_rank_id = Column(Integer, nullable=True)
+    sort_order = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
+
+
 class Quest(Base):
     __tablename__ = 'quests'
+    __table_args__ = (
+        Index('ix_quests_board', 'board_id'),  # FEAT-222 (backs fk_quests_board)
+        Index('ix_quests_place_location', 'place_location_id'),  # FEAT-223 (backs fk_quests_place_location)
+        Index('ix_quests_turn_in_board', 'turn_in_board_id'),  # FEAT-223 (backs fk_quests_turn_in_board)
+    )
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
-    npc_id = Column(Integer, nullable=False, index=True)
+    # the giver NPC; FEAT-222: NULL for a board quest (source_type 'board')
+    npc_id = Column(Integer, nullable=True, index=True)
     title = Column(String(255), nullable=False)
     description = Column(Text, nullable=True)
     quest_type = Column(String(50), nullable=False, default='standard', server_default=text("'standard'"))
@@ -564,6 +592,27 @@ class Quest(Base):
     fail_is_final = Column(Boolean, nullable=False, default=False, server_default=text("0"))
     fail_conditions = Column(JSON(none_as_null=True), nullable=True)
     is_party = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    # FEAT-222: source 'npc' (giver = npc_id) | 'board' (board_id; NULL after the board was deleted = «без
+    # источника»), the customer signature of a board note (+ an optional real NPC, link only), the note look
+    # ('plain' | 'wanted' | 'seal', NULL = read-time default) and the wax seal colour
+    source_type = Column(String(10), nullable=False, default='npc', server_default=text("'npc'"))
+    board_id = Column(Integer, ForeignKey('quest_boards.id', ondelete='SET NULL', name='fk_quests_board'),
+                      nullable=True)
+    customer_text = Column(String(120), nullable=True)
+    customer_npc_id = Column(Integer, nullable=True)
+    notice_style = Column(String(10), nullable=True)
+    seal_color = Column(String(10), nullable=True)
+    # FEAT-223: source 'item' (linked items in `quest_source_items`; take the note at accept unless
+    # `consume_source_item` is off) | 'place' (a «находка» at `place_location_id` with `discovery_text`, invisible
+    # until the requirements are met when `discovery_hidden_until_met`). `turn_in_board_id` = the board where
+    # the quest is turned in with turn_in_mode 'board' (NULL = a board quest's own board).
+    consume_source_item = Column(Boolean, nullable=False, default=True, server_default=text("1"))
+    place_location_id = Column(BigInteger, ForeignKey('Locations.id', ondelete='SET NULL',
+                                                      name='fk_quests_place_location'), nullable=True)
+    discovery_text = Column(Text, nullable=True)
+    discovery_hidden_until_met = Column(Boolean, nullable=False, default=True, server_default=text("1"))
+    turn_in_board_id = Column(Integer, ForeignKey('quest_boards.id', ondelete='SET NULL',
+                                                  name='fk_quests_turn_in_board'), nullable=True)
 
     objectives = relationship("QuestObjective", back_populates="quest", cascade="all, delete-orphan")
     # FEAT-219: 0 or 2..6 reward variants, the player picks one at turn-in
@@ -698,6 +747,12 @@ class CharacterQuest(Base):
     fail_checked_at = Column(DateTime, nullable=True)
     party_run_id = Column(BigInteger, ForeignKey('quest_party_runs.id', ondelete='SET NULL', name='fk_cq_party_run'),
                           nullable=True)
+    # FEAT-223: the region anchor of an item quest turned in from the journal (the character's — party: the
+    # leader's — location at accept; no FK, history) and the note read to take it (inventory items.id, no FK)
+    anchor_location_id = Column(BigInteger, nullable=True)
+    source_item_id = Column(Integer, nullable=True)
+    # FEAT-224: the GM assignment the row was taken through (quest_assignments.id; no FK — history)
+    assignment_id = Column(BigInteger, nullable=True)
 
     quest = relationship("Quest")
     progress = relationship("CharacterQuestProgress", back_populates="character_quest", cascade="all, delete-orphan")
@@ -710,7 +765,99 @@ class CharacterQuest(Base):
         Index('ix_cq_party_run', 'party_run_id'),
         Index('ix_cq_char_status_failed', 'character_id', 'status', 'failed_at'),
         Index('ix_cq_status_deadline', 'status', 'deadline_at'),
+        Index('ix_cq_assignment', 'assignment_id'),  # FEAT-224
     )
+
+
+class QuestAssignment(Base):
+    """FEAT-224: a GM gave / offered a quest to a character — the offer AND the audit row (who / whom / what /
+    when / outcome). mode offer | direct; status offered -> accepted | declined | revoked, a refused attempt =
+    failed_to_assign (+ fail_reason). `quest_id` SET NULL + `quest_title` snapshot: the audit outlives the quest.
+    `character_id` = the target (party quest: the leader), `requested_character_id` = the character the GM
+    picked when redirected. User ids / character ids have no FK (convention). The stored generated `open_slot`
+    (1 while 'offered') + UNIQUE(character_id, quest_id, open_slot) = at most one open offer per pair."""
+    __tablename__ = 'quest_assignments'
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='SET NULL', name='fk_qa_quest'), nullable=True)
+    quest_title = Column(String(255), nullable=False)
+    character_id = Column(Integer, nullable=False)
+    requested_character_id = Column(Integer, nullable=True)
+    mode = Column(String(10), nullable=False, default='offer', server_default=text("'offer'"))
+    ignore_requirements = Column(Boolean, nullable=False, default=False, server_default=text('0'))
+    message = Column(String(500), nullable=True)
+    status = Column(String(20), nullable=False, default='offered', server_default=text("'offered'"))
+    fail_reason = Column(String(255), nullable=True)
+    character_quest_id = Column(BigInteger, nullable=True)
+    assigned_by_user_id = Column(Integer, nullable=False)
+    revoked_by_user_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False)
+    responded_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)
+    open_slot = Column(
+        SmallInteger().with_variant(TINYINT(), "mysql"),
+        Computed("CASE WHEN status = 'offered' THEN 1 ELSE NULL END", persisted=True),
+        nullable=True,
+    )
+
+    __table_args__ = (
+        UniqueConstraint('character_id', 'quest_id', 'open_slot', name='uq_quest_assignments_open'),
+        Index('ix_qa_character_status', 'character_id', 'status'),
+        Index('ix_qa_quest', 'quest_id'),
+        Index('ix_qa_created', 'created_at'),
+    )
+
+
+class QuestSourceItem(Base):
+    """FEAT-223: an item that opens an item-source quest (one item -> at most one quest; a quest -> 1..20 items).
+    `item_id` = inventory-service `items.id`, no FK (cross-service convention)."""
+    __tablename__ = 'quest_source_items'
+    __table_args__ = (
+        UniqueConstraint('item_id', name='uq_quest_source_items_item'),
+        Index('ix_quest_source_items_quest', 'quest_id'),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_quest_source_items_quest'),
+                      nullable=False)
+    item_id = Column(Integer, nullable=False)
+
+
+class CharacterQuestDiscovery(Base):
+    """FEAT-223: per-character state of a place quest («находка»): the one «вы что-то заметили» push
+    (`notified_at`, claimed once ever) and «Пройти мимо» (`dismissed_at`, cleared on the next arrival)."""
+    __tablename__ = 'character_quest_discoveries'
+    __table_args__ = (
+        Index('ix_cqd_quest', 'quest_id'),
+    )
+
+    character_id = Column(Integer, primary_key=True, autoincrement=False)
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_cqd_quest'),
+                      primary_key=True, autoincrement=False)
+    notified_at = Column(DateTime, nullable=True)
+    dismissed_at = Column(DateTime, nullable=True)
+
+
+class QuestItemTake(Base):
+    """FEAT-223 D7: item-loss safety ledger of «take the note, then accept». status taking | not_taken |
+    accepted | refunded | refund_failed. The inventory keys are `quest_item_take:{op_key}` /
+    `quest_item_refund:{op_key}` (exactly-once). No FK to quests: the record outlives a deleted quest."""
+    __tablename__ = 'quest_item_takes'
+    __table_args__ = (
+        UniqueConstraint('op_key', name='uq_quest_item_takes_op_key'),
+        Index('ix_qit_character_status', 'character_id', 'status'),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    op_key = Column(CLAIM_KEY_TYPE, nullable=False, default=lambda: str(uuid.uuid4()))
+    character_id = Column(Integer, nullable=False)
+    quest_id = Column(BigInteger, nullable=False)
+    item_id = Column(Integer, nullable=False)
+    status = Column(String(20), nullable=False, default='taking', server_default=text("'taking'"))
+    character_quest_id = Column(BigInteger, nullable=True)
+    last_error = Column(String(255), nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
+    updated_at = Column(TIMESTAMP, nullable=True)
 
 
 class QuestPartyRun(Base):
@@ -763,6 +910,9 @@ class CharacterQuestProgress(Base):
     objective_id = Column(BigInteger, ForeignKey('quest_objectives.id', ondelete='CASCADE'), nullable=False)
     current_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
     is_completed = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    # FEAT-225: `riddle` objectives — answers spent (a party run counts on its lowest row) + the last claim
+    attempts_used = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    last_attempt_at = Column(DateTime, nullable=True)
 
     character_quest = relationship("CharacterQuest", back_populates="progress")
     objective = relationship("QuestObjective")

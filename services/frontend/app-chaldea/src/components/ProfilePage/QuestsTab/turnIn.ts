@@ -1,5 +1,5 @@
 // FEAT-219 — the one way the player turns a quest in (journal, NPC quest board, NPC dialogue).
-// POST /locations/quests/{id}/complete {character_id, npc_id?, reward_option_id?}
+// POST /locations/quests/{id}/complete {character_id, npc_id?, board_id?, reward_option_id?}
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { BASE_URL } from '../../../api/api';
@@ -11,6 +11,8 @@ export interface TurnInRequest {
   characterId: number;
   /** The NPC the quest is handed in at (NPC-mode quests) */
   npcId?: number | null;
+  /** FEAT-222: the board the quest is handed in at (board-mode quests) */
+  boardId?: number | null;
   /** The picked reward variant (quests with reward options) */
   optionId?: number | null;
 }
@@ -19,10 +21,12 @@ export const turnInQuest = async ({
   questId,
   characterId,
   npcId,
+  boardId,
   optionId,
 }: TurnInRequest): Promise<QuestCompleteResult> => {
   const body: Record<string, number> = { character_id: characterId };
   if (npcId != null) body.npc_id = npcId;
+  if (boardId != null) body.board_id = boardId;
   if (optionId != null) body.reward_option_id = optionId;
   const res = await axios.post<QuestCompleteResult>(
     `${BASE_URL}/locations/quests/${questId}/complete`,
@@ -39,6 +43,8 @@ export const turnInQuest = async ({
  * FEAT-220: 400 «Задание ещё не завершено: текущий этап «S»», 409 when the stage changed meanwhile.
  * FEAT-221: 409 «Время на задание вышло», 409 «Задание провалено: …», 409 «Задание уже сдано»,
  * 403 «Групповое задание сдаёт лидер отряда».
+ * FEAT-222: 409 «Сдать это задание можно на доске «X» (Локация)», 403 «Вы не у этой доски» /
+ * «Нужен пост-намерение «Изучить доску»…».
  */
 export const turnInErrorMessage = (err: unknown): string =>
   apiErrorMessage(err, 'Не удалось сдать задание');

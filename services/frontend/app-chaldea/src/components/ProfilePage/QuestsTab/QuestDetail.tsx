@@ -7,13 +7,14 @@
 import { useState } from 'react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, Check, ChevronDown, Coins, Crown, Flag, GitFork, MapPin, MessageCircle, Scroll, Star, Users, X } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, Coins, Crown, Feather, Flag, GitFork, MapPin, MessageCircle, Scroll, Star, Users, X } from 'lucide-react';
 import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
 import SectionHeader from '../shared/SectionHeader';
 import GoldIconFrame from '../shared/GoldIconFrame';
 import LoadingState from '../shared/LoadingState';
 import ProgressBar from '../shared/ProgressBar';
 import QuestTimer from './QuestTimer';
+import RiddleAnswerForm from './RiddleAnswerForm';
 import {
   type ActiveQuestWithPlace,
   type QuestObjective,
@@ -29,6 +30,7 @@ import {
   objectiveHint,
   rewardItemName,
 } from './questModel';
+import { questFoundSourceText, questGmText } from '../../../types/quests';
 
 /** FEAT-218: the counter of one objective — collect counts what is in the bag right now. */
 const objectiveCounter = (obj: QuestObjective): string => {
@@ -46,6 +48,8 @@ interface QuestDetailProps {
   onAbandon: () => void;
   /** FEAT-221: the timer hit zero — re-fetch the journal */
   onExpire?: () => void;
+  /** FEAT-225: the journal owner — riddle objectives get an answer box */
+  characterId?: number;
 }
 
 const QuestDetail = ({
@@ -55,6 +59,7 @@ const QuestDetail = ({
   onComplete,
   onAbandon,
   onExpire,
+  characterId,
 }: QuestDetailProps) => {
   const complete = isQuestComplete(quest);
   const typeLabel = QUEST_TYPE_LABELS[quest.quest_type] ?? quest.quest_type;
@@ -67,6 +72,15 @@ const QuestDetail = ({
   // FEAT-219: NPC-mode quests are handed in at that NPC (in the dialogue / on its quest board)
   const fromJournal = canTurnInFromJournal(quest);
   const atNpc = quest.turn_in_mode === 'npc' && !fromJournal;
+  // FEAT-222: board-mode quests are handed in at their notice board (with an «Изучить доску» post)
+  const atBoard = quest.turn_in_mode === 'board' && !fromJournal;
+  const boardLabel = quest.turn_in_board_name ? `«${quest.turn_in_board_name}»` : '';
+  // FEAT-222: where a board quest was taken — «Доска «X» (Локация)» + the customer signature
+  const fromBoard = quest.source_type === 'board';
+  // FEAT-223: «Найдено: записка «X»» / «Найдено в локации «Y»»
+  const foundText = questFoundSourceText(quest);
+  // FEAT-224: given by a GM — «Выдано: Летописец» (+ the GM's message); the moderator is never named
+  const gmText = questGmText(quest);
   const npcLabel = quest.turn_in_npc_name ? `«${quest.turn_in_npc_name}»` : '';
   const rewardOptions = [...(quest.reward_options ?? [])].sort(
     (a, b) => a.sort_order - b.sort_order || a.id - b.id,
@@ -124,6 +138,51 @@ const QuestDetail = ({
       <div className="flex-1 min-h-0 lg:overflow-y-auto gold-scrollbar-wide p-4 lg:p-5 flex flex-col gap-6">
         {/* FEAT-221: time left */}
         {quest.ends_at_ms != null && <QuestTimer quest={quest} variant="block" onExpire={onExpire} />}
+
+        {/* FEAT-222: a quest taken from a notice board */}
+        {fromBoard && (quest.board_name || quest.customer_text) && (
+          <p className="flex items-start gap-1.5 text-xs leading-snug text-white/55 break-words -mb-3">
+            <Scroll size={13} strokeWidth={1.8} className="text-gold/70 shrink-0 mt-px" />
+            <span className="min-w-0">
+              {quest.board_name ? `С доски «${quest.board_name}»` : 'С доски объявлений'}
+              {quest.board_location_name ? ` (${quest.board_location_name})` : ''}
+              {quest.customer_text ? ` · заказчик: ${quest.customer_text}` : ''}
+            </span>
+          </p>
+        )}
+
+        {/* FEAT-223: a quest found in a note or at a place */}
+        {foundText && (
+          <p className="flex items-start gap-1.5 text-xs leading-snug text-white/55 break-words -mb-3">
+            <Scroll size={13} strokeWidth={1.8} className="text-gold/70 shrink-0 mt-px" />
+            <span className="min-w-0">
+              {foundText}
+              {quest.source_type === 'place' && quest.source_location_id != null && (
+                <>
+                  {' · '}
+                  <Link to={`/location/${quest.source_location_id}`} className="site-link">
+                    перейти
+                  </Link>
+                </>
+              )}
+            </span>
+          </p>
+        )}
+
+        {/* FEAT-224: a quest given by a GM (personal quests show only this line) */}
+        {gmText && (
+          <div className="flex flex-col gap-1.5 -mb-3 min-w-0">
+            <p className="flex items-start gap-1.5 text-xs leading-snug text-white/55 break-words">
+              <Feather size={13} strokeWidth={1.8} className="text-gold/70 shrink-0 mt-px" />
+              <span className="min-w-0">{gmText}</span>
+            </p>
+            {quest.gm_message && (
+              <p className="pl-3 border-l border-gold/30 text-[13px] italic leading-relaxed text-gold-light/85 whitespace-pre-wrap break-words">
+                {quest.gm_message}
+              </p>
+            )}
+          </div>
+        )}
 
         <p className="text-sm leading-relaxed text-white/70">{quest.description}</p>
 
@@ -315,6 +374,17 @@ const QuestDetail = ({
                   {objectiveHint(obj) && (
                     <span className="text-[11px] text-white/45 pl-[21px] break-words">{objectiveHint(obj)}</span>
                   )}
+                  {/* FEAT-225: the riddle answer box (the journal refreshes through QUEST_UPDATED_EVENT) */}
+                  {obj.objective_type === 'riddle' && !done && obj.riddle && characterId != null && (
+                    <div className="pl-[21px] min-w-0">
+                      <RiddleAnswerForm
+                        characterId={characterId}
+                        characterQuestId={quest.id}
+                        objectiveId={obj.objective_id}
+                        state={obj.riddle}
+                      />
+                    </div>
+                  )}
                   {obj.objective_type === 'deliver' && !done && obj.held != null && (
                     <span className="text-[11px] text-white/50 pl-[21px]">
                       Отнесите НПС — в сумке: {obj.held} из {obj.target_count}
@@ -413,6 +483,29 @@ const QuestDetail = ({
               </span>
               <span className="text-white/55 text-xs">
                 Поговорите с ним — нужен пост-намерение «Диалог с НПС».
+              </span>
+              {quest.turn_in_location_id != null && (
+                <Link
+                  to={`/location/${quest.turn_in_location_id}`}
+                  className="site-link text-xs self-start"
+                >
+                  Перейти в локацию
+                </Link>
+              )}
+            </div>
+          </div>
+        )}
+
+        {atBoard && (
+          <div className="flex items-start gap-2.5 p-3 rounded-[10px] border border-gold/25 bg-gold/[0.05]">
+            <MapPin size={16} strokeWidth={1.8} className="text-gold shrink-0 mt-0.5" />
+            <div className="flex flex-col gap-1 min-w-0 text-[13px] leading-snug">
+              <span className="text-gold-light break-words">
+                Сдать на доске {boardLabel}
+                {quest.turn_in_location_name ? ` (${quest.turn_in_location_name})` : ''}
+              </span>
+              <span className="text-white/55 text-xs">
+                Подойдите к доске — нужен пост-намерение «Изучить доску» в этой локации.
               </span>
               {quest.turn_in_location_id != null && (
                 <Link

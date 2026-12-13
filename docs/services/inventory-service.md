@@ -55,6 +55,7 @@ inventory-service/app/
 | PUT | `/inventory/items/{id}` | Обновить предмет (FEAT-165: настройки переработки, переставшие подходить к подкатегории предмета, удаляются в той же транзакции — и как у сырья, и как у результата); FEAT-168: `effects` / `damage_entries` заменяются целиком, но только если клиент их прислал) |
 | GET / PUT | `/inventory/admin/items/{id}/conversions` | FEAT-165: настройки переработки сырья (`items:read` / `items:update`), PUT заменяет весь набор |
 | GET | `/inventory/admin/items` | **FEAT-210:** весь каталог тонкими строками `ItemAdminListRow` (`id, name, image, item_type, item_rarity, item_level, armor_subclass, weapon_subclass, resource_subcategory, admin_ready, admin_ready_at, admin_ready_by`), по id, без связей; `items:read`. Объявлен **до** `GET /{character_id}/items`, иначе `admin` ловится как `character_id` (422) |
+| PUT | `/inventory/admin/items/{id}/read-pages` | **FEAT-225** (заменил FEAT-223 `/read-text`): страницы для чтения у предмета («Прочитать», записка/книга задания), тело `{read_pages: [{title: str \| null, text: str}] \| null}` (≤50 страниц × ≤3000 знаков, заголовок ≤120; null / [] / только пустые страницы — убрать; лишние поля — 422), `items:update`; ответ `{item_id, read_pages, has_read_text}`; 404 «Предмет не найден». См. «Текст для чтения» |
 | PUT | `/inventory/admin/items/{id}/ready` | **FEAT-210:** отметка «Готов», тело `{ready: bool}` (лишние поля — 422), `items:update`; ответ `ItemReadyResponse {id, admin_ready, admin_ready_at, admin_ready_by}`; 404 «Предмет не найден». Идемпотентно: повторное `true` не меняет кто/когда, `false` обнуляет всё |
 | DELETE | `/inventory/items/{id}` | Удалить предмет |
 | GET | `/inventory/{id}/items?item_type=gathering_tool&category=pickaxe` | Фильтр по типу + tool_category (FEAT-128, для модалки выбора инструмента) |
@@ -161,6 +162,7 @@ FEAT-171 §3.4 D9).
 - **Восстановление**: health/energy/mana/stamina_recovery
 - **Крит**: critical_hit_chance_modifier, critical_damage_modifier
 - **fast_slot_bonus** - доп. быстрые слоты от предмета
+- **read_pages** (FEAT-225, миграция 040; заменил `read_text` FEAT-223): JSON NULL, страницы для чтения `[{title, text}]`; наружу — только флаг `has_read_text` (см. «Текст для чтения»)
 - **is_stolen / bale_group** (FEAT-211, миграция 037): краденый тюк каравана и его группа товаров; только чтение (см. «Краденые тюки каравана»)
 - **buff_type / buff_value / buff_duration_minutes** — книги опыта, **устаревшая одиночная форма**. FEAT-168: `buff_type` больше не свободная строка, а белый список из 8 типов (см. «Книги опыта»); всё остальное → 422. FEAT-168 #6: настоящий источник — таблица `item_xp_buffs`, эти колонки читаются только у предметов без строк в ней
 - **consumable_action / coating_turns / coating_bonus_damage** (FEAT-168, миграция 024, все nullable): как расходник применяется в бою — NULL/`instant`, `weapon_coating` (яд на оружие, тогда `coating_turns` 1..50 и `coating_bonus_damage` 0..10000 обязательны), `cleanse`. VARCHAR, а не ENUM: изменение ENUM блокирует таблицу `items` (грабли FEAT-165)
@@ -338,7 +340,35 @@ FEAT-171 §3.4 D9).
   Повтор с тем же ключом → 200, `replayed: true`, `taken` — то, что забрали в первый раз, ничего не списывается.
   Ключ от выдачи / другого персонажа → 409. Ключи вызывающих: `quest_collect:cq:{cq_id}`, `quest_deliver:cqp:{progress_id}`.
 - Событие `collect` в locations-service из `_add_item_to_inventory_core` удалено (см. «HTTP (исходящие)»).
+- Ключ проверяется **до** подсчёта сумки: повтор того же ключа после того, как предмет уже ушёл, — 200 `replayed: true`, а не 409 нехватки
+  (на это опирается повторная попытка возврата записки в locations-service, FEAT-223 D7; тест `tests/test_item_read_text.py`).
 - Тесты: `tests/test_item_op_receipts.py`.
+
+## Текст для чтения — страницы (FEAT-223 → FEAT-225, миграции 039/040)
+
+- **Миграция `039_item_read_text`** (FEAT-223, revises `038_item_op_receipts`): добавляла `items.read_text TEXT NULL`.
+- **Миграция `040_item_read_pages`** (FEAT-225, revises `039_item_read_text`): `items.read_pages JSON NULL` =
+  `[{"title": str | null, "text": str}]`. Перенос: каждый непустой `read_text` → книга из одной страницы; текст длиннее
+  3000 знаков режется на несколько страниц (по последней пустой строке / переносу / пробелу до 3000, иначе жёстко).
+  Затем `read_text` **удаляется** (FEAT-223 на прод не выкатывался). Откат: вернуть `read_text TEXT`, заполнить
+  склейкой страниц (`заголовок\n\nтекст`, страницы через пустую строку, обрезка до 5000), удалить `read_pages`.
+  Только TEXT/JSON, ENUM не трогается; каждый шаг идемпотентен (проверка колонок). Помощники `split_read_text`,
+  `text_to_pages`, `pages_to_text` — в самом файле миграции.
+- Модель: `read_pages = Column(JSON(none_as_null=True))` — очищенная книга хранится как SQL NULL, а не JSON `null`.
+  Свойство `has_read_text` = есть хотя бы одна страница с текстом (имя флага сохранено ради совместимости).
+- **Правила (D2, `schemas.normalize_read_pages`):** заголовок и текст обрезаются по краям, пустой заголовок → null;
+  страница без заголовка и текста выбрасывается; заголовок без текста → 422 «Страница N: нет текста»; лимиты
+  `READ_PAGES_MAX = 50` («Не больше 50 страниц»), `READ_PAGE_TEXT_MAX = 3000` («Страница N: текст длиннее 3000 символов»),
+  `READ_PAGE_TITLE_MAX = 120` («Страница N: заголовок длиннее 120 символов»); ничего не осталось → null.
+  Порядок страниц сохраняется. Текст хранится как есть (HTML не экранируется) — клиент выводит его простым текстом.
+- Пишется формой предмета (`ItemCreate.read_pages`; частичный PUT без ключа страницы сохраняет, явный null / [] —
+  очищает) и узким маршрутом `PUT /inventory/admin/items/{id}/read-pages` (`items:update`, `ItemReadPagesUpdate`,
+  `extra = forbid`) для редактора заданий. Старый ключ `read_text` в форме предмета больше не поле (игнорируется).
+- **Секрет:** в публичных/внутренних телах `Item` (`GET /inventory/items`, `GET /inventory/{cid}/items`, `GET /inventory/internal/items/{id}`, …)
+  только `has_read_text: bool`. Страницы — в `ItemAdminRead` (= `Item` + `read_pages`): ответы
+  `GET /inventory/admin/items/{id}`, `POST /inventory/items`, `PUT /inventory/items/{id}`, и в locations-service
+  (`GET /locations/quests/items/{item_id}/read` — только держателю предмета, читает `items.read_pages` SQL-ем).
+- Тесты: `tests/test_item_read_text.py` (страницы, маршрут, миграции 039/040).
 
 ## Походный рюкзак (FEAT-178, миграция 028)
 

@@ -720,6 +720,54 @@ is Cormorant Garamond.
   (`pages/ArchivePage/ArchiveArticlePage.tsx`) keep their own richer, texture-layered
   parchment — that treatment is deliberately page-specific and is not part of the system.
 
+### Quest notice board (FEAT-222)
+
+The location's notice board (`LocationPage/QuestBoardModal/`) is an in-world object, so it
+extends this section: a wooden board with parchment notes pinned to it.
+
+| Class | What it does |
+|-------|--------------|
+| `wax-seal-red` / `-black` / `-green` / `-blue` / `-gold` / `-purple` | Colour modifiers of `wax-seal` (red = the base look; gold uses ink text). The colour of a quest seal comes from the closed palette `QUEST_SEAL_COLORS` and reaches the DOM **only through a whitelist map** — never interpolate a server value into a class name. |
+| `wax-seal-sm` | Small seal for a note: 36px (40px from `sm:`). Combine: `wax-seal wax-seal-sm wax-seal-blue`. |
+| `wood-board` | The board itself: planks, grain and tone in layered gradients, dark frame, inner shadow. CSS-only (no wood bitmap). Put notes on it with ordinary flex/grid. |
+| `board-note` | A parchment notice: `paper.png` multiplied over a parchment gradient, ink text, serif, lift shadow (stronger on hover). It is a `book-page` twin for small pinned sheets — don't nest `book-page` in it. Rotation and width are set by the component (deterministic per quest, −3°..3°; **no rotation below `sm`** where the notes are a single-column stack). |
+| `board-note-wanted` | «Разыскивается» poster: yellowed paper and an inset ink frame. Pair with `board-note`. |
+| `board-note-pin` | The nail a plain note hangs on (absolute, top centre of a `board-note`). |
+
+```tsx
+<div className="wood-board rounded-card p-3 sm:p-5 flex flex-col sm:flex-row sm:flex-wrap gap-4">
+  <button className="board-note p-4 pt-6 sm:w-56" style={{ transform: 'rotate(-2deg)' }}>
+    <span className="board-note-pin" />
+    <span className="lore-heading text-lg">Волки задрали овец</span>
+  </button>
+  <button className="board-note p-4 sm:w-56">
+    <span className="wax-seal wax-seal-sm wax-seal-blue absolute -top-3 right-3" />
+    …
+  </button>
+</div>
+```
+
+Markers on notes use the `lore-badge` family («Срочно» = `lore-badge-danger`, «Для отряда» =
+`lore-badge-warn`). The opened note keeps the parchment only for the in-world text
+(customer, title, description, objectives); rewards, labels and buttons go below it in the
+dark UI, so `QuestRewardChips` and the dark chips never land on paper.
+
+### Book pager (FEAT-225)
+
+A readable item with several pages (`InventoryTab/ItemReadModal.tsx`) is a book read **one page at a
+time on every screen** — no two-page spread, so `book-page-gutter` stays unused. No new CSS class:
+
+- One `book-page` sheet per page: the item image + `lore-heading` title + `lore-divider` on the first
+  page only, then the optional page title (`lore-heading`, smaller) and `lore-body whitespace-pre-wrap`.
+  A small centred `— N —` in `text-ink-muted` closes a page of a multi-page book.
+- Page change = framer-motion fade + 24px slide in the turning direction (`AnimatePresence mode="wait"`).
+- The pager lives in the dark UI, in the `ModalShell` footer: «‹ Назад» · `N / M` · «Вперёд ›»
+  (labels hidden below `sm`, chevrons stay; ≥40px touch targets). ←/→ turn pages unless focus is in a
+  text field or another dialog is open on top; a horizontal touch swipe (> 50px, more X than Y) turns too.
+- In-world text stays on paper; the quest card and riddle answer boxes (`QuestsTab/RiddleAnswerForm`)
+  sit **under the last page** in the dark UI, with a «Задание» footer button jumping there.
+- A one-page item shows no pager and looks like the old note.
+
 ---
 
 ## 17. Field Hints (FEAT-154)

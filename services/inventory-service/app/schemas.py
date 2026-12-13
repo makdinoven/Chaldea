@@ -678,6 +678,67 @@ class ItemBase(BaseModel):
     vul_damning_modifier: Optional[float] = None
 
 
+# FEAT-225 (was FEAT-223 `read_text`): item read pages («Прочитать», a book).
+# Stored in `items.read_pages` JSON as [{"title": str | None, "text": str}].
+READ_PAGES_MAX = 50
+READ_PAGE_TEXT_MAX = 3000
+READ_PAGE_TITLE_MAX = 120
+MSG_READ_PAGES_TOO_MANY = f"Не больше {READ_PAGES_MAX} страниц"
+
+
+class ReadPageIn(BaseModel):
+    """One page of an item's read text. `text` defaults to "" so a page that
+    has only a title gets the Russian «нет текста» error, not a pydantic one."""
+    title: Optional[str] = None
+    text: str = ""
+
+
+class ReadPageOut(BaseModel):
+    title: Optional[str] = None
+    text: str
+
+
+def _page_field(page, key):
+    if isinstance(page, dict):
+        return page.get(key)
+    return getattr(page, key, None)
+
+
+def check_read_pages_count(value):
+    """Pre-check before parsing every page: a 10 000-entry list is refused cheaply."""
+    if isinstance(value, (list, tuple)) and len(value) > READ_PAGES_MAX:
+        raise ValueError(MSG_READ_PAGES_TOO_MANY)
+    return value
+
+
+def normalize_read_pages(value) -> Optional[List[dict]]:
+    """FEAT-225 D2: None → None; per page strip title (blank → None) and text;
+    a page with neither title nor text is dropped; a title without text →
+    ValueError «Страница N: нет текста»; limits → Russian ValueError with the
+    1-based page number; nothing left → None.
+
+    Pages are stored verbatim otherwise (plain text, the client never renders HTML).
+    """
+    if value is None:
+        return None
+    if len(value) > READ_PAGES_MAX:
+        raise ValueError(MSG_READ_PAGES_TOO_MANY)
+    pages: List[dict] = []
+    for number, page in enumerate(value, start=1):
+        title = (_page_field(page, "title") or "").strip() or None
+        text = (_page_field(page, "text") or "").strip()
+        if not text:
+            if title is None:
+                continue
+            raise ValueError(f"Страница {number}: нет текста")
+        if title is not None and len(title) > READ_PAGE_TITLE_MAX:
+            raise ValueError(f"Страница {number}: заголовок длиннее {READ_PAGE_TITLE_MAX} символов")
+        if len(text) > READ_PAGE_TEXT_MAX:
+            raise ValueError(f"Страница {number}: текст длиннее {READ_PAGE_TEXT_MAX} символов")
+        pages.append({"title": title, "text": text})
+    return pages or None
+
+
 class ItemCreate(ItemBase):
     """
     Схема для создания/обновления предмета.
@@ -691,6 +752,18 @@ class ItemCreate(ItemBase):
     damage_entries: List[ItemDamageIn] = []
     # FEAT-168 #6: nested XP acceleration rows. Replace-all semantics on update.
     xp_buffs: List[ItemXpBuffIn] = []
+    # FEAT-225: pages read from the item (admin-only body, see ItemAdminRead).
+    # Partial PUT keeps the stored pages when the key is not sent; explicit
+    # null / [] clears them.
+    read_pages: Optional[List[ReadPageIn]] = None
+
+    @validator("read_pages", pre=True)
+    def _check_read_pages_count(cls, value):
+        return check_read_pages_count(value)
+
+    @validator("read_pages")
+    def _normalize_read_pages(cls, value):
+        return normalize_read_pages(value)
 
     @root_validator
     def _validate_xp_buffs(cls, values):
@@ -970,9 +1043,40 @@ class Item(ItemBase):
     # FEAT-211: read-only stolen-bale marks (set by migration, not in ItemCreate)
     is_stolen: bool = False
     bale_group: Optional[str] = None
+    # FEAT-223/225: only the flag — the pages are a lore spoiler and these
+    # bodies are public (`GET /items`, `GET /{character_id}/items`).
+    has_read_text: bool = False
 
     class Config:
         orm_mode = True
+
+
+class ItemAdminRead(Item):
+    """Item body for the item editor (`items:read` / `items:create` / `items:update`):
+    `Item` + the read pages (FEAT-225; FEAT-223 had a single `read_text`)."""
+    read_pages: Optional[List[ReadPageOut]] = None
+
+
+class ItemReadPagesUpdate(BaseModel):
+    """`PUT /inventory/admin/items/{id}/read-pages` — null / [] / only blank pages clear."""
+    read_pages: Optional[List[ReadPageIn]] = None
+
+    @validator("read_pages", pre=True)
+    def _check_count(cls, value):
+        return check_read_pages_count(value)
+
+    @validator("read_pages")
+    def _normalize(cls, value):
+        return normalize_read_pages(value)
+
+    class Config:
+        extra = "forbid"
+
+
+class ItemReadPagesResponse(BaseModel):
+    item_id: int
+    read_pages: Optional[List[ReadPageOut]] = None
+    has_read_text: bool = False
 
 # -----------------------------------------------------------------------------
 # 3. Схемы для операций с инвентарём

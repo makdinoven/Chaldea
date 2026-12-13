@@ -2,6 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import useDebounce from '../../../../hooks/useDebounce';
 import { searchLocations } from '../../../../api/startingPoints';
+import {
+  lookupAssignCharacters,
+  searchAssignCharacters,
+  type AssignCharacterOption,
+} from '../../../../api/questAssignmentsAdmin';
 
 /*
   Pickers for the dungeon admin: an item, a mob or a location is found by its
@@ -15,7 +20,17 @@ export interface Option {
   sub?: string;
 }
 
-export type Kind = 'item' | 'mob' | 'location' | 'npc' | 'quest' | 'district' | 'skill' | 'region' | 'dungeon';
+export type Kind =
+  | 'item'
+  | 'mob'
+  | 'location'
+  | 'npc'
+  | 'quest'
+  | 'district'
+  | 'skill'
+  | 'region'
+  | 'dungeon'
+  | 'character';
 
 const TIER_LABELS: Record<string, string> = { normal: 'обычный', elite: 'элитный', boss: 'босс' };
 const SEARCH_LIMIT = 20;
@@ -24,7 +39,7 @@ const BULK_MAX = 100;
 // Names already looked up, for every picker on the page.
 const known: Record<Kind, Map<number, Option>> = {
   item: new Map(), mob: new Map(), location: new Map(), npc: new Map(), quest: new Map(), district: new Map(),
-  skill: new Map(), region: new Map(), dungeon: new Map(),
+  skill: new Map(), region: new Map(), dungeon: new Map(), character: new Map(),
 };
 const remember = (kind: Kind, options: Option[]) => options.forEach((o) => known[kind].set(o.id, o));
 
@@ -58,7 +73,8 @@ interface NpcRow {
 interface QuestRow {
   id: number;
   title: string;
-  npc_id: number;
+  npc_id: number | null;
+  source_type?: string;
 }
 
 const npcOption = (n: NpcRow): Option => ({
@@ -78,7 +94,12 @@ const skillOption = (sk: SkillRow): Option => ({
   label: sk.name,
   sub: [`#${sk.id}`, sk.skill_type, sk.is_mob_skill ? 'навык моба' : null].filter(Boolean).join(' · '),
 });
-const questOption = (q: QuestRow): Option => ({ id: q.id, label: q.title, sub: `#${q.id} · НПС #${q.npc_id}` });
+const questOption = (q: QuestRow): Option => ({
+  id: q.id,
+  label: q.title,
+  // FEAT-222..224: board / item / place / personal quests have no giver NPC
+  sub: q.npc_id ? `#${q.id} · НПС #${q.npc_id}` : `#${q.id}${q.source_type === 'personal' ? ' · персональное' : ''}`,
+});
 
 // The admin quest list has no search: it is loaded once and filtered here.
 let questCache: Promise<Option[]> | null = null;
@@ -159,6 +180,13 @@ const allDungeons = (): Promise<Option[]> => {
   return dungeonCache;
 };
 
+// FEAT-224: player characters for a GM assignment (`quests:assign` search of locations-service).
+const characterOption = (c: AssignCharacterOption): Option => ({
+  id: c.id,
+  label: c.name || `#${c.id}`,
+  sub: [`#${c.id}`, c.level != null ? `ур. ${c.level}` : null, c.location_name].filter(Boolean).join(' · '),
+});
+
 const filterCached = async (all: Promise<Option[]>, q: string): Promise<Option[]> => {
   const needle = q.trim().toLowerCase();
   return (await all).filter((o) => String(o.id) === needle || o.label.toLowerCase().includes(needle)).slice(0, SEARCH_LIMIT);
@@ -228,6 +256,7 @@ const search: Record<Kind, (q: string) => Promise<Option[]>> = {
   },
   region: (q) => filterCached(allRegions(), q),
   dungeon: (q) => filterCached(allDungeons(), q),
+  character: async (q) => (await searchAssignCharacters(q.trim())).map(characterOption),
 };
 
 /** Names for ids picked earlier (saved configs come with ids only). */
@@ -257,6 +286,13 @@ const lookup: Record<Kind, (ids: number[]) => Promise<Option[]>> = {
   district: async (ids) => (await allDistricts()).filter((o) => ids.includes(o.id)),
   region: async (ids) => (await allRegions()).filter((o) => ids.includes(o.id)),
   dungeon: async (ids) => (await allDungeons()).filter((o) => ids.includes(o.id)),
+  character: async (ids) => {
+    const out: Option[] = [];
+    for (let i = 0; i < ids.length; i += BULK_MAX) {
+      out.push(...(await lookupAssignCharacters(ids.slice(i, i + BULK_MAX))).map(characterOption));
+    }
+    return out;
+  },
   skill: async (ids) =>
     (await Promise.all(
       ids.map((id) => axios.get<SkillRow>(`/skills/admin/skills/${id}`).then(({ data }) => skillOption(data)).catch(() => null)),
@@ -298,6 +334,7 @@ const PLACEHOLDERS: Record<Kind, string> = {
   skill: 'Навык: название или id',
   region: 'Регион: название или id',
   dungeon: 'Подземелье: название или id',
+  character: 'Персонаж: имя или id',
 };
 
 /** A search box with a list of what it found; picking one hands its id over. */

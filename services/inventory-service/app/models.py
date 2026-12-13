@@ -116,6 +116,21 @@ class Items(Base):
     is_stolen = Column(Boolean, nullable=False, default=False, server_default="0")
     # Goods group code the bale stands for (VARCHAR, not ENUM — no table lock)
     bale_group = Column(String(32), nullable=True)
+    # FEAT-225 (FEAT-223 had a single `read_text`): pages read from the item
+    # («Прочитать», a note or a book opening a quest) —
+    # [{"title": str | None, "text": str}], validated by schemas.normalize_read_pages.
+    # A lore spoiler: never in public/internal item bodies — those carry only
+    # `has_read_text`; the pages go out through the admin item read and the
+    # locations-service read endpoint (holder of the item only). JSON, not ENUM.
+    # none_as_null: Python None is stored as SQL NULL, not the JSON literal 'null'.
+    read_pages = Column(JSON(none_as_null=True), nullable=True)
+
+    @property
+    def has_read_text(self) -> bool:
+        return any(
+            isinstance(page, dict) and isinstance(page.get("text"), str) and page["text"].strip()
+            for page in (self.read_pages if isinstance(self.read_pages, list) else [])
+        )
 
     # FEAT-168: how a consumable is used in battle.
     # NULL / 'instant' — applied immediately; 'weapon_coating' — poison on the

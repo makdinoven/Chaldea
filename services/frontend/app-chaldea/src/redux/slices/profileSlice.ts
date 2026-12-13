@@ -59,6 +59,8 @@ export interface ItemData {
   is_food?: boolean;
   /** «Скрывает личность» (FEAT-199/201): head gear only; older payloads may omit it */
   is_mask?: boolean;
+  /** FEAT-223: the item has its own text to read (the text itself comes only from the read route) */
+  has_read_text?: boolean;
   /**
    * Battle configuration (FEAT-168). Every field is optional: an item payload
    * from before the feature — or any non-consumable — simply omits them.

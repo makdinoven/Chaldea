@@ -7,11 +7,11 @@ import { useAppSelector } from '../../../redux/store';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
 import useQuestTurnIn from '../../ProfilePage/QuestsTab/useQuestTurnIn';
-import { AlertTriangle, Crown, Hourglass, Lock, RotateCcw, Users, XCircle } from 'lucide-react';
+import { AlertTriangle, Hourglass, Lock, RotateCcw, Users, XCircle } from 'lucide-react';
+import { type PartyAcceptOutcome, QuestPartyConfirmModal, QuestPartyResultModal } from './QuestPartyDialogs';
 import {
   type QuestAcceptResponse,
   type QuestFailConditionView,
-  type QuestPartyAcceptResult,
   type QuestPlayerStatus,
   type QuestRequirement,
   type QuestTurnInMode,
@@ -107,7 +107,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
   const [turnIns, setTurnIns] = useState<TurnInOffer[]>([]);
   // FEAT-221: a party quest asks first, then shows who joined and who was skipped
   const [partyConfirm, setPartyConfirm] = useState<Quest | null>(null);
-  const [partyResult, setPartyResult] = useState<{ title: string; party: QuestPartyAcceptResult } | null>(null);
+  const [partyResult, setPartyResult] = useState<PartyAcceptOutcome | null>(null);
   const character = useAppSelector((state) => state.user.character);
   const characterId = character?.id ?? null;
 
@@ -549,97 +549,14 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
       </div>
       {rewardChoiceModal}
 
-      {/* FEAT-221: party quest — confirm first */}
-      <ModalShell
-        open={partyConfirm !== null}
-        onClose={() => setPartyConfirm(null)}
-        title="Групповое задание"
-        icon={<Users size={18} strokeWidth={1.8} className="text-gold shrink-0" />}
-        size="sm"
-        dismissible={accepting === null}
-        footer={
-          <>
-            <button
-              type="button"
-              className="btn-line w-full sm:w-auto"
-              onClick={() => setPartyConfirm(null)}
-              disabled={accepting !== null}
-            >
-              Отмена
-            </button>
-            <button
-              type="button"
-              className="btn-blue w-full sm:w-auto"
-              onClick={() => partyConfirm && void handleAccept(partyConfirm)}
-              disabled={accepting !== null}
-            >
-              {accepting !== null ? 'Берём…' : 'Взять для отряда'}
-            </button>
-          </>
-        }
-      >
-        {partyConfirm && (
-          <div className="flex flex-col gap-2.5 text-sm leading-relaxed">
-            <p className="text-white/85 break-words">Взять «{partyConfirm.title}» для всего отряда?</p>
-            <ul className="flex flex-col gap-1 pl-4 list-disc text-white/65 text-xs sm:text-sm">
-              <li>Задание получат все участники отряда, кому оно доступно (уровень, требования, откат).</li>
-              <li>Состав фиксируется сейчас: кто вступит в отряд позже, задание не получит.</li>
-              <li>Прогресс общий, сдаёт лидер отряда, награду получает каждый участник.</li>
-              {partyConfirm.time_limit_minutes ? (
-                <li>Лимит времени — {formatMinutes(partyConfirm.time_limit_minutes)} с этого момента.</li>
-              ) : null}
-            </ul>
-          </div>
-        )}
-      </ModalShell>
-
-      {/* FEAT-221: party accept result — who joined, who was skipped and why */}
-      <ModalShell
-        open={partyResult !== null}
-        onClose={() => setPartyResult(null)}
-        title="Задание взято отрядом"
-        icon={<Crown size={18} strokeWidth={1.8} className="text-gold shrink-0" />}
-        size="sm"
-        footer={
-          <button type="button" className="btn-blue w-full sm:w-auto" onClick={() => setPartyResult(null)}>
-            Понятно
-          </button>
-        }
-      >
-        {partyResult && (
-          <div className="flex flex-col gap-4 text-sm">
-            <p className="text-white/85 break-words">«{partyResult.title}»</p>
-            <div className="flex flex-col gap-1.5">
-              <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">
-                Получили задание ({partyResult.party.participants.length})
-              </span>
-              <ul className="flex flex-col gap-1">
-                {partyResult.party.participants.map((p) => (
-                  <li key={p.character_id} className="flex items-center gap-2 text-stat-energy break-words">
-                    <span aria-hidden>✓</span>
-                    <span className="min-w-0">{p.name || `Персонаж #${p.character_id}`}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-            {partyResult.party.skipped.length > 0 && (
-              <div className="flex flex-col gap-1.5">
-                <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">
-                  Не получили ({partyResult.party.skipped.length})
-                </span>
-                <ul className="flex flex-col gap-1.5">
-                  {partyResult.party.skipped.map((p) => (
-                    <li key={p.character_id} className="flex flex-col gap-0.5 min-w-0">
-                      <span className="text-white/80 break-words">{p.name || `Персонаж #${p.character_id}`}</span>
-                      <span className="text-site-red/90 text-xs break-words">{p.reason}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
-        )}
-      </ModalShell>
+      {/* FEAT-221: party quest — confirm first, then who joined and who was skipped */}
+      <QuestPartyConfirmModal
+        quest={partyConfirm}
+        busy={accepting !== null}
+        onCancel={() => setPartyConfirm(null)}
+        onConfirm={() => partyConfirm && void handleAccept(partyConfirm)}
+      />
+      <QuestPartyResultModal result={partyResult} onClose={() => setPartyResult(null)} />
     </ModalShell>
   );
 };

@@ -414,6 +414,7 @@ def admin_http():
     with patch.object(crud, "quest_prerequisite_map", AsyncMock(return_value={})), \
             patch.object(crud, "reward_options_by_quest", AsyncMock(return_value={})), \
             patch.object(crud, "quest_admin_warnings", AsyncMock(return_value={})),             patch.object(crud, "quest_stage_warnings", AsyncMock(return_value={})),             patch.object(crud, "quest_stages_view", AsyncMock(return_value=[])), \
+            patch.object(crud, "assignment_counts", AsyncMock(return_value={})), \
             TestClient(main.app) as c:
         yield c
     main.app.dependency_overrides.clear()

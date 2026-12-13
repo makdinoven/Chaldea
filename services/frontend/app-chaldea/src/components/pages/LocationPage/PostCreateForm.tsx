@@ -21,6 +21,8 @@ import {
   stripHtmlTags,
   isContentEmpty,
   requiredSymbolsForGates,
+  TARGETLESS_GATES,
+  toWireGate,
 } from './gateConstants';
 // FEAT-159 (T5a): the gate cost table, labels, styles and `stripHtmlTags` moved
 // to `gateConstants.ts` so `PostEditModal` shares one counter with this form.
@@ -150,7 +152,7 @@ const PostCreateForm = ({ onSubmit, onSubmitAsNpc, disabled, isStaff, npcs = [],
   const charCount = useMemo(() => stripHtmlTags(content).length, [content]);
   const activeGates: PostGate[] = GATE_ORDER
     .filter((t) => (selectedGates[t]?.length ?? 0) > 0)
-    .map((t) => ({ action_type: t, targets: selectedGates[t] }));
+    .map((t) => toWireGate(t, selectedGates[t]));
   const requiredSymbols = requiredSymbolsForGates(activeGates);
   const meetsMinLength = charCount >= requiredSymbols;
   const xpPreview = charCount >= MIN_POST_LENGTH ? Math.round(charCount / 100) : 0;
@@ -516,7 +518,9 @@ const PostCreateForm = ({ onSubmit, onSubmitAsNpc, disabled, isStaff, npcs = [],
                       <div key={at} className="flex flex-col gap-2 p-2.5 rounded-[10px] bg-white/[0.02] border border-white/[0.05]">
                         <span className="text-[11.5px] text-white/80 flex items-center gap-1.5 flex-wrap">
                           {GATE_STYLE[at].icon} {GATE_LABEL[at]}{' '}
-                          <span className="text-white/35">· {GATE_COST[at]} симв./цель</span>
+                          <span className="text-white/35">
+                            · {GATE_COST[at]} {TARGETLESS_GATES.has(at) ? 'симв.' : 'симв./цель'}
+                          </span>
                         </span>
                         <div className="flex flex-wrap gap-1.5">
                           {opts.map((o) => {

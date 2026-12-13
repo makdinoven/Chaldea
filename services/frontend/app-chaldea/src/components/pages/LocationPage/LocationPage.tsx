@@ -10,6 +10,7 @@ import { isStaff } from '../../../utils/permissions';
 import { parseServerDate } from '../../../utils/serverDate';
 import { LocationData, NeighborLocation, NpcInLocation, Post } from './types';
 import type { PostGate } from './gateConstants';
+import { TARGETLESS_CHIP_ID, TARGETLESS_CHIP_LABEL } from './gateConstants';
 import LocationHeader from './LocationHeader';
 import LocationTopBar from './LocationTopBar';
 import LocationArtView from './LocationArtView';
@@ -22,6 +23,7 @@ import NeighborsSection from './NeighborsSection';
 import LootSection from './LootSection';
 import PendingInvitationsPanel from './PendingInvitationsPanel';
 import PendingPartyInvitesPanel from './PendingPartyInvitesPanel';
+import DiscoveriesPanel from './DiscoveriesPanel';
 import EnemiesSection from './EnemiesSection';
 import CaravanSection from './CaravanSection';
 import type { CaravanHere } from '../../../types/caravans';
@@ -611,6 +613,11 @@ const LocationPage = () => {
       caravan: caravansHere
         .filter((c) => c.state !== 'raided')
         .map((c) => ({ id: c.id, name: `Караван: ${c.group_name || c.group_code}` })),
+      // FEAT-222: targetless — one chip, offered while the location has a switched-on board
+      board:
+        (location?.boards?.length ?? 0) > 0
+          ? [{ id: TARGETLESS_CHIP_ID, name: TARGETLESS_CHIP_LABEL.board }]
+          : [],
     }),
     [combatTargets, location, dungeonsAtLocation, caravansHere],
   );
@@ -901,6 +908,10 @@ const LocationPage = () => {
       {isCharacterHere && character?.id && (
         <PendingPartyInvitesPanel characterId={character.id} locationId={location.id} />
       )}
+      {/* FEAT-223: «Вы замечаете…» — place discoveries for the character standing here (hidden when empty) */}
+      {isCharacterHere && character?.id && (
+        <DiscoveriesPanel key={location.id} locationId={location.id} characterId={character.id} />
+      )}
 
       {/* Hero banner — «Соседние локации» now live inside it (§3.2).
           The dimming wrapper carries the panel's own sizing classes: it is the
@@ -962,6 +973,9 @@ const LocationPage = () => {
             locationMarkerType={location.marker_type}
             isCharacterHere={isCharacterHere}
             talkableNpcIds={(gateStatus.npc_dialogue as number[]) ?? []}
+            boards={location.boards ?? []}
+            boardGateOpen={(gateStatus.board?.length ?? 0) > 0}
+            onBoardGatesStale={refetchGates}
             parties={parties}
             partiesError={partiesError}
             onRetryParties={loadParties}

@@ -16,6 +16,8 @@ import {
 import { selectLocationEdit } from '../../../../redux/selectors/locationSelectors';
 import LocationNeighborsEditor from './LocationNeighborsEditor/LocationNeighborsEditor';
 import GatheringNodesEditor from './GatheringNodesEditor/GatheringNodesEditor';
+import QuestBoardsEditor from './QuestBoardsEditor/QuestBoardsEditor';
+import DiscoveriesEditor from './DiscoveriesEditor/DiscoveriesEditor';
 import FactionAccessField from '../../../Admin/FactionsPage/FactionAccessField';
 import type { AppDispatch } from '../../../../redux/store';
 import { fetchSeaZones } from '../../../../api/seaAdmin';
@@ -767,6 +769,23 @@ const EditLocationForm = ({
           </button>
         </div>
       </form>
+
+      {/* FEAT-222: notice boards — saved on their own; outside the <form> so the nested quest editor
+          (its buttons / Enter in its inputs) never submits the location form */}
+      {locationId !== 'new' && typeof locationId === 'number' && (
+        <div className="mt-8">
+          <h3 className="text-white mb-4 pb-2 border-b border-white/10">Доски объявлений</h3>
+          <QuestBoardsEditor locationId={locationId} />
+        </div>
+      )}
+
+      {/* FEAT-223: «Находки» — place-source quests of this location (saved on their own, outside the <form>) */}
+      {locationId !== 'new' && typeof locationId === 'number' && (
+        <div className="mt-8">
+          <h3 className="text-white mb-4 pb-2 border-b border-white/10">Находки</h3>
+          <DiscoveriesEditor locationId={locationId} locationName={formData.name} />
+        </div>
+      )}
     </div>
   );
 };

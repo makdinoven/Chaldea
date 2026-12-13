@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback, type ReactNode } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { BASE_URL } from '../../api/api';
-import { GATE_LABEL, GATE_STYLE } from '../pages/LocationPage/gateConstants';
+import { GATE_LABEL, GATE_STYLE, TARGETLESS_GATES } from '../pages/LocationPage/gateConstants';
 import { formatServerDateTime } from '../../utils/serverDate';
 /**
  * Posts are stored as TipTap **HTML**, so the moderation queues have to render
@@ -394,7 +394,10 @@ const GateRequestDetails = ({ item, onShowHistory }: GateRequestDetailsProps) =>
                   {gateLabel(type)}
                 </span>
 
-                {targets.length === 0 ? (
+                {TARGETLESS_GATES.has(type) ? (
+                  // FEAT-222: a targetless intent (e.g. «Изучить доску») — no target is expected
+                  <span className="text-white/60 text-xs">Без цели — действует на всю локацию поста</span>
+                ) : targets.length === 0 ? (
                   <span className="text-site-red text-xs">Цели не указаны</span>
                 ) : (
                   <ul className="flex flex-col gap-1">

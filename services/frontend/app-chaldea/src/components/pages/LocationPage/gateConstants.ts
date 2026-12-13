@@ -35,6 +35,8 @@ export const GATE_COST: Record<string, number> = {
   dungeon: 500,
   /** FEAT-211: a raid on a physical caravan — heavy action, priced like PvP. */
   caravan: 500,
+  /** FEAT-222: «Изучить доску» — targetless, one post opens every board of the location. */
+  board: 500,
 };
 
 export const GATE_LABEL: Record<string, string> = {
@@ -44,6 +46,7 @@ export const GATE_LABEL: Record<string, string> = {
   gathering: 'Сбор ресурсов',
   dungeon: 'Вход в подземелье',
   caravan: 'Налёт на караван',
+  board: 'Изучить доску',
 };
 
 /** FEAT-152: per-action visual accents for the gate grid (mock language). */
@@ -54,6 +57,7 @@ export const GATE_STYLE: Record<string, { icon: string; activeCls: string }> = {
   dungeon: { icon: '🏰', activeCls: 'border-rarity-epic/40 bg-rarity-epic/10 text-rarity-epic' },
   pvp: { icon: '⚔', activeCls: 'border-gold/20 bg-gold/10 text-gold/90' },
   caravan: { icon: '🐫', activeCls: 'border-site-red/40 bg-site-red/10 text-site-red' },
+  board: { icon: '📜', activeCls: 'border-gold/40 bg-gold/10 text-gold' },
 };
 
 /** Style for a gate type this table does not know — never a missing lookup. */
@@ -62,7 +66,28 @@ export const FALLBACK_GATE_STYLE = {
   activeCls: 'border-gold/20 bg-gold/10 text-gold/90',
 };
 
-export const GATE_ORDER = ['combat', 'npc_dialogue', 'gathering', 'dungeon', 'caravan'] as const;
+export const GATE_ORDER = ['combat', 'npc_dialogue', 'gathering', 'dungeon', 'caravan', 'board'] as const;
+
+/**
+ * FEAT-222: intents without a target (`crud.TARGETLESS_GATE_TYPES`). The form shows ONE toggle chip for them
+ * (`gateOptions[type]` non-empty = available here) and sends `{action_type, targets: []}`; the server stores one
+ * row with `target_ref NULL` and charges `GATE_COST × max(1, 0)` — the counter below agrees.
+ */
+export const TARGETLESS_GATES: ReadonlySet<string> = new Set(['board']);
+
+/** Pseudo target id of the single chip of a targetless intent (never sent to the server). */
+export const TARGETLESS_CHIP_ID = 0;
+
+/** Text of the single chip of a targetless intent. */
+export const TARGETLESS_CHIP_LABEL: Record<string, string> = {
+  board: 'Изучить доски этой локации',
+};
+
+/** Selection → wire gates: a targetless intent goes out with `targets: []`. */
+export const toWireGate = (actionType: string, targets: number[]): PostGate => ({
+  action_type: actionType,
+  targets: TARGETLESS_GATES.has(actionType) ? [] : targets,
+});
 
 export interface GateOption {
   id: number;

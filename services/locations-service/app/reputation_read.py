@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import econ_core
 import econ_ledger
+import quest_anchor
 import reputation_core as rc
 
 GATE_STATUS = 403
@@ -77,13 +78,15 @@ async def location_region(session: AsyncSession, location_id: Optional[int]) -> 
 SQL_CHARACTER_LOCATION = "SELECT current_location_id FROM characters WHERE id = :id"
 
 
-async def quest_reward_region(session: AsyncSession, npc_id: Optional[int], character_id: int) -> Optional[int]:
-    """Region of a quest's reputation (§3.4): the quest giver's location, else the character's — the same
-    place the quest gold is paid from."""
-    location_id = None
-    if npc_id:
-        row = (await session.execute(text(SQL_CHARACTER_LOCATION), {"id": int(npc_id)})).first()
-        location_id = row[0] if row is not None else None
+async def quest_reward_region(session: AsyncSession, npc_id: Optional[int], character_id: int,
+                             board_id: Optional[int] = None, anchor=None) -> Optional[int]:
+    """Region of a quest's reputation (§3.4): the quest anchor's location (the giver NPC's location; FEAT-222:
+    else the board's location — `quest_anchor`; FEAT-223: `anchor` = the ``AnchorRef`` of an item / place
+    quest), else the character's — the same place the quest gold is paid from."""
+    if quest_anchor.is_sourceless_anchor(anchor):
+        location_id = await quest_anchor.anchor_location(session, anchor)
+    else:
+        location_id = await quest_anchor.anchor_location_id(session, npc_id, board_id)
     if location_id is None:
         row = (await session.execute(text(SQL_CHARACTER_LOCATION), {"id": int(character_id)})).first()
         location_id = row[0] if row is not None else None

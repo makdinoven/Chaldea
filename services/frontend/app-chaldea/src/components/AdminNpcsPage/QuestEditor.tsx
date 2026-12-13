@@ -17,6 +17,8 @@ import { useAppSelector } from '../../redux/store';
 import { selectPermissions } from '../../redux/slices/userSlice';
 import { hasPermission } from '../../utils/permissions';
 import QuestProgressPanel from './QuestProgressPanel';
+import AssignQuestDialog from './AssignQuestDialog';
+import QuestAssignmentsPanel from './QuestAssignmentsPanel';
 import { adminSaveErrorMessage, describeListLoc, validationEntries } from './validationErrors';
 import ObjectiveParamsEditor, {
   cleanObjectiveParams,
@@ -49,8 +51,19 @@ import QuestTimeFailSection, {
   type TimeFailErrors,
 } from './QuestTimeFailSection';
 import { invalidateQuestStagesCache } from './QuestConditionListEditor';
+import BoardPicker from '../AdminLocationsPage/EditForms/EditLocationForm/QuestBoardsEditor/BoardPicker';
+import QuestSourceItemsField from './QuestSourceItemsField';
 import {
+  NOTICE_STYLE_LABELS,
+  QUEST_CUSTOMER_TEXT_MAX,
+  QUEST_DISCOVERY_TEXT_MAX,
   QUEST_PREREQUISITES_MAX,
+  QUEST_SEAL_COLORS,
+  QUEST_SOURCE_ITEMS_MAX,
+  type QuestSourceItemAdmin,
+  type NoticeStyle,
+  type QuestSourceType,
+  type SealColor,
   type QuestObjectiveParams,
   type QuestStage,
   type QuestStageWrite,
@@ -121,6 +134,29 @@ interface QuestFormData {
   time_fail: QuestTimeFailForm;
   /** FEAT-221: taken by a party leader, shared progress, full reward to every participant */
   is_party: boolean;
+  /** FEAT-222: who gives the quest — an NPC or a notice board */
+  source_type: QuestSourceType;
+  /** FEAT-222: the giver NPC (source 'npc') */
+  npc_id: number | null;
+  /** FEAT-222: the board (source 'board') and its location (UI only — the board picker lists its boards) */
+  board_id: number | null;
+  board_location_id: number | null;
+  /** FEAT-222: signature on the note + an optional real NPC (link only) */
+  customer_text: string;
+  customer_npc_id: number | null;
+  /** FEAT-222: '' = automatic look */
+  notice_style: NoticeStyle | '';
+  seal_color: SealColor | null;
+  /** FEAT-223: the notes that open the quest (source 'item') and whether reading takes the note away */
+  source_item_ids: number[];
+  consume_source_item: boolean;
+  /** FEAT-223: the location of the «находка» (source 'place'), its scene text, hidden until requirements are met */
+  place_location_id: number | null;
+  discovery_text: string;
+  discovery_hidden_until_met: boolean;
+  /** FEAT-223: turn-in board for mode 'board' (null on a board quest = its own board) + its location (UI only) */
+  turn_in_board_id: number | null;
+  turn_in_board_location_id: number | null;
 }
 
 interface QuestListItem {
@@ -137,6 +173,17 @@ interface QuestListItem {
   /** FEAT-221 */
   time_limit_minutes?: number | null;
   is_party?: boolean;
+  /** FEAT-222 */
+  source_type?: QuestSourceType;
+  board_name?: string | null;
+  customer_text?: string | null;
+  /** FEAT-223 */
+  source_items_count?: number;
+  place_location_name?: string | null;
+  turn_in_board_id?: number | null;
+  /** FEAT-224: open GM offers / all GM assignments of the quest */
+  open_offers_count?: number;
+  assignments_count?: number;
 }
 
 interface GameItem {
@@ -147,9 +194,62 @@ interface GameItem {
   item_type: string;
 }
 
+/** FEAT-222: whose quests the editor lists and creates — an NPC's or a board's (FEAT-223: an item's or a place's) */
+export type QuestEditorSource =
+  | { kind: 'npc'; npcId: number; npcName: string }
+  | { kind: 'board'; boardId: number; boardName: string; locationId: number }
+  | { kind: 'item'; itemId: number; itemName: string }
+  | { kind: 'place'; locationId: number; locationName: string }
+  /** FEAT-224: personal quests — hang nowhere, only a GM gives them */
+  | { kind: 'personal' };
+
+/** FEAT-223: the id the source list is filtered by */
+const sourceKey = (source: QuestEditorSource): number => {
+  switch (source.kind) {
+    case 'npc':
+      return source.npcId;
+    case 'board':
+      return source.boardId;
+    case 'item':
+      return source.itemId;
+    case 'place':
+      return source.locationId;
+    case 'personal':
+      return 0;
+  }
+};
+
+/** FEAT-223: `GET /locations/admin/quests` filter of the source */
+const sourceListParams = (source: QuestEditorSource): Record<string, string | number> => {
+  switch (source.kind) {
+    case 'npc':
+      return { npc_id: source.npcId };
+    case 'board':
+      return { board_id: source.boardId };
+    case 'item':
+      return { item_id: source.itemId };
+    case 'place':
+      return { place_location_id: source.locationId };
+    case 'personal':
+      return { source: 'personal' };
+  }
+};
+
+const SOURCE_LABELS: Record<QuestSourceType, string> = {
+  npc: 'Житель (НПС)',
+  board: 'Доска объявлений',
+  item: 'Предмет (записка)',
+  place: 'Место (находка)',
+  personal: 'Персональное (от ГМа)',
+};
+
+const QUEST_SOURCE_TYPES: QuestSourceType[] = ['npc', 'board', 'item', 'place', 'personal'];
+
+const isQuestSourceType = (value: unknown): value is QuestSourceType =>
+  typeof value === 'string' && (QUEST_SOURCE_TYPES as string[]).includes(value);
+
 interface QuestEditorProps {
-  npcId: number;
-  npcName: string;
+  source: QuestEditorSource;
   onClose?: () => void;
   /** FEAT-208: rendered inside the NPC panel — no own title / back link */
   embedded?: boolean;
@@ -157,7 +257,7 @@ interface QuestEditorProps {
   onDirtyChange?: (dirty: boolean) => void;
 }
 
-const INITIAL_FORM: QuestFormData = {
+const BASE_FORM: QuestFormData = {
   title: '',
   description: '',
   quest_type: 'standard',
@@ -182,6 +282,53 @@ const INITIAL_FORM: QuestFormData = {
   stages: [],
   time_fail: EMPTY_TIME_FAIL,
   is_party: false,
+  source_type: 'npc',
+  npc_id: null,
+  board_id: null,
+  board_location_id: null,
+  customer_text: '',
+  customer_npc_id: null,
+  notice_style: '',
+  seal_color: null,
+  source_item_ids: [],
+  consume_source_item: true,
+  place_location_id: null,
+  discovery_text: '',
+  discovery_hidden_until_met: true,
+  turn_in_board_id: null,
+  turn_in_board_location_id: null,
+};
+
+/** FEAT-222: an empty form of a new quest of this source */
+const initialForm = (source: QuestEditorSource): QuestFormData => {
+  switch (source.kind) {
+    case 'npc':
+      return { ...BASE_FORM, source_type: 'npc', npc_id: source.npcId };
+    case 'board':
+      return { ...BASE_FORM, source_type: 'board', board_id: source.boardId, board_location_id: source.locationId };
+    case 'item':
+      return { ...BASE_FORM, source_type: 'item', source_item_ids: [source.itemId] };
+    case 'place':
+      return { ...BASE_FORM, source_type: 'place', place_location_id: source.locationId };
+    case 'personal':
+      return { ...BASE_FORM, source_type: 'personal' };
+  }
+};
+
+/** FEAT-222: seal colour → swatch class (whitelist, never interpolated) */
+const SEAL_SWATCH: Record<SealColor, string> = {
+  red: 'bg-[#8b1e1e]',
+  black: 'bg-[#1c1a1a]',
+  green: 'bg-[#2f5d34]',
+  blue: 'bg-[#23436e]',
+  gold: 'bg-[#b8862b]',
+  purple: 'bg-[#5b2a6e]',
+};
+
+const NOTICE_STYLE_HINTS: Record<NoticeStyle, string> = {
+  plain: 'Простая записка на гвозде',
+  wanted: 'Плакат «Разыскивается» с портретом моба (первая задача — «Убить моба (конкретного)») и суммой награды',
+  seal: 'Записка с восковой печатью выбранного цвета — фракции, лорные структуры',
 };
 
 const UNSIGNED_INT_RE = /^\d*$/;
@@ -219,12 +366,16 @@ const OBJECTIVE_TYPES = [
   { value: 'complete_dungeon', label: 'Пройти подземелье' },
   { value: 'escort_caravan', label: 'Сопроводить караван' },
   { value: 'deliver_cargo', label: 'Довезти груз (свой корабль)' },
+  // FEAT-225
+  { value: 'riddle', label: 'Ответить на загадку' },
 ];
 
 const DEFAULT_OBJECTIVE_TYPE = 'kill_mob';
 /** FEAT-221 decision 15: the bag is per character — no «Собрать» in a party quest («Доставить» instead) */
 const PARTY_FORBIDDEN_OBJECTIVE = 'collect';
 const TARGET_COUNT_MAX = 100_000;
+/** FEAT-225: a riddle is solved or not — the server forces target_count = 1 */
+const RIDDLE_OBJECTIVE = 'riddle';
 
 /** FEAT-218: how the server counts each objective type — shown under the row. */
 const OBJECTIVE_HINTS: Record<string, string> = {
@@ -255,6 +406,9 @@ const OBJECTIVE_HINTS: Record<string, string> = {
     'Караван, который персонаж охранял, дошёл до места (обычный или контрабандный). Можно ограничить регионами отправления и назначения.',
   deliver_cargo:
     'Капитан на своём корабле доставил груз каравана и выгрузил его в порту. Можно ограничить регионом назначения.',
+  // FEAT-225
+  riddle:
+    'Игрок вводит ответ в журнале (или в записке, если задание из неё). Ответ сравнивается без учёта регистра, ё/е, лишних пробелов и знаков по краям. Ответы игрокам не показываются. Модератор может отметить загадку вручную в панели «Игроки с заданием».',
 };
 
 /** FEAT-219: the target of these types may stay empty («любая») — shown as the picker's tooltip. */
@@ -401,10 +555,17 @@ const describeQuestLoc = (stages: StageForm[]) => (loc: (string | number)[]): st
 
 /* ── Component ── */
 
-const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange }: QuestEditorProps) => {
+const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: QuestEditorProps) => {
+  const sourceId = sourceKey(source);
   const { forms } = useCurrency();
   const permissions = useAppSelector(selectPermissions);
   const canMarkProgress = hasPermission(permissions, 'quests:progress');
+  /** FEAT-224: «Выдать персонажу» + the assignments panel */
+  const canAssign = hasPermission(permissions, 'quests:assign');
+  /** FEAT-224: the quest the assign dialog is open for */
+  const [assignTarget, setAssignTarget] = useState<{ id: number; title: string; isParty: boolean } | null>(null);
+  /** FEAT-224: bumped after an assignment — the open quest's assignments panel re-reads */
+  const [assignSeq, setAssignSeq] = useState(0);
   const fameTiers = useFameTierOptions();
   // FEAT-205: faction fields (the list needs factions:read; without it the block explains why it is empty).
   const { factions, error: factionsError } = useFactionOptions();
@@ -414,7 +575,7 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
 
   // Editor state
   const [editingId, setEditingId] = useState<number | null>(null);
-  const [form, setForm] = useState<QuestFormData>(INITIAL_FORM);
+  const [form, setForm] = useState<QuestFormData>(() => initialForm(source));
   const [editorOpen, setEditorOpen] = useState(false);
   const [openSeq, setOpenSeq] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -424,6 +585,14 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
   const [savedStages, setSavedStages] = useState<QuestStage[]>([]);
   /** FEAT-220: per-card 422 messages of the last save */
   const [fieldErrors, setFieldErrors] = useState<QuestFieldErrors>(NO_FIELD_ERRORS);
+  /** FEAT-222: the look the server would pick now («Авто») and the giver NPC name of the open quest */
+  const [effectiveNotice, setEffectiveNotice] = useState<NoticeStyle | null>(null);
+  /** FEAT-222: the source error of the last save (400 «Для задания с доски …») shown in the source block */
+  const [sourceError, setSourceError] = useState<string | null>(null);
+  /** FEAT-223: linked items of the open quest as the server sees them (name, read text, deleted) */
+  const [sourceItemsInfo, setSourceItemsInfo] = useState<QuestSourceItemAdmin[]>([]);
+  /** FEAT-223: the saved turn-in board name (its location is not in the quest read) */
+  const [savedTurnInBoardName, setSavedTurnInBoardName] = useState<string | null>(null);
 
   useDirtyReport(useOpenSnapshotDirty(editorOpen, form, openSeq), onDirtyChange);
 
@@ -438,15 +607,17 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
     try {
       const res = await axios.get<QuestListItem[]>(
         `${BASE_URL}/locations/admin/quests`,
-        { params: { npc_id: npcId } },
+        { params: sourceListParams(source) },
       );
       setQuests(res.data);
-    } catch {
-      toast.error('Не удалось загрузить квесты');
+    } catch (e) {
+      toast.error(apiErrorMessage(e, 'Не удалось загрузить квесты'));
     } finally {
       setLoadingQuests(false);
     }
-  }, [npcId]);
+    // the source object is recreated on every parent render — its kind + id identify it
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [source.kind, sourceId]);
 
   useEffect(() => {
     fetchQuests();
@@ -497,8 +668,12 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
   const openCreateForm = () => {
     invalidateQuestStagesCache();
     setEditingId(null);
-    setForm(INITIAL_FORM);
+    setForm(initialForm(source));
     setEditWarnings([]);
+    setEffectiveNotice(null);
+    setSourceError(null);
+    setSourceItemsInfo([]);
+    setSavedTurnInBoardName(null);
     setSavedStages([]);
     setFieldErrors(NO_FIELD_ERRORS);
     setEditorOpen(true);
@@ -571,7 +746,7 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
           points: String(r.points),
         })),
         prerequisite_quest_ids: Array.isArray(q.prerequisite_quest_ids) ? q.prerequisite_quest_ids : [],
-        turn_in_mode: q.turn_in_mode === 'npc' ? 'npc' : 'journal',
+        turn_in_mode: q.turn_in_mode === 'npc' || q.turn_in_mode === 'board' ? q.turn_in_mode : 'journal',
         turn_in_npc_id: q.turn_in_npc_id ?? null,
         reward_options: (Array.isArray(q.reward_options) ? (q.reward_options as RewardOption[]) : [])
           .slice()
@@ -581,7 +756,35 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
         stages: stagesFromRead(stages),
         time_fail: timeFailFromRead(q),
         is_party: !!q.is_party,
+        // FEAT-222 (+ FEAT-223 item / place)
+        source_type: isQuestSourceType(q.source_type) ? q.source_type : 'npc',
+        npc_id: q.npc_id ?? null,
+        board_id: q.board_id ?? null,
+        board_location_id:
+          q.source_type === 'board' && source.kind === 'board' && q.board_id === source.boardId ? source.locationId : null,
+        customer_text: q.customer_text ?? '',
+        customer_npc_id: q.customer_npc_id ?? null,
+        notice_style: q.notice_style === 'plain' || q.notice_style === 'wanted' || q.notice_style === 'seal' ? q.notice_style : '',
+        seal_color: QUEST_SEAL_COLORS.some((c) => c.value === q.seal_color) ? (q.seal_color as SealColor) : null,
+        // FEAT-223
+        source_item_ids: Array.isArray(q.source_items)
+          ? (q.source_items as QuestSourceItemAdmin[]).map((si) => si.item_id)
+          : [],
+        consume_source_item: q.consume_source_item !== false,
+        place_location_id: q.place_location_id ?? null,
+        discovery_text: q.discovery_text ?? '',
+        discovery_hidden_until_met: q.discovery_hidden_until_met !== false,
+        turn_in_board_id: q.turn_in_board_id ?? null,
+        turn_in_board_location_id: null,
       });
+      setSourceItemsInfo(Array.isArray(q.source_items) ? q.source_items : []);
+      setSavedTurnInBoardName(q.turn_in_board_id ? q.turn_in_board_name ?? `Доска #${q.turn_in_board_id}` : null);
+      setEffectiveNotice(
+        q.effective_notice_style === 'plain' || q.effective_notice_style === 'wanted' || q.effective_notice_style === 'seal'
+          ? q.effective_notice_style
+          : null,
+      );
+      setSourceError(null);
       setEditWarnings(Array.isArray(q.warnings) ? q.warnings : []);
       setSavedStages(stages);
       setFieldErrors(NO_FIELD_ERRORS);
@@ -737,6 +940,7 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
                 target_id: null,
                 target_npc_id: null,
                 params: defaultObjectiveParams(String(value)),
+                ...(value === RIDDLE_OBJECTIVE ? { target_count: 1 } : {}),
               }
             : { ...obj, [field]: value },
       ),
@@ -816,6 +1020,63 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
       }
     }
 
+    // FEAT-222 / FEAT-223: the source and what depends on it (the server re-checks everything)
+    const isNpc = form.source_type === 'npc';
+    const isBoard = form.source_type === 'board';
+    const isItem = form.source_type === 'item';
+    const isPlace = form.source_type === 'place';
+    if (isNpc && !form.npc_id) {
+      toast.error('Выберите жителя, который выдаёт задание');
+      return;
+    }
+    if (isBoard && !form.board_id) {
+      toast.error('Выберите доску, на которой висит задание');
+      return;
+    }
+    if (isItem && form.source_item_ids.length === 0) {
+      toast.error('Выберите хотя бы один предмет');
+      return;
+    }
+    if (isItem && form.source_item_ids.length > QUEST_SOURCE_ITEMS_MAX) {
+      toast.error(`Предметов — не больше ${QUEST_SOURCE_ITEMS_MAX}`);
+      return;
+    }
+    if (isPlace && !form.place_location_id) {
+      toast.error('Выберите локацию находки');
+      return;
+    }
+    if (isPlace && !form.discovery_text.trim()) {
+      toast.error('Опишите, что замечает персонаж');
+      return;
+    }
+    if (isPlace && form.discovery_text.trim().length > QUEST_DISCOVERY_TEXT_MAX) {
+      toast.error(`Текст находки — не длиннее ${QUEST_DISCOVERY_TEXT_MAX} символов`);
+      return;
+    }
+    if (isBoard && form.customer_text.trim().length > QUEST_CUSTOMER_TEXT_MAX) {
+      toast.error(`Заказчик — не длиннее ${QUEST_CUSTOMER_TEXT_MAX} символов`);
+      return;
+    }
+    if (!isNpc && form.turn_in_mode === 'npc' && !form.turn_in_npc_id) {
+      toast.error('У задания нет жителя-квестодателя: выберите, у кого сдавать');
+      return;
+    }
+    if (!isBoard && form.turn_in_mode === 'board' && !form.turn_in_board_id) {
+      toast.error('Выберите доску для сдачи');
+      return;
+    }
+    if (!isNpc) {
+      const noRecipient = form.objectives.findIndex((o) => o.objective_type === 'deliver' && !o.target_npc_id);
+      if (noRecipient >= 0) {
+        toast.error(`Задача ${noRecipient + 1}: для задания без жителя-источника укажите, кому доставить`);
+        return;
+      }
+    }
+    if (isBoard && form.notice_style === 'seal' && !form.seal_color) {
+      toast.error('Выберите цвет печати');
+      return;
+    }
+
     // FEAT-221: time limit / retake / fail conditions
     const timeFailError = timeFailProblem(form.time_fail);
     if (timeFailError) {
@@ -876,7 +1137,27 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
     }
 
     const payload = {
-      npc_id: npcId,
+      // FEAT-222: the source — an NPC quest carries no board / customer, a board quest no giver NPC
+      // (FEAT-223: item / place quests carry neither; their own fields are sent only for their source)
+      source_type: form.source_type,
+      npc_id: isNpc ? form.npc_id : null,
+      board_id: isBoard ? form.board_id : null,
+      customer_text: isBoard ? form.customer_text.trim() || null : null,
+      customer_npc_id: isBoard ? form.customer_npc_id : null,
+      ...(isBoard
+        ? {
+            notice_style: form.notice_style || null,
+            seal_color: form.notice_style === 'seal' ? form.seal_color : null,
+          }
+        : {}),
+      ...(isItem ? { source_item_ids: form.source_item_ids, consume_source_item: form.consume_source_item } : {}),
+      ...(isPlace
+        ? {
+            place_location_id: form.place_location_id,
+            discovery_text: form.discovery_text.trim(),
+            discovery_hidden_until_met: form.discovery_hidden_until_met,
+          }
+        : {}),
       title: form.title.trim(),
       description: form.description.trim(),
       quest_type: form.quest_type,
@@ -910,6 +1191,8 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
       prerequisite_quest_ids: form.prerequisite_quest_ids,
       turn_in_mode: form.turn_in_mode,
       turn_in_npc_id: form.turn_in_mode === 'npc' ? form.turn_in_npc_id : null,
+      // FEAT-223: «у доски» for any source; null on a board quest = its own board
+      turn_in_board_id: form.turn_in_mode === 'board' ? form.turn_in_board_id : null,
       reward_options: rewardOptions,
       // FEAT-220: omitted = unchanged (stageless quest), [] = drop the stages
       ...(stagesPayload !== undefined ? { stages: stagesPayload } : {}),
@@ -920,6 +1203,7 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
 
     setSaving(true);
     setFieldErrors(NO_FIELD_ERRORS);
+    setSourceError(null);
     try {
       const res = editingId
         ? await axios.put<{ warnings?: string[] }>(`${BASE_URL}/locations/admin/quests/${editingId}`, payload)
@@ -927,6 +1211,13 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
       toast.success(editingId ? 'Квест обновлён' : 'Квест создан');
       const savedWarnings = Array.isArray(res.data?.warnings) ? res.data.warnings : [];
       if (savedWarnings.length) toast(`Внимание: ${savedWarnings.join('; ')}`, { duration: 8000 });
+      const moved =
+        (source.kind === 'npc' && (form.source_type !== 'npc' || form.npc_id !== source.npcId)) ||
+        (source.kind === 'board' && (form.source_type !== 'board' || form.board_id !== source.boardId)) ||
+        (source.kind === 'item' && (form.source_type !== 'item' || !form.source_item_ids.includes(source.itemId))) ||
+        (source.kind === 'place' && (form.source_type !== 'place' || form.place_location_id !== source.locationId)) ||
+        (source.kind === 'personal' && form.source_type !== 'personal');
+      if (moved) toast('Задание перенесено — теперь оно в списке нового источника', { duration: 6000 });
       setEditorOpen(false);
       setEditingId(null);
       fetchQuests();
@@ -936,6 +1227,10 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
       // conditions) and some 422s (a party quest with «Собрать» in its saved objectives) are plain strings.
       toast.error(adminSaveErrorMessage(err, 'Не удалось сохранить квест', describeQuestLoc(form.stages)));
       setFieldErrors(questFieldErrors(err));
+      // FEAT-222: 400 of the source checks (board / NPC / customer / turn-in / delivery) — also shown in place
+      if (axios.isAxiosError(err) && err.response?.status === 400) {
+        setSourceError(apiErrorMessage(err, 'Не удалось сохранить квест'));
+      }
     } finally {
       setSaving(false);
     }
@@ -1001,18 +1296,20 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
             </div>
           )}
 
-          {/* Target count */}
-          <input
-            type="number"
-            value={obj.target_count}
-            onChange={(e) =>
-              updateObjective(idx, 'target_count', Math.min(TARGET_COUNT_MAX, Number(e.target.value) || 1))
-            }
-            min={1}
-            max={TARGET_COUNT_MAX}
-            className="input-underline !text-sm sm:max-w-[80px]"
-            title="Количество"
-          />
+          {/* Target count (FEAT-225: a riddle is always 1) */}
+          {obj.objective_type !== RIDDLE_OBJECTIVE && (
+            <input
+              type="number"
+              value={obj.target_count}
+              onChange={(e) =>
+                updateObjective(idx, 'target_count', Math.min(TARGET_COUNT_MAX, Number(e.target.value) || 1))
+              }
+              min={1}
+              max={TARGET_COUNT_MAX}
+              className="input-underline !text-sm sm:max-w-[80px]"
+              title="Количество"
+            />
+          )}
 
           {/* Remove */}
           <button
@@ -1060,9 +1357,12 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
                 onChange={(id) => setObjectiveTargetNpc(idx, id)}
               />
             </div>
-            {!obj.target_npc_id && (
-              <span className="text-white/55 text-xs">По умолчанию — квестодатель ({npcName})</span>
-            )}
+            {!obj.target_npc_id &&
+              (form.source_type !== 'npc' ? (
+                <span className="text-site-red text-xs">У задания без жителя-источника нет квестодателя — укажите получателя</span>
+              ) : (
+                <span className="text-white/55 text-xs">По умолчанию — квестодатель ({giverLabel})</span>
+              ))}
           </div>
         )}
 
@@ -1083,7 +1383,10 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
           <span className="text-white/55 text-xs leading-snug">
             {OBJECTIVE_HINTS[obj.objective_type]}
             {KILL_OBJECTIVE_TYPES.has(obj.objective_type) && KILL_FILTER_HINT}
-            {obj.id && ' Смена типа, цели или параметров обнуляет прогресс этой задачи у игроков.'}
+            {obj.id &&
+              (obj.objective_type === RIDDLE_OBJECTIVE
+                ? ' Правка вопроса, ответов и лимитов не сбрасывает уже разгаданные загадки и потраченные попытки; смена типа — обнуляет.'
+                : ' Смена типа, цели или параметров обнуляет прогресс этой задачи у игроков.')}
           </span>
         )}
         {form.is_party && obj.objective_type === PARTY_FORBIDDEN_OBJECTIVE && (
@@ -1096,6 +1399,59 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
       </div>
     );
   };
+
+  /** FEAT-222: how the default recipient / turn-in NPC is named in hints */
+  const giverLabel =
+    source.kind === 'npc' && form.npc_id === source.npcId ? source.npcName : 'выбранный житель-квестодатель';
+
+  /**
+   * FEAT-222 / FEAT-223: switch the source. «У доски» exists for every source; leaving a board quest whose
+   * turn-in board was «its own» pins that board explicitly so the turn-in place does not change silently.
+   */
+  const setSourceType = (next: QuestSourceType) =>
+    setForm((prev) => {
+      if (prev.source_type === next) return prev;
+      const pinOwnBoard =
+        prev.source_type === 'board' && prev.turn_in_mode === 'board' && !prev.turn_in_board_id && prev.board_id;
+      const base: QuestFormData = pinOwnBoard
+        ? { ...prev, turn_in_board_id: prev.board_id, turn_in_board_location_id: prev.board_location_id }
+        : prev;
+      switch (next) {
+        case 'npc':
+          return { ...base, source_type: 'npc', npc_id: prev.npc_id ?? (source.kind === 'npc' ? source.npcId : null) };
+        case 'board':
+          return {
+            ...base,
+            source_type: 'board',
+            board_id: prev.board_id ?? (source.kind === 'board' ? source.boardId : null),
+            board_location_id: prev.board_location_id ?? (source.kind === 'board' ? source.locationId : null),
+          };
+        case 'item':
+          return {
+            ...base,
+            source_type: 'item',
+            source_item_ids:
+              prev.source_item_ids.length || source.kind !== 'item' ? prev.source_item_ids : [source.itemId],
+          };
+        case 'place':
+          return {
+            ...base,
+            source_type: 'place',
+            place_location_id: prev.place_location_id ?? (source.kind === 'place' ? source.locationId : null),
+          };
+        case 'personal':
+          // FEAT-224: no source fields — the server clears the other sources' fields on save
+          return { ...base, source_type: 'personal' };
+      }
+    });
+
+  /** FEAT-222: «Авто» resolves to «Розыск» when the first objective is «Убить моба (конкретного)» */
+  const autoNoticeStyle: NoticeStyle = (() => {
+    const first = form.staged
+      ? form.objectives.find((o) => o.stage_uid === form.stages[0]?.uid)
+      : form.objectives[0];
+    return first?.objective_type === 'kill_mob' && first.target_id ? 'wanted' : 'plain';
+  })();
 
   /** FEAT-221: 1-based numbers of «Собрать» objectives (forbidden in a party quest) */
   const partyCollectRows = form.objectives
@@ -1117,14 +1473,22 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
               <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
               </svg>
-              Назад к НПС
+              {source.kind === 'npc' ? 'Назад к НПС' : 'Назад'}
             </button>
             <h2 className="gold-text text-xl sm:text-2xl font-medium uppercase tracking-[0.06em]">
-              Квесты: {npcName}
+              {source.kind === 'npc'
+                ? `Квесты: ${source.npcName}`
+                : source.kind === 'board'
+                  ? `Задания доски: ${source.boardName}`
+                  : source.kind === 'item'
+                    ? `Задания предмета: ${source.itemName}`
+                    : source.kind === 'place'
+                      ? `Находки: ${source.locationName}`
+                      : 'Персональные задания'}
             </h2>
           </>
         )}
-        <button className="btn-blue !text-sm !px-5 !py-2 sm:ml-auto" onClick={openCreateForm}>
+        <button type="button" className="btn-blue !text-sm !px-5 !py-2 sm:ml-auto" onClick={openCreateForm}>
           Создать квест
         </button>
       </div>
@@ -1173,6 +1537,12 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
                           Отряд
                         </span>
                       )}
+                      {/* FEAT-222: the customer signature of a board note */}
+                      {quest.source_type === 'board' && quest.customer_text && (
+                        <span className="px-2 py-0.5 rounded-full bg-white/10 text-white/70 text-[10px] font-medium">
+                          Заказчик: {quest.customer_text}
+                        </span>
+                      )}
                       {/* FEAT-219: admin warnings (turn-in NPC, inactive previous quest) */}
                       {quest.warnings && quest.warnings.length > 0 && (
                         <span
@@ -1189,9 +1559,27 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
                     <span className="text-white/40 text-xs">
                       ID: {quest.id} | Мин. уровень: {quest.min_level}
                       {quest.objectives_count != null && ` | Задач: ${quest.objectives_count}`}
+                      {/* FEAT-223: how many notes open the quest */}
+                      {quest.source_type === 'item' && ` | Предметов: ${quest.source_items_count ?? 0}`}
+                      {/* FEAT-224: GM assignments */}
+                      {canAssign && (quest.assignments_count ?? 0) > 0 &&
+                        ` | Выдач: ${quest.assignments_count}${
+                          quest.open_offers_count ? ` (ждут ответа: ${quest.open_offers_count})` : ''
+                        }`}
                     </span>
                   </div>
-                  <div className="flex gap-3 shrink-0">
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 shrink-0">
+                    {canAssign && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAssignTarget({ id: quest.id, title: quest.title, isParty: !!quest.is_party })
+                        }
+                        className="text-sm text-gold hover:text-white transition-colors"
+                      >
+                        Выдать персонажу
+                      </button>
+                    )}
                     <button
                       onClick={() => openEditForm(quest.id)}
                       className="text-sm text-white hover:text-site-blue transition-colors"
@@ -1230,6 +1618,226 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
               </ul>
             </div>
           )}
+
+          {/* FEAT-222: «Источник и объявление» — an NPC or a board; the note look of a board quest */}
+          <div className="flex flex-col gap-3 bg-white/[0.03] rounded-card p-3 sm:p-4">
+            <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Источник задания</span>
+            <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2 sm:gap-x-6">
+              {QUEST_SOURCE_TYPES.map((st) => (
+                <label key={st} className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="radio"
+                    name="quest_source_type"
+                    checked={form.source_type === st}
+                    onChange={() => setSourceType(st)}
+                    className="w-4 h-4 accent-gold"
+                  />
+                  <span className="text-white/80 text-sm">{SOURCE_LABELS[st]}</span>
+                </label>
+              ))}
+            </div>
+
+            {/* FEAT-223: a note item — reading it in the inventory offers the quest */}
+            {form.source_type === 'item' && (
+              <>
+                <QuestSourceItemsField
+                  ids={form.source_item_ids}
+                  info={sourceItemsInfo}
+                  onChange={(ids) => setForm((prev) => ({ ...prev, source_item_ids: ids.slice(0, QUEST_SOURCE_ITEMS_MAX) }))}
+                />
+                {editingId && form.source_item_ids.length === 0 && (
+                  <span className="text-gold/90 text-xs">
+                    Ни один предмет не привязан — задание без источника. Выберите предмет.
+                  </span>
+                )}
+                <label className="flex items-start gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={form.consume_source_item}
+                    onChange={(e) => setForm((prev) => ({ ...prev, consume_source_item: e.target.checked }))}
+                    className="w-4 h-4 mt-0.5 accent-gold shrink-0"
+                  />
+                  <span className="text-white/80 text-sm">Забирать предмет при взятии (записка «уходит» в задание)</span>
+                </label>
+                <span className="text-white/40 text-xs leading-snug">
+                  Игрок нажимает у предмета «Прочитать» и видит текст записки и задание. Один предмет открывает одно
+                  задание; до {QUEST_SOURCE_ITEMS_MAX} предметов на задание. Если предмет не забирать — он остаётся, а
+                  повторно взять задание можно по обычным правилам. Регион задания: при сдаче у жителя или у доски — их
+                  локация, при сдаче из журнала — где был персонаж, когда взял задание. Выдать в диалоге жителя нельзя.
+                </span>
+              </>
+            )}
+
+            {/* FEAT-223: a place — «Вы замечаете…» on the location page */}
+            {form.source_type === 'place' && (
+              <>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                  <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em] shrink-0">Локация</span>
+                  <div className="w-full sm:w-[280px] min-w-0">
+                    <EntityPicker
+                      kind="location"
+                      value={form.place_location_id}
+                      onChange={(id) => setForm((prev) => ({ ...prev, place_location_id: id }))}
+                    />
+                  </div>
+                </div>
+                {editingId && form.place_location_id === null && (
+                  <span className="text-gold/90 text-xs">Локация удалена — задание без источника. Выберите новую.</span>
+                )}
+                <label className="flex flex-col gap-1 min-w-0">
+                  <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">
+                    Что замечает персонаж ({form.discovery_text.length}/{QUEST_DISCOVERY_TEXT_MAX})
+                  </span>
+                  <textarea
+                    value={form.discovery_text}
+                    maxLength={QUEST_DISCOVERY_TEXT_MAX}
+                    onChange={(e) => setForm((prev) => ({ ...prev, discovery_text: e.target.value }))}
+                    rows={4}
+                    placeholder="У колодца вы замечаете свежие следы, уходящие в сторону леса…"
+                    className="textarea-bordered w-full"
+                  />
+                </label>
+                <label className="flex items-start gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={form.discovery_hidden_until_met}
+                    onChange={(e) => setForm((prev) => ({ ...prev, discovery_hidden_until_met: e.target.checked }))}
+                    className="w-4 h-4 mt-0.5 accent-gold shrink-0"
+                  />
+                  <span className="text-white/80 text-sm">Показывать, только когда требования выполнены</span>
+                </label>
+                <span className="text-white/40 text-xs leading-snug">
+                  {form.discovery_hidden_until_met
+                    ? 'Пока требования не выполнены, находки не видно совсем — тайна не светится замком.'
+                    : 'Находку видно и с невыполненными требованиями — с замком и «Нужно: …».'}{' '}
+                  Блок «Вы замечаете…» появляется на странице локации, когда персонаж там и задание ему доступно; в
+                  первый раз приходит уведомление. «Пройти мимо» скрывает находку до следующего прихода. Регион
+                  задания — регион этой локации. Выдать в диалоге жителя нельзя.
+                </span>
+              </>
+            )}
+
+            {/* FEAT-224: a personal quest — only a GM gives it */}
+            {form.source_type === 'personal' && (
+              <span className="text-white/40 text-xs leading-snug">
+                Такое задание нигде не висит — ни у жителя, ни на доске, ни в записке. Его выдаёт ГМ кнопкой
+                «Выдать персонажу» (после сохранения). Игрок видит подпись «Летописец». Регион задания: при сдаче у
+                жителя или у доски — их локация, при сдаче из журнала — где был персонаж, когда принял задание.
+              </span>
+            )}
+
+            {form.source_type === 'npc' && (
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em] shrink-0">Кто выдаёт</span>
+                <div className="w-full sm:w-[280px] min-w-0">
+                  <EntityPicker
+                    kind="npc"
+                    value={form.npc_id}
+                    onChange={(id) => setForm((prev) => ({ ...prev, npc_id: id }))}
+                  />
+                </div>
+              </div>
+            )}
+            {form.source_type === 'board' && (
+              <>
+                <div className="flex flex-col gap-1.5 min-w-0">
+                  <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Доска</span>
+                  <BoardPicker
+                    locationId={form.board_location_id}
+                    boardId={form.board_id}
+                    onLocationChange={(id) => setForm((prev) => ({ ...prev, board_location_id: id }))}
+                    onBoardChange={(id) => setForm((prev) => ({ ...prev, board_id: id }))}
+                  />
+                  {editingId && form.board_id === null && (
+                    <span className="text-gold/90 text-xs">Доска удалена — задание без источника. Выберите новую доску.</span>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <label className="flex flex-col gap-1 min-w-0">
+                    <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">
+                      Заказчик ({form.customer_text.length}/{QUEST_CUSTOMER_TEXT_MAX})
+                    </span>
+                    <input
+                      value={form.customer_text}
+                      maxLength={QUEST_CUSTOMER_TEXT_MAX}
+                      onChange={(e) => setForm((prev) => ({ ...prev, customer_text: e.target.value }))}
+                      placeholder="Староста Холма Эха, Орден охотников, Жители…"
+                      className="input-underline w-full"
+                    />
+                    <span className="text-white/40 text-xs">Подпись на объявлении; пусто — имя жителя-заказчика или название доски</span>
+                  </label>
+                  <div className="flex flex-col gap-1 min-w-0">
+                    <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Житель-заказчик (необязательно)</span>
+                    <EntityPicker
+                      kind="npc"
+                      value={form.customer_npc_id}
+                      onChange={(id) => setForm((prev) => ({ ...prev, customer_npc_id: id }))}
+                    />
+                    <span className="text-white/40 text-xs">Только ссылка: задание он не выдаёт и сдача у него не включается сама</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2 min-w-0">
+                  <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Вид объявления</span>
+                  <div className="flex flex-wrap gap-2">
+                    {(['', 'plain', 'wanted', 'seal'] as const).map((style) => (
+                      <button
+                        key={style || 'auto'}
+                        type="button"
+                        onClick={() =>
+                          setForm((prev) => ({
+                            ...prev,
+                            notice_style: style,
+                            seal_color: style === 'seal' ? prev.seal_color ?? 'red' : prev.seal_color,
+                          }))
+                        }
+                        className={`px-3 py-1.5 rounded-full text-xs transition-colors border ${
+                          form.notice_style === style
+                            ? 'border-gold text-gold bg-gold/10'
+                            : 'border-white/20 text-white/70 hover:text-white hover:border-white/40'
+                        }`}
+                      >
+                        {style === '' ? `Авто (${NOTICE_STYLE_LABELS[autoNoticeStyle].toLowerCase()})` : NOTICE_STYLE_LABELS[style]}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-white/40 text-xs leading-snug">
+                    {form.notice_style === ''
+                      ? 'Авто: «Розыск», если первая задача — «Убить моба (конкретного)», иначе записка.' +
+                        (effectiveNotice && editingId ? ` Сохранённое задание сейчас: «${NOTICE_STYLE_LABELS[effectiveNotice]}».` : '')
+                      : NOTICE_STYLE_HINTS[form.notice_style]}
+                  </span>
+                  {form.notice_style === 'seal' && (
+                    <div className="flex flex-wrap items-center gap-2" role="radiogroup" aria-label="Цвет печати">
+                      {QUEST_SEAL_COLORS.map((c) => (
+                        <button
+                          key={c.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={form.seal_color === c.value}
+                          title={c.label}
+                          onClick={() => setForm((prev) => ({ ...prev, seal_color: c.value }))}
+                          className={`w-8 h-8 rounded-full border-2 transition-transform ${SEAL_SWATCH[c.value]} ${
+                            form.seal_color === c.value ? 'border-gold scale-110' : 'border-white/20 hover:border-white/50'
+                          }`}
+                        >
+                          <span className="sr-only">{c.label}</span>
+                        </button>
+                      ))}
+                      <span className="text-white/60 text-xs">
+                        {QUEST_SEAL_COLORS.find((c) => c.value === form.seal_color)?.label ?? 'Цвет не выбран'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+                <span className="text-white/40 text-xs leading-snug">
+                  Берут задание на доске после поста «Изучить доску» в этой локации. Регион задания (репутация, казна
+                  для награды) — регион локации доски. Выдать такое задание в диалоге жителя нельзя.
+                </span>
+              </>
+            )}
+            {sourceError && <span className="text-site-red text-xs">{sourceError}</span>}
+          </div>
 
           {/* Basic fields */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
@@ -1386,7 +1994,51 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
                 />
                 <span className="text-white/80 text-sm">Только у НПС</span>
               </label>
+              {/* FEAT-222: at the quest's own board; FEAT-223: at any board, for every source */}
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="radio"
+                  name="turn_in_mode"
+                  checked={form.turn_in_mode === 'board'}
+                  onChange={() => setForm((prev) => ({ ...prev, turn_in_mode: 'board', turn_in_npc_id: null }))}
+                  className="w-4 h-4 accent-gold"
+                />
+                <span className="text-white/80 text-sm">У доски</span>
+              </label>
             </div>
+            {form.turn_in_mode === 'board' && (
+              <div className="flex flex-col gap-1.5 min-w-0">
+                <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Доска сдачи</span>
+                <BoardPicker
+                  locationId={form.turn_in_board_location_id}
+                  boardId={form.turn_in_board_id}
+                  onLocationChange={(id) => setForm((prev) => ({ ...prev, turn_in_board_location_id: id }))}
+                  onBoardChange={(id) => setForm((prev) => ({ ...prev, turn_in_board_id: id }))}
+                />
+                {form.turn_in_board_id && !form.turn_in_board_location_id && savedTurnInBoardName && (
+                  <span className="text-white/60 text-xs">
+                    Сейчас: «{savedTurnInBoardName}». Чтобы сменить — найдите локацию и выберите доску.
+                  </span>
+                )}
+                {form.source_type === 'board' ? (
+                  form.turn_in_board_id ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setForm((prev) => ({ ...prev, turn_in_board_id: null, turn_in_board_location_id: null }))
+                      }
+                      className="self-start text-xs text-site-blue hover:text-white transition-colors"
+                    >
+                      Сдавать у своей доски
+                    </button>
+                  ) : (
+                    <span className="text-white/55 text-xs">Не выбрана — сдают у своей доски задания</span>
+                  )
+                ) : (
+                  !form.turn_in_board_id && <span className="text-site-red text-xs">Выберите доску для сдачи</span>
+                )}
+              </div>
+            )}
             {form.turn_in_mode === 'npc' && (
               <div className="flex flex-col sm:flex-row sm:items-center gap-2">
                 <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em] shrink-0">У кого сдавать</span>
@@ -1397,15 +2049,20 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
                     onChange={(id) => setForm((prev) => ({ ...prev, turn_in_npc_id: id }))}
                   />
                 </div>
-                {!form.turn_in_npc_id && (
-                  <span className="text-white/55 text-xs">По умолчанию — квестодатель ({npcName})</span>
-                )}
+                {!form.turn_in_npc_id &&
+                  (form.source_type !== 'npc' ? (
+                    <span className="text-site-red text-xs">У задания без жителя-источника выберите НПС обязательно</span>
+                  ) : (
+                    <span className="text-white/55 text-xs">По умолчанию — квестодатель ({giverLabel})</span>
+                  ))}
               </div>
             )}
             <span className="text-white/40 text-xs leading-snug">
               {form.turn_in_mode === 'npc'
                 ? 'Игрок сдаёт задание в диалоге с НПС (нужен пост «Диалог с НПС»). Если НПС мёртв или нигде не стоит — игроки сдают из журнала.'
-                : 'Игрок сдаёт выполненное задание из журнала в профиле.'}
+                : form.turn_in_mode === 'board'
+                  ? 'Игрок сдаёт задание у выбранной доски (нужно стоять в её локации и иметь пост «Изучить доску»). Если доску выключат или удалят — взятые задания сдаются из журнала.'
+                  : 'Игрок сдаёт выполненное задание из журнала в профиле.'}
             </span>
           </div>
 
@@ -1660,6 +2317,20 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
           {/* FEAT-218: custom objectives are ticked by a moderator */}
           {editingId && canMarkProgress && <QuestProgressPanel questId={editingId} stages={savedStages} />}
 
+          {/* FEAT-224: GM assignments of this quest */}
+          {editingId && canAssign && (
+            <div className="flex flex-col gap-3">
+              <button
+                type="button"
+                onClick={() => setAssignTarget({ id: editingId, title: form.title || `#${editingId}`, isParty: form.is_party })}
+                className="btn-line !w-full sm:!w-auto sm:!px-8 self-start"
+              >
+                Выдать персонажу
+              </button>
+              <QuestAssignmentsPanel key={editingId} questId={editingId} refreshKey={assignSeq} />
+            </div>
+          )}
+
           {/* ── Reward items ── */}
           <div className="flex flex-col gap-3">
             <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">
@@ -1757,6 +2428,20 @@ const QuestEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChange 
             </button>
           </div>
         </div>
+      )}
+
+      {/* FEAT-224: give the quest to characters */}
+      {assignTarget && (
+        <AssignQuestDialog
+          questId={assignTarget.id}
+          questTitle={assignTarget.title}
+          isParty={assignTarget.isParty}
+          onClose={() => setAssignTarget(null)}
+          onAssigned={() => {
+            setAssignSeq((n) => n + 1);
+            if (!editorOpen) fetchQuests();
+          }}
+        />
       )}
     </div>
   );

@@ -22,6 +22,7 @@ import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import QuestJournalList from './QuestJournalList';
 import QuestDetail from './QuestDetail';
 import PendingRewardsBanner from './PendingRewardsBanner';
+import QuestOffersPanel from './QuestOffersPanel';
 import QuestHistoryList from './QuestHistoryList';
 import QuestFailedList from './QuestFailedList';
 import useQuestTurnIn from './useQuestTurnIn';
@@ -271,7 +272,7 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
         <EmptyState
           icon={<Scroll size={36} strokeWidth={1.3} className="text-white/20" />}
           message="Нет активных заданий"
-          hint="Поговорите с НПС, чтобы получить задания"
+          hint="Поговорите с НПС или загляните на доску объявлений, чтобы получить задания"
         />
       );
     }
@@ -307,6 +308,9 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
         onDismiss={handleDismissReward}
         dismissingId={dismissingId}
       />
+
+      {/* FEAT-224: open GM offers («Летописец») — hidden while there are none */}
+      <QuestOffersPanel characterId={characterId} onAccepted={fetchQuests} />
 
       {/* FEAT-219: «Активные» / «Выполненные» */}
       <div role="tablist" className="lg:col-span-2 flex items-center gap-2 min-w-0 overflow-x-auto gold-scrollbar">
@@ -396,6 +400,7 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
             onComplete={() => handleComplete(selectedQuest)}
             onAbandon={() => setAbandonTarget(selectedQuest)}
             onExpire={handleTimerExpire}
+            characterId={characterId}
           />
         ) : (
           <EmptyState

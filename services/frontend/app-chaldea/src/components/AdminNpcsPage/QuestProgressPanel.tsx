@@ -13,7 +13,11 @@ import { type QuestStage, formatServerDateTime, parseServerTime } from '../../ty
   like). Shown only with the `quests:progress` permission; the server checks
   the same permission on both routes.
   FEAT-221: deadline, party run participants, manual «Провалить» (reason + scope).
+  FEAT-225: riddles («Загадка») can be ticked too (rescue for an exhausted riddle); answers spent are shown.
 */
+
+/** Objective types a moderator ticks by hand (server: `set_custom_objective_progress`) */
+const MANUAL_TICK_TYPES = new Set(['custom', 'riddle']);
 
 /** FEAT-221: a participant of the holder's party run */
 interface PartyParticipant {
@@ -48,6 +52,8 @@ interface ProgressObjective {
   held?: number | null;
   /** FEAT-220: the stage of the objective (null = stageless quest) */
   stage_id?: number | null;
+  /** FEAT-225: riddle answers spent (0 for other types) */
+  attempts_used?: number;
 }
 
 interface ProgressHolder {
@@ -267,7 +273,7 @@ const QuestProgressPanel = ({ questId, stages = [] }: Props) => {
         />
       </div>
       <span className="text-white/55 text-xs leading-snug">
-        Цели «Особое» отмечаются здесь вручную. Остальные цели считаются сами — они показаны для справки.
+        Цели «Особое» и «Загадка» отмечаются здесь вручную. Остальные цели считаются сами — они показаны для справки.
         {stages.length > 0 && ' Застрявшего игрока (например, на развилке без диалога) можно перевести на другой этап.'}
       </span>
 
@@ -383,7 +389,7 @@ const QuestProgressPanel = ({ questId, stages = [] }: Props) => {
               )}
               <ul className="flex flex-col gap-1.5">
                 {holder.objectives.map((obj) => {
-                  const isCustom = obj.objective_type === 'custom';
+                  const isCustom = MANUAL_TICK_TYPES.has(obj.objective_type);
                   return (
                     <li key={obj.progress_id} className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
                       <span
@@ -405,6 +411,11 @@ const QuestProgressPanel = ({ questId, stages = [] }: Props) => {
                           ? `в сумке: ${obj.held} из ${obj.target_count}`
                           : `${obj.current_count}/${obj.target_count}`}
                       </span>
+                      {obj.objective_type === 'riddle' && (
+                        <span className="text-white/50 text-xs tabular-nums shrink-0">
+                          Попыток: {obj.attempts_used ?? 0}
+                        </span>
+                      )}
                       {isCustom ? (
                         <button
                           type="button"

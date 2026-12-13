@@ -16,6 +16,7 @@ import {
   identifyItem,
   fetchInventory,
   openItemDetailModal,
+  selectInventory,
   InventoryItem,
 } from '../../../redux/slices/profileSlice';
 import { BASE_URL } from '../../../api/api';
@@ -38,6 +39,9 @@ import { apiErrorMessage } from '../../../api/errors';
 import useBackpack from '../../CommonComponents/ItemSlot/useBackpack';
 import { isHomeTeleportScroll } from '../../../utils/houseItems';
 import HomeTeleportModal from './HomeTeleportModal';
+import ItemReadModal from './ItemReadModal';
+import { fetchReadableItemIds } from '../../../api/questSources';
+import { QUEST_UPDATED_EVENT } from '../../../types/quests';
 
 const parseSocketedGems = (raw: string | null | undefined): (number | null)[] => {
   if (!raw) return [];
@@ -92,6 +96,31 @@ const ItemContextMenu = ({ characterId }: ItemContextMenuProps) => {
   const [socketTarget, setSocketTarget] = useState<JewelryItemRef | null>(null);
   // Home teleport scroll dialog (FEAT-180 stage 6b)
   const [homeScroll, setHomeScroll] = useState<{ rowId: number; name: string } | null>(null);
+  // «Прочитать» (FEAT-223): a note with its own text or one that opens a quest
+  const [readTarget, setReadTarget] = useState<{ itemId: number; name: string } | null>(null);
+  const inventory = useAppSelector(selectInventory);
+  const [readableIds, setReadableIds] = useState<Set<number>>(() => new Set());
+
+  // Bag items that open a quest — refetched with the inventory and on every quest push
+  const loadReadableIds = useCallback(async () => {
+    try {
+      setReadableIds(new Set(await fetchReadableItemIds(characterId)));
+    } catch (e) {
+      toast.error(apiErrorMessage(e, 'Не удалось узнать, какие записки можно прочитать'), {
+        id: 'readable-items-error',
+      });
+    }
+  }, [characterId]);
+
+  useEffect(() => {
+    void loadReadableIds();
+  }, [loadReadableIds, inventory]);
+
+  useEffect(() => {
+    const onQuestUpdate = () => void loadReadableIds();
+    window.addEventListener(QUEST_UPDATED_EVENT, onQuestUpdate);
+    return () => window.removeEventListener(QUEST_UPDATED_EVENT, onQuestUpdate);
+  }, [loadReadableIds]);
 
   // Close on click outside
   useEffect(() => {
@@ -371,6 +400,17 @@ const ItemContextMenu = ({ characterId }: ItemContextMenuProps) => {
       });
     }
 
+    // Прочитать — a note with its own text, or one that opens a quest (FEAT-223); bag items only
+    if (!contextMenu.slotType && (item.has_read_text || readableIds.has(item.id))) {
+      actions.push({
+        label: 'Прочитать',
+        handler: () => {
+          dispatch(closeContextMenu());
+          setReadTarget({ itemId: item.id, name: item.name });
+        },
+      });
+    }
+
     // Изучить — only for recipe items
     if (itemType === 'recipe' && item.blueprint_recipe_id) {
       actions.push({
@@ -564,6 +604,15 @@ const ItemContextMenu = ({ characterId }: ItemContextMenuProps) => {
           inventoryItemId={homeScroll.rowId}
           scrollName={homeScroll.name}
           onClose={() => setHomeScroll(null)}
+        />
+      )}
+
+      {readTarget && (
+        <ItemReadModal
+          characterId={characterId}
+          itemId={readTarget.itemId}
+          itemName={readTarget.name}
+          onClose={() => setReadTarget(null)}
         />
       )}
 
