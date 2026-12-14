@@ -8,6 +8,7 @@ import toast from 'react-hot-toast';
 import { ArrowLeft, ClipboardList, Lock, ScrollText } from 'lucide-react';
 import ModalShell from '../../../CommonComponents/ModalShell/ModalShell';
 import QuestRewardChips from '../../../CommonComponents/QuestRewardChips';
+import QuestRotationHint from '../../../CommonComponents/QuestRotationHint';
 import useQuestTurnIn from '../../../ProfilePage/QuestsTab/useQuestTurnIn';
 import { apiErrorMessage } from '../../../../api/errors';
 import {
@@ -361,10 +362,13 @@ const QuestBoardModal = ({
                 </div>
               </div>
             ) : (
-              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:justify-center sm:items-start gap-4 sm:gap-6">
-                {quests.map((quest) => (
-                  <BoardNote key={quest.id} quest={quest} onOpen={() => setOpenQuestId(quest.id)} />
-                ))}
+              <div className="flex flex-col gap-3">
+                <QuestRotationHint quests={quests} />
+                <div className="flex flex-col sm:flex-row sm:flex-wrap sm:justify-center sm:items-start gap-4 sm:gap-6">
+                  {quests.map((quest) => (
+                    <BoardNote key={quest.id} quest={quest} onOpen={() => setOpenQuestId(quest.id)} />
+                  ))}
+                </div>
               </div>
             )}
           </div>

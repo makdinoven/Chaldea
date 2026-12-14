@@ -54,7 +54,7 @@ _DDL = (
     "item_id INTEGER, quantity INTEGER)",
     "CREATE TABLE Locations (id INTEGER PRIMARY KEY, name TEXT)",
 )
-_MODELS = (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
+_MODELS = (models.Quest, models.QuestSourcePool, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
            models.QuestEventReceipt, models.QuestPrerequisite, models.QuestRewardOption,
            # FEAT-220: stages / stage path; dialogue options are scanned for quest references
            models.QuestStage, models.CharacterQuestStage, models.DialogueTree, models.DialogueNode, models.DialogueOption)
@@ -922,4 +922,4 @@ class TestMigration065:
     def test_test_fixtures_pin_the_new_head(self):
         for name in ("test_customs_posts.py", "test_pirate_havens.py"):
             src = open(os.path.join(os.path.dirname(__file__), name), encoding="utf-8").read()
-            assert 'HEAD_REVISION = "074_courier_quests"' in src, name  # FEAT-229 moved the head
+            assert 'HEAD_REVISION = "076_rules_mediumtext"' in src, name  # FEAT-230 (076 rules MEDIUMTEXT) moved the head

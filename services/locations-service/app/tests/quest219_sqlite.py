@@ -76,7 +76,7 @@ _DDL = (
     "character_id INTEGER NOT NULL, user_id INTEGER NOT NULL DEFAULT 0, is_leader INTEGER NOT NULL DEFAULT 0, "
     "status VARCHAR(10) NOT NULL DEFAULT 'invited', joined_at DATETIME)",
 )
-_MODELS = (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
+_MODELS = (models.Quest, models.QuestSourcePool, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
            models.QuestRewardGrant, models.QuestEventReceipt, models.QuestPrerequisite, models.QuestRewardOption,
            # FEAT-220: stages / stage path; dialogue options are scanned for quest references
            models.QuestStage, models.CharacterQuestStage, models.DialogueTree, models.DialogueNode, models.DialogueOption,

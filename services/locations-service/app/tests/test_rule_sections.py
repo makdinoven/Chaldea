@@ -34,6 +34,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from sqlalchemy import BigInteger, select, text
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
@@ -77,6 +78,11 @@ def _mock_response(status_code: int, json_data: dict = None):
 @compiles(BigInteger, "sqlite")
 def _bigint_as_sqlite_integer(type_, compiler, **kw):  # pragma: no cover - DDL hook
     return "INTEGER"
+
+
+@compiles(MEDIUMTEXT, "sqlite")
+def _mediumtext_as_sqlite_text(type_, compiler, **kw):  # pragma: no cover - DDL hook (migration 076)
+    return "TEXT"
 
 
 # ===========================================================================

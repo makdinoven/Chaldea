@@ -976,6 +976,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'fail_is_final': False,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
+      'rotates': None,  # FEAT-230 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
       'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
       'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
@@ -1011,6 +1012,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'fail_is_final': False,
       'is_party': True,
       'is_world': False,  # FEAT-227 (additive)
+      'rotates': None,  # FEAT-230 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
       'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
       'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
@@ -1044,6 +1046,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'fail_is_final': False,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
+      'rotates': None,  # FEAT-230 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
       'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
       'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
@@ -1077,6 +1080,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'fail_is_final': False,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
+      'rotates': None,  # FEAT-230 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
       'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
       'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
@@ -1110,6 +1114,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'fail_is_final': True,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
+      'rotates': None,  # FEAT-230 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
       'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
       'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,

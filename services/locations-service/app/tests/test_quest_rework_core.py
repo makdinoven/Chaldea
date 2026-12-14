@@ -65,7 +65,7 @@ _DDL = (
     "CREATE TABLE Locations (id INTEGER PRIMARY KEY)",
 )
 
-_MODELS = (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
+_MODELS = (models.Quest, models.QuestSourcePool, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
            models.QuestRewardGrant, models.QuestEventReceipt,
            # FEAT-219: read by the player quest crud (requirements, reward options)
            models.QuestPrerequisite, models.QuestRewardOption,

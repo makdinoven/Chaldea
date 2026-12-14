@@ -68,6 +68,7 @@ import QuestConditionListEditor, {
 import WorldStateChip, { worldStateText } from '../Admin/WorldPage/WorldStateChip';
 import BoardPicker from '../AdminLocationsPage/EditForms/EditLocationForm/QuestBoardsEditor/BoardPicker';
 import QuestSourceItemsField from './QuestSourceItemsField';
+import QuestPoolPanel from './QuestPoolPanel';
 import {
   DIALOGUE_CONDITION_KIND_LABELS,
   QUEST_TAKE_CONDITIONS_MAX,
@@ -185,6 +186,8 @@ interface QuestFormData {
   take_conditions: DialogueCondition[];
   /** FEAT-229: items issued at accept, their stolen versions and the failure penalty */
   courier: QuestCourierForm;
+  /** FEAT-230: «Всегда на доске» — shown every day outside the source's rotating pool (daily / weekly only) */
+  pool_pinned: boolean;
 }
 
 interface QuestListItem {
@@ -215,6 +218,8 @@ interface QuestListItem {
   /** FEAT-227 */
   is_world?: boolean;
   world_state?: QuestWorldState | null;
+  /** FEAT-230 */
+  pool_pinned?: boolean;
 }
 
 interface GameItem {
@@ -332,6 +337,7 @@ const BASE_FORM: QuestFormData = {
   is_world: false,
   take_conditions: [],
   courier: EMPTY_COURIER,
+  pool_pinned: false,
 };
 
 /** FEAT-222: an empty form of a new quest of this source */
@@ -841,6 +847,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
         take_conditions: conditionsFromRead(q.take_conditions),
         // FEAT-229
         courier: courierFromRead(q),
+        pool_pinned: !!q.pool_pinned, // FEAT-230
       });
       setWorldState(q.world_state ?? null);
       setSourceItemsInfo(Array.isArray(q.source_items) ? q.source_items : []);
@@ -1300,6 +1307,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
       take_conditions: form.take_conditions.length ? form.take_conditions.map(cleanCondition) : null,
       // FEAT-229: sent every time ([] / null clear)
       ...courierPayload(form.courier),
+      pool_pinned: form.pool_pinned, // FEAT-230
     };
 
     setSaving(true);
@@ -1603,6 +1611,11 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
         </button>
       </div>
 
+      {/* FEAT-230: the rotating pool of a board / an NPC */}
+      {!editorOpen && (source.kind === 'npc' || source.kind === 'board') && (
+        <QuestPoolPanel kind={source.kind} sourceId={sourceId} reloadToken={quests} />
+      )}
+
       {/* Quests list */}
       {!editorOpen && (
         <div className="gray-bg p-4 sm:p-6">
@@ -1632,6 +1645,15 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
                       )}
                       {/* FEAT-227: world quest + its state (open / closed: by whom, when) */}
                       {quest.is_world && <WorldStateChip state={quest.world_state ?? null} />}
+                      {/* FEAT-230: always shown, outside the source's pool */}
+                      {quest.pool_pinned && (quest.quest_type === 'daily' || quest.quest_type === 'weekly') && (
+                        <span
+                          className="px-2 py-0.5 rounded-full bg-gold/10 text-gold/80 text-[10px] font-medium uppercase"
+                          title="Видно каждый день, вне пула"
+                        >
+                          Вне пула
+                        </span>
+                      )}
                       {/* FEAT-221: time limit / party quest */}
                       {quest.time_limit_minutes != null && quest.time_limit_minutes > 0 && (
                         <span
@@ -2104,6 +2126,28 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
               </div>
             )}
           </div>
+
+          {/* FEAT-230: «Всегда на доске» — outside the rotating pool of a board / an NPC */}
+          {(form.quest_type === 'daily' || form.quest_type === 'weekly') &&
+            (form.source_type === 'npc' || form.source_type === 'board') && (
+              <label className="flex items-start gap-2 cursor-pointer select-none bg-white/[0.03] rounded-card p-3 sm:p-4">
+                <input
+                  type="checkbox"
+                  checked={form.pool_pinned}
+                  onChange={(e) => setForm((prev) => ({ ...prev, pool_pinned: e.target.checked }))}
+                  className="w-4 h-4 mt-0.5 accent-gold shrink-0"
+                />
+                <span className="flex flex-col gap-1 min-w-0">
+                  <span className="text-white/90 text-sm">
+                    {form.source_type === 'board' ? 'Всегда на доске' : 'Всегда у жителя'} (вне пула)
+                  </span>
+                  <span className="text-white/40 text-xs leading-snug">
+                    Если у источника включён пул заданий, это задание видно каждый день и не участвует в ротации.
+                    Без пула отметка ничего не меняет.
+                  </span>
+                </span>
+              </label>
+            )}
 
           {/* FEAT-219: «Требования» — what a character needs to take the quest (all of them) */}
           <div className="flex flex-col gap-3 bg-white/[0.03] rounded-card p-3 sm:p-4">

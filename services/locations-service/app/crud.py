@@ -31,6 +31,7 @@ import quest_anchor
 import quest_courier
 import quest_party
 import quest_world
+import quest_pools  # FEAT-230
 import party_read
 from econ_ledger import AccountRef, InsufficientFunds, Leg
 
@@ -7744,6 +7745,7 @@ async def delete_board(session: AsyncSession, board_id: int) -> int:
     # FEAT-223 D13: quests turned in at this board fall back to the journal (FK SET NULL on MySQL as well)
     await session.execute(
         text("UPDATE quests SET turn_in_board_id = NULL WHERE turn_in_board_id = :id"), {"id": board_id})
+    await quest_pools.delete_source(session, quest_pools.SOURCE_BOARD, board_id)  # FEAT-230
     await session.delete(board)
     await session.commit()
     return int(detached)
@@ -7898,7 +7900,8 @@ async def quest_admin_list_view(session: AsyncSession, quests) -> List[dict]:
          "turn_in_board_id": getattr(q, "turn_in_board_id", None),
          "open_offers_count": assigned.get(int(q.id), (0, 0))[0],
          "assignments_count": assigned.get(int(q.id), (0, 0))[1],
-         "is_world": bool(q.is_world), "world_state": world.get(int(q.id))}  # FEAT-227
+         "is_world": bool(q.is_world), "world_state": world.get(int(q.id)),  # FEAT-227
+         "pool_pinned": quest_pools.stored_flag(getattr(q, "pool_pinned", False))}  # FEAT-230
         for q in quests
     ]
 
@@ -8009,6 +8012,7 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         is_party=bool(data.get("is_party")),
         is_world=bool(data.get("is_world")),  # FEAT-227
         take_conditions=data.get("take_conditions") or None,
+        pool_pinned=bool(data.get("pool_pinned")),  # FEAT-230
     )
     session.add(quest)
     await session.flush()
@@ -8484,6 +8488,8 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         await quest_world.ensure_state(session, quest_id)
     if "take_conditions" in data:
         quest.take_conditions = data["take_conditions"] or None
+    if data.get("pool_pinned") is not None:  # FEAT-230
+        quest.pool_pinned = bool(data["pool_pinned"])
 
     # FEAT-220: stages first (new ones need ids), objectives get the id of their stage
     stage_rows: List[models.QuestStage] = []
@@ -9115,12 +9121,14 @@ async def get_available_quests_for_npc(
     npc_gate_message = None
     if all_quests:
         npc_gate_message = await reputation_read.npc_gate_failure(session, character_id, npc_id)
-    return await _quest_cards(session, all_quests, character_id, now, npc_gate_text=npc_gate_message)
+    return await _quest_cards(session, all_quests, character_id, now, npc_gate_text=npc_gate_message,
+                              apply_pools=True)  # FEAT-230
 
 
 async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now: datetime, *,
                        npc_gate_text: Optional[str] = None, board_fields: bool = False,
-                       gm_offer: bool = False, bypass_requirements: bool = False) -> List[dict]:
+                       gm_offer: bool = False, bypass_requirements: bool = False,
+                       apply_pools: bool = False) -> List[dict]:
     """FEAT-222 D14: the quest cards of an NPC list / a quest board (extracted unchanged from
     `get_available_quests_for_npc`). `all_quests` = active quests with `objectives` loaded, in display order.
     `npc_gate_text` = the NPC reputation gate text (it comes right after the faction gate in `locked_reason`).
@@ -9128,7 +9136,10 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
     A faction-hidden quest the character does not hold is left out.
     FEAT-224: `gm_offer` = the card of a GM offer — a faction-hidden quest is shown anyway (the GM addressed it to
     this character); `bypass_requirements` (offer with «игнорировать требования») = never `locked_reason`
-    (requirements still listed for information)."""
+    (requirements still listed for information).
+    FEAT-230: `apply_pools` (the NPC list and the boards only) leaves out a quest rotated out of its source's pool
+    today unless the character holds it (active) or it shows as done («Выполнено»); every card carries `rotates`
+    ('daily' | 'weekly' when the quest takes part in a rotation, else None)."""
     # Get IDs of quests this character currently has active (FEAT-221: an overdue row is not active)
     active_result = await session.execute(
         text(f"""
@@ -9169,6 +9180,9 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
     # FEAT-227: a quest gone for the world (closed / its first target — a unique mob — dead) is shown only to a
     # character still holding it (the safety nets fail such rows; a killer may still turn it in)
     gone = await quest_world.gone_quest_ids(session, all_quests) if all_quests else set()
+    # FEAT-230: the subset of today is the same for everyone (character-independent); locks apply after it
+    pools = await quest_pools.pool_state(session, all_quests, now) if apply_pools and all_quests \
+        else quest_pools.PoolState(set(), {})
 
     available = []
     for q in all_quests:
@@ -9186,6 +9200,8 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
             available_again_at = quest_failure.as_utc(retake[1])
         else:
             status = 'available'
+        if int(q.id) in pools.hidden and status not in ('active', 'completed'):
+            continue  # FEAT-230: rotated out today — hidden, but a holder still sees (and turns in) it
         faction_gate = faction_gates.gate(q.faction_id, q.min_faction_rank_id)
         if status in ('available', quest_failure.PLAYER_STATUS_COOLDOWN, quest_failure.PLAYER_STATUS_FAILED_FINAL) \
                 and faction_gate.hidden and not gm_offer:
@@ -9237,6 +9253,7 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
             "is_party": bool(q.is_party),
             "fail_conditions": fail_conditions,
             "is_world": quest_world.is_world(q),  # FEAT-227
+            "rotates": pools.rotating.get(int(q.id)),  # FEAT-230
         })
         if board_fields:  # FEAT-222: where a board card is turned in
             available[-1].update({
@@ -9385,7 +9402,7 @@ async def _board_views(session: AsyncSession, character_id: int, boards) -> Tupl
     ctx = quest_requirements.RequirementContext(session, character_id, now)
     access = await board_access(session, character_id, boards, ctx)
     quests = await active_board_quests(session, [b.id for b in boards])
-    cards = await _quest_cards(session, quests, character_id, now, board_fields=True)
+    cards = await _quest_cards(session, quests, character_id, now, board_fields=True, apply_pools=True)  # FEAT-230
     by_id = {int(q.id): q for q in quests}
     cards_by_board: Dict[int, list] = {}
     for card in cards:

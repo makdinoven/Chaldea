@@ -49,6 +49,7 @@ import quest_requirements
 import quest_sources
 import quest_stages
 import quest_world
+import quest_pools  # FEAT-230
 import rabbitmq_publisher
 import schemas
 from database import async_session
@@ -296,7 +297,7 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
         text("""
             SELECT q.id, q.title, q.npc_id, q.min_level, q.min_reputation_tier, q.min_fame_tier,
                    q.faction_id, q.min_faction_rank_id, q.source_type, q.board_id, q.place_location_id,
-                   q.take_conditions
+                   q.take_conditions, q.quest_type, q.pool_pinned
             FROM quest_prerequisites qp JOIN quests q ON q.id = qp.quest_id
             WHERE qp.required_quest_id = :qid AND q.is_active = 1 AND q.world_closed_at IS NULL
             ORDER BY q.id
@@ -345,6 +346,9 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
                 messages.append({"user_id": int(owner[0]), "message": MSG_DISCOVERED.format(location=name or ""),
                                  "character_id": int(character_id), "quest_id": claimed[0],
                                  "kind": KIND_DISCOVERED, "extra": {"location_id": here}})
+    # FEAT-230: a quest rotated out of its board / NPC pool today is not announced (it cannot be taken today)
+    rotated = await _rotated_out(session, candidates)
+    candidates = [d for d in candidates if int(d[0]) not in rotated]
     if not candidates:
         return messages
     faction_gates = await faction_read.quest_faction_gates(
@@ -379,6 +383,15 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
         messages.append({"user_id": int(owner[0]), "message": message, "character_id": int(character_id),
                          "quest_id": int(d[0]), "kind": KIND_UNLOCKED})
     return messages
+
+
+async def _rotated_out(session: AsyncSession, rows) -> set:
+    """FEAT-230: ids of the dependent-quest rows (columns of `build_unlock_messages`) rotated out today."""
+    quests = [SimpleNamespace(id=int(d[0]), npc_id=d[2], source_type=d[8], board_id=d[9], quest_type=d[12],
+                              pool_pinned=d[13]) for d in rows if len(d) > 13]
+    if not quests:
+        return set()
+    return (await quest_pools.pool_state(session, quests, crud._utcnow())).hidden
 
 
 async def notify_unlocks(character_id: int, quest_id: int) -> None:

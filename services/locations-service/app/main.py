@@ -2,7 +2,7 @@ import os
 import math
 import uuid
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import List, NamedTuple, Optional
 from fastapi import FastAPI, Depends, HTTPException, APIRouter, Request, BackgroundTasks, Query, Header
 from fastapi.security import OAuth2PasswordBearer
@@ -34,6 +34,7 @@ import quest_sources
 import quest_assign
 import quest_riddles
 import quest_world
+import quest_pools  # FEAT-230
 from database import get_db, async_session
 from fastapi.middleware.cors import CORSMiddleware
 from auth_http import (
@@ -3121,6 +3122,7 @@ async def _action_give_quest(session, character_id: int, npc_id: int, data: dict
     if (await session.execute(text("SELECT id FROM quests WHERE id = :q AND npc_id = :n"),
                               {"q": quest_id, "n": npc_id})).first() is None:
         raise HTTPException(status_code=400, detail=MSG_ACTION_MISCONFIGURED)
+    await _require_in_pool(session, quest_id, character_id)  # FEAT-230: a rotated-out quest is not given today
     cq = await crud.accept_quest(session, quest_id, character_id)
     # FEAT-229: items issued at accept
     issued = quest_courier.issued_message(await quest_courier.deliver_issue(session, character_id, cq.id))
@@ -4447,6 +4449,36 @@ async def admin_delete_quest_board(
 
 
 # --------------------------------------------------------------------
+# FEAT-230: QUEST POOLS of a board / an NPC — Admin (quest settings: `get_admin_user`, like the quest admin)
+# --------------------------------------------------------------------
+@router.get("/admin/quest-pools/{source_kind}/{source_id}", response_model=schemas.QuestPoolView)
+async def admin_get_quest_pool(
+    source_kind: str,
+    source_id: int,
+    on: Optional[date] = None,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(get_admin_user),
+):
+    """The pool of a board (`board`) / an NPC (`npc`) + the preview «сегодня / завтра» (`on` = another quest day,
+    YYYY-MM-DD). 404 unknown source, 422 unknown kind."""
+    return await quest_pools.admin_view(session, source_kind, source_id, on, crud._utcnow())
+
+
+@router.put("/admin/quest-pools/{source_kind}/{source_id}", response_model=schemas.QuestPoolView)
+async def admin_put_quest_pool(
+    source_kind: str,
+    source_id: int,
+    body: schemas.QuestPoolWrite,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(get_admin_user),
+):
+    """Set N of the rotating daily / weekly quests (0 / null = no pool). 422 out of 0..50."""
+    now = crud._utcnow()
+    await quest_pools.save(session, source_kind, source_id, body.daily_size, body.weekly_size, now)
+    return await quest_pools.admin_view(session, source_kind, source_id, None, now)
+
+
+# --------------------------------------------------------------------
 # QUESTS — Player-facing endpoints
 # --------------------------------------------------------------------
 @router.get("/npcs/{npc_id}/quests")
@@ -4490,7 +4522,20 @@ async def accept_quest(
             None, schemas.QUEST_SOURCE_NPC):
         await _require_source_take(session, await crud.get_quest_by_id(session, quest_id), body.character_id,
                                    body.board_id)
+    await _require_in_pool(session, quest_id, body.character_id)  # FEAT-230
     return await _accept_and_notify(session, quest_id, body.character_id)
+
+
+async def _require_in_pool(session: AsyncSession, quest_id: int, character_id: int) -> None:
+    """FEAT-230: 409 «Сегодня этого задания нет …» / «На этой неделе …» for a take of a quest rotated out of its
+    board / NPC pool now (a holder of an active row passes — the accept answers «Квест уже принят»). An unknown
+    quest passes (the accept answers 404)."""
+    quest = await crud.get_quest_by_id(session, quest_id)
+    if quest is None:
+        return
+    block = await quest_pools.take_block(session, quest, character_id, crud._utcnow())
+    if block is not None:
+        raise block
 
 
 async def _accept_and_notify(session: AsyncSession, quest_id: int, character_id: int,

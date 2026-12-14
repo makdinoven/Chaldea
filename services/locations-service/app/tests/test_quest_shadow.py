@@ -383,4 +383,4 @@ def test_single_alembic_head():
         revisions.add(mod.revision)
         down = mod.down_revision
         downs.update(down if isinstance(down, (tuple, list)) else [down])
-    assert revisions - downs == {"074_courier_quests"}  # FEAT-229 moved the head
+    assert revisions - downs == {"076_rules_mediumtext"}  # FEAT-230 (076 rules MEDIUMTEXT) moved the head

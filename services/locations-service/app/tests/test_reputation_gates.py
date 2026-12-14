@@ -66,7 +66,7 @@ async def qdb(tmp_path):
 
     async with engine.begin() as conn:
         # FEAT-219: quest_prerequisites / quest_reward_options are read by the admin quest crud
-        for m in (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
+        for m in (models.Quest, models.QuestSourcePool, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
                   models.QuestPrerequisite, models.QuestRewardOption,
            # FEAT-220: stages / stage path; dialogue options are scanned for quest references
            models.QuestStage, models.CharacterQuestStage, models.DialogueTree, models.DialogueNode, models.DialogueOption):

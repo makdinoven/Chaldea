@@ -339,7 +339,8 @@ class GameRule(Base):
         server_default='site',
     )
     image_url = Column(String(512), nullable=True)
-    content = Column(Text, nullable=True)
+    # MEDIUMTEXT (16 MB, migration 076): Technobook articles outgrew TEXT's 64 KB
+    content = Column(MEDIUMTEXT, nullable=True)
     sort_order = Column(Integer, nullable=False, default=0)
     created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), nullable=False)
@@ -549,6 +550,24 @@ class QuestBoard(Base):
     created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
 
 
+class QuestSourcePool(Base):
+    """FEAT-230: the daily / weekly pool of a quest source — a board (`source_kind` 'board', `quest_boards.id`) or an
+    NPC giver ('npc', `characters.id`). The source shows `daily_size` of its rotating daily quests per quest day
+    and `weekly_size` of its rotating weekly quests per quest week (the same subset for everyone); NULL / 0 = no
+    pool (every quest shown). Polymorphic source, so no FK (a board delete removes its row in crud)."""
+    __tablename__ = 'quest_source_pools'
+    __table_args__ = (
+        UniqueConstraint('source_kind', 'source_id', name='uq_quest_source_pools_source'),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    source_kind = Column(String(10), nullable=False)
+    source_id = Column(Integer, nullable=False)
+    daily_size = Column(Integer, nullable=True)
+    weekly_size = Column(Integer, nullable=True)
+    updated_at = Column(DateTime, nullable=True)
+
+
 class Quest(Base):
     __tablename__ = 'quests'
     __table_args__ = (
@@ -626,6 +645,9 @@ class Quest(Base):
     is_world = Column(Boolean, nullable=False, default=False, server_default=text("0"))
     world_closed_at = Column(DateTime, nullable=True)
     take_conditions = Column(JSON(none_as_null=True), nullable=True)
+    # FEAT-230: «всегда на доске / у жителя» — a daily / weekly quest of a pooled source shown every day, outside
+    # the rotating N of M (e.g. weekly bounties); ignored when the source has no pool
+    pool_pinned = Column(Boolean, nullable=False, default=False, server_default=text("0"))
 
     objectives = relationship("QuestObjective", back_populates="quest", cascade="all, delete-orphan")
     # FEAT-219: 0 or 2..6 reward variants, the player picks one at turn-in

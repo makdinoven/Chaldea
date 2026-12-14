@@ -923,6 +923,8 @@ export interface QuestCard extends QuestCourierInfo {
   is_world?: boolean;
   /** FEAT-228: the quest-level «тень» (an ending's own value stays a surprise) */
   reward_shadow?: number;
+  /** FEAT-230: 'daily' / 'weekly' — the quest takes part in its source's rotating pool (null = always shown) */
+  rotates?: QuestPoolRotation | null;
 }
 
 /**
@@ -1093,3 +1095,46 @@ export const WORLD_CLOSED_BY_LABELS: Record<WorldClosedBy, string> = {
 
 export const worldClosedByLabel = (v: string | null | undefined): string =>
   (v && WORLD_CLOSED_BY_LABELS[v as WorldClosedBy]) || 'закрыто';
+
+/* ── FEAT-230: quest pools of a board / an NPC ── */
+
+export type QuestPoolSourceKind = 'board' | 'npc';
+export type QuestPoolRotation = 'daily' | 'weekly';
+
+export interface QuestPoolQuestRef {
+  id: number;
+  title: string;
+  quest_type?: string | null;
+}
+
+/** One quest day of the preview: the rotating quests shown that day */
+export interface QuestPoolDay {
+  label: 'today' | 'tomorrow' | string;
+  /** the quest day (00:00 UTC = 03:00 МСК), YYYY-MM-DD */
+  date: string;
+  /** the quest week's Monday, YYYY-MM-DD */
+  week_start: string;
+  daily: QuestPoolQuestRef[];
+  weekly: QuestPoolQuestRef[];
+}
+
+/** `GET/PUT /locations/admin/quest-pools/{kind}/{id}` (`schemas.QuestPoolView`) */
+export interface QuestPoolView {
+  source_kind: QuestPoolSourceKind;
+  source_id: number;
+  /** N shown per day / week; null = no pool (every quest shown) */
+  daily_size: number | null;
+  weekly_size: number | null;
+  /** M — rotation candidates: switched on, not pinned, not gone */
+  daily_total: number;
+  weekly_total: number;
+  pinned: QuestPoolQuestRef[];
+  days: QuestPoolDay[];
+  next_daily_change: string | null;
+  next_weekly_change: string | null;
+}
+
+export interface QuestPoolWrite {
+  daily_size: number | null;
+  weekly_size: number | null;
+}

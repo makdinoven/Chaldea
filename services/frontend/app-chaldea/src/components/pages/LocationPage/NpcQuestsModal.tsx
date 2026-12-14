@@ -8,6 +8,7 @@ import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import QuestRewardChips, { QuestShadowChip } from '../../CommonComponents/QuestRewardChips';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
+import QuestRotationHint from '../../CommonComponents/QuestRotationHint';
 import useQuestTurnIn from '../../ProfilePage/QuestsTab/useQuestTurnIn';
 import { AlertTriangle, Hourglass, Lock, RotateCcw, Users, XCircle } from 'lucide-react';
 import { type PartyAcceptOutcome, QuestPartyConfirmModal, QuestPartyResultModal } from './QuestPartyDialogs';
@@ -16,6 +17,7 @@ import {
   type QuestCourierInfo,
   type QuestFailConditionView,
   type QuestPlayerStatus,
+  type QuestPoolRotation,
   type QuestRequirement,
   type QuestTurnInMode,
   type RewardOption,
@@ -70,6 +72,8 @@ interface Quest extends QuestCourierInfo {
   is_world?: boolean;
   /** FEAT-228: the quest-level «тень» (an ending's own value stays a surprise) */
   reward_shadow?: number;
+  /** FEAT-230: part of the NPC's rotating pool */
+  rotates?: QuestPoolRotation | null;
 }
 
 /** Small info chip of a quest card (FEAT-221) */
@@ -305,6 +309,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
       )}
 
       <div className="space-y-3">
+        {!loading && <QuestRotationHint quests={quests} />}
         {loading ? (
           <div className="flex items-center justify-center py-12">
             <div className="w-8 h-8 border-4 border-white/30 border-t-gold rounded-full animate-spin" />

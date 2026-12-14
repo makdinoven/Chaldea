@@ -858,17 +858,34 @@ class NpcPostCreate(BaseModel):
 RuleSection = Literal["site", "roleplay", "technobook"]
 
 
+# `game_rules.content` is MySQL MEDIUMTEXT (migration 076): 16 777 215 BYTES (UTF-8 Cyrillic = 2 bytes / letter)
+GAME_RULE_CONTENT_MAX_BYTES = 16_777_215
+MSG_GAME_RULE_TOO_LONG = "Текст статьи слишком большой: не больше 16 МБ (сейчас {size} МБ)"
+
+
+def _rule_content_fits(value):
+    if value is not None:
+        size = len(value.encode("utf-8"))
+        if size > GAME_RULE_CONTENT_MAX_BYTES:
+            raise ValueError(MSG_GAME_RULE_TOO_LONG.format(size=round(size / 1024 / 1024, 1)))
+    return value
+
+
 class GameRuleCreate(BaseModel):
     title: str
     section: RuleSection = "site"
     content: Optional[str] = None
     sort_order: int = 0
 
+    _content_fits = validator("content", allow_reuse=True)(_rule_content_fits)
+
 class GameRuleUpdate(BaseModel):
     title: Optional[str] = None
     section: Optional[RuleSection] = None
     content: Optional[str] = None
     sort_order: Optional[int] = None
+
+    _content_fits = validator("content", allow_reuse=True)(_rule_content_fits)
 
 class GameRuleRead(BaseModel):
     id: int
@@ -2310,6 +2327,8 @@ class QuestCreate(BaseModel):
     # FEAT-227: a world quest (only `standard`; checked in crud) and the take conditions (all-of, ≤10)
     is_world: Optional[bool] = None
     take_conditions: Optional[List[DialogueConditionValue]] = None
+    # FEAT-230: «всегда на доске» — shown outside the rotating pool of its source
+    pool_pinned: Optional[bool] = None
 
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
     _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
@@ -2398,6 +2417,8 @@ class QuestUpdate(BaseModel):
     # FEAT-227: a world quest (only `standard`; checked in crud) and the take conditions (all-of, ≤10)
     is_world: Optional[bool] = None
     take_conditions: Optional[List[DialogueConditionValue]] = None
+    # FEAT-230: «всегда на доске» — shown outside the rotating pool of its source
+    pool_pinned: Optional[bool] = None
 
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
     _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
@@ -2507,6 +2528,7 @@ class QuestRead(BaseModel):
     is_world: bool = False
     world_state: Optional["WorldQuestStateRead"] = None
     take_conditions: Optional[List[dict]] = None
+    pool_pinned: bool = False  # FEAT-230
     # admin hints: dead / deleted / unplaced turn-in NPC, inactive previous quest, stage / dialogue hints
     warnings: List[str] = []
 
@@ -2522,7 +2544,7 @@ class QuestRead(BaseModel):
     def _default_turn_in_mode(cls, value):
         return value or QUEST_TURN_IN_JOURNAL  # a transient (unsaved) ORM quest has no server default yet
 
-    @validator("fail_is_final", "is_party", "is_world", pre=True, always=True)
+    @validator("fail_is_final", "is_party", "is_world", "pool_pinned", pre=True, always=True)
     def _default_flags(cls, value):
         return bool(value)  # FEAT-221: NULL of a transient quest = off
 
@@ -2557,12 +2579,13 @@ class QuestListItem(BaseModel):
     # FEAT-227
     is_world: bool = False
     world_state: Optional["WorldQuestStateRead"] = None
+    pool_pinned: bool = False  # FEAT-230
 
     @validator("source_type", pre=True, always=True)
     def _default_source(cls, value):
         return value or QUEST_SOURCE_NPC
 
-    @validator("is_party", "is_world", pre=True, always=True)
+    @validator("is_party", "is_world", "pool_pinned", pre=True, always=True)
     def _default_party(cls, value):
         return bool(value)
 
@@ -2662,6 +2685,42 @@ class QuestBoardAdmin(BaseModel):
     created_at: Optional[datetime] = None
     quests_count: int = 0         # every quest of the board
     active_quests_count: int = 0  # switched-on quests
+
+
+# -------------------------------
+#   FEAT-230: quest pools of a source (board / NPC) — admin
+# -------------------------------
+class QuestPoolWrite(BaseModel):
+    """PUT body: N of the rotating daily / weekly quests shown per quest day / week. NULL / 0 = no pool."""
+    daily_size: Optional[conint(ge=0, le=50)] = None
+    weekly_size: Optional[conint(ge=0, le=50)] = None
+
+
+class QuestPoolQuestRef(BaseModel):
+    id: int
+    title: str
+    quest_type: Optional[str] = None
+
+
+class QuestPoolDay(BaseModel):
+    label: str        # 'today' | 'tomorrow'
+    date: str         # the quest day (00:00 UTC = 03:00 МСК)
+    week_start: str   # the quest week's Monday
+    daily: List[QuestPoolQuestRef] = []
+    weekly: List[QuestPoolQuestRef] = []
+
+
+class QuestPoolView(BaseModel):
+    source_kind: str
+    source_id: int
+    daily_size: Optional[int] = None
+    weekly_size: Optional[int] = None
+    daily_total: int = 0    # rotation candidates (M): switched on, not pinned, not gone
+    weekly_total: int = 0
+    pinned: List[QuestPoolQuestRef] = []
+    days: List[QuestPoolDay] = []
+    next_daily_change: Optional[datetime] = None
+    next_weekly_change: Optional[datetime] = None
 
 
 # -------------------------------
@@ -3382,6 +3441,7 @@ class QuestAvailableRead(BaseModel):
     is_party: bool = False
     fail_conditions: List[QuestFailConditionRead] = []
     is_world: bool = False  # FEAT-227: «Мировое событие» — the first who turns it in wins
+    rotates: Optional[str] = None  # FEAT-230: 'daily' | 'weekly' — part of its source's rotating pool
     reward_shadow: int = 0  # FEAT-228: the quest-level shadow (endings' own values are not revealed)
     # FEAT-229: «Вам выдадут: …» ([{item_id, item_name, item_image, quantity}]), whether they turn stolen after a
     # failure, and «При провале: −N репутации, тень +M»

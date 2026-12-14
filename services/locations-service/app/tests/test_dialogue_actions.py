@@ -75,7 +75,7 @@ _DDL = (
     "character_id INTEGER, dropped_out_at TEXT)",
 )
 
-_MODELS = (models.Quest, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
+_MODELS = (models.Quest, models.QuestSourcePool, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
            models.DialogueTree, models.DialogueNode, models.DialogueOption, models.DialogueNodeClaim,
            # FEAT-219: read by the player quest crud (requirements, reward options)
            models.QuestPrerequisite, models.QuestRewardOption,
