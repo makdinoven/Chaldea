@@ -165,6 +165,7 @@ PUT заменяет таблицу целиком (уровни подряд с
 - **guard_patrols**, **guard_patrol_points** + `law_settings.patrols_enabled` / `patrol_encounter_hold_min`, индекс `law_encounters.ix_law_enc_guard` — патрули стражи (FEAT-204, миграция `044_guard_patrols`), см. «Патрули стражи (FEAT-204)» в конце
 - FEAT-209 (миграция `048_npc_admin_ready`): `characters.npc_ready` TINYINT(1) NOT NULL DEFAULT 0, `npc_ready_at` DATETIME NULL (UTC), `npc_ready_by` VARCHAR(255) NULL (логин админа) — отметка «Готов» админки НПС, только в админских ответах; см. «Админка НПС: фильтр по стране/региону и «Готов» (FEAT-209)» в конце
 - FEAT-210 (миграция `049_mob_admin_ready`): `mob_templates.admin_ready` TINYINT(1) NOT NULL DEFAULT 0, `admin_ready_at` DATETIME NULL (UTC), `admin_ready_by` VARCHAR(255) NULL — отметка «Готов» админки мобов, только в админских ответах; см. «Админка мобов: фильтр по стране/региону, спавны и «Готов» (FEAT-210)» в конце
+- FEAT-227 (миграция `058_unique_mobs`): `mob_templates.is_unique` TINYINT(1) NOT NULL DEFAULT 0 (бэкфилл: все `tier='boss'` → 1) и таблица **unique_mob_deaths** — смерти уникальных мобов с историей сбросов; см. «Уникальные мобы (FEAT-227)» в конце
 
 ### Колонки, добавленные FEAT-154
 
@@ -361,6 +362,7 @@ PUT заменяет таблицу целиком (уровни подряд с
   - GET `/locations/game-time` — текущий игровой год из блока `computed.year` для проверки стажа
 
   **Все три graceful.** Клиент возвращает `None`, если сервис не смог ответить, и вызывающая сторона пропускает проверку. Недоступность locations-service никогда не блокирует подачу и не проваливает одобрение. Календарь здесь **не реализуется повторно** — игровой год всегда читается в рантайме, никаких захардкоженных годов в коде, валидации, фикстурах и сидах.
+- `locations-service:8006` — **FEAT-227:** POST `/locations/quests/internal/world/unique-mob-sync` `{death_id}` (`X-Internal-Token`, 5 с, фоновая задача FastAPI после ответа, ошибки только в лог; потерянный толчок подбирает sweep квестов locations-service) — после смерти уникального моба и после сброса, см. «Уникальные мобы (FEAT-227)»
 - `locations-service:8006` — **FEAT-218:** POST `/locations/quests/internal/auto-progress/batch` (`visit_location`, `X-Internal-Token`, фоновый поток после коммита, fire-and-forget) — см. «Квесты: посетить локацию»
 - `battle-service:8010` — **FEAT-198** (`BATTLE_SERVICE_URL`, дефолт `http://battle-service:8010`; клиент `app/battle_client.py`, таймаут 10 с, `X-Internal-Token`): POST `/battles/internal/guard` (бой со стражей, async) и GET `/battles/internal/{id}/result` (опрос итога проходом закона, sync; 404 → «бой не найден»)
 
@@ -3849,3 +3851,64 @@ won / repelled / aborted), battles: [{group_no, battle_id, status}], hull_damage
   включение/выключение своего корабля не планирует отплытие и не возвращает билеты (выключение у причала снимает
   приказ `departs_at`). Удаление при активном абордаже (атакующий или жертва) → 409 «Идёт абордаж с участием
   корабля — удалите корабль после его окончания».
+
+
+## Уникальные мобы (FEAT-227)
+
+Код: `app/unique_mobs.py` (проверки, запись смерти, сброс, админ-список), точки вызова — `crud.py` / `main.py`.
+
+**Понятие.** Шаблон с `mob_templates.is_unique = 1` — одно существо. Правила действуют **только для спавнов не
+`'dungeon'`** (`random` — шанс-спавн, `manual` — админ, стаи, моб диалога НПС). Подземелья, налёты на караваны,
+морские монстры и пираты спавнят с `'dungeon'` и флаг не замечают (их смерти — не события мира).
+
+* Живая копия одна на весь мир (решение владельца 1): пока копия жива (`alive` / `in_battle`), второй спавн отказан.
+* Убитый уникальный моб больше не появляется — ни респавном (одиночным или стаи), ни шанс-спавном, ни вручную —
+  пока админ не сбросит смерть.
+* По умолчанию уникальны все боссы: бэкфилл миграции 058 + при создании шаблона без `is_unique` значение = `tier == 'boss'`.
+  Именные мобы (Главарь «БезКонечности», Мелюзина, Элитная флибустьерша) включаются вручную в админке после деплоя.
+
+**Таблица `unique_mob_deaths`** (без FK, кроме шаблона): `id`, `mob_template_id` (FK → `mob_templates` ON DELETE
+CASCADE, индекс `ix_umd_template`), `active_mob_id`, `mob_character_id`, `location_id`, `battle_id`,
+`killer_character_ids` JSON (победившая сторона, дубли схлопнуты, не больше 200), `killed_at`, `reset_at`,
+`reset_by_user_id`, генерируемая `open_slot` (1, пока не сброшена) + `UNIQUE(mob_template_id, open_slot)` = не больше
+одной открытой смерти на шаблон. Таблицу **читает locations-service** (общая БД, только чтение): мировые квесты,
+скрытие квестов на мёртвую цель, летопись.
+
+**Запись смерти.** `PUT /characters/internal/active-mob-status/{character_id}` принимает необязательные `battle_id`,
+`killer_character_ids` (старые вызовы работают, убийцы тогда `NULL`). `crud.set_active_mob_status` при `dead` для
+уникального шаблона и не-`dungeon` копии: `respawn_at = NULL` (таймер шаблона игнорируется) и в том же коммите
+`unique_mobs.record_death` — блокировка строки шаблона `FOR UPDATE`, блокирующее чтение открытой смерти, вставка
+(страховка — `IntegrityError` по `uq_umd_open` → «уже мёртв», статус всё равно коммитится). Повторный отчёт о той же
+смерти новой строки не создаёт и возвращает тот же id. Ответ: `{ok, status, unique_death_id | null}`; при
+`unique_death_id` после ответа уходит толчок в locations-service.
+
+**Охрана спавна.** Центральная проверка `unique_mobs.check_can_spawn` вызывается в начале
+`crud.spawn_mob_from_template` (не для `'dungeon'`): блокировка строки шаблона (держится до коммита в конце спавна —
+два одновременных спавна выстраиваются в очередь), блокирующие чтения открытой смерти и живой копии; отказ —
+`unique_mobs.UniqueMobBlocked` (`reason` = `dead` | `alive`).
+
+| Путь | Поведение |
+|---|---|
+| ленивый респавн одиночек (`get_mobs_at_location`) | уникальные шаблоны не воскрешаются никогда (в т.ч. строки с таймером до 058) |
+| шанс-спавн (`try_spawn_at_location`) | правила мёртвых / живых уникальных пропускаются |
+| размещение стаи (`POST /admin/mob-packs/place`) | мёртвый или живой уникальный участник → **409** на всё размещение; уникальный участник ставится 1 раз при любом `quantity` |
+| респавн стаи (`_respawn_pack`) | без мёртвых уникальных, уникальный ×1 и только если нет живой копии; если спавнить некого — стая остаётся `dead`, `respawn_at = NULL`, старые строки не трогаются |
+| `POST /admin/active-mobs/spawn` | **409** «Уникальный моб «X» убит — сбросьте его в разделе «Мир», чтобы вернуть» / «Уникальный моб «X» уже есть в мире» |
+| `POST /internal/mobs/spawn` (диалог НПС) | **409** с текстом для игрока: «Противник «X» уже повержен» / «Противник «X» сейчас в другом месте» |
+
+**Админка** (`require_permission("mobs:manage")`):
+
+* шаблоны: в create / update / list / detail поле `is_unique` (в PUT `null` = не менять); в list и detail —
+  `unique_state: {dead, killed_at, killer_names}`;
+* `GET /characters/admin/unique-mobs?status=alive|dead|all` → `[{template_id, name, tier, avatar, is_unique,
+  status: 'alive'|'dead'|'absent', alive_at_location: {id, name}|null, killed_at, killers: [{id, name}], battle_id,
+  death_location: {id, name}|null}]`. В список попадают уникальные шаблоны **и** шаблоны с открытой смертью, у
+  которых флаг потом выключили. Фильтр `alive` = «не убит» (живой + не размещённый `absent`), `dead` = убитые;
+  неизвестный фильтр → 422;
+* `POST /characters/admin/unique-mobs/{template_id}/reset` → `{ok: true}`: закрывает открытую смерть (`reset_at`,
+  `reset_by_user_id`), моба **не** размещает (спавнить / ставить стаю заново), шлёт толчок в locations-service
+  (событие летописи `unique_mob_reset`). 404 «Шаблон моба не найден» / «Моб не уникальный» (нет открытой смерти и
+  флаг выключен), 409 «Моб жив». Сброс шаблона с выключенным флагом, но с открытой смертью, разрешён.
+
+Новых разрешений нет (`mobs:manage` уже есть).
+

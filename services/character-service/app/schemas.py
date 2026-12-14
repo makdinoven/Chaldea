@@ -885,6 +885,38 @@ class NpcInLocation(BaseModel):
 
 # ========== Mob Template Schemas ==========
 
+class UniqueMobState(BaseModel):
+    """FEAT-227: the death state of a template (open `unique_mob_deaths` row)."""
+    dead: bool = False
+    killed_at: Optional[datetime] = None
+    killer_names: List[str] = []
+
+
+class UniqueMobLocationRef(BaseModel):
+    id: int
+    name: Optional[str] = None
+
+
+class UniqueMobKiller(BaseModel):
+    id: int
+    name: Optional[str] = None
+
+
+class UniqueMobAdminItem(BaseModel):
+    """FEAT-227: GET /characters/admin/unique-mobs row."""
+    template_id: int
+    name: str
+    tier: str
+    avatar: Optional[str] = None
+    is_unique: bool = True
+    status: str  # 'alive' | 'dead' | 'absent'
+    alive_at_location: Optional[UniqueMobLocationRef] = None
+    killed_at: Optional[datetime] = None
+    killers: List[UniqueMobKiller] = []
+    battle_id: Optional[int] = None
+    death_location: Optional[UniqueMobLocationRef] = None
+
+
 class MobTemplateCreate(BaseModel):
     name: str
     description: Optional[str] = None
@@ -900,6 +932,8 @@ class MobTemplateCreate(BaseModel):
     gold_reward: int = 0
     respawn_enabled: bool = False
     respawn_seconds: Optional[int] = None
+    # FEAT-227: not given -> True for tier 'boss', else False
+    is_unique: Optional[bool] = None
 
     @validator("tier")
     def validate_tier(cls, v):
@@ -935,6 +969,7 @@ class MobTemplateUpdate(BaseModel):
     gold_reward: Optional[int] = None
     respawn_enabled: Optional[bool] = None
     respawn_seconds: Optional[int] = None
+    is_unique: Optional[bool] = None  # FEAT-227 (null = unchanged)
 
     @validator("tier")
     def validate_tier(cls, v):
@@ -970,6 +1005,9 @@ class MobTemplateResponse(BaseModel):
     admin_ready: bool = False
     admin_ready_at: Optional[datetime] = None
     admin_ready_by: Optional[str] = None
+    # FEAT-227
+    is_unique: bool = False
+    unique_state: Optional[UniqueMobState] = None
 
     class Config:
         orm_mode = True
@@ -1035,6 +1073,9 @@ class MobTemplateDetailResponse(BaseModel):
     admin_ready: bool = False
     admin_ready_at: Optional[datetime] = None
     admin_ready_by: Optional[str] = None
+    # FEAT-227
+    is_unique: bool = False
+    unique_state: Optional[UniqueMobState] = None
 
     class Config:
         orm_mode = True
@@ -1422,12 +1463,22 @@ class MobRewardDataResponse(BaseModel):
 
 class UpdateActiveMobStatusRequest(BaseModel):
     status: str
+    # FEAT-227 (optional, backward compatible): stored on the death record of a unique mob
+    battle_id: Optional[int] = None
+    killer_character_ids: Optional[List[int]] = None
 
     @validator("status")
     def validate_status(cls, v):
         if v not in ("alive", "in_battle", "dead"):
             raise ValueError("Статус должен быть alive, in_battle или dead")
         return v
+
+    @validator("killer_character_ids")
+    def cap_killer_ids(cls, v):
+        # never 422 on a big winning team — dedupe, keep the first 200 ids (same cap as NPC deaths)
+        if v is None:
+            return v
+        return list(dict.fromkeys(v))[:200]
 
 
 NPC_KILLER_IDS_MAX = 200  # FEAT-200: cap of the kill-reputation recipients per NPC death

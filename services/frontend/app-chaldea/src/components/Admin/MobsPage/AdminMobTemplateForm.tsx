@@ -8,7 +8,10 @@ import {
   selectMobsSaving,
 } from '../../../redux/slices/mobsSlice';
 import { NPC_CLASSES, NPC_SEXES } from '../../../constants/npc';
-import type { MobTemplateCreatePayload } from '../../../api/mobs';
+import type { MobTemplateCreatePayload, MobUniqueState } from '../../../api/mobs';
+import { resetUniqueMob } from '../../../api/world';
+import { apiErrorMessage } from '../../../api/errors';
+import { formatServerDateTime } from '../../../types/quests';
 import { effectiveStat, STAT_CAP_SHORT } from '../../../utils/statCaps';
 import { classGrowthText, levelResourceBonus } from '../../../utils/resourceGrowth';
 import { useDirtyReport } from '../ExpandableList/useDirtyReport';
@@ -58,6 +61,8 @@ interface FormData {
   gold_reward: number;
   respawn_enabled: boolean;
   respawn_seconds: number | null;
+  /** FEAT-227: one in the world — once killed it never comes back (default on for a boss) */
+  is_unique: boolean;
 }
 
 const INITIAL_FORM: FormData = {
@@ -72,6 +77,7 @@ const INITIAL_FORM: FormData = {
   gold_reward: 0,
   respawn_enabled: false,
   respawn_seconds: null,
+  is_unique: false,
 };
 
 const DERIVED_STAT_LABELS: Record<string, string> = {
@@ -152,6 +158,13 @@ const AdminMobTemplateForm = ({ editingId, onSaved, onCancel, onDirtyChange }: A
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  /** FEAT-227: death state of a unique template (null = alive / not unique) */
+  const [uniqueState, setUniqueState] = useState<MobUniqueState | null>(null);
+  /** FEAT-227: the admin touched «Уникальный» on a new template — the tier no longer drives it */
+  const [uniqueTouched, setUniqueTouched] = useState(false);
+  const [reviving, setReviving] = useState(false);
+  /** bumped after «Воскресить» — re-reads the template */
+  const [reloadSeq, setReloadSeq] = useState(0);
   // FEAT-210: baseline for the unsaved-changes check (loaded template / empty create form)
   const [snapshot, setSnapshot] = useState<string>(JSON.stringify(INITIAL_FORM));
 
@@ -213,19 +226,43 @@ const AdminMobTemplateForm = ({ editingId, onSaved, onCancel, onDirtyChange }: A
             gold_reward: t.gold_reward || 0,
             respawn_enabled: t.respawn_enabled ?? false,
             respawn_seconds: t.respawn_seconds ?? null,
+            is_unique: t.is_unique ?? t.tier === 'boss',
           };
+          setUniqueState(t.unique_state ?? null);
           setForm(loaded);
           setSnapshot(JSON.stringify(loaded));
           if (t.avatar) {
             setAvatarPreview(t.avatar);
           }
         })
-        .catch(() => {
-          toast.error('Не удалось загрузить данные шаблона');
+        .catch((err) => {
+          toast.error(apiErrorMessage(err, 'Не удалось загрузить данные шаблона'));
         })
         .finally(() => setLoadingDetail(false));
     }
-  }, [editingId]);
+  }, [editingId, reloadSeq]);
+
+  /** FEAT-227: lift the death of a unique mob (it is not placed back automatically) */
+  const handleRevive = async () => {
+    if (!editingId) return;
+    if (
+      !window.confirm(
+        `Воскресить «${form.name}»? Смерть снимется, моба снова можно будет разместить — сам он не появится.`,
+      )
+    ) {
+      return;
+    }
+    setReviving(true);
+    try {
+      await resetUniqueMob(editingId);
+      toast.success('Моб воскрешён — разместите его заново');
+      setReloadSeq((n) => n + 1);
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Не удалось воскресить моба'));
+    } finally {
+      setReviving(false);
+    }
+  };
 
   const handleChange = (
     e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>,
@@ -233,7 +270,13 @@ const AdminMobTemplateForm = ({ editingId, onSaved, onCancel, onDirtyChange }: A
     const { name, value, type } = e.target;
     if (type === 'checkbox') {
       const checked = (e.target as HTMLInputElement).checked;
+      if (name === 'is_unique') setUniqueTouched(true);
       setForm((prev) => ({ ...prev, [name]: checked }));
+      return;
+    }
+    // FEAT-227: a new template follows the tier until «Уникальный» is touched (boss = unique by default)
+    if (name === 'tier' && !editingId && !uniqueTouched) {
+      setForm((prev) => ({ ...prev, tier: value as FormData['tier'], is_unique: value === 'boss' }));
       return;
     }
     setForm((prev) => ({
@@ -282,6 +325,7 @@ const AdminMobTemplateForm = ({ editingId, onSaved, onCancel, onDirtyChange }: A
       gold_reward: form.gold_reward,
       respawn_enabled: form.respawn_enabled,
       respawn_seconds: form.respawn_enabled ? form.respawn_seconds : null,
+      is_unique: form.is_unique,
     };
 
     try {
@@ -490,6 +534,47 @@ const AdminMobTemplateForm = ({ editingId, onSaved, onCancel, onDirtyChange }: A
             </label>
           )}
         </div>
+      </div>
+
+      {/* FEAT-227: unique mob */}
+      <div className={`flex flex-col gap-2 rounded-card p-3 sm:p-4 ${form.is_unique ? 'border border-gold/40 bg-gold/[0.06]' : 'bg-white/[0.03]'}`}>
+        <label className="flex items-start gap-2 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            name="is_unique"
+            checked={form.is_unique}
+            onChange={handleChange}
+            className="w-4 h-4 mt-0.5 accent-gold shrink-0"
+          />
+          <span className="text-white text-sm">Уникальный — единственный в мире</span>
+        </label>
+        <span className="text-white/40 text-xs leading-snug">
+          Убитый уникальный моб больше не появляется — ни респавном, ни шансом, ни в стае, ни ручным размещением, пока
+          его не воскресят здесь или в разделе «Мир». Живым он может быть только в одном месте. Его гибель — событие
+          мира (летопись, условия диалогов и заданий). Боссы уникальны по умолчанию; подземелья, налёты на караваны и
+          морские монстры флаг не учитывают.
+        </span>
+        {editingId && form.is_unique && (
+          uniqueState?.dead ? (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
+              <span className="text-site-red text-sm break-words min-w-0">
+                Убит
+                {formatServerDateTime(uniqueState.killed_at, true) ? ` ${formatServerDateTime(uniqueState.killed_at, true)}` : ''}
+                {uniqueState.killer_names.length > 0 ? ` — ${uniqueState.killer_names.join(', ')}` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleRevive()}
+                disabled={reviving}
+                className="btn-line !w-auto !px-5 !py-1.5 !text-xs self-start sm:self-auto shrink-0 disabled:opacity-50"
+              >
+                {reviving ? 'Воскрешение...' : 'Воскресить'}
+              </button>
+            </div>
+          ) : (
+            <span className="text-stat-energy text-sm">Жив</span>
+          )
+        )}
       </div>
 
       {/* Buttons */}

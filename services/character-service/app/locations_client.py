@@ -397,3 +397,31 @@ async def create_ship_deck(region_id: int, name: str, image_url: Optional[str] =
         return int((response.json() or {})["location_id"])
     except Exception as e:
         raise ShipDeckError(response.status_code) from e
+
+
+# ============================================================
+# FEAT-227 — unique mob death / reset nudge (best effort)
+# ============================================================
+
+UNIQUE_MOB_SYNC_PATH = "/locations/quests/internal/world/unique-mob-sync"
+
+
+def sync_unique_mob_death(death_id: int) -> bool:
+    """`POST /locations/quests/internal/world/unique-mob-sync {"death_id": N}` — tells locations-service that a
+    ``unique_mob_deaths`` row was created or reset. Payload is only the id: locations-service reads the row from the
+    shared DB (truth) and is idempotent per death / reset. Never raises: a lost nudge is reconciled by the
+    locations-service quest sweep. Runs after the commit (FastAPI background task).
+
+    :return: True when locations-service acknowledged (2xx), False otherwise.
+    """
+    url = f"{_base_url()}{UNIQUE_MOB_SYNC_PATH}"
+    try:
+        response = httpx.post(url, json={"death_id": int(death_id)}, headers=_internal_headers(),
+                              timeout=INTERNAL_TIMEOUT_SECONDS)
+    except Exception as e:
+        logger.warning(f"Не удалось сообщить locations-service о записи смерти уникального моба {death_id}: {e}")
+        return False
+    if response.status_code >= 400:
+        logger.warning(f"unique-mob-sync вернул {response.status_code} для записи смерти {death_id}")
+        return False
+    return True

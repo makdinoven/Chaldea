@@ -32,6 +32,7 @@ import crud
 import models
 import party_read
 import quest_notify
+import quest_world
 import schemas
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,12 @@ async def assign(session: AsyncSession, quest_id: int, body: schemas.QuestAssign
         raise HTTPException(status_code=404, detail=MSG_QUEST_NOT_FOUND)
     if not quest.is_active:
         raise HTTPException(status_code=400, detail=MSG_QUEST_INACTIVE)
+    # FEAT-227: a world quest closed for the world (or a quest whose unique target is dead) cannot be given —
+    # not even with «игнорировать требования»
+    gone = await quest_world.gone_block(session, quest)
+    if gone is not None:
+        raise HTTPException(status_code=409, detail=quest_world.MSG_ASSIGN_CLOSED
+                            if quest.world_closed_at is not None else gone.detail)
     # plain values first: the session commits between characters
     title, is_party = quest.title, bool(quest.is_party)
     mode, ignore, message = body.mode, bool(body.ignore_requirements), body.message
@@ -261,8 +268,14 @@ async def list_offers(session: AsyncSession, character_id: int) -> dict:
     rows = (await session.execute(
         text("SELECT qa.id, qa.created_at, qa.message, qa.ignore_requirements, qa.quest_id, qa.quest_title "
              "FROM quest_assignments qa JOIN characters c ON c.id = qa.character_id "
-             "WHERE qa.character_id = :c AND qa.status = :s ORDER BY qa.created_at DESC, qa.id DESC"),
+             "LEFT JOIN quests wq ON wq.id = qa.quest_id "
+             "WHERE qa.character_id = :c AND qa.status = :s AND wq.world_closed_at IS NULL "  # FEAT-227: hidden
+             "ORDER BY qa.created_at DESC, qa.id DESC"),
         {"c": int(character_id), "s": STATUS_OFFERED})).fetchall()
+    if rows:
+        # FEAT-227 §3.4: a quest whose first ask is to kill a unique mob that is dead now is gone too — hidden
+        dead = await quest_world.dead_target_quest_ids(session, [int(r[4]) for r in rows if r[4] is not None])
+        rows = [r for r in rows if r[4] is None or int(r[4]) not in dead]
     if not rows:
         return {"offers": []}
     quest_ids = sorted({int(r[4]) for r in rows if r[4] is not None})

@@ -32,6 +32,7 @@ import quest_anchor
 import quest_sources
 import quest_assign
 import quest_riddles
+import quest_world
 from database import get_db, async_session
 from fastapi.middleware.cors import CORSMiddleware
 from auth_http import (
@@ -4353,6 +4354,48 @@ async def delete_quest_admin(
 
 
 # --------------------------------------------------------------------
+# FEAT-227: the world — world quests (state, reset) and the chronicle
+# --------------------------------------------------------------------
+@router.get("/admin/world/quests", response_model=schemas.WorldQuestAdminPage)
+async def list_world_quests_admin(
+    status: str = Query("all", pattern="^(open|closed|all)$"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(quest_world.ADMIN_PAGE_SIZE_DEFAULT, ge=1, le=quest_world.ADMIN_PAGE_SIZE_MAX),
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(get_admin_user),
+):
+    """FEAT-227: world quests with their state — open (incl. a turn-in in flight) / closed (by whom, when, which
+    ending, the winning party) / all; `active_holders` = characters racing for it now."""
+    return await quest_world.admin_world_quests(session, status, page, page_size)
+
+
+@router.post("/admin/world/quests/{quest_id}/reset", response_model=schemas.WorldQuestResetResponse)
+async def reset_world_quest_admin(
+    quest_id: int,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission("quests:progress")),
+):
+    """FEAT-227: open a closed world quest again (tests / events) + chronicle `world_quest_reset`. 404 «Это не
+    мировое задание», 409 «Мировое задание уже открыто». Rows failed by the close stay failed (history)."""
+    result = await quest_world.admin_reset_quest(session, quest_id, admin.id)
+    logger.info("World quest %s reset by user %s", quest_id, admin.id)
+    return result
+
+
+@router.get("/admin/world/events", response_model=schemas.WorldEventPage)
+async def list_world_events_admin(
+    type: Optional[str] = Query(
+        None, pattern="^(world_quest_closed|world_quest_reset|unique_mob_killed|unique_mob_reset)$"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(quest_world.ADMIN_PAGE_SIZE_DEFAULT, ge=1, le=quest_world.ADMIN_PAGE_SIZE_MAX),
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(get_admin_user),
+):
+    """FEAT-227: the world chronicle (future newspaper), newest first."""
+    return await quest_world.admin_events(session, type, page, page_size)
+
+
+# --------------------------------------------------------------------
 # FEAT-222: QUEST BOARDS — Admin endpoints (a board is a location object: `locations:read` / `locations:update`)
 # --------------------------------------------------------------------
 @router.get("/admin/locations/{location_id}/boards", response_model=List[schemas.QuestBoardAdmin])
@@ -5169,119 +5212,170 @@ async def complete_quest(
         party = await _prepare_party_turn_in(session, body.character_id, quest_id, cq_id, run_id, total_exp,
                                              xp_multiplier)
 
-    # FEAT-221 §3.1.1: a timed quest reserves its turn-in BEFORE any item take — started before the deadline,
-    # it always finishes (the expiry skips a reserved row, the completion claim ignores the deadline); after
-    # the deadline -> 409, nothing taken
-    if check.get("deadline_at") is not None and not await crud.reserve_turn_in(session, cq_id):
-        await session.rollback()
-        await _refresh_quests(session, body.character_id)
-        failed = await crud.latest_quest_failure(session, body.character_id, quest_id)
-        if failed is not None:
-            raise HTTPException(status_code=409, detail=quest_failure.failure_detail(failed))
-        raise HTTPException(status_code=404, detail="Активный квест не найден")
-
-    # FEAT-218 R5: the collected items are taken BEFORE the completion. Keyed per character quest: a
-    # concurrent / repeated turn-in replays the same take (nothing taken twice), a shortage changes nothing.
-    if check.get("collect_items"):
-        await crud.mark_collect_take_started(session, take_key)
-        # FEAT-220 review: the marker commit ended the read snapshot — re-check the stage on a fresh read
-        # so a branch switch since the completable check takes nothing (the race window shrinks to the take)
-        if expected_stage_id is not None:
-            state = await crud.character_quest_state(session, cq_id)
-            if state is None or state[0] != crud.QUEST_STATUS_ACTIVE:
-                await session.rollback()
-                raise HTTPException(status_code=404, detail="Активный квест не найден")
-            if state[1] is None or int(state[1]) != int(expected_stage_id):
-                await session.rollback()
-                raise HTTPException(status_code=409, detail=crud.MSG_QUEST_CHANGED)
-        await _take_items_from_bag(session, body.character_id, take_key, check["collect_items"])
-
-    if party is not None:
-        return await _finish_party_turn_in(
-            session, body.character_id, quest, quest_id, cq_id, expected_stage_id, party,
-            total_currency, total_exp, reward_item_list, chosen_option, ending)
-
-    # FEAT-181: conditional completion FIRST (status 'active' -> 'completed'); a
-    # concurrent second completion finds no active row and gets nothing. The gold
-    # posting (idempotency key per character quest) and the XP go into the same
-    # transaction and are committed together.
-    # FEAT-220: the claim also pins the stage — a branch switch racing the turn-in -> 409, nothing paid
-    if not await crud.complete_quest_record(session, cq_id, expected_stage_id):
-        await session.rollback()
-        state = await crud.character_quest_state(session, cq_id) if expected_stage_id is not None else None
-        await session.rollback()
-        if expected_stage_id is not None and state is not None and state[0] == crud.QUEST_STATUS_ACTIVE:
-            raise HTTPException(status_code=409, detail=crud.MSG_QUEST_CHANGED)
-        raise HTTPException(status_code=404, detail="Активный квест не найден")
-    if expected_stage_id is not None:
-        await quest_stages.close_path(session, cq_id)
-
-    # Award currency: treasury of the quest giver's region (else the player's) -> character
-    # (FEAT-219: base + chosen option in ONE ledger operation under the same key)
-    new_balance = None
-    if total_currency > 0:
-        reward_location = await _quest_reward_location(
-            session, quest, await crud.row_anchor_location(session, cq_id, quest))  # FEAT-223 D15
-        if reward_location is None:
-            reward_location = await crud.get_character_location(session, body.character_id)
-        try:
-            new_balance = await crud.pay_character(
-                session, body.character_id, total_currency,
-                op_type="quest_reward", location_id=reward_location,
-                metadata={"quest_id": quest_id, "character_quest_id": cq_id},
-                idempotency_key=f"quest_reward:cq:{cq_id}",
-            )
-        except econ_ledger.DuplicateOperation:
+    # FEAT-227 §3.3: a world quest is reserved for this turn-in BEFORE the timed reservation and any item take
+    # (a loser never loses his collected items); closed -> 409 «Вас опередили» (own rows fail), another turn-in
+    # in flight -> 409. Every refusal after it gives the reservation back (a crash: the 120 s TTL).
+    world = quest_world.is_world(quest)
+    quest_title = getattr(quest, "title", None)
+    if world:
+        await quest_world.reserve_or_refuse(session, quest_id, cq_id, quest_notify.notify_failures)
+    try:
+        # FEAT-221 §3.1.1: a timed quest reserves its turn-in BEFORE any item take — started before the deadline,
+        # it always finishes (the expiry skips a reserved row, the completion claim ignores the deadline); after
+        # the deadline -> 409, nothing taken
+        if check.get("deadline_at") is not None and not await crud.reserve_turn_in(session, cq_id):
             await session.rollback()
-            raise HTTPException(status_code=409, detail="Награда за этот квест уже получена")
+            await _refresh_quests(session, body.character_id)
+            failed = await crud.latest_quest_failure(session, body.character_id, quest_id)
+            if failed is not None:
+                raise HTTPException(status_code=409, detail=quest_failure.failure_detail(failed))
+            raise HTTPException(status_code=404, detail="Активный квест не найден")
 
-    # FEAT-197: region of the quest giver for the reputation (resolved like the gold, plain reads here;
-    # the HTTP call itself happens after the commit)
-    rep_region_id = None
-    rep_delta = quest.reputation_reward
-    if rep_delta != 0:
-        rep_region_id = await reputation_read.quest_reward_region(
-            session, quest.npc_id, body.character_id, board_id=getattr(quest, "board_id", None),
-            anchor=quest_anchor.anchor_ref(
-                quest, row_anchor_location_id=await crud.row_anchor_location(session, cq_id, quest)))  # FEAT-223
+        # FEAT-218 R5: the collected items are taken BEFORE the completion. Keyed per character quest: a
+        # concurrent / repeated turn-in replays the same take (nothing taken twice), a shortage changes nothing.
+        if check.get("collect_items"):
+            await crud.mark_collect_take_started(session, take_key)
+            # FEAT-220 review: the marker commit ended the read snapshot — re-check the stage on a fresh read
+            # so a branch switch since the completable check takes nothing (the race window shrinks to the take)
+            if expected_stage_id is not None:
+                state = await crud.character_quest_state(session, cq_id)
+                if state is None or state[0] != crud.QUEST_STATUS_ACTIVE:
+                    await session.rollback()
+                    raise HTTPException(status_code=404, detail="Активный квест не найден")
+                if state[1] is None or int(state[1]) != int(expected_stage_id):
+                    await session.rollback()
+                    raise HTTPException(status_code=409, detail=crud.MSG_QUEST_CHANGED)
+            await _take_items_from_bag(session, body.character_id, take_key, check["collect_items"])
 
-    # FEAT-218 R13: reward items (base + chosen option) are recorded as `pending` grants in the same commit
-    has_reward_items = bool(reward_item_list)
-    if has_reward_items:
-        await crud.create_reward_grants(session, cq_id, body.character_id, quest_id, reward_item_list)
-    # FEAT-219 §3.3: the choice + what was really given, same commit (the history reads the snapshot)
-    awarded_exp = crud.multiply_xp(total_exp, xp_multiplier) if total_exp > 0 else total_exp
-    await crud.save_reward_choice(
-        session, cq_id, int(chosen_option["id"]) if chosen_option else None,
-        crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending))
-    # Award experience (add_experience commits — together with the completion, the gold, the grants and
-    # the snapshot; the XP-book multiplier applies to base + option)
-    if total_exp > 0:
-        awarded_exp = await crud.add_experience(
-            session, body.character_id, total_exp,
-            xp_multiplier=xp_multiplier,
-        )
+        if party is not None:
+            return await _finish_party_turn_in(
+                session, body.character_id, quest, quest_id, cq_id, expected_stage_id, party,
+                total_currency, total_exp, reward_item_list, chosen_option, ending, ending_stage)
+
+        # FEAT-181: conditional completion FIRST (status 'active' -> 'completed'); a
+        # concurrent second completion finds no active row and gets nothing. The gold
+        # posting (idempotency key per character quest) and the XP go into the same
+        # transaction and are committed together.
+        # FEAT-220: the claim also pins the stage — a branch switch racing the turn-in -> 409, nothing paid
+        if not await crud.complete_quest_record(session, cq_id, expected_stage_id):
+            await session.rollback()
+            state = await crud.character_quest_state(session, cq_id) if expected_stage_id is not None else None
+            await session.rollback()
+            if expected_stage_id is not None and state is not None and state[0] == crud.QUEST_STATUS_ACTIVE:
+                raise HTTPException(status_code=409, detail=crud.MSG_QUEST_CHANGED)
+            raise HTTPException(status_code=404, detail="Активный квест не найден")
+        if expected_stage_id is not None:
+            await quest_stages.close_path(session, cq_id)
+        # FEAT-227: THE world claim — in the payout transaction; somebody closed it first -> nothing paid
+        if world and not await quest_world.close_turn_in(
+                session, quest_id=quest_id, quest_title=quest_title, character_id=body.character_id, cq_id=cq_id,
+                run_id=None, ending=ending, participant_ids=[body.character_id]):
+            await _lost_world_race(session, cq_id)
+
+        # Award currency: treasury of the quest giver's region (else the player's) -> character
+        # (FEAT-219: base + chosen option in ONE ledger operation under the same key)
+        new_balance = None
+        if total_currency > 0:
+            reward_location = await _quest_reward_location(
+                session, quest, await crud.row_anchor_location(session, cq_id, quest))  # FEAT-223 D15
+            if reward_location is None:
+                reward_location = await crud.get_character_location(session, body.character_id)
+            try:
+                new_balance = await crud.pay_character(
+                    session, body.character_id, total_currency,
+                    op_type="quest_reward", location_id=reward_location,
+                    metadata={"quest_id": quest_id, "character_quest_id": cq_id},
+                    idempotency_key=f"quest_reward:cq:{cq_id}",
+                )
+            except econ_ledger.DuplicateOperation:
+                await session.rollback()
+                raise HTTPException(status_code=409, detail="Награда за этот квест уже получена")
+
+        # FEAT-197: region of the quest giver for the reputation (resolved like the gold, plain reads here;
+        # the HTTP call itself happens after the commit)
+        rep_region_id = None
+        rep_delta = crud.ending_reputation(quest, ending_stage)  # FEAT-227: the ending's value replaces the quest's
+        fame_points = crud.ending_fame(quest, ending_stage)
+        if rep_delta != 0:
+            rep_region_id = await reputation_read.quest_reward_region(
+                session, quest.npc_id, body.character_id, board_id=getattr(quest, "board_id", None),
+                anchor=quest_anchor.anchor_ref(
+                    quest, row_anchor_location_id=await crud.row_anchor_location(session, cq_id, quest)))  # FEAT-223
+
+        # FEAT-218 R13: reward items (base + chosen option) are recorded as `pending` grants in the same commit
+        has_reward_items = bool(reward_item_list)
+        if has_reward_items:
+            await crud.create_reward_grants(session, cq_id, body.character_id, quest_id, reward_item_list)
+        # FEAT-219 §3.3: the choice + what was really given, same commit (the history reads the snapshot)
+        awarded_exp = crud.multiply_xp(total_exp, xp_multiplier) if total_exp > 0 else total_exp
+        await crud.save_reward_choice(
+            session, cq_id, int(chosen_option["id"]) if chosen_option else None,
+            crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending))
+        # Award experience (add_experience commits — together with the completion, the gold, the grants and
+        # the snapshot; the XP-book multiplier applies to base + option)
+        if total_exp > 0:
+            awarded_exp = await crud.add_experience(
+                session, body.character_id, total_exp,
+                xp_multiplier=xp_multiplier,
+            )
+        await session.commit()
+
+        if world:  # FEAT-227: everybody else still holding it — «Вас опередили»; open GM offers revoked
+            await _after_world_close(session, quest_id)
+        pending_rewards = await _after_quest_completion(
+            session, body.character_id, quest, quest_id, cq_id, total_currency, has_reward_items, rep_region_id,
+            reputation_delta=rep_delta, fame_points=fame_points)
+
+        return {
+            "success": True,
+            "message": MSG_REWARDS_PARTIAL if pending_rewards else "Квест выполнен! Награды получены.",
+            "reward_currency": total_currency,
+            "reward_exp": awarded_exp,
+            "reward_items": await crud.enrich_reward_items(session, reward_item_list) if reward_item_list else None,
+            "new_balance": new_balance,
+            "pending_rewards": pending_rewards,
+            "chosen_option": chosen_option,
+            "ending": ending,  # FEAT-220
+        }
+
+    except HTTPException:
+        if world:
+            await quest_world.release(session, quest_id, cq_id)
+        raise
+
+
+async def _lost_world_race(session: AsyncSession, cq_id: int) -> None:
+    """FEAT-227: the world claim failed inside the payout transaction — nothing is paid (rollback); the caller's
+    row (party: the run) fails with «Вас опередили» (committed, notified). Always raises 409."""
+    await session.rollback()
+    failures = await quest_world.fail_own_rows(session, cq_id)
     await session.commit()
+    await quest_notify.notify_failures(failures)
+    raise HTTPException(status_code=409, detail=quest_world.MSG_BEATEN)
 
-    pending_rewards = await _after_quest_completion(
-        session, body.character_id, quest, quest_id, cq_id, total_currency, has_reward_items, rep_region_id)
 
-    return {
-        "success": True,
-        "message": MSG_REWARDS_PARTIAL if pending_rewards else "Квест выполнен! Награды получены.",
-        "reward_currency": total_currency,
-        "reward_exp": awarded_exp,
-        "reward_items": await crud.enrich_reward_items(session, reward_item_list) if reward_item_list else None,
-        "new_balance": new_balance,
-        "pending_rewards": pending_rewards,
-        "chosen_option": chosen_option,
-        "ending": ending,  # FEAT-220
-    }
+async def _after_world_close(session: AsyncSession, quest_id: int) -> None:
+    """FEAT-227: after the winner's commit — the other holders fail «Вас опередили», open offers revoked. Never
+    fails the turn-in (the sweep's safety net finishes the job)."""
+    try:
+        failures = await quest_world.after_close(session, quest_id)
+    except Exception:
+        logger.exception("World quest %s: the other holders could not be failed now (the sweep will)", quest_id)
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        return
+    await quest_notify.notify_failures(failures)
+
+
+_FROM_QUEST = object()  # FEAT-227: «take the value from the quest» (an ending value may be None = default)
 
 
 async def _after_quest_completion(session: AsyncSession, character_id: int, quest, quest_id: int, cq_id: int,
                                   total_currency: int, has_reward_items: bool,
-                                  rep_region_id: Optional[int]) -> list:
+                                  rep_region_id: Optional[int], *, reputation_delta=_FROM_QUEST,
+                                  fame_points=_FROM_QUEST) -> list:
     """Everything a completed quest does AFTER its commit (no transaction across HTTP; nothing here fails the
     completion): reward items, reputation, fame, faction points, cumulative stats, `complete_quest` progress,
     «Доступно новое задание». Returns the reward grants still open (retry from the journal)."""
@@ -5295,13 +5389,18 @@ async def _after_quest_completion(session: AsyncSession, character_id: int, ques
         pending_rewards = await crud.list_reward_grants(
             session, character_id, crud.REWARD_GRANT_OPEN_STATUSES, character_quest_id=cq_id)
 
+    # FEAT-227 §3.7: the ending's reputation / fame replace the quest's (resolved by the caller)
+    if reputation_delta is _FROM_QUEST:
+        reputation_delta = quest.reputation_reward
+    if fame_points is _FROM_QUEST:
+        fame_points = quest.fame_reward
     # FEAT-197: reputation in the quest giver's region (after the commit; never fails the completion)
     if rep_region_id:
-        await _apply_quest_reputation(character_id, rep_region_id, cq_id, quest.reputation_reward)
+        await _apply_quest_reputation(character_id, rep_region_id, cq_id, reputation_delta)
 
     # FEAT-199: fame for the quest (after the commit, any region; 0 = none, NULL = the default)
-    if quest.fame_reward != 0:
-        await _apply_quest_fame(character_id, cq_id, quest.fame_reward)
+    if fame_points != 0:
+        await _apply_quest_fame(character_id, cq_id, fame_points)
 
     # FEAT-205: faction points + rank re-check (after the commit; never fails the completion)
     try:
@@ -5374,7 +5473,7 @@ async def _prepare_party_turn_in(session: AsyncSession, character_id: int, quest
 
 async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest, quest_id: int, cq_id: int,
                                 expected_stage_id, party: dict, total_currency: int, total_exp: int,
-                                reward_item_list: list, chosen_option, ending) -> dict:
+                                reward_item_list: list, chosen_option, ending, ending_stage=None) -> dict:
     """FEAT-221 §3.4.5: the payout of a party run — ONE claim of the run (`active -> completed`; a concurrent
     turn-in by another participant -> 409 «Задание уже сдано»), the caller's completion claim (+ the stage pin),
     then every other still active participant row; each completed participant gets the FULL reward (decision
@@ -5400,6 +5499,14 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
     for other_cq, other_char in await _active_run_participants(session, run_id):
         if other_cq != int(cq_id) and await crud.complete_quest_record(session, other_cq, expected_stage_id):
             completed.append((other_cq, other_char))
+    # FEAT-227: THE world claim for the whole run (winner = the run), in the payout transaction
+    world = quest_world.is_world(quest)
+    if world and not await quest_world.close_turn_in(
+            session, quest_id=quest_id, quest_title=getattr(quest, "title", None), character_id=character_id, cq_id=cq_id,
+            run_id=run_id, ending=ending, participant_ids=[c for _cq, c in completed]):
+        await _lost_world_race(session, cq_id)
+    rep_delta = crud.ending_reputation(quest, ending_stage)  # FEAT-227: the ending's value replaces the quest's
+    fame_points = crud.ending_fame(quest, ending_stage)
 
     row_anchor = await crud.row_anchor_location(session, cq_id, quest)  # FEAT-223 D15 (the leader's, on every row)
     reward_location = await _quest_reward_location(session, quest, row_anchor)
@@ -5421,7 +5528,7 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
                 await session.rollback()
                 raise HTTPException(status_code=409, detail="Награда за этот квест уже получена")
         rep_region_id = None
-        if quest.reputation_reward != 0:
+        if rep_delta != 0:
             rep_region_id = await reputation_read.quest_reward_region(
                 session, quest.npc_id, p_char, board_id=getattr(quest, "board_id", None),
                 anchor=quest_anchor.anchor_ref(quest, row_anchor_location_id=row_anchor))
@@ -5439,12 +5546,14 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
                         "rep_region_id": rep_region_id, "reward_exp": awarded_exp})
     await session.commit()
 
+    if world:  # FEAT-227: the other holders lost the race
+        await _after_world_close(session, quest_id)
     names = await crud._character_names(session, [p["character_id"] for p in payouts])
     own_pending: list = []
     for p in payouts:
         pending = await _after_quest_completion(
             session, p["character_id"], quest, quest_id, p["cq_id"], total_currency, bool(reward_item_list),
-            p["rep_region_id"])
+            p["rep_region_id"], reputation_delta=rep_delta, fame_points=fame_points)
         if p["character_id"] == int(character_id):
             own_pending = pending
     party_rewards = [{"character_id": p["character_id"], "name": names.get(p["character_id"]),
@@ -5658,6 +5767,24 @@ async def auto_progress_quests_batch_internal(
     if arrivals:
         background_tasks.add_task(quest_notify.notify_discoveries, arrivals)
     return result
+
+
+@router.post(
+    "/quests/internal/world/unique-mob-sync",
+    response_model=schemas.UniqueMobSyncResponse,
+    dependencies=[Depends(verify_internal_token)],
+)
+async def unique_mob_sync_internal(
+    body: schemas.UniqueMobSyncRequest,
+    session: AsyncSession = Depends(get_db),
+):
+    """FEAT-227: character-service nudge after a unique mob died / was reset (`X-Internal-Token`). Only the death
+    id travels — the row is read from the shared DB (truth). Idempotent: `processed` False = already handled
+    (or no such row). A fresh death fails the non-killers standing before that kill («Цель уничтожена
+    другими») and closes the open world quests nobody can finish any more; the failures are notified."""
+    processed, failures = await quest_world.sync_unique_death(session, body.death_id)
+    await quest_notify.notify_failures(failures)
+    return {"ok": True, "processed": processed}
 
 
 # --------------------------------------------------------------------

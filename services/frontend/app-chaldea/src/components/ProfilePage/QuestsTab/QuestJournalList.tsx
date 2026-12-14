@@ -2,7 +2,7 @@
 // FEAT-166 — rows are ProfileCards with GoldIconFrame + ProgressBar.
 // FEAT-221 — timer chip and party mark.
 import { motion } from 'motion/react';
-import { Check, Scroll, Users } from 'lucide-react';
+import { Check, Globe, Scroll, Users } from 'lucide-react';
 import { MotionProfileCard } from '../shared/ProfileCard';
 import GoldIconFrame from '../shared/GoldIconFrame';
 import ProgressBar from '../shared/ProgressBar';
@@ -14,6 +14,7 @@ import {
   isQuestComplete,
   questProgressPct,
 } from './questModel';
+import { WORLD_QUEST_BADGE, WORLD_QUEST_TOOLTIP } from '../../../types/quests';
 
 interface QuestJournalListProps {
   quests: ActiveQuest[];
@@ -71,6 +72,16 @@ const QuestJournalList = ({ quests, selectedId, onSelect, onExpire }: QuestJourn
                       className="text-rarity-epic shrink-0"
                       aria-label="Групповое задание"
                     />
+                  )}
+                  {/* FEAT-227: a world quest — someone else may turn it in first */}
+                  {quest.is_world && (
+                    <span
+                      className="flex shrink-0"
+                      title={`${WORLD_QUEST_BADGE}: ${WORLD_QUEST_TOOLTIP}`}
+                      aria-label={WORLD_QUEST_BADGE}
+                    >
+                      <Globe size={13} strokeWidth={2} className="text-gold" aria-hidden />
+                    </span>
                   )}
                 </span>
                 {/* FEAT-221: time left */}

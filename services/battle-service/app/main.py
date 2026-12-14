@@ -482,11 +482,16 @@ async def _distribute_pve_rewards(
     battle_state: dict,
     winner_team: int,
     turn_events: list,
+    battle_id: int | None = None,
 ) -> BattleRewards | None:
     """
     After a battle finishes, check if any defeated participant is a mob.
     If so, distribute rewards (XP, gold, loot) to the winning team's player characters.
     Returns BattleRewards or None if not a PvE battle.
+
+    FEAT-227: the mob death report carries ``battle_id`` and the winners as ``killer_character_ids`` — a unique
+    mob's death record (character-service) names its killers; locations-service excludes them from «Цель
+    уничтожена другими».
     """
     char_service = settings.CHARACTER_SERVICE_URL
     inv_service = settings.INVENTORY_SERVICE_URL
@@ -543,7 +548,11 @@ async def _distribute_pve_rewards(
             async with httpx.AsyncClient(timeout=5.0) as client:
                 await client.put(
                     f"{char_service}/characters/internal/active-mob-status/{mob_char_id}",
-                    json={"status": "dead"},
+                    json={
+                        "status": "dead",
+                        "battle_id": battle_id,
+                        "killer_character_ids": winner_char_ids,
+                    },
                     headers=_internal_token_headers(),
                 )
         except httpx.RequestError as e:
@@ -3603,7 +3612,7 @@ async def _finalize_battle(
     battle_rewards = None
     if winner_team is not None:
         battle_rewards = await _distribute_pve_rewards(
-            battle_state, winner_team, turn_events
+            battle_state, winner_team, turn_events, battle_id=battle_id
         )
 
     # Store rewards in Redis state so frontend can read them via polling

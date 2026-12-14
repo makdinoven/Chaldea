@@ -613,6 +613,12 @@ class Quest(Base):
     discovery_hidden_until_met = Column(Boolean, nullable=False, default=True, server_default=text("1"))
     turn_in_board_id = Column(Integer, ForeignKey('quest_boards.id', ondelete='SET NULL',
                                                   name='fk_quests_turn_in_board'), nullable=True)
+    # FEAT-227: a world quest exists once in the world (race: the first turn-in wins; only `standard` quests),
+    # `world_closed_at` = the denormalised «closed for the world» marker every listing filters on, and the take
+    # conditions (all-of dialogue-condition records {kind, ...params, not}, <= 10)
+    is_world = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    world_closed_at = Column(DateTime, nullable=True)
+    take_conditions = Column(JSON(none_as_null=True), nullable=True)
 
     objectives = relationship("QuestObjective", back_populates="quest", cascade="all, delete-orphan")
     # FEAT-219: 0 or 2..6 reward variants, the player picks one at turn-in
@@ -649,6 +655,9 @@ class QuestStage(Base):
     reward_items = Column(JSON, nullable=True)
     # FEAT-221: fail conditions active only while a holder stands on this stage
     fail_conditions = Column(JSON(none_as_null=True), nullable=True)
+    # FEAT-227: ending only — reputation / fame of this ending, REPLACING the quest's values (NULL = the quest's)
+    reward_reputation = Column(Integer, nullable=True)
+    reward_fame = Column(Integer, nullable=True)
 
     quest = relationship("Quest", back_populates="stages")
 
@@ -1846,3 +1855,57 @@ class HouseGuest(Base):
         UniqueConstraint('house_id', 'character_id', name='uq_house_guest'),
         Index('ix_house_guests_character', 'character_id'),
     )
+
+
+class WorldQuestState(Base):
+    """FEAT-227: the world state of a world quest — open -> reserved (a turn-in is in flight; TTL 120 s) ->
+    closed (``closed_by`` turn_in | target_gone | admin) with the winner / ending snapshot. The PK doubles as the
+    index of ``fk_wqs_quest``."""
+    __tablename__ = 'world_quest_states'
+    __table_args__ = (
+        Index('ix_wqs_status', 'status'),
+    )
+
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_wqs_quest'),
+                      primary_key=True, autoincrement=False)
+    status = Column(String(10), nullable=False, default='open', server_default=text("'open'"))
+    reserved_cq_id = Column(BigInteger, nullable=True)
+    reserved_at = Column(DateTime, nullable=True)
+    closed_at = Column(DateTime, nullable=True)
+    closed_by = Column(String(12), nullable=True)
+    winner_character_id = Column(Integer, nullable=True)
+    winner_character_quest_id = Column(BigInteger, nullable=True)
+    winner_party_run_id = Column(BigInteger, nullable=True)  # no FK (history)
+    ending_stage_id = Column(BigInteger, nullable=True)
+    ending_title = Column(String(100), nullable=True)
+
+
+class WorldEvent(Base):
+    """FEAT-227: the append-only world chronicle (future newspaper) — world_quest_closed | world_quest_reset |
+    unique_mob_killed | unique_mob_reset. Idempotent by ``source_key``; no FKs (it outlives quests / mobs)."""
+    __tablename__ = 'world_events'
+    __table_args__ = (
+        UniqueConstraint('source_key', name='uq_world_events_source'),
+        Index('ix_we_created', 'created_at'),
+        Index('ix_we_type_created', 'event_type', 'created_at'),
+        Index('ix_we_quest', 'quest_id'),
+        Index('ix_we_mob', 'mob_template_id'),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    event_type = Column(String(30), nullable=False)
+    source_key = Column(String(128), nullable=False)
+    quest_id = Column(BigInteger, nullable=True)
+    quest_title = Column(String(255), nullable=True)
+    mob_template_id = Column(Integer, nullable=True)
+    mob_name = Column(String(100), nullable=True)
+    character_id = Column(Integer, nullable=True)
+    character_name = Column(String(255), nullable=True)
+    participant_ids = Column(JSON, nullable=True)
+    party_run_id = Column(BigInteger, nullable=True)
+    ending_stage_id = Column(BigInteger, nullable=True)
+    ending_title = Column(String(100), nullable=True)
+    location_id = Column(BigInteger, nullable=True)
+    closed_by = Column(String(12), nullable=True)
+    actor_user_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False)

@@ -47,6 +47,7 @@ import quest_failure
 import quest_requirements
 import quest_sources
 import quest_stages
+import quest_world
 import rabbitmq_publisher
 import schemas
 from database import async_session
@@ -293,13 +294,19 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
     dependents = (await session.execute(
         text("""
             SELECT q.id, q.title, q.npc_id, q.min_level, q.min_reputation_tier, q.min_fame_tier,
-                   q.faction_id, q.min_faction_rank_id, q.source_type, q.board_id, q.place_location_id
+                   q.faction_id, q.min_faction_rank_id, q.source_type, q.board_id, q.place_location_id,
+                   q.take_conditions
             FROM quest_prerequisites qp JOIN quests q ON q.id = qp.quest_id
-            WHERE qp.required_quest_id = :qid AND q.is_active = 1
+            WHERE qp.required_quest_id = :qid AND q.is_active = 1 AND q.world_closed_at IS NULL
             ORDER BY q.id
         """),
         {"qid": int(quest_id)},
     )).fetchall()
+    if not dependents:
+        return []
+    # FEAT-227: a quest whose first ask is to kill a unique mob that is dead now is gone — never announced
+    dead = await quest_world.dead_target_quest_ids(session, [int(d[0]) for d in dependents])
+    dependents = [d for d in dependents if int(d[0]) not in dead]
     if not dependents:
         return []
     dep_ids = [int(d[0]) for d in dependents]
@@ -355,9 +362,12 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
         if is_board and not (board and board["available"]):
             continue  # a board quest without an active board cannot be taken — nothing to announce
         quest = SimpleNamespace(min_level=d[3], npc_id=d[2], min_reputation_tier=d[4], min_fame_tier=d[5],
-                                board_id=board_id)
+                                board_id=board_id, take_conditions=d[11] if len(d) > 11 else None)
         results = await quest_requirements.evaluate(
             ctx, quest_requirements.quest_requirements(quest, prereqs.get(int(d[0]), [])))
+        take = quest_requirements.take_requirements(quest)  # FEAT-227: the take conditions gate it too
+        if take:
+            results = list(results) + await quest_requirements.evaluate(ctx, take, dialogue=True)
         if quest_requirements.locked_reason(results) is not None:
             continue
         if is_board:

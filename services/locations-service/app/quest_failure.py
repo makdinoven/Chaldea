@@ -47,8 +47,11 @@ REASON_ADMIN = "admin"
 REASON_ABANDONED = "abandoned"
 REASON_PARTY_LEFT = "party_left"
 REASON_PARTY_DISBANDED = "party_disbanded"
+# FEAT-227: a world quest closed by someone else / its unique target killed by others — never penalising
+REASON_WORLD_CLOSED = "world_closed"
+REASON_TARGET_GONE = "target_gone"
 FAIL_REASONS = (REASON_TIMEOUT, REASON_CONDITION, REASON_DIALOGUE, REASON_ADMIN, REASON_ABANDONED,
-                REASON_PARTY_LEFT, REASON_PARTY_DISBANDED)
+                REASON_PARTY_LEFT, REASON_PARTY_DISBANDED, REASON_WORLD_CLOSED, REASON_TARGET_GONE)
 # §3.1.2 / decision 9: leaving / losing the party never starts a cooldown or closes the quest for good
 PENALISING_REASONS = (REASON_TIMEOUT, REASON_CONDITION, REASON_DIALOGUE, REASON_ADMIN, REASON_ABANDONED)
 
@@ -59,6 +62,10 @@ TEXT_PARTY_DISBANDED = "Отряд распался"
 TEXT_ADMIN = "Провалено администрацией"
 TEXT_ABANDONED = "Вы отказались от задания"
 TEXT_CONDITION_PREFIX = "Провал: "
+TEXT_WORLD_CLOSED = "Вас опередили: дело уже сделано"  # FEAT-227
+TEXT_TARGET_GONE = "Цель уничтожена другими"          # FEAT-227
+# FEAT-227: reasons whose text is the whole 409 answer (no «Задание провалено: » prefix)
+PLAIN_DETAIL_REASONS = (REASON_WORLD_CLOSED, REASON_TARGET_GONE)
 
 # §3.1.1: a turn-in reserved before the deadline finishes; the expiry skips such a row for this long
 TURN_IN_RESERVATION_MINUTES = 10
@@ -122,6 +129,8 @@ def failure_detail(failure: Dict) -> str:
     timeout, else «Задание провалено: …»."""
     if failure.get("reason") == REASON_TIMEOUT:
         return MSG_TIME_IS_UP
+    if failure.get("reason") in PLAIN_DETAIL_REASONS and failure.get("fail_text"):
+        return str(failure["fail_text"])  # FEAT-227: «Вас опередили: дело уже сделано»
     return MSG_FAILED.format(reason=reason_text(failure.get("fail_text")) or TEXT_ADMIN)
 
 
@@ -362,7 +371,16 @@ async def refresh_character(session: AsyncSession, character_id: int, now: Optio
         failures += await quest_party.sync_character_runs(session, int(character_id), now)
     except Exception:
         logger.exception("Party quest sync of character %s failed", character_id)
-    if failures:
+    # FEAT-227: world quests closed meanwhile (safety net) + stages asking to kill a unique mob that is dead
+    changed = False
+    try:
+        import quest_world  # lazy: quest_world imports this module
+        failures += await quest_world.fail_closed_holders(session, character_id=int(character_id), now=now)
+        found, changed = await quest_world.apply_dead_targets(session, character_id=int(character_id), now=now)
+        failures += found
+    except Exception:
+        logger.exception("World quest checks of character %s failed", character_id)
+    if failures or changed:
         await session.commit()
     return failures
 
@@ -431,7 +449,9 @@ def sweep_period() -> int:
 async def sweep_once(session_factory=None, now: Optional[datetime] = None) -> List[Dict]:
     """One pass (§3.3): (1) expiry of up to 500 overdue rows, (2) fail conditions of up to 200 rows (oldest
     ``fail_checked_at`` first, stamped), (3) party membership sync of up to 200 active runs (oldest
-    ``checked_at`` first, stamped). Each step its own
+    ``checked_at`` first, stamped), (4) FEAT-227 world: holders of closed world quests -> ``world_closed``, the
+    dead-unique-target rule (killers progress, the rest ``target_gone``), then the reconciliation of deaths /
+    resets without their chronicle entry. Each step its own
     commit, notifications after it; a failing step is logged and the next one still runs. Returns the
     failures of the pass."""
     import quest_notify  # lazy: quest_notify -> crud -> this module
@@ -439,10 +459,13 @@ async def sweep_once(session_factory=None, now: Optional[datetime] = None) -> Li
         from database import async_session as session_factory
     now = now or _utcnow()
     all_failures: List[Dict] = []
+    import quest_world  # lazy: quest_world imports this module
     steps = (
         ("expiry", lambda s: expire_due(s, limit=EXPIRE_BATCH_LIMIT, now=now)),
         ("fail conditions", lambda s: check_fail_conditions(s, now=now, limit=FAIL_CHECK_BATCH_LIMIT, stamp=True)),
         ("party sync", lambda s: quest_party.sync_active_runs(s, now=now, limit=quest_party.SYNC_BATCH_LIMIT)),
+        # FEAT-227: closed world quests' holders + rows standing before a dead unique mob
+        ("world", lambda s: quest_world.sweep_world(s, now=now)),
     )
     for name, step in steps:
         try:
@@ -455,6 +478,15 @@ async def sweep_once(session_factory=None, now: Optional[datetime] = None) -> Li
         if failures:
             all_failures += failures
             await quest_notify.notify_failures(failures)
+    # FEAT-227: unique-mob deaths whose world event is missing (a lost nudge) — own sessions / commits
+    try:
+        failures = await quest_world.reconcile_deaths(session_factory, now=now)
+    except Exception:
+        logger.exception("Quest sweep step 'world deaths' failed")
+        failures = []
+    if failures:
+        all_failures += failures
+        await quest_notify.notify_failures(failures)
     return all_failures
 
 

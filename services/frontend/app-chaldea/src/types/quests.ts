@@ -200,6 +200,8 @@ export interface CompletedQuest extends QuestFoundSourceInfo, QuestGmInfo {
   source_type?: QuestSourceType;
   board_name?: string | null;
   customer_text?: string | null;
+  /** FEAT-227: a world quest (the character won the race) */
+  is_world?: boolean;
 }
 
 export interface CompletedQuestPage {
@@ -359,6 +361,9 @@ export interface QuestStage {
   reward_items: RewardOptionItem[];
   /** FEAT-221: failure conditions while the holder is on this stage (null = none) */
   fail_conditions?: DialogueCondition[] | null;
+  /** FEAT-227: ending only — replaces the quest's reputation / fame for this ending (null = the quest value) */
+  reward_reputation?: number | null;
+  reward_fame?: number | null;
 }
 
 /** Admin save shape of a stage (`QuestStageWrite`); no id = a new stage */
@@ -376,7 +381,14 @@ export interface QuestStageWrite {
   reward_items: { item_id: number; quantity: number }[];
   /** FEAT-221: null = none */
   fail_conditions: DialogueCondition[] | null;
+  /** FEAT-227: ending only; null = the quest value */
+  reward_reputation: number | null;
+  reward_fame: number | null;
 }
+
+/** FEAT-227: per-ending limits (`schemas`: reputation −2000..2000, fame 0..1000) */
+export const ENDING_REPUTATION_LIMIT = 2000;
+export const ENDING_FAME_MAX = 1000;
 
 /** Condition kinds of a dialogue option (all-of; each may be negated with `not`) */
 export type DialogueConditionKind =
@@ -387,7 +399,12 @@ export type DialogueConditionKind =
   | 'has_item'
   | 'min_level'
   | 'reputation_tier'
-  | 'fame_tier';
+  | 'fame_tier'
+  /* FEAT-227: world events */
+  | WorldConditionKind;
+
+/** FEAT-227: world-event condition kinds (dialogue, boards, take conditions and fail conditions) */
+export type WorldConditionKind = 'world_quest_closed' | 'world_quest_ending' | 'unique_mob_dead';
 
 /** FEAT-221: kinds of a quest / stage fail condition (`schemas.FAIL_CONDITION_KINDS`) */
 export type FailConditionKind =
@@ -396,7 +413,9 @@ export type FailConditionKind =
   | 'has_item'
   | 'quest_completed'
   | 'quest_ending'
-  | 'reputation_tier';
+  | 'reputation_tier'
+  /* FEAT-227 */
+  | WorldConditionKind;
 
 /** Any condition kind the shared condition editor knows (dialogue options + fail conditions) */
 export type QuestConditionKind = DialogueConditionKind | FailConditionKind;
@@ -418,6 +437,8 @@ export interface DialogueCondition {
   quantity?: number;
   /** FEAT-221: npc_dead only */
   npc_id?: number;
+  /** FEAT-227: unique_mob_dead only */
+  mob_template_id?: number;
 }
 
 /** FEAT-221: a fail condition of a quest or a stage (same record shape, kinds of `FailConditionKind`) */
@@ -454,7 +475,22 @@ export const DIALOGUE_CONDITION_KIND_LABELS: { value: DialogueConditionKind; lab
   { value: 'min_level', label: 'Уровень не ниже' },
   { value: 'reputation_tier', label: 'Репутация в крае' },
   { value: 'fame_tier', label: 'Слава' },
+  // FEAT-227: world events (the same for every character)
+  { value: 'world_quest_closed', label: 'Мировое событие свершилось' },
+  { value: 'world_quest_ending', label: 'Мировое событие завершилось концовкой' },
+  { value: 'unique_mob_dead', label: 'Уникальный моб повержен' },
 ];
+
+/** FEAT-227: what a world condition means — shown under the row (dialogue / board / take / fail editors) */
+export const WORLD_CONDITION_HINTS: Partial<Record<QuestConditionKind, string>> = {
+  world_quest_closed:
+    'Мировое задание закрыто для мира (кем угодно: сдачей, гибелью цели или администратором). Одно для всех персонажей.',
+  world_quest_ending: 'Мировое задание сдано именно этой концовкой. Одно для всех персонажей.',
+  unique_mob_dead: 'Уникальный моб убит и не воскрешён администратором. Одно для всех персонажей.',
+};
+
+/** FEAT-227: limit of `quests.take_conditions` (all-of) */
+export const QUEST_TAKE_CONDITIONS_MAX = 10;
 
 /* ── FEAT-221: time limits, failure, party quests (admin side) ── */
 
@@ -470,6 +506,10 @@ export const FAIL_CONDITION_KIND_LABELS: { value: FailConditionKind; label: stri
   { value: 'quest_completed', label: 'Выполнено задание' },
   { value: 'quest_ending', label: 'Задание завершено концовкой' },
   { value: 'reputation_tier', label: 'Репутация в крае не ниже' },
+  // FEAT-227: world events
+  { value: 'world_quest_closed', label: 'Мировое событие свершилось' },
+  { value: 'world_quest_ending', label: 'Мировое событие завершилось концовкой' },
+  { value: 'unique_mob_dead', label: 'Уникальный моб повержен' },
 ];
 
 /** What a fail condition of each kind means — shown under the row */
@@ -480,6 +520,9 @@ export const FAIL_CONDITION_HINTS: Partial<Record<QuestConditionKind, string>> =
   quest_completed: 'Провал, когда персонаж выполнил указанное задание-соперника.',
   quest_ending: 'Провал, когда задание-соперник завершено этой концовкой.',
   reputation_tier: 'Обычно с «НЕ»: провал, когда репутация упала ниже ступени.',
+  world_quest_closed: 'Провал, когда указанное мировое задание закрыто для мира (кем угодно).',
+  world_quest_ending: 'Провал, когда указанное мировое задание сдано этой концовкой (кем угодно).',
+  unique_mob_dead: 'Провал, когда указанный уникальный моб убит (кем угодно).',
 };
 
 /* ── FEAT-220: stages, endings and branches (player side) ── */
@@ -488,6 +531,9 @@ export const FAIL_CONDITION_HINTS: Partial<Record<QuestConditionKind, string>> =
 export interface QuestEnding {
   stage_id: number;
   title: string | null;
+  /** FEAT-227: the ending's own reputation / fame (history; absent = the quest values) */
+  reputation?: number | null;
+  fame?: number | null;
 }
 
 /**
@@ -614,7 +660,10 @@ export type QuestFailReason =
   | 'admin'
   | 'abandoned'
   | 'party_left'
-  | 'party_disbanded';
+  | 'party_disbanded'
+  /* FEAT-227: a world quest was turned in by someone else / its unique target was killed by others */
+  | 'world_closed'
+  | 'target_gone';
 
 export const QUEST_FAIL_REASON_LABELS: Record<QuestFailReason, string> = {
   timeout: 'Время вышло',
@@ -624,7 +673,19 @@ export const QUEST_FAIL_REASON_LABELS: Record<QuestFailReason, string> = {
   abandoned: 'Отказ от задания',
   party_left: 'Выход из отряда',
   party_disbanded: 'Отряд распался',
+  world_closed: 'Вас опередили',
+  target_gone: 'Цель уничтожена другими',
 };
+
+/** FEAT-227: reasons that are not the holder's fault (no cooldown sentence, a calm tone) */
+export const QUEST_WORLD_FAIL_REASONS = new Set<string>(['world_closed', 'target_gone']);
+
+/** FEAT-227: the «Мировое событие» marker of a quest card / journal entry */
+export const WORLD_QUEST_BADGE = 'Мировое событие';
+export const WORLD_QUEST_TOOLTIP = 'Это дело может сделать кто-то другой — побеждает первый, кто сдаст';
+
+/** FEAT-227: turn-in 409s of a world quest — the journal must be re-read after them */
+export const WORLD_TURN_IN_MESSAGES = ['Вас опередили', 'сейчас сдаёт другой игрок'];
 
 /** Fail reason label with a fallback for an unknown / missing reason */
 export const failReasonLabel = (reason: string | null | undefined): string =>
@@ -648,6 +709,8 @@ export interface FailedQuest extends QuestFoundSourceInfo, QuestGmInfo {
   /** the quest is closed for this character for good */
   final: boolean;
   stages: CompletedQuestStage[];
+  /** FEAT-227 */
+  is_world?: boolean;
 }
 
 export interface FailedQuestPage {
@@ -777,6 +840,8 @@ export interface QuestCard {
   fail_is_final: boolean;
   is_party: boolean;
   fail_conditions: QuestFailConditionView[];
+  /** FEAT-227: a world quest — the first to turn it in wins */
+  is_world?: boolean;
 }
 
 /**
@@ -921,3 +986,29 @@ export interface QuestOffer {
 export interface QuestOffersView {
   offers: QuestOffer[];
 }
+
+/* ── FEAT-227: world quests (admin side) ── */
+
+/** `world_quest_states.status`: reserved = a turn-in is in flight (TTL 120 s) */
+export type WorldQuestStatus = 'open' | 'reserved' | 'closed';
+
+/** How a world quest was closed */
+export type WorldClosedBy = 'turn_in' | 'target_gone' | 'admin';
+
+/** `QuestRead.world_state` / `QuestListItem.world_state` (null for an ordinary quest) */
+export interface QuestWorldState {
+  status: WorldQuestStatus;
+  closed_at: string | null;
+  closed_by: WorldClosedBy | string | null;
+  winner_name: string | null;
+  ending_title: string | null;
+}
+
+export const WORLD_CLOSED_BY_LABELS: Record<WorldClosedBy, string> = {
+  turn_in: 'сдано',
+  target_gone: 'цель убита другими',
+  admin: 'закрыто администрацией',
+};
+
+export const worldClosedByLabel = (v: string | null | undefined): string =>
+  (v && WORLD_CLOSED_BY_LABELS[v as WorldClosedBy]) || 'закрыто';

@@ -58,11 +58,17 @@ const VIEWS: { key: QuestsView; label: string }[] = [
 /** Two timers (row chip + detail) may hit zero together — one re-fetch is enough */
 const EXPIRE_REFETCH_COOLDOWN_MS = 3000;
 
+/** FEAT-227: not a quest type — the «Мировые» chip filters world quests of any type */
+const WORLD_FILTER = 'world';
+
 const TYPE_FILTERS: FilterChipItem[] = [
   { key: 'all', label: 'Все' },
   { key: 'standard', label: 'Обычные', dot: 'bg-gold' },
   { key: 'daily', label: 'Ежедневные', dot: 'bg-site-blue' },
   { key: 'repeatable', label: 'Повторяемые', dot: 'bg-stat-energy' },
+  // FEAT-227
+  { key: 'weekly', label: 'Еженедельные', dot: 'bg-rarity-epic' },
+  { key: WORLD_FILTER, label: 'Мировые', dot: 'bg-gold-light' },
 ];
 
 /** «1 готово к сдаче», «2 готовы к сдаче», «5 готово к сдаче» */
@@ -163,7 +169,11 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
 
   const filteredQuests = useMemo(
     () =>
-      typeFilter === 'all' ? quests : quests.filter((q) => q.quest_type === typeFilter),
+      typeFilter === 'all'
+        ? quests
+        : typeFilter === WORLD_FILTER
+          ? quests.filter((q) => q.is_world)
+          : quests.filter((q) => q.quest_type === typeFilter),
     [quests, typeFilter],
   );
 

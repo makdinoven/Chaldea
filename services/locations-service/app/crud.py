@@ -29,6 +29,7 @@ import quest_stages
 import quest_failure
 import quest_anchor
 import quest_party
+import quest_world
 import party_read
 from econ_ledger import AccountRef, InsufficientFunds, Leg
 
@@ -4987,6 +4988,9 @@ MSG_COND_STAGE_NOT_OF_QUEST = "Этап не относится к этому з
 MSG_COND_STAGE_NOT_ENDING = "Этап «{stage}» — не концовка"
 MSG_COND_ITEM_NOT_FOUND = "Предмет не найден"
 MSG_COND_REGION_NOT_FOUND = "Регион не найден"
+MSG_COND_MOB_NOT_FOUND = "Моб не найден"  # FEAT-227
+MSG_QUEST_IN_TAKE_CONDITIONS = "Квест используется в условиях взятия задания «{quest}»"  # FEAT-227
+MSG_STAGE_IN_TAKE_CONDITIONS = "Этап «{stage}» используется в условиях взятия задания «{quest}»"
 MSG_EFFECT_TO_NOT_OF_QUEST = "Этап, на который переводит ответ, не относится к этому заданию"
 MSG_EFFECT_FROM_NOT_OF_QUEST = "Этап «с» не относится к этому заданию"
 
@@ -5003,7 +5007,7 @@ async def _validate_option_logic(session: AsyncSession, node_idx: int, opt_idx: 
             stage = await _stage_row(session, cond["stage_id"])
             if stage is None or stage[0] != int(cond["quest_id"]):
                 raise _option_422(node_idx, opt_idx, tail, MSG_COND_STAGE_NOT_OF_QUEST)
-            if cond["kind"] == "quest_ending" and not stage[1]:
+            if cond["kind"] in ("quest_ending", "world_quest_ending") and not stage[1]:
                 raise _option_422(node_idx, opt_idx, tail, MSG_COND_STAGE_NOT_ENDING.format(stage=stage[2]))
         if cond.get("item_id") is not None and not await _row_exists(
                 session, "SELECT id FROM items WHERE id = :id", {"id": cond["item_id"]}):
@@ -5011,6 +5015,9 @@ async def _validate_option_logic(session: AsyncSession, node_idx: int, opt_idx: 
         if cond.get("region_id") is not None and not await _row_exists(
                 session, "SELECT id FROM Regions WHERE id = :id", {"id": cond["region_id"]}):
             raise _option_422(node_idx, opt_idx, tail, MSG_COND_REGION_NOT_FOUND)
+        if cond.get("mob_template_id") is not None and not await _row_exists(  # FEAT-227
+                session, "SELECT id FROM mob_templates WHERE id = :id", {"id": cond["mob_template_id"]}):
+            raise _option_422(node_idx, opt_idx, tail, MSG_COND_MOB_NOT_FOUND)
     effect = opt.get("quest_effect")
     if effect:
         tail = ["quest_effect"]
@@ -6260,6 +6267,12 @@ async def validate_quest_faction_fields(session: AsyncSession, faction_id: Optio
 
 
 QUEST_TYPE_DAILY = "daily"
+# FEAT-227: weekly quests (reset Monday 00:00 UTC = 03:00 МСК) and the allowed types (validated on save)
+QUEST_TYPE_STANDARD = "standard"
+QUEST_TYPE_WEEKLY = "weekly"
+QUEST_TYPES = (QUEST_TYPE_STANDARD, QUEST_TYPE_DAILY, QUEST_TYPE_REPEATABLE, QUEST_TYPE_WEEKLY)
+MSG_UNKNOWN_QUEST_TYPE = "Неизвестный тип задания"
+MSG_WEEKLY_DONE = "Задание уже выполнено на этой неделе, приходите в понедельник после 03:00 МСК"
 QUEST_STATUS_ACTIVE = "active"
 QUEST_STATUS_COMPLETED = "completed"
 
@@ -6333,6 +6346,38 @@ def quest_day_start(now: Optional[datetime] = None) -> datetime:
 def next_quest_day_start(now: Optional[datetime] = None) -> datetime:
     """When a daily quest done today can be taken again — timezone-aware UTC (serialised with +00:00)."""
     return (quest_day_start(now) + timedelta(days=1)).replace(tzinfo=timezone.utc)
+
+
+def quest_week_start(now: Optional[datetime] = None) -> datetime:
+    """FEAT-227: start of the current quest week — Monday 00:00 UTC (03:00 МСК), naive UTC."""
+    day = quest_day_start(now)
+    return day - timedelta(days=day.weekday())
+
+
+def next_quest_week_start(now: Optional[datetime] = None) -> datetime:
+    """When a weekly quest done this week can be taken again — timezone-aware UTC."""
+    return (quest_week_start(now) + timedelta(days=7)).replace(tzinfo=timezone.utc)
+
+
+def available_again_after_completion(quest_type: str, now: Optional[datetime] = None) -> Optional[datetime]:
+    """FEAT-227: daily -> tomorrow 00:00 UTC, weekly -> next Monday 00:00 UTC, anything else -> None."""
+    if quest_type == QUEST_TYPE_DAILY:
+        return next_quest_day_start(now)
+    if quest_type == QUEST_TYPE_WEEKLY:
+        return next_quest_week_start(now)
+    return None
+
+
+def validate_quest_type(quest_type: Optional[str]) -> None:
+    """FEAT-227: 422 for a type outside standard / daily / repeatable / weekly."""
+    if quest_type not in QUEST_TYPES:
+        raise HTTPException(status_code=422, detail=MSG_UNKNOWN_QUEST_TYPE)
+
+
+def validate_world_flag(is_world: bool, quest_type: Optional[str]) -> None:
+    """FEAT-227: only an ordinary (standard) quest may be a world quest."""
+    if is_world and (quest_type or QUEST_TYPE_STANDARD) != QUEST_TYPE_STANDARD:
+        raise HTTPException(status_code=422, detail=quest_world.MSG_WORLD_ONLY_STANDARD)
 
 
 def _as_datetime(value) -> Optional[datetime]:
@@ -6789,6 +6834,7 @@ def _stages_as_payload(stages: List["models.QuestStage"]) -> List[dict]:
         "ending_title": s.ending_title, "reward_currency": s.reward_currency or 0,
         "reward_exp": s.reward_exp or 0, "reward_items": parse_reward_items(s.reward_items),
         "fail_conditions": _fail_list(s.fail_conditions),  # FEAT-221
+        "reward_reputation": s.reward_reputation, "reward_fame": s.reward_fame,  # FEAT-227
     } for i, s in enumerate(stages)]
 
 
@@ -6825,6 +6871,9 @@ async def sync_quest_stages(session: AsyncSession, quest_id: int, existing: List
         stage.reward_exp = p.get("reward_exp") or 0
         stage.reward_items = _option_items(p.get("reward_items"))
         stage.fail_conditions = p.get("fail_conditions") or None  # FEAT-221
+        # FEAT-227: ending only (the schema refuses them elsewhere)
+        stage.reward_reputation = p.get("reward_reputation") if p.get("is_ending") else None
+        stage.reward_fame = p.get("reward_fame") if p.get("is_ending") else None
         rows.append(stage)
     await session.flush()
     for idx, p in enumerate(payload):
@@ -6942,7 +6991,7 @@ async def _validate_condition_refs(session: AsyncSession, cond: dict, loc: list)
         stage = await _stage_row(session, cond["stage_id"])
         if stage is None or stage[0] != int(cond["quest_id"]):
             raise _fail_422(loc, MSG_COND_STAGE_NOT_OF_QUEST)
-        if cond["kind"] == "quest_ending" and not stage[1]:
+        if cond["kind"] in ("quest_ending", "world_quest_ending") and not stage[1]:
             raise _fail_422(loc, MSG_COND_STAGE_NOT_ENDING.format(stage=stage[2]))
     if cond.get("item_id") is not None and not await _row_exists(
             session, "SELECT id FROM items WHERE id = :id", {"id": cond["item_id"]}):
@@ -6953,6 +7002,38 @@ async def _validate_condition_refs(session: AsyncSession, cond: dict, loc: list)
     if cond.get("npc_id") is not None and not await _row_exists(
             session, "SELECT id FROM characters WHERE id = :id AND is_npc = 1", {"id": cond["npc_id"]}):
         raise _fail_422(loc, MSG_FAIL_NPC_NOT_FOUND)
+    if cond.get("mob_template_id") is not None and not await _row_exists(  # FEAT-227
+            session, "SELECT id FROM mob_templates WHERE id = :id", {"id": cond["mob_template_id"]}):
+        raise _fail_422(loc, MSG_COND_MOB_NOT_FOUND)
+
+
+async def validate_take_conditions(session: AsyncSession, conditions: Optional[List[dict]]) -> None:
+    """FEAT-227: references of a quest's take conditions (payload shapes). 422 at `take_conditions.k`."""
+    for k, cond in enumerate(conditions or []):
+        await _validate_condition_refs(session, cond, ["take_conditions", k])
+
+
+async def guard_take_condition_references(session: AsyncSession, quest_id: int,
+                                          removed_stages: Optional[List["models.QuestStage"]] = None) -> None:
+    """FEAT-227: 409 when ANOTHER quest's take conditions name this quest (`removed_stages` None = the quest is
+    being deleted) or one of its stages about to be deleted (same rule as the fail conditions)."""
+    if removed_stages is not None and not removed_stages:
+        return
+    removed_titles = {int(st.id): st.title for st in removed_stages or []}
+    rows = (await session.execute(text(
+        "SELECT id, title, take_conditions FROM quests WHERE take_conditions IS NOT NULL AND id <> :q ORDER BY id"),
+        {"q": int(quest_id)})).fetchall()
+    for owner_id, owner_title, raw in rows:
+        conds = _parse_json(raw)
+        for c in conds if isinstance(conds, list) else []:
+            if not isinstance(c, dict) or _int_or_none(c.get("quest_id")) != int(quest_id):
+                continue
+            if removed_stages is None:
+                raise HTTPException(status_code=409, detail=MSG_QUEST_IN_TAKE_CONDITIONS.format(quest=owner_title))
+            sid = _int_or_none(c.get("stage_id"))
+            if sid in removed_titles:
+                raise HTTPException(status_code=409, detail=MSG_STAGE_IN_TAKE_CONDITIONS.format(
+                    stage=removed_titles[sid], quest=owner_title))
 
 
 async def validate_fail_conditions(session: AsyncSession, quest_conditions: Optional[List[dict]],
@@ -7156,6 +7237,7 @@ async def quest_stages_view(session: AsyncSession, quest_id: int) -> List[dict]:
         "ending_title": s.ending_title, "reward_currency": s.reward_currency or 0,
         "reward_exp": s.reward_exp or 0, "reward_items": _enrich_reward_list(parsed[s.id], infos),
         "fail_conditions": _fail_list(s.fail_conditions),  # FEAT-221
+        "reward_reputation": s.reward_reputation, "reward_fame": s.reward_fame,  # FEAT-227
     } for s in stages]
 
 
@@ -7768,6 +7850,11 @@ async def quest_admin_view(session: AsyncSession, quest: Quest) -> dict:
         stages=await quest_stages_view(session, quest.id),
         fail_conditions=_fail_list(quest.fail_conditions),
         warnings=warnings.get(int(quest.id), []) + stage_warnings.get(int(quest.id), []),
+        # FEAT-227
+        is_world=bool(quest.is_world),
+        world_state=(await quest_world.world_states(session, [quest.id])).get(int(quest.id))
+        if quest.is_world else None,
+        take_conditions=_fail_list(quest.take_conditions),
     )
     return data
 
@@ -7785,6 +7872,7 @@ async def quest_admin_list_view(session: AsyncSession, quests) -> List[dict]:
         session, [q.id for q in quests if getattr(q, "source_type", None) == schemas.QUEST_SOURCE_ITEM])).items()}
     places = await location_names(session, [getattr(q, "place_location_id", None) for q in quests])
     assigned = await assignment_counts(session, [q.id for q in quests])  # FEAT-224
+    world = await quest_world.world_states(session, [q.id for q in quests if q.is_world])  # FEAT-227
     return [
         {"id": q.id, "npc_id": q.npc_id, "title": q.title, "quest_type": q.quest_type, "min_level": q.min_level,
          "is_active": q.is_active, "created_at": q.created_at,
@@ -7801,7 +7889,8 @@ async def quest_admin_list_view(session: AsyncSession, quests) -> List[dict]:
          else None,
          "turn_in_board_id": getattr(q, "turn_in_board_id", None),
          "open_offers_count": assigned.get(int(q.id), (0, 0))[0],
-         "assignments_count": assigned.get(int(q.id), (0, 0))[1]}
+         "assignments_count": assigned.get(int(q.id), (0, 0))[1],
+         "is_world": bool(q.is_world), "world_state": world.get(int(q.id))}  # FEAT-227
         for q in quests
     ]
 
@@ -7819,6 +7908,10 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
     reward_options = data.pop("reward_options", None) or []
     stages_payload = data.pop("stages", None) or []  # FEAT-220
     turn_in_mode = data.get("turn_in_mode") or schemas.QUEST_TURN_IN_JOURNAL
+    # FEAT-227: known type, a world quest only of the standard type, take-condition references
+    validate_quest_type(data.get("quest_type") or QUEST_TYPE_STANDARD)
+    validate_world_flag(bool(data.get("is_world")), data.get("quest_type") or QUEST_TYPE_STANDARD)
+    await validate_take_conditions(session, data.get("take_conditions"))
     await validate_quest_faction_fields(
         session, data.get("faction_id"), data.get("min_faction_rank_id"), data.get("faction_points_rewards"))
     await validate_quest_objective_targets(session, objectives_data)
@@ -7896,9 +7989,13 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         fail_is_final=bool(data.get("fail_is_final")),
         fail_conditions=data.get("fail_conditions") or None,
         is_party=bool(data.get("is_party")),
+        is_world=bool(data.get("is_world")),  # FEAT-227
+        take_conditions=data.get("take_conditions") or None,
     )
     session.add(quest)
     await session.flush()
+    if quest.is_world:
+        await quest_world.ensure_state(session, quest.id)
 
     # FEAT-220: stages first (ids), then every objective gets the id of its stage
     stage_rows = await sync_quest_stages(session, quest.id, [], stages_payload) if stages_payload else []
@@ -8146,6 +8243,15 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
             data["min_faction_rank_id"] if "min_faction_rank_id" in data else quest.min_faction_rank_id,
             data["faction_points_rewards"] if "faction_points_rewards" in data else quest.faction_points_rewards,
         )
+    # FEAT-227: a known type (an unknown stored value sent back unchanged is tolerated), the world flag only
+    # with the standard type (as the quest will end up), take-condition references
+    if data.get("quest_type") is not None and data["quest_type"] != quest.quest_type:
+        validate_quest_type(data["quest_type"])
+    effective_type = data["quest_type"] if data.get("quest_type") is not None else quest.quest_type
+    effective_world = bool(data["is_world"]) if data.get("is_world") is not None else bool(quest.is_world)
+    validate_world_flag(effective_world, effective_type)
+    if "take_conditions" in data:
+        await validate_take_conditions(session, data.get("take_conditions"))
     # FEAT-205: a quest used as a faction entry / rank condition must stay non-repeatable
     if (data.get("quest_type") == QUEST_TYPE_REPEATABLE and quest.quest_type != QUEST_TYPE_REPEATABLE
             and await faction_read.quest_referenced(session, quest_id)):
@@ -8252,6 +8358,7 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
     if stages_payload:
         await validate_stage_reward_items(session, stages_payload)
     await guard_stage_deletion(session, quest_id, removed_stages)
+    await guard_take_condition_references(session, quest_id, removed_stages)  # FEAT-227
     # FEAT-221: as the quest will end up (absent = stored; an explicit null flag = unchanged)
     fail_is_final = quest.fail_is_final if data.get("fail_is_final") is None else data["fail_is_final"]
     retry_cooldown = data["retry_cooldown_minutes"] if "retry_cooldown_minutes" in data \
@@ -8338,6 +8445,12 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
     quest.is_party = bool(is_party)
     if "fail_conditions" in data:
         quest.fail_conditions = data["fail_conditions"] or None
+    # FEAT-227: the world flag (state row created when it becomes a world quest) and the take conditions
+    quest.is_world = effective_world
+    if effective_world:
+        await quest_world.ensure_state(session, quest_id)
+    if "take_conditions" in data:
+        quest.take_conditions = data["take_conditions"] or None
 
     # FEAT-220: stages first (new ones need ids), objectives get the id of their stage
     stage_rows: List[models.QuestStage] = []
@@ -8411,6 +8524,7 @@ async def delete_quest(session: AsyncSession, quest_id: int) -> bool:
     await guard_quest_deletion(session, quest_id)
     # FEAT-221: ... nor one named in another quest's fail conditions
     await guard_fail_condition_references(session, quest_id)
+    await guard_take_condition_references(session, quest_id)  # FEAT-227: ... nor in take conditions
     await session.delete(quest)
     try:
         await session.commit()
@@ -8461,6 +8575,10 @@ async def quest_requirement_results(
     for q in quests:
         out[int(q.id)] = await quest_requirements.evaluate(
             ctx, quest_requirements.quest_requirements(q, prereqs.get(int(q.id), [])))
+        # FEAT-227: the quest's take conditions (dialogue-condition records; dialogue texts, `not` honoured)
+        take = quest_requirements.take_requirements(q)
+        if take:
+            out[int(q.id)] = list(out[int(q.id)]) + await quest_requirements.evaluate(ctx, take, dialogue=True)
     return out
 
 
@@ -8605,7 +8723,28 @@ def ending_ref(stage: Optional[dict]) -> Optional[dict]:
     """FEAT-220: {stage_id, title} of an ending stage (`quest_stages.stage_details` row), else None."""
     if not stage or not stage.get("is_ending"):
         return None
-    return {"stage_id": int(stage["id"]), "title": quest_stages.ending_label(stage)}
+    # FEAT-227: + the ending's own reputation / fame (None = the quest's values)
+    ref = {"stage_id": int(stage["id"]), "title": quest_stages.ending_label(stage)}
+    # (keys only when the ending sets them — an ending without overrides keeps its old shape)
+    if stage.get("reward_reputation") is not None:
+        ref["reputation"] = int(stage["reward_reputation"])
+    if stage.get("reward_fame") is not None:
+        ref["fame"] = int(stage["reward_fame"])
+    return ref
+
+
+def ending_reputation(quest, stage: Optional[dict]) -> Optional[int]:
+    """FEAT-227 §3.7: the reputation a turn-in gives — the ending's own value REPLACES the quest's when set."""
+    if stage and stage.get("is_ending") and stage.get("reward_reputation") is not None:
+        return int(stage["reward_reputation"])
+    return quest.reputation_reward
+
+
+def ending_fame(quest, stage: Optional[dict]) -> Optional[int]:
+    """FEAT-227 §3.7: the fame a turn-in gives — the ending's own value REPLACES the quest's when set."""
+    if stage and stage.get("is_ending") and stage.get("reward_fame") is not None:
+        return int(stage["reward_fame"])
+    return quest.fame_reward
 
 
 def ending_bonus_items(stage: Optional[dict]) -> List[dict]:
@@ -8802,7 +8941,8 @@ async def get_completed_quests(session: AsyncSession, character_id: int, page: i
             SELECT cq.id, cq.quest_id, q.title, q.description, q.quest_type, q.npc_id, c.name,
                    cq.accepted_at, cq.completed_at, cq.reward_snapshot,
                    q.reward_currency, q.reward_exp, q.reward_items, cq.ending_stage_id,
-                   q.source_type, q.board_id, q.customer_text, cq.source_item_id, q.place_location_id
+                   q.source_type, q.board_id, q.customer_text, cq.source_item_id, q.place_location_id,
+                   q.is_world
             FROM character_quests cq
             JOIN quests q ON q.id = cq.quest_id
             LEFT JOIN characters c ON c.id = q.npc_id
@@ -8851,6 +8991,7 @@ async def get_completed_quests(session: AsyncSession, character_id: int, page: i
             "customer_text": r[16],
             **source_extras[r[0]],  # FEAT-223 D16
             **gm_fields[int(r[0])],  # FEAT-224 D10
+            "is_world": bool(r[19]),  # FEAT-227
         })
     return {"total": total, "page": page, "page_size": page_size, "items": items}
 
@@ -8887,12 +9028,15 @@ async def _last_completions(session: AsyncSession, character_id: int, quest_id: 
 
 def _completed_blocks(quest_type: str, last_completed: Optional[datetime], day_start: datetime) -> bool:
     """FEAT-218 R11/R12: does a past completion keep the quest closed?
-    repeatable -> never; daily -> only when done in the current UTC day; anything else -> always."""
+    repeatable -> never; daily -> only when done in the current UTC day; FEAT-227: weekly -> only when done in the
+    current quest week (since Monday 00:00 UTC); anything else -> always."""
     if quest_type == QUEST_TYPE_REPEATABLE:
         return False
     if quest_type == QUEST_TYPE_DAILY:
         # a row without completed_at (legacy) counts as "long ago"
         return last_completed is not None and last_completed >= day_start
+    if quest_type == QUEST_TYPE_WEEKLY:
+        return last_completed is not None and last_completed >= quest_week_start(day_start)
     return True
 
 
@@ -8913,7 +9057,7 @@ async def get_available_quests_for_npc(
     stmt = (
         select(Quest)
         .options(selectinload(Quest.objectives))
-        .where(Quest.npc_id == npc_id, Quest.is_active == True)
+        .where(Quest.npc_id == npc_id, Quest.is_active == True, quest_world.gone_filter())  # FEAT-227
         .order_by(Quest.id.asc())
     )
     result = await session.execute(stmt)
@@ -8974,17 +9118,21 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
         session, [ri["item_id"] for items in reward_lists.values() for ri in items])
     # FEAT-220: a staged quest previews only its FIRST stage's objectives (future stages stay hidden)
     stage_graphs = await quest_stages.stage_graphs(session, [q.id for q in all_quests]) if all_quests else {}
+    # FEAT-227: a quest gone for the world (closed / its first target — a unique mob — dead) is shown only to a
+    # character still holding it (the safety nets fail such rows; a killer may still turn it in)
+    gone = await quest_world.gone_quest_ids(session, all_quests) if all_quests else set()
 
     available = []
     for q in all_quests:
+        if int(q.id) in gone and q.id not in active_quest_ids:
+            continue
         available_again_at = None
         retake = quest_failure.retake_block(q.fail_is_final, q.retry_cooldown_minutes, last_failed.get(int(q.id)), now)
         if q.id in active_quest_ids:
             status = 'active'
         elif q.id in last_completed and _completed_blocks(q.quest_type, last_completed[q.id], day_start):
             status = 'completed'
-            if q.quest_type == QUEST_TYPE_DAILY:
-                available_again_at = next_quest_day_start(now)
+            available_again_at = available_again_after_completion(q.quest_type, now)  # FEAT-227: + weekly
         elif retake is not None:  # FEAT-221 §3.1.2: active > completed > failed_final > cooldown > available
             status = retake[0]
             available_again_at = quest_failure.as_utc(retake[1])
@@ -9036,6 +9184,7 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
             "fail_is_final": bool(q.fail_is_final),
             "is_party": bool(q.is_party),
             "fail_conditions": fail_conditions,
+            "is_world": quest_world.is_world(q),  # FEAT-227
         })
         if board_fields:  # FEAT-222: where a board card is turned in
             available[-1].update({
@@ -9104,7 +9253,7 @@ async def active_board_quests(session: AsyncSession, board_ids) -> List[Quest]:
     return list((await session.execute(
         select(Quest).options(selectinload(Quest.objectives))
         .where(Quest.board_id.in_(ids), Quest.is_active == True,  # noqa: E712
-               Quest.source_type == schemas.QUEST_SOURCE_BOARD)
+               Quest.source_type == schemas.QUEST_SOURCE_BOARD, quest_world.gone_filter())  # FEAT-227
         .order_by(Quest.id.asc()))).scalars().all())
 
 
@@ -9307,7 +9456,8 @@ async def _take_block(session: AsyncSession, quest: Quest, character_id: int, no
         return active
     last = await _last_completions(session, character_id, quest_id)
     if quest_id in last and _completed_blocks(quest.quest_type, last[quest_id], quest_day_start()):
-        detail = MSG_DAILY_DONE_TODAY if quest.quest_type == QUEST_TYPE_DAILY else MSG_QUEST_ALREADY_DONE
+        detail = {QUEST_TYPE_DAILY: MSG_DAILY_DONE_TODAY, QUEST_TYPE_WEEKLY: MSG_WEEKLY_DONE}.get(
+            quest.quest_type, MSG_QUEST_ALREADY_DONE)
         return HTTPException(status_code=400, detail=detail)
     # FEAT-221 §3.1.2: retake after a (penalising) failure
     retake = quest_failure.retake_block(
@@ -9397,6 +9547,9 @@ async def accept_preflight(session: AsyncSession, quest_id: int, character_id: i
     quest = await get_quest_by_id(session, quest_id)
     if not quest or not quest.is_active:
         raise HTTPException(status_code=404, detail="Квест не найден или неактивен")
+    gone = await quest_world.gone_block(session, quest)  # FEAT-227: even for a GM «игнорировать требования»
+    if gone is not None:
+        raise gone
     if not await _row_exists(session, "SELECT id FROM characters WHERE id = :id", {"id": character_id}):
         raise HTTPException(status_code=404, detail="Персонаж не найден")
     if quest.is_party:
@@ -9436,6 +9589,9 @@ async def accept_quest(
     quest = await get_quest_by_id(session, quest_id)
     if not quest or not quest.is_active:
         raise HTTPException(status_code=404, detail="Квест не найден или неактивен")
+    gone = await quest_world.gone_block(session, quest)  # FEAT-227: closed for the world / its target is dead
+    if gone is not None:
+        raise gone
 
     char_row = (await session.execute(
         text("SELECT id FROM characters WHERE id = :cid"), {"cid": character_id},
@@ -9652,7 +9808,8 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
                    cq.current_stage_id,
                    cq.deadline_at, q.time_limit_minutes, q.fail_conditions, qs.fail_conditions,
                    cq.party_run_id, q.board_id, q.source_type, q.customer_text,
-                   q.turn_in_board_id, q.place_location_id, cq.source_item_id, cq.anchor_location_id
+                   q.turn_in_board_id, q.place_location_id, cq.source_item_id, cq.anchor_location_id,
+                   q.is_world
             FROM character_quests cq
             JOIN quests q ON cq.quest_id = q.id
             LEFT JOIN quest_stages qs ON qs.id = cq.current_stage_id AND qs.quest_id = cq.quest_id
@@ -9712,6 +9869,7 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
         **_journal_source_fields(row[20], row[19], row[21], source_boards),
         **source_extras[row[0]],
         **gm_fields[int(row[0])],
+        "is_world": bool(row[26]),  # FEAT-227
     } for row in rows]
 
 
@@ -10528,7 +10686,7 @@ async def get_failed_quests(session: AsyncSession, character_id: int, page: int 
         text(f"""
             SELECT cq.id, cq.quest_id, q.title, cq.accepted_at, cq.failed_at, cq.fail_reason, cq.fail_text,
                    cq.party_run_id, q.fail_is_final, q.retry_cooldown_minutes,
-                   q.source_type, cq.source_item_id, q.place_location_id
+                   q.source_type, cq.source_item_id, q.place_location_id, q.is_world
             FROM character_quests cq
             JOIN quests q ON q.id = cq.quest_id
             WHERE {where}
@@ -10562,6 +10720,7 @@ async def get_failed_quests(session: AsyncSession, character_id: int, page: int 
             "source_type": r[10] or schemas.QUEST_SOURCE_NPC,  # FEAT-223 D16
             **source_extras[r[0]],
             **gm_fields[int(r[0])],  # FEAT-224 D10
+            "is_world": bool(r[13]),  # FEAT-227
         })
     return {"total": total, "page": page, "page_size": page_size, "items": items}
 

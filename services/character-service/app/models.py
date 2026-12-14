@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, SmallInteger, String, Text, Enum, TIMESTAMP, ForeignKey, func, BigInteger, JSON, Boolean, Float, Index, UniqueConstraint, DateTime, Numeric, CheckConstraint, Date
+from sqlalchemy import Computed, Column, Integer, SmallInteger, String, Text, Enum, TIMESTAMP, ForeignKey, func, BigInteger, JSON, Boolean, Float, Index, UniqueConstraint, DateTime, Numeric, CheckConstraint, Date
 from sqlalchemy.orm import relationship
 from database import Base
 from sqlalchemy.dialects import mysql as mysql_types
@@ -262,6 +262,9 @@ class MobTemplate(Base):
     admin_ready = Column(Boolean, nullable=False, default=False, server_default='0')
     admin_ready_at = Column(DateTime, nullable=True, default=None)
     admin_ready_by = Column(String(255), nullable=True, default=None)
+    # FEAT-227: a unique creature — killed outside dungeons it never comes back until an admin resets it
+    # (see UniqueMobDeath). Bosses are unique by default (migration 058 backfill, create default).
+    is_unique = Column(Boolean, nullable=False, default=False, server_default='0')
     # Metadata
     created_at = Column(TIMESTAMP, server_default=func.now())
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())
@@ -339,6 +342,35 @@ class ActiveMob(Base):
     )
 
     mob_template = relationship("MobTemplate", back_populates="active_mobs")
+
+
+class UniqueMobDeath(Base):
+    """FEAT-227: a death of a unique mob (non-dungeon spawn). The stored generated ``open_slot`` (1 while not reset)
+    + UNIQUE(mob_template_id, open_slot) = at most one un-reset death per template. ``active_mob_id`` /
+    ``mob_character_id`` / ``location_id`` / ``battle_id`` have no FK — the record outlives the despawned mob.
+    locations-service reads this table (shared DB, read-only) for world quests and the chronicle."""
+    __tablename__ = "unique_mob_deaths"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    mob_template_id = Column(Integer, ForeignKey("mob_templates.id", ondelete="CASCADE"), nullable=False)
+    active_mob_id = Column(Integer, nullable=True)
+    mob_character_id = Column(Integer, nullable=True)
+    location_id = Column(BigInteger, nullable=True)
+    battle_id = Column(Integer, nullable=True)
+    killer_character_ids = Column(JSON, nullable=True)
+    killed_at = Column(DateTime, nullable=False)
+    reset_at = Column(DateTime, nullable=True)
+    reset_by_user_id = Column(Integer, nullable=True)
+    open_slot = Column(
+        SmallInteger,
+        Computed("CASE WHEN reset_at IS NULL THEN 1 ELSE NULL END", persisted=True),
+    )
+
+    __table_args__ = (
+        Index('ix_umd_template', 'mob_template_id'),
+        UniqueConstraint('mob_template_id', 'open_slot', name='uq_umd_open'),
+        Index('ix_umd_killed', 'killed_at'),
+    )
 
 
 class MobKill(Base):

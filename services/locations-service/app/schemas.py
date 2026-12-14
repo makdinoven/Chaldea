@@ -1045,7 +1045,10 @@ class PostModerationReview(BaseModel):
 DIALOGUE_CONDITION_KINDS = (
     "quest_completed", "min_level", "reputation_tier", "fame_tier",
     "quest_active", "quest_stage", "quest_ending", "has_item",
+    # FEAT-227: world memory — a world quest closed (any way) / closed with that ending, a unique mob dead
+    "world_quest_closed", "world_quest_ending", "unique_mob_dead",
 )
+WORLD_CONDITION_KINDS = ("world_quest_closed", "world_quest_ending", "unique_mob_dead")
 DIALOGUE_CONDITIONS_MAX = 10
 DIALOGUE_CONDITION_LEVEL_MAX = 1000
 DIALOGUE_CONDITION_QUANTITY_MAX = 1000
@@ -1058,7 +1061,7 @@ DIALOGUE_EFFECT_FAIL_TEXT_MAX = 255
 # the rest reuse the FEAT-220 records (usually with `not`: «предмет утрачен», «репутация упала»).
 FAIL_CONDITION_KINDS = (
     "npc_dead", "jailed", "has_item", "quest_completed", "quest_ending", "reputation_tier",
-)
+) + WORLD_CONDITION_KINDS  # FEAT-227
 FAIL_CONDITIONS_MAX = 10
 
 
@@ -1077,10 +1080,13 @@ def normalize_dialogue_condition(raw, allowed=DIALOGUE_CONDITION_KINDS) -> dict:
     if not isinstance(negate, bool):
         raise ValueError("Флаг «НЕ» должен быть true или false")
     out: dict = {"kind": kind}
-    if kind in ("quest_completed", "quest_active", "quest_stage", "quest_ending"):
+    if kind in ("quest_completed", "quest_active", "quest_stage", "quest_ending",
+                "world_quest_closed", "world_quest_ending"):
         out["quest_id"] = _action_int(raw, "quest_id", 1, _ID_MAX, "Выберите задание")
-    if kind in ("quest_stage", "quest_ending"):
+    if kind in ("quest_stage", "quest_ending", "world_quest_ending"):
         out["stage_id"] = _action_int(raw, "stage_id", 1, _ID_MAX, "Выберите этап задания")
+    if kind == "unique_mob_dead":  # FEAT-227
+        out["mob_template_id"] = _action_int(raw, "mob_template_id", 1, _ID_MAX, "Выберите моба")
     if kind == "min_level":
         out["level"] = _action_int(raw, "level", 1, DIALOGUE_CONDITION_LEVEL_MAX,
                                    f"Уровень — от 1 до {DIALOGUE_CONDITION_LEVEL_MAX}")
@@ -1211,6 +1217,16 @@ def _fail_conditions_plain(value):
         if dict(record) not in out:
             out.append(dict(record))
     return out or None
+
+
+# FEAT-227: take conditions of a quest (all-of dialogue-condition records, ≤10)
+TAKE_CONDITIONS_MAX = 10
+
+
+def _take_conditions_count(value):
+    if value is not None and isinstance(value, list) and len(value) > TAKE_CONDITIONS_MAX:
+        raise ValueError(f"Не больше {TAKE_CONDITIONS_MAX} условий взятия")
+    return value
 
 
 class DialogueOptionCreate(BaseModel):
@@ -2045,6 +2061,9 @@ class RewardOptionWrite(BaseModel):
 
 # FEAT-220 §3.1: quest stages (diffed by id on save; `next_stage_index` = index in the same payload)
 QUEST_STAGE_TITLE_MAX = 255
+# FEAT-227: per-ending reputation (character-service accepts ±2000) / fame (0..FAME_REWARD_LIMIT)
+ENDING_REPUTATION_LIMIT = 2000
+MSG_ENDING_REP_ONLY = "Репутация/слава концовки задаётся только у концовки"
 QUEST_STAGE_ENDING_TITLE_MAX = 100
 
 
@@ -2062,6 +2081,9 @@ class QuestStageWrite(BaseModel):
     reward_items: conlist(RewardOptionItem, max_items=QUEST_REWARD_OPTION_ITEMS_MAX) = []
     # FEAT-221: active only while a holder stands on this stage (any-of, ≤10)
     fail_conditions: Optional[List[FailConditionValue]] = None
+    # FEAT-227: ending only — reputation / fame of this ending, REPLACING the quest's values (null = the quest's)
+    reward_reputation: Optional[conint(ge=-ENDING_REPUTATION_LIMIT, le=ENDING_REPUTATION_LIMIT)] = None
+    reward_fame: Optional[conint(ge=0, le=FAME_REWARD_LIMIT)] = None
 
     _fail_count = validator("fail_conditions", pre=True, allow_reuse=True)(_fail_conditions_count)
     _fail_plain = validator("fail_conditions", allow_reuse=True)(_fail_conditions_plain)
@@ -2092,6 +2114,8 @@ class QuestStageWrite(BaseModel):
         if not values.get("is_ending"):
             if values.get("reward_currency") or values.get("reward_exp") or values.get("reward_items"):
                 raise ValueError("Награда концовки задаётся только у этапа-концовки")
+            if values.get("reward_reputation") is not None or values.get("reward_fame") is not None:
+                raise ValueError(MSG_ENDING_REP_ONLY)  # FEAT-227
             values["ending_title"] = None  # fork / normal (decided by the objectives) is checked on save
         elif values.get("next_stage_index") is not None:
             raise ValueError("У концовки не бывает следующего этапа")
@@ -2239,8 +2263,13 @@ class QuestCreate(BaseModel):
     discovery_text: Optional[constr(max_length=DISCOVERY_TEXT_MAX)] = None
     discovery_hidden_until_met: Optional[bool] = None
     turn_in_board_id: Optional[conint(ge=1)] = None
+    # FEAT-227: a world quest (only `standard`; checked in crud) and the take conditions (all-of, ≤10)
+    is_world: Optional[bool] = None
+    take_conditions: Optional[List[DialogueConditionValue]] = None
 
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
+    _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
+    _take_plain = validator("take_conditions", allow_reuse=True)(_fail_conditions_plain)
     _source_items = validator("source_item_ids", allow_reuse=True)(validate_source_item_ids)
     _discovery_text = validator("discovery_text", allow_reuse=True)(strip_discovery_text)
     _notice_style = validator("notice_style", allow_reuse=True)(validate_notice_style)
@@ -2316,8 +2345,13 @@ class QuestUpdate(BaseModel):
     discovery_text: Optional[constr(max_length=DISCOVERY_TEXT_MAX)] = None
     discovery_hidden_until_met: Optional[bool] = None
     turn_in_board_id: Optional[conint(ge=1)] = None
+    # FEAT-227: a world quest (only `standard`; checked in crud) and the take conditions (all-of, ≤10)
+    is_world: Optional[bool] = None
+    take_conditions: Optional[List[DialogueConditionValue]] = None
 
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
+    _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
+    _take_plain = validator("take_conditions", allow_reuse=True)(_fail_conditions_plain)
     _source_items = validator("source_item_ids", allow_reuse=True)(validate_source_item_ids)
     _discovery_text = validator("discovery_text", allow_reuse=True)(strip_discovery_text)
     _notice_style = validator("notice_style", allow_reuse=True)(validate_notice_style)
@@ -2338,6 +2372,15 @@ class QuestUpdate(BaseModel):
         if values.get("turn_in_mode") == QUEST_TURN_IN_JOURNAL and values.get("turn_in_npc_id") is not None:
             raise ValueError("НПС для сдачи указывается только при сдаче у НПС")
         return values
+
+class WorldQuestStateRead(BaseModel):
+    """FEAT-227: the world state of a world quest (admin chip): open | reserved | closed."""
+    status: str = "open"
+    closed_at: Optional[datetime] = None
+    closed_by: Optional[str] = None  # turn_in | target_gone | admin
+    winner_name: Optional[str] = None
+    ending_title: Optional[str] = None
+
 
 class QuestRead(BaseModel):
     id: int
@@ -2393,6 +2436,10 @@ class QuestRead(BaseModel):
     # FEAT-224: GM assignments of the quest (open offers / every assignment row)
     open_offers_count: int = 0
     assignments_count: int = 0
+    # FEAT-227: world quest + its state (None for an ordinary quest), take conditions
+    is_world: bool = False
+    world_state: Optional["WorldQuestStateRead"] = None
+    take_conditions: Optional[List[dict]] = None
     # admin hints: dead / deleted / unplaced turn-in NPC, inactive previous quest, stage / dialogue hints
     warnings: List[str] = []
 
@@ -2408,7 +2455,7 @@ class QuestRead(BaseModel):
     def _default_turn_in_mode(cls, value):
         return value or QUEST_TURN_IN_JOURNAL  # a transient (unsaved) ORM quest has no server default yet
 
-    @validator("fail_is_final", "is_party", pre=True, always=True)
+    @validator("fail_is_final", "is_party", "is_world", pre=True, always=True)
     def _default_flags(cls, value):
         return bool(value)  # FEAT-221: NULL of a transient quest = off
 
@@ -2440,12 +2487,15 @@ class QuestListItem(BaseModel):
     # FEAT-224
     open_offers_count: int = 0
     assignments_count: int = 0
+    # FEAT-227
+    is_world: bool = False
+    world_state: Optional["WorldQuestStateRead"] = None
 
     @validator("source_type", pre=True, always=True)
     def _default_source(cls, value):
         return value or QUEST_SOURCE_NPC
 
-    @validator("is_party", pre=True, always=True)
+    @validator("is_party", "is_world", pre=True, always=True)
     def _default_party(cls, value):
         return bool(value)
 
@@ -2726,9 +2776,13 @@ class QuestStageRead(BaseModel):
     reward_exp: int = 0
     reward_items: List[QuestRewardItemRead] = []
     fail_conditions: Optional[List[dict]] = None  # FEAT-221
+    reward_reputation: Optional[int] = None  # FEAT-227 (ending only; null = the quest's value)
+    reward_fame: Optional[int] = None
 
 
-QuestRead.update_forward_refs(RewardOptionRead=RewardOptionRead, QuestStageRead=QuestStageRead)
+QuestRead.update_forward_refs(RewardOptionRead=RewardOptionRead, QuestStageRead=QuestStageRead,
+                              WorldQuestStateRead=WorldQuestStateRead)
+QuestListItem.update_forward_refs(WorldQuestStateRead=WorldQuestStateRead)
 
 
 class RewardGrantRead(BaseModel):
@@ -2831,9 +2885,12 @@ class AdminProgressToggleRequest(BaseModel):
     completed: bool
 
 class QuestEndingRead(BaseModel):
-    """FEAT-220: the ending a staged quest reached / will reach (`ending_title`, else the stage title)."""
+    """FEAT-220: the ending a staged quest reached / will reach (`ending_title`, else the stage title).
+    FEAT-227: + the ending's own reputation / fame (null = the quest's values apply)."""
     stage_id: int
     title: Optional[str] = None
+    reputation: Optional[int] = None
+    fame: Optional[int] = None
 
 
 class QuestCurrentStageRead(BaseModel):
@@ -2947,6 +3004,7 @@ class ActiveQuestRead(BaseModel):
     assigned_by_gm: bool = False
     gm_signature: Optional[str] = None
     gm_message: Optional[str] = None
+    is_world: bool = False  # FEAT-227: «Мировое событие»
 
     class Config:
         orm_mode = True
@@ -3051,6 +3109,7 @@ class CompletedQuestRead(BaseModel):
     assigned_by_gm: bool = False
     gm_signature: Optional[str] = None
     gm_message: Optional[str] = None
+    is_world: bool = False  # FEAT-227
 
 
 class CompletedQuestPage(BaseModel):
@@ -3086,6 +3145,7 @@ class FailedQuestRead(BaseModel):
     assigned_by_gm: bool = False
     gm_signature: Optional[str] = None
     gm_message: Optional[str] = None
+    is_world: bool = False  # FEAT-227
 
 
 class FailedQuestPage(BaseModel):
@@ -3215,7 +3275,8 @@ class QuestAvailableRead(BaseModel):
     reward_items: Optional[List[dict]] = None
     objectives: List[QuestObjectiveRead] = []
     player_status: str = 'available'  # available, active, completed; FEAT-221: failed_final, cooldown
-    # FEAT-218 R11: a daily quest done today — when it can be taken again (UTC); FEAT-221: end of the cooldown
+    # FEAT-218 R11: a daily quest done today — when it can be taken again (UTC); FEAT-221: end of the cooldown;
+    # FEAT-227: a weekly quest done this week — next Monday 00:00 UTC
     available_again_at: Optional[datetime] = None
     min_reputation_tier: Optional[str] = None
     min_fame_tier: Optional[str] = None
@@ -3238,6 +3299,7 @@ class QuestAvailableRead(BaseModel):
     fail_is_final: bool = False
     is_party: bool = False
     fail_conditions: List[QuestFailConditionRead] = []
+    is_world: bool = False  # FEAT-227: «Мировое событие» — the first who turns it in wins
 
 
 # -------------------------------
@@ -4187,3 +4249,68 @@ class PostDraftListItem(BaseModel):
 
     class Config:
         orm_mode = True
+
+
+# -------------------------------
+#   FEAT-227: world quests — admin «Мир» + the internal unique-mob sync
+# -------------------------------
+class WorldWinnerRead(BaseModel):
+    character_id: int
+    name: Optional[str] = None
+
+
+class WorldEndingRead(BaseModel):
+    stage_id: Optional[int] = None
+    title: Optional[str] = None
+
+
+class WorldQuestAdminRead(BaseModel):
+    quest_id: int
+    title: str
+    status: str  # open | reserved | closed
+    closed_at: Optional[datetime] = None
+    closed_by: Optional[str] = None
+    winner: Optional[WorldWinnerRead] = None
+    party_member_names: List[str] = []
+    ending: Optional[WorldEndingRead] = None
+    active_holders: int = 0
+
+
+class WorldQuestAdminPage(BaseModel):
+    items: List[WorldQuestAdminRead] = []
+    total: int = 0
+
+
+class WorldQuestResetResponse(BaseModel):
+    ok: bool = True
+    quest_id: int
+    status: str
+
+
+class WorldEventRead(BaseModel):
+    id: int
+    event_type: str
+    created_at: Optional[datetime] = None
+    quest_id: Optional[int] = None
+    quest_title: Optional[str] = None
+    mob_template_id: Optional[int] = None
+    mob_name: Optional[str] = None
+    character_name: Optional[str] = None
+    participant_names: List[str] = []
+    ending_title: Optional[str] = None
+    closed_by: Optional[str] = None
+    location_name: Optional[str] = None
+
+
+class WorldEventPage(BaseModel):
+    items: List[WorldEventRead] = []
+    total: int = 0
+
+
+class UniqueMobSyncRequest(BaseModel):
+    death_id: conint(ge=1)
+
+
+class UniqueMobSyncResponse(BaseModel):
+    ok: bool = True
+    processed: bool = False

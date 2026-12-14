@@ -6,9 +6,9 @@ import { useAppDispatch } from '../../../redux/store';
 import { getMe } from '../../../redux/slices/userSlice';
 import QuestRewardChoiceModal from '../../CommonComponents/QuestRewardChoiceModal';
 import type { QuestRewardChipItem } from '../../CommonComponents/QuestRewardChips';
-import type { RewardOption } from '../../../types/quests';
+import { QUEST_UPDATED_EVENT, type RewardOption } from '../../../types/quests';
 import type { QuestCompleteResult } from './questModel';
-import { announceTurnIn, turnInErrorMessage, turnInQuest } from './turnIn';
+import { announceTurnIn, isWorldTurnInConflict, turnInErrorMessage, turnInQuest } from './turnIn';
 
 export interface TurnInTarget {
   questId: number;
@@ -58,7 +58,14 @@ const useQuestTurnIn = ({ characterId, onSuccess, onError }: UseQuestTurnInArgs)
       void dispatch(getMe());
       await onSuccess?.(target, result);
     } catch (err) {
-      toast.error(turnInErrorMessage(err));
+      const message = turnInErrorMessage(err);
+      if (isWorldTurnInConflict(message)) {
+        // FEAT-227: a world quest — someone else turned it in (the row moved to «Проваленные») or is turning it in
+        toast.error(message, { duration: 8000 });
+        window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail: { character_id: characterId } }));
+      } else {
+        toast.error(message);
+      }
       // wrong place / no gate / stale variants: close — the caller reloads the list with fresh data
       setChoiceTarget(null);
       await onError?.(target, err);

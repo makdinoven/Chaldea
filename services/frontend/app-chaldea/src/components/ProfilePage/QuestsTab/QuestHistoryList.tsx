@@ -7,6 +7,7 @@ import { CheckCircle2, Flag, MessageCircle } from 'lucide-react';
 import { BASE_URL } from '../../../api/api';
 import { apiErrorMessage } from '../../../api/errors';
 import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
+import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import EmptyState from '../shared/EmptyState';
 import ErrorState from '../shared/ErrorState';
 import LoadingState from '../shared/LoadingState';
@@ -99,7 +100,11 @@ const QuestHistoryList = ({ characterId }: QuestHistoryListProps) => {
           >
             <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1.5 min-w-0">
               <div className="flex flex-col gap-1 min-w-0">
-                <h4 className="text-white text-sm sm:text-base font-medium break-words">{q.title}</h4>
+                <h4 className="flex flex-wrap items-center gap-1.5 text-white text-sm sm:text-base font-medium min-w-0">
+                  <span className="break-words min-w-0">{q.title}</span>
+                  {/* FEAT-227: a world quest this character won */}
+                  {q.is_world && <WorldQuestBadge size="xs" />}
+                </h4>
                 <span className="text-[11px] text-white/50 break-words">
                   <span className={QUEST_TYPE_TEXT_COLORS[q.quest_type] ?? 'text-white/60'}>
                     {QUEST_TYPE_LABELS[q.quest_type] ?? q.quest_type}

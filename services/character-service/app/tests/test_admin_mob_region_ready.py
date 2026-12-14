@@ -509,7 +509,8 @@ def test_migration_049_is_single_head():
     # FEAT-211: 050_physical_caravans follows 049; FEAT-212: 051_caravan_escorts follows 050;
     # FEAT-213: 052_sea_ships follows 051; FEAT-214: 053_sea_storms_raids follows 052;
     # FEAT-215: 054_sea_caravans follows 053; FEAT-216: 055_customs_smuggling follows 054;
-    # FEAT-217: 056_player_ships follows 055; FEAT-226: 057_guild_marks_daily_cap follows 056 and is the single head
+    # FEAT-217: 056_player_ships follows 055; FEAT-226: 057_guild_marks_daily_cap follows 056;
+    # FEAT-227: 058_unique_mobs follows 057 and is the single head
     assert "049_mob_admin_ready" in downs
     assert "050_physical_caravans" in downs
     assert "051_caravan_escorts" in downs
@@ -518,4 +519,5 @@ def test_migration_049_is_single_head():
     assert "054_sea_caravans" in downs
     assert "055_customs_smuggling" in downs
     assert "056_player_ships" in downs
-    assert "057_guild_marks_daily_cap" not in downs
+    assert "057_guild_marks_daily_cap" in downs
+    assert "058_unique_mobs" not in downs

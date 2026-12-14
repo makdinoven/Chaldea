@@ -14,6 +14,7 @@ import {
   DIALOGUE_CONDITIONS_MAX,
   DIALOGUE_EFFECT_FAIL_TEXT_MAX,
   DIALOGUE_EFFECT_FROM_MAX,
+  WORLD_CONDITION_HINTS,
   type DialogueCondition,
   type DialogueQuestEffect,
 } from '../../types/quests';
@@ -188,6 +189,7 @@ const DialogueOptionLogicEditor = ({ logic, onChange, error }: DialogueOptionLog
               defaultKind="quest_active"
               max={DIALOGUE_CONDITIONS_MAX}
               regionDefaultHint="По умолчанию — край этого НПС"
+              hints={WORLD_CONDITION_HINTS}
             />
             {count > 0 && (
               <div className="flex flex-col sm:flex-row gap-1.5 sm:gap-5">

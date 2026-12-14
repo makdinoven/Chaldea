@@ -4,12 +4,15 @@
 // discoveries all render it; the in-world part (notice, note text, scene) stays with the caller.
 import { AlertTriangle, CheckCircle2, Clock, Hourglass, Lock, MapPin, RotateCcw, Users, XCircle } from 'lucide-react';
 import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
+import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import { type QuestOfferCardData, formatMinutes, formatServerDateTime } from '../../../types/quests';
 
 const QUEST_TYPE_LABELS: Record<string, string> = {
   standard: 'Обычное',
   daily: 'Ежедневное',
   repeatable: 'Повторяемое',
+  // FEAT-227
+  weekly: 'Еженедельное',
 };
 
 /** Small info chip (dark UI) */
@@ -113,6 +116,7 @@ const QuestOfferCard = ({
 
       {/* Labels */}
       <div className="flex flex-wrap gap-1.5">
+        {quest.is_world && <WorldQuestBadge />}
         <span className={chipClass('muted')}>{QUEST_TYPE_LABELS[quest.quest_type] ?? quest.quest_type}</span>
         {quest.time_limit_minutes ? (
           <span className={chipClass('blue')} title="Время на выполнение — с момента взятия">

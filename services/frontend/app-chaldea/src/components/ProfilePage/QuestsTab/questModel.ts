@@ -110,6 +110,8 @@ export interface ActiveQuest {
   fail_conditions?: QuestFailConditionView[];
   /** FEAT-221: the party block (null = solo quest) */
   party?: QuestPartyInfo | null;
+  /** FEAT-227: a world quest — someone else may turn it in first */
+  is_world?: boolean;
   /**
    * Client-only: `Date.now() + seconds_left` taken when the journal was loaded. The countdown runs from it, so a
    * skewed browser clock does not matter (the server already computed `seconds_left`).
@@ -189,6 +191,8 @@ export const QUEST_TYPE_LABELS: Record<string, string> = {
   standard: 'Обычный',
   daily: 'Ежедневный',
   repeatable: 'Повторяемый',
+  // FEAT-227
+  weekly: 'Еженедельный',
 };
 
 /** Text color for the small type label in journal rows */
@@ -196,6 +200,7 @@ export const QUEST_TYPE_TEXT_COLORS: Record<string, string> = {
   standard: 'text-gold/80',
   daily: 'text-site-blue',
   repeatable: 'text-stat-energy',
+  weekly: 'text-rarity-epic',
 };
 
 /** Badge (pill) classes for the detail header */
@@ -203,6 +208,7 @@ export const QUEST_TYPE_BADGES: Record<string, string> = {
   standard: 'text-gold bg-gold/10',
   daily: 'text-site-blue bg-site-blue/10',
   repeatable: 'text-stat-energy bg-stat-energy/10',
+  weekly: 'text-rarity-epic bg-rarity-epic/10',
 };
 
 /**

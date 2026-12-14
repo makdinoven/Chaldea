@@ -477,6 +477,68 @@ class TestPveRewardDistribution:
         assert kwargs["json"]["base_xp"] == 50
 
     @pytest.mark.asyncio
+    async def test_mob_death_report_carries_battle_and_killers(
+        self, monkeypatch, token_env
+    ):
+        """FEAT-227: the death PUT names the battle and the winners (unique mob death record)."""
+        calls = _patch_main_transport(monkeypatch, get_payload=MOB_REWARD_DATA)
+
+        await main._distribute_pve_rewards(_pve_state(), 0, [], battle_id=321)
+
+        puts = _only(calls, "/characters/internal/active-mob-status/")
+        assert len(puts) == 1
+        verb, url, kwargs = puts[0]
+        assert verb == "PUT" and url.endswith("/active-mob-status/20"), url
+        assert kwargs["headers"]["X-Internal-Token"] == TOKEN
+        assert kwargs["json"] == {"status": "dead", "battle_id": 321, "killer_character_ids": [10]}
+
+    @pytest.mark.asyncio
+    async def test_mob_death_report_without_battle_id_stays_valid(
+        self, monkeypatch, token_env
+    ):
+        calls = _patch_main_transport(monkeypatch, get_payload=MOB_REWARD_DATA)
+
+        await main._distribute_pve_rewards(_pve_state(), 0, [])
+
+        puts = _only(calls, "/characters/internal/active-mob-status/")
+        assert puts[0][2]["json"] == {"status": "dead", "battle_id": None, "killer_character_ids": [10]}
+
+    @pytest.mark.asyncio
+    async def test_mob_death_report_names_only_living_winners(
+        self, monkeypatch, token_env
+    ):
+        """FEAT-227 (QA): a party win — every living winner is a killer, a fallen
+        winner is not, and each defeated mob gets its own report with the battle id."""
+        calls = _patch_main_transport(monkeypatch, get_payload=MOB_REWARD_DATA)
+        state = _pve_state()
+        state["participants"].update({
+            "3": {"character_id": 11, "hp": 40, "team": 0, "cooldowns": {}, "fast_slots": []},
+            "4": {"character_id": 12, "hp": 0, "team": 0, "cooldowns": {}, "fast_slots": []},
+            "5": {"character_id": 21, "hp": 0, "team": 1, "cooldowns": {}, "fast_slots": []},
+        })
+
+        await main._distribute_pve_rewards(state, 0, [], battle_id=77)
+
+        puts = _only(calls, "/characters/internal/active-mob-status/")
+        assert sorted(url.rsplit("/", 1)[1] for _, url, _ in puts) == ["20", "21"]
+        for _, _, kwargs in puts:
+            assert kwargs["headers"]["X-Internal-Token"] == TOKEN
+            assert kwargs["json"]["battle_id"] == 77
+            assert kwargs["json"]["status"] == "dead"
+            assert sorted(kwargs["json"]["killer_character_ids"]) == [10, 11]
+
+    @pytest.mark.asyncio
+    async def test_no_living_winner_sends_no_death_report(
+        self, monkeypatch, token_env
+    ):
+        calls = _patch_main_transport(monkeypatch, get_payload=MOB_REWARD_DATA)
+        state = _pve_state()
+        state["participants"]["1"]["hp"] = 0
+
+        assert await main._distribute_pve_rewards(state, 0, [], battle_id=5) is None
+        assert _only(calls, "/characters/internal/active-mob-status/") == []
+
+    @pytest.mark.asyncio
     async def test_mob_reward_lookup_also_carries_the_token(
         self, monkeypatch, token_env
     ):

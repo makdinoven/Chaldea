@@ -50,10 +50,21 @@ import QuestTimeFailSection, {
   type QuestTimeFailForm,
   type TimeFailErrors,
 } from './QuestTimeFailSection';
-import { invalidateQuestStagesCache } from './QuestConditionListEditor';
+import QuestConditionListEditor, {
+  cleanCondition,
+  conditionListProblem,
+  conditionsFromRead,
+  invalidateQuestStagesCache,
+} from './QuestConditionListEditor';
+import WorldStateChip, { worldStateText } from '../Admin/WorldPage/WorldStateChip';
 import BoardPicker from '../AdminLocationsPage/EditForms/EditLocationForm/QuestBoardsEditor/BoardPicker';
 import QuestSourceItemsField from './QuestSourceItemsField';
 import {
+  DIALOGUE_CONDITION_KIND_LABELS,
+  QUEST_TAKE_CONDITIONS_MAX,
+  WORLD_CONDITION_HINTS,
+  type DialogueCondition,
+  type QuestWorldState,
   NOTICE_STYLE_LABELS,
   QUEST_CUSTOMER_TEXT_MAX,
   QUEST_DISCOVERY_TEXT_MAX,
@@ -157,6 +168,10 @@ interface QuestFormData {
   /** FEAT-223: turn-in board for mode 'board' (null on a board quest = its own board) + its location (UI only) */
   turn_in_board_id: number | null;
   turn_in_board_location_id: number | null;
+  /** FEAT-227: «Мировое событие» — one in the world, the first to turn it in wins (standard type only) */
+  is_world: boolean;
+  /** FEAT-227: all-of conditions to take the quest (world events, dialogue kinds) */
+  take_conditions: DialogueCondition[];
 }
 
 interface QuestListItem {
@@ -184,6 +199,9 @@ interface QuestListItem {
   /** FEAT-224: open GM offers / all GM assignments of the quest */
   open_offers_count?: number;
   assignments_count?: number;
+  /** FEAT-227 */
+  is_world?: boolean;
+  world_state?: QuestWorldState | null;
 }
 
 interface GameItem {
@@ -297,6 +315,8 @@ const BASE_FORM: QuestFormData = {
   discovery_hidden_until_met: true,
   turn_in_board_id: null,
   turn_in_board_location_id: null,
+  is_world: false,
+  take_conditions: [],
 };
 
 /** FEAT-222: an empty form of a new quest of this source */
@@ -340,7 +360,13 @@ const QUEST_TYPES = [
   { value: 'standard', label: 'Обычный' },
   { value: 'daily', label: 'Ежедневный' },
   { value: 'repeatable', label: 'Повторяемый' },
+  // FEAT-227: resets on Monday 03:00 MSK
+  { value: 'weekly', label: 'Еженедельный' },
 ];
+
+/** FEAT-227: only an ordinary quest may be a world one (the server answers 422 otherwise) */
+const WORLD_QUEST_TYPE = 'standard';
+const TAKE_CONDITION_KINDS = DIALOGUE_CONDITION_KIND_LABELS.map((k) => k.value);
 
 // FEAT-218: the untracked «Убить» (`kill`) is gone — old rows were migrated to kill_mob / kill_mob_any.
 const OBJECTIVE_TYPES = [
@@ -486,6 +512,8 @@ interface QuestFieldErrors {
   stageFail: Record<number, Record<number, string>>;
   /** FEAT-221: «Время и провал» */
   timeFail: TimeFailErrors;
+  /** FEAT-227: «Условия взятия»: row index → message */
+  takeConditions: Record<number, string>;
 }
 
 const NO_FIELD_ERRORS: QuestFieldErrors = {
@@ -494,6 +522,7 @@ const NO_FIELD_ERRORS: QuestFieldErrors = {
   stagesGeneral: null,
   stageFail: {},
   timeFail: NO_TIME_FAIL_ERRORS,
+  takeConditions: {},
 };
 
 /** FEAT-220: 422 entries → per-card messages (indices are payload indices = form indices). */
@@ -504,9 +533,17 @@ const questFieldErrors = (err: unknown): QuestFieldErrors => {
     stagesGeneral: null,
     stageFail: {},
     timeFail: { ...NO_TIME_FAIL_ERRORS, fail_conditions: {} },
+    takeConditions: {},
   };
   const tf = out.timeFail;
   for (const { loc, msg } of validationEntries(err)) {
+    // FEAT-227: «Условия взятия»
+    const ti = loc.indexOf('take_conditions');
+    if (ti >= 0) {
+      const tk = loc[ti + 1];
+      if (typeof tk === 'number') out.takeConditions[tk] = out.takeConditions[tk] ?? msg;
+      continue;
+    }
     const si = loc.indexOf('stages');
     const oi = loc.indexOf('objectives');
     const fi = loc.indexOf('fail_conditions');
@@ -543,6 +580,10 @@ const describeQuestLoc = (stages: StageForm[]) => (loc: (string | number)[]): st
     const fail = describeListLoc('fail_conditions', 'условие провала')(loc);
     return fail ? `${stageLabel(stages, index)}, ${fail}` : stageLabel(stages, index);
   })() ??
+  // FEAT-227: «Условия взятия»
+  describeListLoc('take_conditions', 'Условие взятия')(loc) ??
+  (loc.includes('take_conditions') ? 'Условия взятия' : null) ??
+  (loc.includes('is_world') ? 'Мировое событие' : null) ??
   // FEAT-221: «Время и провал»
   describeListLoc('fail_conditions', 'Условие провала')(loc) ??
   (loc.includes('fail_conditions') ? 'Условия провала' : null) ??
@@ -593,6 +634,8 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
   const [sourceItemsInfo, setSourceItemsInfo] = useState<QuestSourceItemAdmin[]>([]);
   /** FEAT-223: the saved turn-in board name (its location is not in the quest read) */
   const [savedTurnInBoardName, setSavedTurnInBoardName] = useState<string | null>(null);
+  /** FEAT-227: the world state of the open quest (null = not a world quest / a new one) */
+  const [worldState, setWorldState] = useState<QuestWorldState | null>(null);
 
   useDirtyReport(useOpenSnapshotDirty(editorOpen, form, openSeq), onDirtyChange);
 
@@ -674,6 +717,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
     setSourceError(null);
     setSourceItemsInfo([]);
     setSavedTurnInBoardName(null);
+    setWorldState(null);
     setSavedStages([]);
     setFieldErrors(NO_FIELD_ERRORS);
     setEditorOpen(true);
@@ -776,7 +820,11 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
         discovery_hidden_until_met: q.discovery_hidden_until_met !== false,
         turn_in_board_id: q.turn_in_board_id ?? null,
         turn_in_board_location_id: null,
+        // FEAT-227
+        is_world: !!q.is_world,
+        take_conditions: conditionsFromRead(q.take_conditions),
       });
+      setWorldState(q.world_state ?? null);
       setSourceItemsInfo(Array.isArray(q.source_items) ? q.source_items : []);
       setSavedTurnInBoardName(q.turn_in_board_id ? q.turn_in_board_name ?? `Доска #${q.turn_in_board_id}` : null);
       setEffectiveNotice(
@@ -1077,6 +1125,22 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
       return;
     }
 
+    // FEAT-227: world quest + take conditions
+    if (form.is_world && form.quest_type !== WORLD_QUEST_TYPE) {
+      toast.error('Мировым может быть только обычное задание (не ежедневное, не еженедельное, не повторяемое)');
+      return;
+    }
+    const takeProblem = conditionListProblem(
+      form.take_conditions,
+      QUEST_TAKE_CONDITIONS_MAX,
+      'Условие взятия',
+      TAKE_CONDITION_KINDS,
+    );
+    if (takeProblem) {
+      toast.error(takeProblem.startsWith('не больше') ? `Условия взятия: ${takeProblem}` : takeProblem);
+      return;
+    }
+
     // FEAT-221: time limit / retake / fail conditions
     const timeFailError = timeFailProblem(form.time_fail);
     if (timeFailError) {
@@ -1199,6 +1263,9 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
       // FEAT-221: sent every time (null clears the limit / cooldown / conditions)
       ...timeFailPayload(form.time_fail),
       is_party: form.is_party,
+      // FEAT-227: sent every time (null clears the take conditions)
+      is_world: form.is_world,
+      take_conditions: form.take_conditions.length ? form.take_conditions.map(cleanCondition) : null,
     };
 
     setSaving(true);
@@ -1520,6 +1587,8 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
                           Неактивен
                         </span>
                       )}
+                      {/* FEAT-227: world quest + its state (open / closed: by whom, when) */}
+                      {quest.is_world && <WorldStateChip state={quest.world_state ?? null} />}
                       {/* FEAT-221: time limit / party quest */}
                       {quest.time_limit_minutes != null && quest.time_limit_minutes > 0 && (
                         <span
@@ -1555,6 +1624,11 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
                     </div>
                     {quest.warnings && quest.warnings.length > 0 && (
                       <span className="text-gold/80 text-xs leading-snug">{quest.warnings.join(' · ')}</span>
+                    )}
+                    {quest.is_world && quest.world_state?.status === 'closed' && (
+                      <span className="text-site-red/80 text-xs leading-snug break-words">
+                        {worldStateText(quest.world_state)}
+                      </span>
                     )}
                     <span className="text-white/40 text-xs">
                       ID: {quest.id} | Мин. уровень: {quest.min_level}
@@ -1857,11 +1931,32 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
             {/* Quest type */}
             <label className="flex flex-col gap-1">
               <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Тип квеста</span>
-              <select name="quest_type" value={form.quest_type} onChange={handleChange} className="input-underline">
+              <select
+                name="quest_type"
+                value={form.quest_type}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  if (form.is_world && next !== WORLD_QUEST_TYPE) {
+                    toast('Мировым может быть только обычное задание — флаг «Мировое событие» снят', { duration: 6000 });
+                  }
+                  setForm((prev) => ({
+                    ...prev,
+                    quest_type: next,
+                    is_world: next === WORLD_QUEST_TYPE ? prev.is_world : false,
+                  }));
+                }}
+                className="input-underline"
+              >
                 {QUEST_TYPES.map((t) => (
                   <option key={t.value} value={t.value} className="bg-site-dark text-white">{t.label}</option>
                 ))}
               </select>
+              {form.quest_type === 'daily' && (
+                <span className="text-white/40 text-xs">Можно взять снова на следующий день после 03:00 МСК</span>
+              )}
+              {form.quest_type === 'weekly' && (
+                <span className="text-white/40 text-xs">Можно взять снова в понедельник после 03:00 МСК</span>
+              )}
             </label>
 
             {/* Reward currency */}
@@ -1907,6 +2002,46 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
               />
               <span className="text-white/40 text-xs">Пусто — значение по умолчанию; 0 — без славы</span>
             </label>
+          </div>
+
+          {/* FEAT-227: «Мировое событие» — one in the world, a race: the first to turn it in wins */}
+          <div
+            className={`flex flex-col gap-2 rounded-card p-3 sm:p-4 ${
+              form.is_world ? 'border border-gold/40 bg-gold/[0.06]' : 'bg-white/[0.03]'
+            }`}
+          >
+            <label
+              className={`flex items-start gap-2 select-none ${
+                form.quest_type === WORLD_QUEST_TYPE ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={form.is_world}
+                disabled={form.quest_type !== WORLD_QUEST_TYPE}
+                onChange={(e) => setForm((prev) => ({ ...prev, is_world: e.target.checked }))}
+                className="w-4 h-4 mt-0.5 accent-gold shrink-0"
+              />
+              <span className="text-white/90 text-sm">Мировое событие — единственное в мире</span>
+            </label>
+            {form.quest_type !== WORLD_QUEST_TYPE ? (
+              <span className="text-white/40 text-xs leading-snug">
+                Мировым может быть только обычное задание (не ежедневное, не еженедельное, не повторяемое).
+              </span>
+            ) : (
+              <span className="text-white/40 text-xs leading-snug">
+                Взять могут многие (одиночки и отряды), побеждает первый, кто сдаст. После сдачи задание исчезает у
+                всех — у жителей, на досках, в записках, находках и предложениях Летописца, а у остальных, кто его
+                держал, проваливается с причиной «Вас опередили» (без штрафа). Провал или отказ одного игрока задание
+                для мира не закрывают. Сбросить закрытое событие можно в разделе «Мир».
+              </span>
+            )}
+            {editingId && form.is_world && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-white/50 text-xs">Сейчас:</span>
+                <WorldStateChip state={worldState} detailed />
+              </div>
+            )}
           </div>
 
           {/* FEAT-219: «Требования» — what a character needs to take the quest (all of them) */}
@@ -1967,6 +2102,29 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
               <span className="text-white/40 text-xs leading-snug">
                 Нужно сдать каждый из указанных квестов. Кольцо (А требует Б, Б требует А) сервер не сохранит.
               </span>
+            </div>
+
+            {/* FEAT-227: «Условия взятия» — the same records as dialogue answers (incl. world events) */}
+            <div className="flex flex-col gap-1.5 min-w-0">
+              <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">
+                Условия взятия ({form.take_conditions.length}/{QUEST_TAKE_CONDITIONS_MAX})
+              </span>
+              <span className="text-white/40 text-xs leading-snug">
+                Нужны все условия. Так открывается следующее звено мира для всех: «Мировое событие свершилось»,
+                «…завершилось концовкой», «Уникальный моб повержен». «Предыдущие квесты» выше открывают звено только
+                тем, кто их сдал сам.
+              </span>
+              <QuestConditionListEditor
+                conditions={form.take_conditions}
+                onChange={(take_conditions) => setForm((prev) => ({ ...prev, take_conditions }))}
+                kinds={DIALOGUE_CONDITION_KIND_LABELS}
+                defaultKind="world_quest_closed"
+                max={QUEST_TAKE_CONDITIONS_MAX}
+                regionDefaultHint="По умолчанию — край квестодателя"
+                hints={WORLD_CONDITION_HINTS}
+                errors={fieldErrors.takeConditions}
+                addLabel="+ Добавить условие взятия"
+              />
             </div>
           </div>
 

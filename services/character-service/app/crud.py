@@ -8,6 +8,7 @@ import models, schemas
 import locations_client
 import activity_lock
 import caravan_escort_public
+import unique_mobs
 from config import settings
 from sqlalchemy import text as sa_text
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
@@ -1753,6 +1754,8 @@ def create_mob_template(db: Session, data: schemas.MobTemplateCreate):
         gold_reward=data.gold_reward,
         respawn_enabled=data.respawn_enabled,
         respawn_seconds=data.respawn_seconds,
+        # FEAT-227: not given -> bosses are unique by default
+        is_unique=data.is_unique if data.is_unique is not None else data.tier == "boss",
     )
     db.add(template)
     db.commit()
@@ -1763,6 +1766,8 @@ def create_mob_template(db: Session, data: schemas.MobTemplateCreate):
 def update_mob_template(db: Session, template: MobTemplate, data: schemas.MobTemplateUpdate):
     """Update an existing mob template."""
     update_data = data.dict(exclude_unset=True)
+    if update_data.get("is_unique", False) is None:
+        update_data.pop("is_unique")  # FEAT-227: NOT NULL column — null means «unchanged»
     for field, value in update_data.items():
         setattr(template, field, value)
     db.commit()
@@ -1857,6 +1862,10 @@ def spawn_mob_from_template(
     template = db.query(MobTemplate).filter(MobTemplate.id == template_id).first()
     if not template:
         raise ValueError(f"MobTemplate {template_id} не найден")
+
+    # FEAT-227: a unique template (non-dungeon spawn) exists once and never comes back after its death. Takes the
+    # template row lock — held until the commit at the end of this function. Raises unique_mobs.UniqueMobBlocked.
+    unique_mobs.check_can_spawn(db, template_id, spawn_type)
 
     # 1. Create Character record
     new_character = Character(
@@ -1993,7 +2002,13 @@ def try_spawn_at_location(db: Session, location_id: int):
     if not spawn_rules:
         return None
 
+    # FEAT-227: a dead unique template never chance-spawns; a living one is not doubled (re-checked under the
+    # lock inside spawn_mob_from_template).
+    blocked = unique_mobs.blocked_templates(db, [r.mob_template_id for r in spawn_rules])
+
     for rule in spawn_rules:
+        if rule.mob_template_id in blocked:
+            continue
         # Count current active mobs of this template at this location
         active_count = db.query(ActiveMob).filter(
             ActiveMob.mob_template_id == rule.mob_template_id,
@@ -2013,6 +2028,9 @@ def try_spawn_at_location(db: Session, location_id: int):
                 )
                 template = db.query(MobTemplate).filter(MobTemplate.id == rule.mob_template_id).first()
                 return active_mob, character, template
+            except unique_mobs.UniqueMobBlocked:
+                db.rollback()
+                continue
             except Exception as e:
                 logger.error(f"Ошибка при спавне моба template={rule.mob_template_id} на локации {location_id}: {e}")
                 db.rollback()
@@ -2109,6 +2127,9 @@ def get_mobs_at_location(db: Session, location_id: int):
         ActiveMob.respawn_at != None,
         ActiveMob.respawn_at <= now,
     ).all()
+    # FEAT-227: a unique mob never respawns (also guards rows that got a respawn timer before migration 058).
+    unique_dead = unique_mobs.unique_template_ids(db, [m.mob_template_id for m in dead_mobs])
+    dead_mobs = [m for m in dead_mobs if m.mob_template_id not in unique_dead]
 
     for mob in dead_mobs:
         mob.status = "alive"
@@ -2294,14 +2315,28 @@ def place_pack_on_location(db: Session, pack_id: int, location_id: int):
     if not members:
         raise ValueError("Стая пуста — нельзя разместить")
 
+    # FEAT-227: a dead or already living unique member refuses the whole placement (UniqueMobBlocked -> 409);
+    # a unique member is spawned at most once whatever its quantity.
+    unique_ids = unique_mobs.unique_template_ids(db, [m.mob_template_id for m in members])
+    blocked = unique_mobs.blocked_templates(db, unique_ids)
+    for m in members:
+        if m.mob_template_id in blocked:
+            tmpl = db.query(MobTemplate).filter(MobTemplate.id == m.mob_template_id).first()
+            raise unique_mobs.UniqueMobBlocked(tmpl.name if tmpl else None, blocked[m.mob_template_id])
+
     active_pack = ActiveMobPack(pack_id=pack_id, location_id=location_id, status="alive")
     db.add(active_pack)
     db.commit()
     db.refresh(active_pack)
 
     created = 0
+    spawned_unique = set()
     for m in members:
-        for _ in range(m.quantity):
+        if m.mob_template_id in unique_ids:
+            if m.mob_template_id in spawned_unique:
+                continue
+            spawned_unique.add(m.mob_template_id)
+        for _ in range(1 if m.mob_template_id in unique_ids else m.quantity):
             active_mob, _character = spawn_mob_from_template(db, m.mob_template_id, location_id, "manual")
             active_mob.pack_group_id = active_pack.id
             created += 1
@@ -2349,8 +2384,35 @@ def get_active_mob_pack_by_id(db: Session, active_pack_id: int):
     return db.query(ActiveMobPack).filter(ActiveMobPack.id == active_pack_id).first()
 
 
+def _respawn_plan(db: Session, pack_members) -> list:
+    """FEAT-227: [(template_id, count)] a pack respawn would spawn — dead unique templates are left out, a unique
+    template is spawned at most once and only if no living copy exists elsewhere."""
+    unique_ids = unique_mobs.unique_template_ids(db, [pm.mob_template_id for pm in pack_members])
+    blocked = unique_mobs.blocked_templates(db, unique_ids)
+    plan = []
+    for pm in pack_members:
+        if pm.mob_template_id in unique_ids:
+            if pm.mob_template_id not in blocked and pm.quantity > 0:
+                plan.append((pm.mob_template_id, 1))
+                blocked[pm.mob_template_id] = unique_mobs.REASON_ALIVE
+        elif pm.quantity > 0:
+            plan.append((pm.mob_template_id, pm.quantity))
+    return plan
+
+
 def _respawn_pack(db: Session, active_pack: ActiveMobPack):
-    """Recreate a dead pack's members from its template and reset it to alive."""
+    """Recreate a dead pack's members from its template and reset it to alive.
+
+    FEAT-227: without its dead unique members (see _respawn_plan). When nothing would be spawned the pack stays
+    dead with respawn_at = NULL (not rebuilt; the admin sees it in the monitor) and its old rows are kept."""
+    pack_members = db.query(MobPackMember).filter(MobPackMember.pack_id == active_pack.pack_id).all()
+    plan = _respawn_plan(db, pack_members)
+    if not plan:
+        active_pack.respawn_at = None
+        db.commit()
+        logger.info(f"Стая (active_pack {active_pack.id}) не возрождается: остались только убитые уникальные мобы")
+        return
+
     old_members = db.query(ActiveMob).filter(ActiveMob.pack_group_id == active_pack.id).all()
     for m in old_members:
         cid = m.character_id
@@ -2361,10 +2423,14 @@ def _respawn_pack(db: Session, active_pack: ActiveMobPack):
             db.delete(character)
     db.flush()
 
-    pack_members = db.query(MobPackMember).filter(MobPackMember.pack_id == active_pack.pack_id).all()
-    for pm in pack_members:
-        for _ in range(pm.quantity):
-            active_mob, _character = spawn_mob_from_template(db, pm.mob_template_id, active_pack.location_id, "manual")
+    for template_id, count in plan:
+        for _ in range(count):
+            try:
+                active_mob, _character = spawn_mob_from_template(db, template_id, active_pack.location_id, "manual")
+            except unique_mobs.UniqueMobBlocked:
+                # a copy appeared elsewhere in between — the pack comes back without it. The refusal is raised
+                # before spawn_mob_from_template writes anything, so the flushed teardown above stays pending.
+                continue
             active_mob.pack_group_id = active_pack.id
 
     active_pack.status = "alive"
@@ -2747,25 +2813,41 @@ def get_mob_reward_data(db: Session, character_id: int):
     }
 
 
-def update_active_mob_status(db: Session, character_id: int, new_status: str):
-    """Update the status of an active mob by its character_id."""
-    from datetime import datetime, timedelta
+def update_active_mob_status(db: Session, character_id: int, new_status: str,
+                             battle_id: Optional[int] = None, killer_character_ids=None):
+    """Update the status of an active mob by its character_id. Returns the active mob or None."""
+    active_mob, _death_id = set_active_mob_status(db, character_id, new_status, battle_id=battle_id,
+                                                  killer_character_ids=killer_character_ids)
+    return active_mob
 
+
+def set_active_mob_status(db: Session, character_id: int, new_status: str,
+                          battle_id: Optional[int] = None, killer_character_ids=None):
+    """Update the status of an active mob by its character_id -> (active_mob | None, unique_death_id | None).
+
+    FEAT-227: the death of a non-dungeon copy of a unique template is recorded in ``unique_mob_deaths`` in the same
+    commit (a repeated report returns the same death id and records nothing new) and that mob never gets a respawn
+    timer. ``battle_id`` / ``killer_character_ids`` (the winning side) are stored on the death record."""
     active_mob = db.query(ActiveMob).filter(
         ActiveMob.character_id == character_id,
     ).first()
     if not active_mob:
-        return None
+        return None, None
 
+    death_id = None
     active_mob.status = new_status
     if new_status == 'dead':
         active_mob.killed_at = datetime.utcnow()
+        template = db.query(MobTemplate).filter(MobTemplate.id == active_mob.mob_template_id).first()
+        if unique_mobs.never_respawns(template, active_mob.spawn_type):
+            active_mob.respawn_at = None
+            death_id = unique_mobs.record_death(db, active_mob, battle_id=battle_id,
+                                                killer_character_ids=killer_character_ids)
         # Individual respawn only for standalone mobs. Pack members respawn at the
         # pack level (all-dead rollup below), never individually.
         # Dungeon mobs (FEAT-175) never respawn — they are despawned by
         # dungeon-service when the fight is over.
-        if active_mob.pack_group_id is None and active_mob.spawn_type != "dungeon":
-            template = db.query(MobTemplate).filter(MobTemplate.id == active_mob.mob_template_id).first()
+        elif active_mob.pack_group_id is None and active_mob.spawn_type != "dungeon":
             if template and template.respawn_enabled and template.respawn_seconds:
                 active_mob.respawn_at = datetime.utcnow() + timedelta(seconds=template.respawn_seconds)
 
@@ -2775,7 +2857,7 @@ def update_active_mob_status(db: Session, character_id: int, new_status: str):
 
     db.commit()
     db.refresh(active_mob)
-    return active_mob
+    return active_mob, death_id
 
 
 def _rollup_pack_status(db: Session, active_pack_id: int):

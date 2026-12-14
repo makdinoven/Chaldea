@@ -15,6 +15,7 @@ import {
   QUEST_BOARD_DESCRIPTION_MAX,
   QUEST_BOARD_NAME_MAX,
   QUEST_BOARD_SORT_MAX,
+  WORLD_CONDITION_HINTS,
   type DialogueCondition,
   type QuestBoardAdmin,
   type QuestBoardWrite,
@@ -239,6 +240,7 @@ const BoardForm = ({ board, onSave, onCancel }: BoardFormProps) => {
           defaultKind="min_level"
           max={DIALOGUE_CONDITIONS_MAX}
           regionDefaultHint="По умолчанию — край локации доски"
+          hints={WORLD_CONDITION_HINTS}
           errors={conditionErrors}
         />
       </div>

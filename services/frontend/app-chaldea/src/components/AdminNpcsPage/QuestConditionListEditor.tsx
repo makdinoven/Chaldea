@@ -20,13 +20,23 @@ import {
   The server normalises and re-checks every record (unknown keys dropped, references must exist).
 */
 
-const QUEST_KINDS = new Set<QuestConditionKind>(['quest_completed', 'quest_active', 'quest_stage', 'quest_ending']);
-const STAGE_KINDS = new Set<QuestConditionKind>(['quest_stage', 'quest_ending']);
+const QUEST_KINDS = new Set<QuestConditionKind>([
+  'quest_completed',
+  'quest_active',
+  'quest_stage',
+  'quest_ending',
+  // FEAT-227: world events name a (world) quest / its ending
+  'world_quest_closed',
+  'world_quest_ending',
+]);
+const STAGE_KINDS = new Set<QuestConditionKind>(['quest_stage', 'quest_ending', 'world_quest_ending']);
+/** kinds whose stage must be an ending */
+const ENDING_KINDS = new Set<QuestConditionKind>(['quest_ending', 'world_quest_ending']);
 
 /** Why a condition cannot be saved yet (Russian), or null. */
 export const conditionProblem = (c: DialogueCondition): string | null => {
   if (QUEST_KINDS.has(c.kind) && !c.quest_id) return 'выберите задание';
-  if (STAGE_KINDS.has(c.kind) && !c.stage_id) return c.kind === 'quest_ending' ? 'выберите концовку' : 'выберите этап';
+  if (STAGE_KINDS.has(c.kind) && !c.stage_id) return ENDING_KINDS.has(c.kind) ? 'выберите концовку' : 'выберите этап';
   if (c.kind === 'min_level' && (!c.level || c.level < 1 || c.level > DIALOGUE_CONDITION_LEVEL_MAX)) {
     return `уровень — от 1 до ${DIALOGUE_CONDITION_LEVEL_MAX}`;
   }
@@ -37,6 +47,7 @@ export const conditionProblem = (c: DialogueCondition): string | null => {
     if (q < 1 || q > DIALOGUE_CONDITION_QUANTITY_MAX) return `количество — от 1 до ${DIALOGUE_CONDITION_QUANTITY_MAX}`;
   }
   if (c.kind === 'npc_dead' && !c.npc_id) return 'выберите НПС';
+  if (c.kind === 'unique_mob_dead' && !c.mob_template_id) return 'выберите моба';
   return null;
 };
 
@@ -72,6 +83,7 @@ export const cleanCondition = (c: DialogueCondition): DialogueCondition => {
     out.quantity = c.quantity ?? 1;
   }
   if (c.kind === 'npc_dead') out.npc_id = c.npc_id;
+  if (c.kind === 'unique_mob_dead') out.mob_template_id = c.mob_template_id;
   return out;
 };
 
@@ -334,12 +346,12 @@ const ConditionRow = ({ index, cond, kinds, onChange, onRemove, regionDefaultHin
           </ConditionField>
         )}
         {STAGE_KINDS.has(cond.kind) && (
-          <ConditionField label={cond.kind === 'quest_ending' ? 'Концовка' : 'Этап'} wide>
+          <ConditionField label={ENDING_KINDS.has(cond.kind) ? 'Концовка' : 'Этап'} wide>
             <StageSelect
               questId={cond.quest_id}
               value={cond.stage_id}
-              endingsOnly={cond.kind === 'quest_ending'}
-              placeholder={cond.kind === 'quest_ending' ? '— Концовка —' : '— Этап —'}
+              endingsOnly={ENDING_KINDS.has(cond.kind)}
+              placeholder={ENDING_KINDS.has(cond.kind) ? '— Концовка —' : '— Этап —'}
               onChange={(id) => set({ stage_id: id ?? undefined })}
             />
           </ConditionField>
@@ -394,6 +406,17 @@ const ConditionRow = ({ index, cond, kinds, onChange, onRemove, regionDefaultHin
         {cond.kind === 'npc_dead' && (
           <ConditionField label="НПС" wide>
             <EntityPicker kind="npc" value={cond.npc_id} onChange={(id) => set({ npc_id: id ?? undefined })} />
+          </ConditionField>
+        )}
+        {/* FEAT-227: a unique mob template (bosses are unique by default; others by the «Уникальный» flag) */}
+        {cond.kind === 'unique_mob_dead' && (
+          <ConditionField label="Уникальный моб" wide>
+            <EntityPicker
+              kind="mob"
+              value={cond.mob_template_id}
+              onChange={(id) => set({ mob_template_id: id ?? undefined })}
+            />
+            <span className="text-white/40 text-xs">Обычный (не уникальный) моб сервер не примет</span>
           </ConditionField>
         )}
       </div>

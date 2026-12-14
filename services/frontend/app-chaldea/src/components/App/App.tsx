@@ -46,6 +46,8 @@ import AdminClassTreePage from "../AdminClassTreeEditor/AdminClassTreePage";
 import AdminModerationPage from "../AdminModerationPage/AdminModerationPage";
 import AdminNpcsPage from "../AdminNpcsPage/AdminNpcsPage";
 import AdminPersonalQuestsPage from "../Admin/PersonalQuestsPage/AdminPersonalQuestsPage";
+import AdminWorldPage from "../Admin/WorldPage/AdminWorldPage";
+import { WORLD_PAGE_MIN_ROLE, WORLD_PAGE_PERMISSIONS } from "../../api/world";
 import AdminMobTemplates from "../Admin/MobsPage/AdminMobTemplates";
 import AdminLevelsPage from "../Admin/LevelsPage/AdminLevelsPage";
 import AdminActiveMobs from "../Admin/MobsPage/AdminActiveMobs";
@@ -298,6 +300,12 @@ const App = () => {
             <Route path="admin/personal-quests" element={
               <ProtectedRoute requiredPermission="quests:assign">
                 <AdminPersonalQuestsPage />
+              </ProtectedRoute>
+            } />
+            {/* FEAT-227: world quests, unique mobs, chronicle */}
+            <Route path="admin/world" element={
+              <ProtectedRoute requiredRole={WORLD_PAGE_MIN_ROLE} requiredPermissions={WORLD_PAGE_PERMISSIONS}>
+                <AdminWorldPage />
               </ProtectedRoute>
             } />
             <Route path="admin/levels" element={

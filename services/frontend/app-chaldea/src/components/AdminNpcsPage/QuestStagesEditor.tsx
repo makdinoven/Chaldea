@@ -6,6 +6,8 @@ import QuestConditionListEditor, {
   conditionsFromRead,
 } from './QuestConditionListEditor';
 import {
+  ENDING_FAME_MAX,
+  ENDING_REPUTATION_LIMIT,
   FAIL_CONDITION_HINTS,
   FAIL_CONDITION_KIND_LABELS,
   FAIL_CONDITIONS_MAX,
@@ -48,6 +50,9 @@ export interface StageForm {
   reward_items: { item_id: number; quantity: number }[];
   /** FEAT-221: the quest fails if any of these holds while the holder is on this stage */
   fail_conditions: DialogueCondition[];
+  /** FEAT-227: ending only — typed text; '' = the quest's value (replaces it, does not add) */
+  reward_reputation: string;
+  reward_fame: string;
 }
 
 export type StageKind = 'normal' | 'fork' | 'ending';
@@ -70,6 +75,8 @@ export const newStage = (title = ''): StageForm => {
     reward_exp: '',
     reward_items: [],
     fail_conditions: [],
+    reward_reputation: '',
+    reward_fame: '',
   };
 };
 
@@ -87,6 +94,8 @@ export const stagesFromRead = (stages: QuestStage[]): StageForm[] =>
     reward_exp: s.reward_exp ? String(s.reward_exp) : '',
     reward_items: (s.reward_items || []).map((ri) => ({ item_id: ri.item_id, quantity: ri.quantity || 1 })),
     fail_conditions: conditionsFromRead(s.fail_conditions),
+    reward_reputation: s.reward_reputation == null ? '' : String(s.reward_reputation),
+    reward_fame: s.reward_fame == null ? '' : String(s.reward_fame),
   }));
 
 export const stageKind = (stage: StageForm, objectiveCount: number): StageKind =>
@@ -99,6 +108,8 @@ export const stageLabel = (stages: StageForm[], index: number): string => {
 };
 
 const amount = (text: string): number => (text.trim() === '' ? 0 : Number(text));
+/** FEAT-227: '' → null (the quest value) */
+const optionalAmount = (text: string): number | null => (text.trim() === '' || text.trim() === '-' ? null : Number(text));
 
 /**
  * Validates what the client can see and builds `stages` for the save payload.
@@ -124,7 +135,17 @@ export const buildStagesPayload = (
     let gold = 0;
     let exp = 0;
     let items: { item_id: number; quantity: number }[] = [];
+    let reputation: number | null = null;
+    let fame: number | null = null;
     if (s.is_ending) {
+      reputation = optionalAmount(s.reward_reputation);
+      fame = optionalAmount(s.reward_fame);
+      if (reputation !== null && (!Number.isInteger(reputation) || Math.abs(reputation) > ENDING_REPUTATION_LIMIT)) {
+        return `${where}: репутация концовки — целое число от −${ENDING_REPUTATION_LIMIT} до ${ENDING_REPUTATION_LIMIT}`;
+      }
+      if (fame !== null && (!Number.isInteger(fame) || fame < 0 || fame > ENDING_FAME_MAX)) {
+        return `${where}: слава концовки — целое число от 0 до ${ENDING_FAME_MAX}`;
+      }
       gold = amount(s.reward_currency);
       exp = amount(s.reward_exp);
       for (const v of [gold, exp]) {
@@ -154,6 +175,8 @@ export const buildStagesPayload = (
       reward_exp: exp,
       reward_items: items,
       fail_conditions: s.fail_conditions.length ? s.fail_conditions.map(cleanCondition) : null,
+      reward_reputation: reputation,
+      reward_fame: fame,
     });
   }
   return out;
@@ -161,6 +184,7 @@ export const buildStagesPayload = (
 
 const LABEL = 'text-white/50 text-xs font-medium uppercase tracking-[0.06em]';
 const DIGITS_RE = /^\d*$/;
+const SIGNED_DIGITS_RE = /^-?\d*$/;
 
 const KIND_BADGE: Record<StageKind, { label: string; cls: string }> = {
   normal: { label: 'Этап', cls: 'bg-site-blue/20 text-site-blue' },
@@ -441,6 +465,36 @@ const QuestStagesEditor = ({
                   </span>
                   <RewardItemRows items={s.reward_items} onChange={(reward_items) => update(idx, { reward_items })} />
                 </div>
+                {/* FEAT-227: this ending's own reputation / fame — REPLACES the quest's values */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:max-w-[420px]">
+                  <label className="flex flex-col gap-1 min-w-0">
+                    <span className="text-white/50 text-xs">Репутация за концовку</span>
+                    <input
+                      inputMode="numeric"
+                      value={s.reward_reputation}
+                      onChange={(e) => SIGNED_DIGITS_RE.test(e.target.value) && update(idx, { reward_reputation: e.target.value })}
+                      placeholder="как у задания"
+                      className="input-underline !text-sm w-full"
+                    />
+                    <span className="text-white/40 text-xs">
+                      ±{ENDING_REPUTATION_LIMIT}, можно минус; пусто — как у задания
+                    </span>
+                  </label>
+                  <label className="flex flex-col gap-1 min-w-0">
+                    <span className="text-white/50 text-xs">Слава за концовку</span>
+                    <input
+                      inputMode="numeric"
+                      value={s.reward_fame}
+                      onChange={(e) => DIGITS_RE.test(e.target.value) && update(idx, { reward_fame: e.target.value })}
+                      placeholder="как у задания"
+                      className="input-underline !text-sm w-full"
+                    />
+                    <span className="text-white/40 text-xs">0…{ENDING_FAME_MAX}; пусто — как у задания</span>
+                  </label>
+                </div>
+                <span className="text-white/40 text-xs leading-snug sm:max-w-[520px]">
+                  Заполненное значение заменяет репутацию / славу задания для этой концовки (не прибавляется).
+                </span>
               </div>
             )}
 

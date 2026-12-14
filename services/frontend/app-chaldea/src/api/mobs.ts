@@ -20,6 +20,17 @@ export interface MobTemplate {
   respawn_seconds: number | null;
   created_at?: string;
   updated_at?: string;
+  /** FEAT-227: one in the world — once killed it never comes back until an admin revives it */
+  is_unique?: boolean;
+  /** FEAT-227: null / absent for an ordinary mob */
+  unique_state?: MobUniqueState | null;
+}
+
+/** FEAT-227: the death state of a unique mob template */
+export interface MobUniqueState {
+  dead: boolean;
+  killed_at: string | null;
+  killer_names: string[];
 }
 
 export interface MobTemplateListItem {
@@ -38,6 +49,9 @@ export interface MobTemplateListItem {
   admin_ready: boolean;
   admin_ready_at: string | null;
   admin_ready_by: string | null;
+  /** FEAT-227 (list read, when the server sends it) */
+  is_unique?: boolean;
+  unique_state?: MobUniqueState | null;
 }
 
 /** FEAT-210: response of PUT /characters/admin/mob-templates/{id}/ready */
@@ -130,6 +144,8 @@ export interface MobTemplateCreatePayload {
   gold_reward: number;
   respawn_enabled: boolean;
   respawn_seconds: number | null;
+  /** FEAT-227: omitted on create = true for a boss, false otherwise */
+  is_unique?: boolean;
 }
 
 export interface MobInLocation {

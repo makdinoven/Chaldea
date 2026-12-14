@@ -1,7 +1,7 @@
 import os
 import httpx
 from datetime import datetime, timedelta
-from fastapi import FastAPI, Depends, APIRouter, HTTPException, Query, Body
+from fastapi import FastAPI, Depends, APIRouter, HTTPException, Query, Body, BackgroundTasks
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 from sqlalchemy.orm import Session
 import asyncio
@@ -21,6 +21,7 @@ import faction_territory
 import caravan_escort_crud
 import caravan_escort_public
 import sea_crud
+import unique_mobs
 import location_events  # noqa: F401  FEAT-218 R10: registers the visit_location hook
 from database import SessionLocal, engine
 from config import settings
@@ -3616,10 +3617,12 @@ def admin_list_mob_templates(
         rows, total = crud.get_mob_templates(db, q=q, tier=tier, page=page, page_size=page_size,
                                              location_ids=geo_location_ids, ready=ready)
         spawn_counts = crud.mob_template_spawn_counts(db, [r.id for r in rows])
+        states = unique_mobs.unique_states(db, [r.id for r in rows])
         items = []
         for r in rows:
             item = schemas.MobTemplateResponse.from_orm(r)
             item.spawn_count = spawn_counts.get(r.id, 0)
+            item.unique_state = schemas.UniqueMobState(**states[r.id]) if r.id in states else None
             items.append(item)
         return schemas.MobTemplateListResponse(
             items=items,
@@ -3708,6 +3711,7 @@ def admin_create_mob_template(
             "gold_reward": template.gold_reward,
             "respawn_enabled": template.respawn_enabled,
             "respawn_seconds": template.respawn_seconds,
+            "is_unique": bool(template.is_unique),
         }
     except SQLAlchemyError as e:
         db.rollback()
@@ -3725,7 +3729,10 @@ def admin_get_mob_template(
     template = crud.get_mob_template_by_id(db, template_id)
     if not template:
         raise HTTPException(status_code=404, detail="Шаблон моба не найден")
-    return template
+    result = schemas.MobTemplateDetailResponse.from_orm(template)
+    state = unique_mobs.unique_states(db, [template.id]).get(template.id)
+    result.unique_state = schemas.UniqueMobState(**state) if state else None
+    return result
 
 
 @router.put("/admin/mob-templates/{template_id}/ready", response_model=schemas.MobReadyResponse)
@@ -3797,6 +3804,7 @@ def admin_update_mob_template(
             "gold_reward": updated.gold_reward,
             "respawn_enabled": updated.respawn_enabled,
             "respawn_seconds": updated.respawn_seconds,
+            "is_unique": bool(updated.is_unique),
         }
     except SQLAlchemyError as e:
         db.rollback()
@@ -3964,6 +3972,10 @@ def internal_spawn_mob(
         active_mob, character = crud.spawn_mob_from_template(
             db, data.mob_template_id, data.location_id, DIALOGUE_SPAWN_DB_TYPE
         )
+    except unique_mobs.UniqueMobBlocked as e:
+        # FEAT-227: player-facing text — locations-service shows the detail in the dialogue
+        db.rollback()
+        raise HTTPException(status_code=409, detail=e.player_message)
     except Exception as e:
         db.rollback()
         logger.error(f"Ошибка при спавне моба диалога (шаблон {data.mob_template_id}, "
@@ -3996,6 +4008,9 @@ def admin_manual_spawn(
             "location_id": active_mob.location_id,
             "status": active_mob.status,
         }
+    except unique_mobs.UniqueMobBlocked as e:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=e.admin_message)
     except Exception as e:
         db.rollback()
         logger.error(f"Ошибка при ручном спавне моба: {e}")
@@ -4194,6 +4209,9 @@ def admin_place_pack(
     """Manually place a pack on a location — spawns all its members. Admin only."""
     try:
         active_pack, created = crud.place_pack_on_location(db, data.pack_id, data.location_id)
+    except unique_mobs.UniqueMobBlocked as e:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=e.admin_message)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -4352,6 +4370,7 @@ def get_mob_reward_data_endpoint(
 def update_mob_status(
     character_id: int,
     data: schemas.UpdateActiveMobStatusRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     _: None = Depends(verify_internal_token),
 ):
@@ -4361,11 +4380,68 @@ def update_mob_status(
 
     FEAT-162 §3.4: живёт под префиксом /characters/internal/, который nginx
     отдаёт 403 снаружи, плюс обязательный заголовок X-Internal-Token.
+
+    FEAT-227: optional `battle_id` / `killer_character_ids`. The death of a unique mob (non-dungeon) is recorded in
+    `unique_mob_deaths` in the same commit (a repeated report records nothing new) and, after the response,
+    locations-service is nudged (`unique-mob-sync`) — best effort, its sweep reconciles a lost nudge.
     """
-    result = crud.update_active_mob_status(db, character_id, data.status)
+    try:
+        result, death_id = crud.set_active_mob_status(
+            db, character_id, data.status,
+            battle_id=data.battle_id, killer_character_ids=data.killer_character_ids,
+        )
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error(f"Ошибка при обновлении статуса моба {character_id}: {e}")
+        raise HTTPException(status_code=500, detail="Ошибка при обновлении статуса моба")
     if result is None:
         raise HTTPException(status_code=404, detail="Активный моб не найден")
-    return {"ok": True, "status": result.status}
+    if death_id is not None:
+        background_tasks.add_task(locations_client.sync_unique_mob_death, death_id)
+    return {"ok": True, "status": result.status, "unique_death_id": death_id}
+
+
+# ============================================================
+# FEAT-227: unique mobs (admin «Мир» → «Уникальные мобы»)
+# ============================================================
+
+@router.get("/admin/unique-mobs", response_model=List[schemas.UniqueMobAdminItem])
+def admin_list_unique_mobs(
+    status: str = Query("all", description="alive (не убит: жив или не размещён) | dead | all"),
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("mobs:manage")),
+):
+    """Every unique template (+ any template still holding an open death row) with its state: 'alive' (a living
+    non-dungeon copy exists), 'dead' (open death row: killers, battle, place), 'absent' (neither)."""
+    if status not in unique_mobs.LIST_FILTERS:
+        raise HTTPException(status_code=422, detail="Фильтр должен быть alive, dead или all")
+    try:
+        return unique_mobs.list_unique_mobs(db, status)
+    except SQLAlchemyError as e:
+        logger.error(f"Ошибка при получении уникальных мобов: {e}")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
+
+
+@router.post("/admin/unique-mobs/{template_id}/reset")
+def admin_reset_unique_mob(
+    template_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("mobs:manage")),
+):
+    """«Воскресить»: closes the open death row (reset_at / reset_by_user_id). The mob is NOT placed — spawn it or
+    place its pack again. locations-service is nudged (chronicle `unique_mob_reset`). 404 — no such template / not
+    unique, 409 «Моб жив» — no open death."""
+    try:
+        death_id = unique_mobs.reset_death(db, template_id, getattr(current_user, "id", None))
+    except unique_mobs.UniqueMobError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.message)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error(f"Ошибка при сбросе уникального моба {template_id}: {e}")
+        raise HTTPException(status_code=500, detail="Не удалось сбросить моба")
+    background_tasks.add_task(locations_client.sync_unique_mob_death, death_id)
+    return {"ok": True}
 
 
 # ============================================================

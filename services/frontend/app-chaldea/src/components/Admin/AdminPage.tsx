@@ -4,7 +4,8 @@ import axios from 'axios';
 import { useAppDispatch, useAppSelector } from '../../redux/store';
 import { selectPermissions, selectRole } from '../../redux/slices/userSlice';
 import { fetchAdminOpenCount, selectAdminOpenCount } from '../../redux/slices/ticketSlice';
-import { hasModuleAccess, hasPermission } from '../../utils/permissions';
+import { hasAnyPermission, hasModuleAccess, hasPermission } from '../../utils/permissions';
+import { WORLD_PAGE_PERMISSIONS } from '../../api/world';
 import { BASE_URL_DEFAULT } from '../../api/api';
 
 interface AdminSection {
@@ -14,6 +15,9 @@ interface AdminSection {
   module: string;
   /** A single permission the route needs (stricter than any permission of the module) */
   permission?: string;
+  /** FEAT-227: any of these permissions, and the role must be admin / moderator (the route's own check) */
+  anyPermissions?: string[];
+  staffOnly?: boolean;
 }
 
 const sections: AdminSection[] = [
@@ -38,6 +42,7 @@ const sections: AdminSection[] = [
   { label: 'Модерация постов', path: '/admin/moderation', description: 'Жалобы и запросы на удаление постов локаций', module: 'moderation' },
   { label: 'НПС', path: '/admin/npcs', description: 'Управление НПС: создание, редактирование, размещение на локациях', module: 'npcs' },
   { label: 'Персональные задания', path: '/admin/personal-quests', description: 'Сюжетные задания от ГМа: создание, выдача персонажам, журнал выдач', module: 'quests', permission: 'quests:assign' },
+  { label: 'Мир', path: '/admin/world', description: 'Мировые события, уникальные мобы и летопись: кто, когда и какой концовкой; сброс для тестов и ивентов', module: 'quests', anyPermissions: WORLD_PAGE_PERMISSIONS, staffOnly: true },
   { label: 'Мобы', path: '/admin/mobs', description: 'Управление шаблонами мобов: создание, навыки, лут, спавн', module: 'mobs' },
   { label: 'Активные мобы', path: '/admin/active-mobs', description: 'Мониторинг активных мобов, ручное размещение и удаление', module: 'mobs' },
   { label: 'Стаи мобов', path: '/admin/mob-packs', description: 'Сборка стай из разных мобов и размещение на локациях', module: 'mobs' },
@@ -92,9 +97,12 @@ const AdminPage = () => {
   // ProtectedRoute is strict and has no admin bypass, so neither does this filter.
   // Admins receive every registered permission automatically, so they still see every tile.
   const visibleSections = sections.filter((section) =>
-    section.permission
-      ? hasPermission(permissions, section.permission)
-      : hasModuleAccess(permissions, section.module)
+    section.anyPermissions
+      ? (!section.staffOnly || role === 'admin' || role === 'moderator') &&
+        hasAnyPermission(permissions, section.anyPermissions)
+      : section.permission
+        ? hasPermission(permissions, section.permission)
+        : hasModuleAccess(permissions, section.module)
   );
 
   return (

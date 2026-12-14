@@ -44,8 +44,22 @@ const SpawnCount = ({ count }: { count: number }) => (
 const MobCells = ({ mob }: { mob: MobTemplateListItem }) => (
   <>
     {/* Tier (+ spawn count on mobile) */}
-    <div className="flex flex-wrap items-center gap-3 min-w-0 pl-[52px] sm:pl-0">
+    <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0 pl-[52px] sm:pl-0">
       <TierChip tier={mob.tier} />
+      {/* FEAT-227: unique mob + its death */}
+      {mob.is_unique && (
+        <span
+          className="px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap bg-gold/15 text-gold"
+          title="Единственный в мире: убитый больше не появляется"
+        >
+          Уникальный
+        </span>
+      )}
+      {mob.is_unique && mob.unique_state?.dead && (
+        <span className="px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap bg-site-red/20 text-site-red">
+          Убит
+        </span>
+      )}
       <span className="sm:hidden">
         <SpawnCount count={mob.spawn_count ?? 0} />
       </span>

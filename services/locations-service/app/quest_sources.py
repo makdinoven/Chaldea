@@ -33,6 +33,7 @@ import crud
 import models
 import quest_requirements
 import quest_riddles
+import quest_world
 import schemas
 
 logger = logging.getLogger(__name__)
@@ -82,14 +83,17 @@ async def quest_for_item(session: AsyncSession, item_id: int) -> Optional["model
 
 
 async def readable_item_ids(session: AsyncSession, character_id: int) -> List[int]:
-    """§3.3: ids of the items in the character's bag linked to an active item quest (one join)."""
+    """§3.3: ids of the items in the character's bag linked to an active item quest (one join). FEAT-227: a quest
+    gone for the world (closed / its first target dead) no longer makes its note readable."""
     rows = (await session.execute(text(
-        "SELECT DISTINCT ci.item_id FROM character_inventory ci "
+        "SELECT DISTINCT ci.item_id, q.id FROM character_inventory ci "
         "JOIN quest_source_items l ON l.item_id = ci.item_id "
         "JOIN quests q ON q.id = l.quest_id "
         "WHERE ci.character_id = :c AND ci.quantity > 0 AND q.is_active = 1 AND q.source_type = :item "
+        "AND q.world_closed_at IS NULL "
         "ORDER BY ci.item_id"), {"c": int(character_id), "item": schemas.QUEST_SOURCE_ITEM})).fetchall()
-    return [int(r[0]) for r in rows]
+    dead = await quest_world.dead_target_quest_ids(session, [int(r[1]) for r in rows]) if rows else set()
+    return sorted({int(r[0]) for r in rows if int(r[1]) not in dead})
 
 
 async def _source_card(session: AsyncSession, quest, character_id: int, source_type: str) -> Optional[dict]:
@@ -301,7 +305,8 @@ async def place_quests(session: AsyncSession, location_id: int, quest_ids=None) 
     stmt = (select(models.Quest).options(selectinload(models.Quest.objectives))
             .where(models.Quest.is_active == True,  # noqa: E712
                    models.Quest.source_type == schemas.QUEST_SOURCE_PLACE,
-                   models.Quest.place_location_id == int(location_id)))
+                   models.Quest.place_location_id == int(location_id),
+                   quest_world.gone_filter()))  # FEAT-227 (a dead first target: `_quest_cards` leaves it out)
     if quest_ids is not None:
         stmt = stmt.where(models.Quest.id.in_([int(q) for q in quest_ids]))
     return list((await session.execute(stmt.order_by(models.Quest.id.asc()))).scalars().all())

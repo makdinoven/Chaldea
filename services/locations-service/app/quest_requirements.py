@@ -22,6 +22,12 @@ Kinds (params):
     npc_dead         {npc_id}                           — ``characters.npc_status = 'dead'`` (a deleted NPC is
                                                           broken = unmet: a failure never comes from missing data)
     jailed           {}                                 — ``characters.jailed_until`` in the future (FEAT-198)
+  world memory (FEAT-227 — dialogue options, board access, fail conditions, quest take conditions):
+    world_quest_closed {quest_id}                        — the world quest is closed (any way: turn-in, target
+                                                          gone, admin)
+    world_quest_ending {quest_id, stage_id}              — closed by a turn-in that reached that ending
+    unique_mob_dead    {mob_template_id}                 — the unique mob has an un-reset death
+                                                          (character-service ``unique_mob_deaths``)
   virtual (FEAT-221 §3.4.2, never stored — shown on the NPC board of a party quest):
     party_leader     {}                                 — the character leads a party of >= 2 accepted members
   every record may carry ``not: true`` — the result is flipped and the negative text is used.
@@ -65,14 +71,21 @@ REQ_QUEST_ACTIVE = "quest_active"
 REQ_QUEST_STAGE = "quest_stage"
 REQ_QUEST_ENDING = "quest_ending"
 REQ_HAS_ITEM = "has_item"
-DIALOGUE_CONDITION_KINDS = REQUIREMENT_KINDS + (REQ_QUEST_ACTIVE, REQ_QUEST_STAGE, REQ_QUEST_ENDING, REQ_HAS_ITEM)
-QUEST_KINDS = (REQ_QUEST_COMPLETED, REQ_QUEST_ACTIVE, REQ_QUEST_STAGE, REQ_QUEST_ENDING)
-STAGE_KINDS = (REQ_QUEST_STAGE, REQ_QUEST_ENDING)
+# FEAT-227: world memory (true or false for everybody alike)
+REQ_WORLD_QUEST_CLOSED = "world_quest_closed"
+REQ_WORLD_QUEST_ENDING = "world_quest_ending"
+REQ_UNIQUE_MOB_DEAD = "unique_mob_dead"
+WORLD_KINDS = (REQ_WORLD_QUEST_CLOSED, REQ_WORLD_QUEST_ENDING, REQ_UNIQUE_MOB_DEAD)
+DIALOGUE_CONDITION_KINDS = REQUIREMENT_KINDS + (REQ_QUEST_ACTIVE, REQ_QUEST_STAGE, REQ_QUEST_ENDING, REQ_HAS_ITEM) \
+    + WORLD_KINDS
+QUEST_KINDS = (REQ_QUEST_COMPLETED, REQ_QUEST_ACTIVE, REQ_QUEST_STAGE, REQ_QUEST_ENDING,
+               REQ_WORLD_QUEST_CLOSED, REQ_WORLD_QUEST_ENDING)
+STAGE_KINDS = (REQ_QUEST_STAGE, REQ_QUEST_ENDING, REQ_WORLD_QUEST_ENDING)
 # FEAT-221 §3.2.1: fail conditions (any-of) — two new kinds + the FEAT-219/220 records that make sense there
 REQ_NPC_DEAD = "npc_dead"
 REQ_JAILED = "jailed"
 FAIL_CONDITION_KINDS = (REQ_NPC_DEAD, REQ_JAILED, REQ_HAS_ITEM, REQ_QUEST_COMPLETED, REQ_QUEST_ENDING,
-                        REQ_REPUTATION_TIER)
+                        REQ_REPUTATION_TIER) + WORLD_KINDS  # FEAT-227 (world kinds: never personal)
 # per-character kinds fail only that participant's row of a party run; world kinds are true for everyone
 FAIL_PERSONAL_KINDS = (REQ_JAILED, REQ_HAS_ITEM, REQ_REPUTATION_TIER)
 # FEAT-221 §3.4.2: virtual take requirement of a party quest (never stored)
@@ -117,6 +130,18 @@ TEXT_NOT_JAILED = "вы не в тюрьме"
 TEXT_PARTY_LEADER = "лидер отряда (от {count} участников)"
 TEXT_NOT_PARTY_LEADER = "не лидер отряда"
 NPC_STATUS_DEAD = "dead"
+# FEAT-227: world memory texts (a faction quest is «секретное событие»)
+TEXT_EVENT_SECRET = "секретное событие"
+TEXT_EVENT = "«{title}»"
+TEXT_WORLD_CLOSED = "свершилось: {event}"
+TEXT_WORLD_NOT_CLOSED = "ещё не свершилось: {event}"
+TEXT_WORLD_ENDING = "{event} завершилось: «{ending}»"
+TEXT_WORLD_NOT_ENDING = "{event} завершилось не так"
+TEXT_WORLD_ENDING_SECRET = "{event} завершилось нужным образом"
+TEXT_MOB_DEAD = "повержен «{name}»"
+TEXT_MOB_ALIVE = "«{name}» ещё жив"
+WORLD_STATUS_CLOSED = "closed"
+WORLD_CLOSED_BY_TURN_IN = "turn_in"
 
 MIN_LEVEL_FLOOR = 1  # every character has level >= 1: «уровень 1» is not a requirement worth listing
 
@@ -201,6 +226,9 @@ class RequirementContext:
         self._jailed_read = False
         self._party: Optional[party_read.PartyInfo] = None
         self._party_read = False
+        # FEAT-227 (world memory)
+        self._world: Dict[int, Optional[Tuple[str, Optional[str], Optional[int]]]] = {}
+        self._mobs: Dict[int, Optional[Tuple[str, bool]]] = {}
 
     async def level(self) -> int:
         if self._level is None:
@@ -306,6 +334,50 @@ class RequirementContext:
             for nid in missing:
                 self._npcs[nid] = found.get(nid)
         return self._npcs
+
+    async def world_states(self, quest_ids: Iterable[int]) -> Dict[int, Optional[Tuple[str, Optional[str], Optional[int]]]]:
+        """FEAT-227: {quest_id: (status, closed_by, ending_stage_id) | None (no state row = open)} — missing ids
+        fetched in one query. An unreadable table reads as «open» (a world event never comes from missing data)."""
+        missing = sorted({int(q) for q in quest_ids} - set(self._world))
+        if missing:
+            placeholders, params = _in("rw", missing)
+            try:
+                rows = (await self.session.execute(
+                    text(f"SELECT quest_id, status, closed_by, ending_stage_id FROM world_quest_states "
+                         f"WHERE quest_id IN ({placeholders})"), params)).fetchall()
+            except SQLAlchemyError as exc:
+                logger.warning("world_quest_states недоступна: %s", exc)
+                rows = []
+            found = {int(r[0]): (r[1], r[2], int(r[3]) if r[3] is not None else None) for r in rows}
+            for qid in missing:
+                self._world[qid] = found.get(qid)
+        return self._world
+
+    async def mob_states(self, template_ids: Iterable[int]) -> Dict[int, Optional[Tuple[str, bool]]]:
+        """FEAT-227: {template_id: (name, dead) | None (no such template)} — two queries for the missing ids
+        (templates, then the un-reset deaths). A missing death table reads as «alive»."""
+        missing = sorted({int(t) for t in template_ids} - set(self._mobs))
+        if missing:
+            placeholders, params = _in("rm", missing)
+            try:
+                rows = (await self.session.execute(
+                    text(f"SELECT id, name FROM mob_templates WHERE id IN ({placeholders})"), params)).fetchall()
+            except SQLAlchemyError as exc:
+                logger.warning("mob_templates недоступна: %s", exc)
+                rows = []
+            names = {int(r[0]): (r[1] or "") for r in rows}
+            dead: set = set()
+            if names:
+                d_placeholders, d_params = _in("rd", sorted(names))
+                try:
+                    dead = {int(r[0]) for r in (await self.session.execute(
+                        text(f"SELECT DISTINCT mob_template_id FROM unique_mob_deaths WHERE reset_at IS NULL "
+                             f"AND mob_template_id IN ({d_placeholders})"), d_params)).fetchall()}
+                except SQLAlchemyError as exc:
+                    logger.warning("unique_mob_deaths недоступна: %s", exc)
+            for tid in missing:
+                self._mobs[tid] = (names[tid], tid in dead) if tid in names else None
+        return self._mobs
 
     async def jailed_until(self) -> Optional[datetime]:
         """``characters.jailed_until`` (naive UTC) or None. A missing column (character-service migration not
@@ -563,6 +635,54 @@ async def _eval_party_leader(ctx: RequirementContext, params: dict, dialogue: bo
     return _Outcome(met, TEXT_PARTY_LEADER.format(count=PARTY_LEADER_MIN_MEMBERS), TEXT_NOT_PARTY_LEADER)
 
 
+async def _event_label(ctx: RequirementContext, quest_id: Optional[int]) -> Tuple[Optional[str], bool]:
+    """FEAT-227: («Title» | «секретное событие» for a faction quest, secret); label None = the quest is gone."""
+    if quest_id is None:
+        return None, False
+    title, faction_id = (await ctx.quest_infos([quest_id]))[quest_id]
+    if not title:
+        return None, False
+    if faction_id:
+        return TEXT_EVENT_SECRET, True
+    return TEXT_EVENT.format(title=title), False
+
+
+async def _eval_world_quest_closed(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    quest_id = _int(params.get("quest_id"))
+    label, _secret = await _event_label(ctx, quest_id)
+    if label is None:
+        return _broken()
+    state = (await ctx.world_states([quest_id]))[quest_id]
+    met = state is not None and state[0] == WORLD_STATUS_CLOSED
+    return _Outcome(met, TEXT_WORLD_CLOSED.format(event=label), TEXT_WORLD_NOT_CLOSED.format(event=label))
+
+
+async def _eval_world_quest_ending(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    quest_id, stage_id = _int(params.get("quest_id")), _int(params.get("stage_id"))
+    label, secret = await _event_label(ctx, quest_id)
+    stage = (await ctx.stages([stage_id]))[stage_id] if stage_id is not None else None
+    if label is None or stage is None or stage[0] != quest_id:
+        return _broken()
+    state = (await ctx.world_states([quest_id]))[quest_id]
+    met = (state is not None and state[0] == WORLD_STATUS_CLOSED and state[1] == WORLD_CLOSED_BY_TURN_IN
+           and state[2] == stage_id)
+    if secret:
+        return _Outcome(met, TEXT_WORLD_ENDING_SECRET.format(event=label), TEXT_WORLD_NOT_ENDING.format(event=label))
+    return _Outcome(met, TEXT_WORLD_ENDING.format(event=label, ending=stage[2] or stage[1]),
+                    TEXT_WORLD_NOT_ENDING.format(event=label))
+
+
+async def _eval_unique_mob_dead(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    template_id = _int(params.get("mob_template_id"))
+    if template_id is None:
+        return _broken()
+    state = (await ctx.mob_states([template_id]))[template_id]
+    if state is None:
+        return _broken()  # a deleted template never fires (the admin editor warns)
+    name, dead = state
+    return _Outcome(dead, TEXT_MOB_DEAD.format(name=name), TEXT_MOB_ALIVE.format(name=name))
+
+
 _EVALUATORS = {
     REQ_QUEST_COMPLETED: _eval_quest_completed,
     REQ_MIN_LEVEL: _eval_min_level,
@@ -575,6 +695,9 @@ _EVALUATORS = {
     REQ_NPC_DEAD: _eval_npc_dead,      # FEAT-221
     REQ_JAILED: _eval_jailed,          # FEAT-221
     REQ_PARTY_LEADER: _eval_party_leader,  # FEAT-221 (virtual)
+    REQ_WORLD_QUEST_CLOSED: _eval_world_quest_closed,    # FEAT-227
+    REQ_WORLD_QUEST_ENDING: _eval_world_quest_ending,    # FEAT-227
+    REQ_UNIQUE_MOB_DEAD: _eval_unique_mob_dead,          # FEAT-227
 }
 
 
@@ -582,7 +705,12 @@ async def prefetch(ctx: RequirementContext, requirements: Iterable[Requirement])
     """Warm the context for many requirement lists at once (a whole dialogue node): one query per kind of
     read (quest titles, stages, item names, bag counts)."""
     quest_ids, stage_ids, item_ids, npc_ids = set(), set(), set(), set()
+    world_ids, mob_ids = set(), set()
     for r in requirements:
+        if r.kind in (REQ_WORLD_QUEST_CLOSED, REQ_WORLD_QUEST_ENDING) and _int(r.params.get("quest_id")) is not None:
+            world_ids.add(_int(r.params.get("quest_id")))
+        if r.kind == REQ_UNIQUE_MOB_DEAD and _int(r.params.get("mob_template_id")) is not None:
+            mob_ids.add(_int(r.params.get("mob_template_id")))
         if r.kind == REQ_NPC_DEAD and _int(r.params.get("npc_id")) is not None:
             npc_ids.add(_int(r.params.get("npc_id")))
         if r.kind in QUEST_KINDS and _int(r.params.get("quest_id")) is not None:
@@ -600,6 +728,10 @@ async def prefetch(ctx: RequirementContext, requirements: Iterable[Requirement])
         await ctx.held(item_ids)
     if npc_ids:
         await ctx.npc_states(npc_ids)
+    if world_ids:
+        await ctx.world_states(world_ids)
+    if mob_ids:
+        await ctx.mob_states(mob_ids)
 
 
 async def evaluate(
@@ -640,6 +772,36 @@ def quest_requirements(quest, prerequisite_ids: Sequence[int]) -> List[Requireme
     if quest.min_fame_tier:
         requirements.append(Requirement(REQ_FAME_TIER, {"tier": quest.min_fame_tier}))
     return requirements
+
+
+def take_requirements(quest) -> List[Requirement]:
+    """FEAT-227: a quest's stored take conditions (all-of dialogue-condition records) as requirements — evaluated
+    with dialogue texts; a reputation record without its own region judges the quest anchor's region (like the
+    quest's own reputation gate)."""
+    raw = getattr(quest, "take_conditions", None)
+    if isinstance(raw, (str, bytes)):
+        try:
+            import json
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            raw = None
+    if not isinstance(raw, list):
+        return []
+    anchor = None
+    out: List[Requirement] = []
+    for record in raw:
+        requirement = requirement_from_dict(record, DIALOGUE_CONDITION_KINDS)
+        if requirement is None:
+            continue
+        if requirement.kind == REQ_REPUTATION_TIER and not requirement.params.get("region_id"):
+            if anchor is None:
+                anchor = quest_anchor.ref_params(quest_anchor.anchor_ref(quest))
+            requirement = Requirement(requirement.kind, {
+                **requirement.params, "npc_id": getattr(quest, "npc_id", None),
+                "board_id": getattr(quest, "board_id", None),
+                **{k: v for k, v in anchor.items() if k not in ("npc_id", "board_id")}})
+        out.append(requirement)
+    return out
 
 
 def party_leader_requirement() -> Requirement:

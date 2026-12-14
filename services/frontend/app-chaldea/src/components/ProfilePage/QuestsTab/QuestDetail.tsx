@@ -9,6 +9,7 @@ import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, Check, ChevronDown, Coins, Crown, Feather, Flag, GitFork, MapPin, MessageCircle, Scroll, Star, Users, X } from 'lucide-react';
 import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
+import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import SectionHeader from '../shared/SectionHeader';
 import GoldIconFrame from '../shared/GoldIconFrame';
 import LoadingState from '../shared/LoadingState';
@@ -130,7 +131,14 @@ const QuestDetail = ({
                 Групповое
               </span>
             )}
+            {/* FEAT-227 */}
+            {quest.is_world && <WorldQuestBadge />}
           </div>
+          {quest.is_world && (
+            <span className="text-xs text-white/55 leading-snug">
+              Это мировое событие: дело может сделать кто-то другой — побеждает первый, кто сдаст.
+            </span>
+          )}
         </div>
       </div>
 

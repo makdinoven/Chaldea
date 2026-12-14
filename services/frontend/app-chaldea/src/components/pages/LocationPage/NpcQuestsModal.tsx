@@ -6,6 +6,7 @@ import { apiErrorMessage } from '../../../api/errors';
 import { useAppSelector } from '../../../redux/store';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
+import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import useQuestTurnIn from '../../ProfilePage/QuestsTab/useQuestTurnIn';
 import { AlertTriangle, Hourglass, Lock, RotateCcw, Users, XCircle } from 'lucide-react';
 import { type PartyAcceptOutcome, QuestPartyConfirmModal, QuestPartyResultModal } from './QuestPartyDialogs';
@@ -62,6 +63,8 @@ interface Quest {
   fail_is_final?: boolean;
   is_party?: boolean;
   fail_conditions?: QuestFailConditionView[];
+  /** FEAT-227: a world quest — the first to turn it in wins */
+  is_world?: boolean;
 }
 
 /** Small info chip of a quest card (FEAT-221) */
@@ -86,6 +89,8 @@ const QUEST_TYPE_LABELS: Record<string, string> = {
   standard: 'Обычный',
   daily: 'Ежедневный',
   repeatable: 'Повторяемый',
+  // FEAT-227
+  weekly: 'Еженедельный',
 };
 
 /** The server's naive datetimes are UTC: without a zone suffix the browser would read them as local. */
@@ -325,6 +330,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                 <span className="px-2 py-0.5 rounded-full bg-gold/20 text-gold text-[10px] sm:text-xs font-medium uppercase shrink-0 self-start">
                   {QUEST_TYPE_LABELS[quest.quest_type] || quest.quest_type}
                 </span>
+                {quest.is_world && <WorldQuestBadge className="self-start" />}
                 {quest.has_stages && (
                   <span className="px-2 py-0.5 rounded-full bg-site-blue/15 text-site-blue text-[10px] sm:text-xs font-medium uppercase shrink-0 self-start">
                     Многоэтапное задание

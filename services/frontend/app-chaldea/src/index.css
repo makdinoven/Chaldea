@@ -1163,6 +1163,18 @@
     }
   }
 
+  /* --- World quest badge (FEAT-227) --- */
+  /* «Мировое событие»: a quest that is unique in the world — the first to turn it in wins.
+     Gold outline + faint gold wash, works on the dark UI and on parchment.
+     Usage: <WorldQuestBadge /> (components/CommonComponents/WorldQuestBadge.tsx) */
+  .world-quest-badge {
+    @apply inline-flex items-center shrink-0 rounded-full font-medium uppercase tracking-[0.04em];
+    border: 1px solid rgba(240, 217, 92, 0.55);
+    color: #f0d95c;
+    background: rgba(240, 217, 92, 0.1);
+    white-space: nowrap;
+  }
+
 }
 
 @import url('https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@0,100..900;1,100..900&display=swap');

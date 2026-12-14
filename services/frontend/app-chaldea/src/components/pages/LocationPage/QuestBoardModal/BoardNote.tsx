@@ -2,7 +2,7 @@
 // note with a wax seal) + automatic markers: «Срочно» (time limit), «Для отряда» (party), a lock (requirements
 // not met), dimmed (already taken / done / closed for this character).
 import { Coins, Lock, Skull } from 'lucide-react';
-import type { BoardQuestCard, SealColor } from '../../../../types/quests';
+import { type BoardQuestCard, type SealColor, WORLD_QUEST_BADGE, WORLD_QUEST_TOOLTIP } from '../../../../types/quests';
 
 /** Whitelist: seal colour → DS class (a server value never becomes a class name directly) */
 export const SEAL_CLASS: Record<SealColor, string> = {
@@ -75,8 +75,14 @@ const BoardNote = ({ quest, onOpen }: BoardNoteProps) => {
       )}
 
       {/* Markers */}
-      {(quest.time_limit_minutes || quest.is_party || locked) && (
+      {(quest.time_limit_minutes || quest.is_party || locked || quest.is_world) && (
         <span className="flex flex-wrap gap-1">
+          {/* FEAT-227: a world quest — the first to turn it in wins */}
+          {quest.is_world && (
+            <span className="lore-badge lore-badge-warn" title={WORLD_QUEST_TOOLTIP}>
+              {WORLD_QUEST_BADGE}
+            </span>
+          )}
           {quest.time_limit_minutes ? <span className="lore-badge lore-badge-danger">Срочно</span> : null}
           {quest.is_party && <span className="lore-badge lore-badge-warn">Для отряда</span>}
           {locked && (

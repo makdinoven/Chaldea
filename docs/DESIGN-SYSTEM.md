@@ -752,6 +752,18 @@ Markers on notes use the `lore-badge` family («Срочно» = `lore-badge-dan
 (customer, title, description, objectives); rewards, labels and buttons go below it in the
 dark UI, so `QuestRewardChips` and the dark chips never land on paper.
 
+### World quest badge (FEAT-227)
+
+| Class | Purpose |
+|-------|---------|
+| `world-quest-badge` | «Мировое событие» pill of a world quest (gold outline + faint gold wash, uppercase, no wrap). Dark UI only. |
+
+Use the component, not the class directly: `<WorldQuestBadge />` (`components/CommonComponents/WorldQuestBadge.tsx`,
+`size="sm"` for card headers, `size="xs"` for list rows) — it carries the icon and the tooltip
+«Это дело может сделать кто-то другой — побеждает первый, кто сдаст» (`WORLD_QUEST_TOOLTIP` in `types/quests.ts`).
+On parchment (board notes) use `lore-badge lore-badge-warn` with the same text instead; in compact journal rows a
+gold `Globe` icon with the same `title`.
+
 ### Book pager (FEAT-225)
 
 A readable item with several pages (`InventoryTab/ItemReadModal.tsx`) is a book read **one page at a

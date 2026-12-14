@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
-import { Ban, Hourglass, Lock, MessageCircle, RotateCcw, Users, XCircle } from 'lucide-react';
+import { Ban, Globe, Hourglass, Lock, MessageCircle, RotateCcw, Users, XCircle } from 'lucide-react';
+import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import { BASE_URL } from '../../../api/api';
 import { apiErrorMessage } from '../../../api/errors';
 import EmptyState from '../shared/EmptyState';
@@ -13,6 +14,7 @@ import {
   type FailedQuest,
   type FailedQuestPage,
   QUEST_HISTORY_PAGE_SIZE,
+  QUEST_WORLD_FAIL_REASONS,
   failReasonLabel,
   formatServerDateTime,
   parseServerTime,
@@ -28,6 +30,15 @@ interface QuestFailedListProps {
 
 /** The retake line of an entry: closed for good / a cooldown that still runs / free to retake */
 const RetakeLine = ({ q }: { q: FailedQuest }) => {
+  // FEAT-227: the world quest is done (by others) or its unique target is gone — nothing to retake
+  if (q.fail_reason && QUEST_WORLD_FAIL_REASONS.has(q.fail_reason)) {
+    return (
+      <span className="flex items-center gap-1.5 text-xs text-white/55">
+        <Globe size={13} strokeWidth={2} className="shrink-0" />
+        {q.fail_reason === 'world_closed' ? 'Дело сделано другими — без штрафа' : 'Цели больше нет — без штрафа'}
+      </span>
+    );
+  }
   if (q.final) {
     return (
       <span className="flex items-center gap-1.5 text-xs text-site-red">
@@ -120,6 +131,7 @@ const QuestFailedList = ({ characterId, refreshKey = 0 }: QuestFailedListProps) 
       {items.map((q) => {
         const failedAt = formatServerDateTime(q.failed_at, true);
         const reason = failReasonLabel(q.fail_reason);
+        const worldReason = !!q.fail_reason && QUEST_WORLD_FAIL_REASONS.has(q.fail_reason);
         return (
           <div
             key={q.character_quest_id}
@@ -127,7 +139,7 @@ const QuestFailedList = ({ characterId, refreshKey = 0 }: QuestFailedListProps) 
           >
             <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1.5 min-w-0">
               <div className="flex flex-col gap-1 min-w-0">
-                <h4 className="flex items-center gap-1.5 text-white text-sm sm:text-base font-medium min-w-0">
+                <h4 className="flex flex-wrap items-center gap-1.5 text-white text-sm sm:text-base font-medium min-w-0">
                   <span className="break-words min-w-0">{q.title}</span>
                   {q.party && (
                     <span className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-[0.05em] px-1.5 py-0.5 rounded text-rarity-epic bg-rarity-epic/[0.14] shrink-0">
@@ -135,6 +147,7 @@ const QuestFailedList = ({ characterId, refreshKey = 0 }: QuestFailedListProps) 
                       Групповое
                     </span>
                   )}
+                  {q.is_world && <WorldQuestBadge size="xs" />}
                 </h4>
                 {questFoundSourceText(q) && (
                   <span className="text-[11px] text-white/50 break-words">{questFoundSourceText(q)}</span>
@@ -148,7 +161,9 @@ const QuestFailedList = ({ characterId, refreshKey = 0 }: QuestFailedListProps) 
                     «{q.gm_message}»
                   </span>
                 )}
-                <span className="text-[11px] text-site-red/90 break-words">{reason}</span>
+                <span className={`text-[11px] break-words ${worldReason ? 'text-gold/90' : 'text-site-red/90'}`}>
+                  {reason}
+                </span>
               </div>
               {failedAt && (
                 <span className="text-[11px] text-site-red/80 shrink-0 flex items-center gap-1">
