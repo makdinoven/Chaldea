@@ -504,6 +504,67 @@ export const QUEST_TAKE_CONDITIONS_MAX = 10;
 
 /** Time limit and retake cooldown, minutes (30 days) */
 export const QUEST_TIME_LIMIT_MAX_MINUTES = 43_200;
+
+/* ── FEAT-229: courier quests (items issued at accept + failure penalty) ── */
+
+/** At most this many «Выдаётся при взятии» lines; quantity 1..ISSUE_QUANTITY_MAX */
+export const ISSUE_ITEMS_MAX = 10;
+export const ISSUE_QUANTITY_MAX = 999;
+/** Reputation / shadow penalty bounds (0..max) */
+export const QUEST_FAIL_PENALTY_MAX = 1000;
+/** A repeatable kind that issues items needs at least a day of retake cooldown (or «провал окончательный») */
+export const COURIER_MIN_COOLDOWN_MINUTES = 1440;
+
+/** An issued line of the admin quest (`GET /locations/admin/quests/{id}` → `issue_items`) */
+export interface QuestIssueItemAdmin {
+  item_id: number;
+  quantity: number;
+  stolen_item_id: number | null;
+  item_name?: string | null;
+  stolen_item_name?: string | null;
+}
+
+/** An item the player gets at accept (card / journal) */
+export interface QuestIssuedItem {
+  item_id: number;
+  quantity: number;
+  item_name: string | null;
+  item_image?: string | null;
+}
+
+/** The courier fields of a player card / an active journal entry */
+export interface QuestCourierInfo {
+  issued_items?: QuestIssuedItem[];
+  /** after a penalising failure what is left of the issued items becomes stolen goods */
+  issued_become_stolen?: boolean;
+  fail_reputation_penalty?: number;
+  fail_shadow_penalty?: number;
+}
+
+/** «−50 репутации, тень +30» (null without a penalty) */
+export const failPenaltyText = (reputation?: number | null, shadow?: number | null): string | null => {
+  const parts: string[] = [];
+  if ((reputation ?? 0) > 0) parts.push(`−${reputation} репутации`);
+  if ((shadow ?? 0) > 0) parts.push(`тень +${shadow}`);
+  return parts.length ? parts.join(', ') : null;
+};
+
+/** «Посылка ×2, Письмо» */
+export const issuedItemsText = (items: { item_id: number; quantity: number; item_name: string | null }[]): string =>
+  items
+    .map((it) => `${it.item_name || `Предмет #${it.item_id}`}${it.quantity > 1 ? ` ×${it.quantity}` : ''}`)
+    .join(', ');
+
+/** The toast after taking a quest: «Получено: …» or the pending hint; null = nothing was issued */
+export const acceptIssuedMessage = (res: {
+  issued_items?: QuestIssuedItem[];
+  issued_pending?: boolean;
+}): string | null => {
+  const parts: string[] = [];
+  if (res.issued_items && res.issued_items.length) parts.push(`Получено: ${issuedItemsText(res.issued_items)}`);
+  if (res.issued_pending) parts.push('Часть выданного не дошла — повторите выдачу в журнале заданий');
+  return parts.length ? parts.join('. ') : null;
+};
 export const FAIL_CONDITIONS_MAX = 10;
 
 /** Fail condition kinds as the admin picks them (any-of: the first met condition fails the quest) */
@@ -645,6 +706,10 @@ export interface QuestAcceptResponse {
   detail: string;
   character_quest_id: number;
   party: QuestPartyAcceptResult | null;
+  /** FEAT-229: the items put into the bag at accept */
+  issued_items?: QuestIssuedItem[];
+  /** FEAT-229: some issued items did not arrive — retry in the journal */
+  issued_pending?: boolean;
 }
 
 /** `POST /quests/{id}/abandon` */
@@ -721,6 +786,10 @@ export interface FailedQuest extends QuestFoundSourceInfo, QuestGmInfo {
   stages: CompletedQuestStage[];
   /** FEAT-227 */
   is_world?: boolean;
+  /** FEAT-229: the penalty this failure cost (0 = none) and the stolen goods the parcel turned into */
+  penalty_reputation?: number;
+  penalty_shadow?: number;
+  stolen_items?: { item_id: number; quantity: number; item_name: string | null }[];
 }
 
 export interface FailedQuestPage {
@@ -824,7 +893,7 @@ export interface QuestCardObjective {
 }
 
 /** A quest card of an NPC list / a board (`_quest_cards` item) */
-export interface QuestCard {
+export interface QuestCard extends QuestCourierInfo {
   id: number;
   title: string;
   description: string | null;

@@ -739,6 +739,28 @@ def normalize_read_pages(value) -> Optional[List[dict]]:
     return pages or None
 
 
+# FEAT-229: stolen goods are editable in the item editor. A stolen item is sold only to a fence
+# (locations-service), which buys it by its goods group — the 12 economy groups of character-service
+# (`econ_core.GOODS_GROUPS`, table `econ_goods_groups`), mirrored here.
+STOLEN_GOODS_GROUPS = (
+    "food", "ore_metal", "wood", "herbs", "hides_textiles", "magic",
+    "weapons", "armor", "jewelry", "potions", "tools", "household",
+)
+MSG_STOLEN_NEEDS_GROUP = "Краденому предмету нужна группа товаров — по ней его покупает скупщик"
+MSG_BALE_GROUP_UNKNOWN = "Неизвестная группа товаров"
+
+
+def stolen_marks_problem(is_stolen, bale_group) -> Optional[str]:
+    """The stored pair after a save: a stolen item needs a known goods group (pure)."""
+    if not is_stolen:
+        return None
+    if not bale_group:
+        return MSG_STOLEN_NEEDS_GROUP
+    if bale_group not in STOLEN_GOODS_GROUPS:
+        return MSG_BALE_GROUP_UNKNOWN
+    return None
+
+
 class ItemCreate(ItemBase):
     """
     Схема для создания/обновления предмета.
@@ -756,6 +778,21 @@ class ItemCreate(ItemBase):
     # Partial PUT keeps the stored pages when the key is not sent; explicit
     # null / [] clears them.
     read_pages: Optional[List[ReadPageIn]] = None
+    # FEAT-229: «Краденое» + the goods group the fence buys it by. Omitted (or null) = unchanged on a
+    # partial PUT; a non-stolen item drops its group. The pair is checked on the stored state.
+    is_stolen: Optional[bool] = None
+    bale_group: Optional[str] = None
+
+    @validator("bale_group", pre=True)
+    def _check_bale_group(cls, value):
+        if value is None:
+            return None
+        value = str(value).strip()
+        if not value:
+            return None
+        if value not in STOLEN_GOODS_GROUPS:
+            raise ValueError(MSG_BALE_GROUP_UNKNOWN)
+        return value
 
     @validator("read_pages", pre=True)
     def _check_read_pages_count(cls, value):
@@ -1040,7 +1077,7 @@ class Item(ItemBase):
     damage_entries: List[ItemDamageOut] = []
     # FEAT-168 #6: which XP the item accelerates (empty for every other item)
     xp_buffs: List[ItemXpBuffOut] = []
-    # FEAT-211: read-only stolen-bale marks (set by migration, not in ItemCreate)
+    # FEAT-211: stolen-bale marks (FEAT-229: editable through ItemCreate, see there)
     is_stolen: bool = False
     bale_group: Optional[str] = None
     # FEAT-223/225: only the flag — the pages are a lore spoiler and these
@@ -2560,6 +2597,9 @@ class ItemAdminListRow(BaseModel):
     admin_ready: bool = False
     admin_ready_at: Optional[datetime] = None
     admin_ready_by: Optional[str] = None
+    # FEAT-229: stolen goods marks (list filter / badge)
+    is_stolen: bool = False
+    bale_group: Optional[str] = None
 
     class Config:
         orm_mode = True

@@ -10,6 +10,7 @@ import { Link } from 'react-router-dom';
 import { AlertTriangle, Check, ChevronDown, Coins, Crown, Feather, Flag, GitFork, MapPin, MessageCircle, Scroll, Star, Users, X } from 'lucide-react';
 import QuestRewardChips, { QuestShadowChip } from '../../CommonComponents/QuestRewardChips';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
+import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
 import SectionHeader from '../shared/SectionHeader';
 import GoldIconFrame from '../shared/GoldIconFrame';
 import LoadingState from '../shared/LoadingState';
@@ -455,6 +456,9 @@ const QuestDetail = ({
             </div>
           </div>
         )}
+
+        {/* FEAT-229: what was issued at accept + what a failure costs */}
+        <QuestCourierLines info={quest} taken />
 
         {/* FEAT-219: reward variants — one is picked on turn-in */}
         {rewardOptions.length > 0 && (

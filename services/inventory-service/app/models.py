@@ -111,8 +111,9 @@ class Items(Base):
     admin_ready_at = Column(DateTime, nullable=True)
     admin_ready_by = Column(String(255), nullable=True)
     # FEAT-211: stolen caravan bale. Item-level mark (stacks are keyed by item_id),
-    # set only by migration 037 — not part of ItemCreate, so admin edits keep it.
-    # The auction refuses such items; only a fence (locations-service) buys them.
+    # seeded by migration 037; FEAT-229 made it editable («Краденое» in the item editor,
+    # optional in ItemCreate — an omitted key keeps it). The auction refuses such items;
+    # only a fence (locations-service) buys them, by `bale_group`.
     is_stolen = Column(Boolean, nullable=False, default=False, server_default="0")
     # Goods group code the bale stands for (VARCHAR, not ENUM — no table lock)
     bale_group = Column(String(32), nullable=True)

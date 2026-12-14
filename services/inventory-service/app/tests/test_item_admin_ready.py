@@ -33,6 +33,7 @@ READY_KEYS = {"admin_ready", "admin_ready_at", "admin_ready_by"}
 ROW_KEYS = {
     "id", "name", "image", "item_type", "item_rarity", "item_level",
     "armor_subclass", "weapon_subclass", "resource_subcategory",
+    "is_stolen", "bale_group",  # FEAT-229
 } | READY_KEYS
 
 SWORD, ORE, ROBE = 30, 10, 20
@@ -168,6 +169,7 @@ class TestListBody:
             "item_type": "main_weapon", "item_rarity": "rare", "item_level": 7,
             "armor_subclass": None, "weapon_subclass": "sword", "resource_subcategory": None,
             "admin_ready": False, "admin_ready_at": None, "admin_ready_by": None,
+            "is_stolen": False, "bale_group": None,  # FEAT-229
         }
         assert body[0]["resource_subcategory"] == "ore"
         assert body[1]["armor_subclass"] == "cloth"

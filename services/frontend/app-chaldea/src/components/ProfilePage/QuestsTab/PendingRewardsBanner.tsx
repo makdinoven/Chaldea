@@ -7,6 +7,12 @@ import GoldIconFrame from '../shared/GoldIconFrame';
 import LoadingState from '../shared/LoadingState';
 import { type PendingRewardGrant, rewardItemName } from './questModel';
 
+/** FEAT-229: what the grant is for — shown under the quest title */
+const GRANT_KIND_LABELS: Record<string, string> = {
+  issue: 'выдаётся при взятии',
+  stolen: 'краденое после провала',
+};
+
 interface PendingRewardsBannerProps {
   grants: PendingRewardGrant[];
   retrying: boolean;
@@ -28,7 +34,7 @@ const PendingRewardsBanner = ({ grants, retrying, onRetry, onDismiss, dismissing
           <span className="flex flex-col min-w-0">
             <span className="text-gold-light text-sm font-medium uppercase tracking-[0.06em]">Невыданные награды</span>
             <span className="text-white/60 text-xs leading-snug">
-              Задание сдано, но часть предметов не дошла до сумки. Повторите выдачу — лишнего не придёт.
+              Часть предметов заданий не дошла до сумки. Повторите выдачу — лишнего не придёт.
             </span>
           </span>
         </span>
@@ -69,6 +75,7 @@ const PendingRewardsBanner = ({ grants, retrying, onRetry, onDismiss, dismissing
                 </span>
                 <span className={`text-[11px] break-words ${lost ? 'text-site-red' : 'text-white/45'}`}>
                   {lost ? 'Предмет больше не существует' : g.quest_title || `Задание #${g.quest_id}`}
+                  {!lost && g.kind && GRANT_KIND_LABELS[g.kind] ? ` · ${GRANT_KIND_LABELS[g.kind]}` : ''}
                 </span>
               </span>
               {lost && (

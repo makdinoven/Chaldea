@@ -4,6 +4,7 @@
 // discoveries all render it; the in-world part (notice, note text, scene) stays with the caller.
 import { AlertTriangle, CheckCircle2, Clock, Hourglass, Lock, MapPin, RotateCcw, Users, XCircle } from 'lucide-react';
 import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
+import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import { type QuestOfferCardData, formatMinutes, formatServerDateTime } from '../../../types/quests';
 
@@ -159,6 +160,9 @@ const QuestOfferCard = ({
           </div>
         </div>
       )}
+
+      {/* FEAT-229: issued at accept + the failure penalty */}
+      <QuestCourierLines info={quest} />
 
       {/* Rewards */}
       <div className="flex flex-col gap-2">

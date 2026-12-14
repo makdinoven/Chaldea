@@ -163,7 +163,7 @@ FEAT-171 §3.4 D9).
 - **Крит**: critical_hit_chance_modifier, critical_damage_modifier
 - **fast_slot_bonus** - доп. быстрые слоты от предмета
 - **read_pages** (FEAT-225, миграция 040; заменил `read_text` FEAT-223): JSON NULL, страницы для чтения `[{title, text}]`; наружу — только флаг `has_read_text` (см. «Текст для чтения»)
-- **is_stolen / bale_group** (FEAT-211, миграция 037): краденый тюк каравана и его группа товаров; только чтение (см. «Краденые тюки каравана»)
+- **is_stolen / bale_group** (FEAT-211, миграция 037): краденый товар и его группа товаров; с FEAT-229 правится в редакторе предметов (см. «Краденые тюки каравана»)
 - **buff_type / buff_value / buff_duration_minutes** — книги опыта, **устаревшая одиночная форма**. FEAT-168: `buff_type` больше не свободная строка, а белый список из 8 типов (см. «Книги опыта»); всё остальное → 422. FEAT-168 #6: настоящий источник — таблица `item_xp_buffs`, эти колонки читаются только у предметов без строк в ней
 - **consumable_action / coating_turns / coating_bonus_damage** (FEAT-168, миграция 024, все nullable): как расходник применяется в бою — NULL/`instant`, `weapon_coating` (яд на оружие, тогда `coating_turns` 1..50 и `coating_bonus_damage` 0..10000 обязательны), `cleanse`. VARCHAR, а не ENUM: изменение ENUM блокирует таблицу `items` (грабли FEAT-165)
 
@@ -310,8 +310,14 @@ FEAT-171 §3.4 D9).
   household «Тюк утвари (краденое)». Выдаёт их character-service по итогам налёта (`POST /inventory/internal/characters/{id}/items`).
 - Откат: downgrade до 036 удаляет 12 тюков (строки, ссылающиеся на них через FK без CASCADE/SET NULL, например
   `character_inventory`, удаляются или обнуляются — потеря данных до беты допустима) и обе колонки.
-- `is_stolen` / `bale_group` — только чтение: отдаются в схеме `Item` (`GET /inventory/internal/items/{id}`, `GET /inventory/admin/items/{id}`, `PUT /inventory/items/{id}` и т.д.), в `ItemCreate`
-  их нет — обычная правка предмета их сохраняет.
+- `is_stolen` / `bale_group` отдаются в схеме `Item` (`GET /inventory/internal/items/{id}`, `GET /inventory/admin/items/{id}`,
+  `PUT /inventory/items/{id}` и т.д.) и в строках `GET /inventory/admin/items`; публичный список `GET /inventory/items`
+  фильтруется `?is_stolen=true|false`.
+- **FEAT-229 — редактируемо («Краденое» в редакторе предметов):** в `ItemCreate` оба поля необязательны (`None`) —
+  не переданный ключ (или `is_stolen: null`) в PUT ничего не меняет. Итоговое состояние проверяется в
+  `_settle_stolen_marks`: не краденое → `bale_group = NULL`; краденое без группы → 422 «Краденому предмету нужна группа
+  товаров — по ней его покупает скупщик»; группа вне 12 групп экономики (`schemas.STOLEN_GOODS_GROUPS`, зеркало
+  `econ_core.GOODS_GROUPS` character-service) → 422 «Неизвестная группа товаров». Тесты: `tests/test_item_stolen_admin.py`.
 - **Аукцион:** `POST /inventory/auction/storage/deposit` отказывает краденому → 400 «Краденое нельзя выставить на аукцион».
   Передача между игроками разрешена. `misc` не входит ни в одну группу товаров (off-market) — автоскупка торговцев,
   заказы гильдии и пожертвования фракции и так отказывают; продать можно только скупщику (locations-service, роль `fence`).

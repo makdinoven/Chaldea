@@ -40,9 +40,18 @@ import QuestStagesEditor, {
   stagesFromRead,
   type StageForm,
 } from './QuestStagesEditor';
+import QuestCourierSection, {
+  EMPTY_COURIER,
+  courierFromRead,
+  courierPayload,
+  courierProblem,
+  courierRuleWarnings,
+  type QuestCourierForm,
+} from './QuestCourierSection';
 import QuestTimeFailSection, {
   EMPTY_TIME_FAIL,
   NO_TIME_FAIL_ERRORS,
+  durationMinutes,
   formatMinutesShort,
   timeFailFromRead,
   timeFailPayload,
@@ -174,6 +183,8 @@ interface QuestFormData {
   is_world: boolean;
   /** FEAT-227: all-of conditions to take the quest (world events, dialogue kinds) */
   take_conditions: DialogueCondition[];
+  /** FEAT-229: items issued at accept, their stolen versions and the failure penalty */
+  courier: QuestCourierForm;
 }
 
 interface QuestListItem {
@@ -320,6 +331,7 @@ const BASE_FORM: QuestFormData = {
   turn_in_board_location_id: null,
   is_world: false,
   take_conditions: [],
+  courier: EMPTY_COURIER,
 };
 
 /** FEAT-222: an empty form of a new quest of this source */
@@ -827,6 +839,8 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
         // FEAT-227
         is_world: !!q.is_world,
         take_conditions: conditionsFromRead(q.take_conditions),
+        // FEAT-229
+        courier: courierFromRead(q),
       });
       setWorldState(q.world_state ?? null);
       setSourceItemsInfo(Array.isArray(q.source_items) ? q.source_items : []);
@@ -1158,6 +1172,13 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
       return;
     }
 
+    // FEAT-229: courier fields + the anti-farm rules (the server refuses the same with 422)
+    const courierError = courierProblem(form.courier) ?? courierWarnings[0] ?? null;
+    if (courierError) {
+      toast.error(courierError, { duration: 7000 });
+      return;
+    }
+
     const factionPoints: { faction_id: number; points: number }[] = [];
     for (const row of form.faction_points_rewards) {
       if (row.faction_id == null) {
@@ -1277,6 +1298,8 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
       // FEAT-227: sent every time (null clears the take conditions)
       is_world: form.is_world,
       take_conditions: form.take_conditions.length ? form.take_conditions.map(cleanCondition) : null,
+      // FEAT-229: sent every time ([] / null clear)
+      ...courierPayload(form.courier),
     };
 
     setSaving(true);
@@ -1532,6 +1555,15 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
   })();
 
   /** FEAT-221: 1-based numbers of «Собрать» objectives (forbidden in a party quest) */
+  // FEAT-229: the anti-farm rules, live
+  const courierWarnings = courierRuleWarnings(form.courier, {
+    questType: form.quest_type,
+    failIsFinal: form.time_fail.fail_is_final,
+    cooldownMinutes: durationMinutes(form.time_fail.retry_cooldown),
+    isParty: form.is_party,
+    isWorld: form.is_world,
+  });
+
   const partyCollectRows = form.objectives
     .map((o, i) => (o.objective_type === PARTY_FORBIDDEN_OBJECTIVE ? i + 1 : 0))
     .filter((n) => n > 0);
@@ -2258,6 +2290,13 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
             value={form.time_fail}
             onChange={(patch) => setForm((prev) => ({ ...prev, time_fail: { ...prev.time_fail, ...patch } }))}
             errors={fieldErrors.timeFail}
+          />
+
+          {/* FEAT-229: «Курьерское задание» — issued at accept, stolen versions, failure penalty */}
+          <QuestCourierSection
+            value={form.courier}
+            onChange={(patch) => setForm((prev) => ({ ...prev, courier: { ...prev.courier, ...patch } }))}
+            ruleWarnings={courierWarnings}
           />
 
           {/* FEAT-221: party quest */}

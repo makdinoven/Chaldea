@@ -27,6 +27,7 @@ import activity_lock
 import quest_notify
 import quest_stages
 import quest_failure
+import quest_courier
 import quest_party
 import quest_anchor
 import quest_sources
@@ -3120,8 +3121,10 @@ async def _action_give_quest(session, character_id: int, npc_id: int, data: dict
     if (await session.execute(text("SELECT id FROM quests WHERE id = :q AND npc_id = :n"),
                               {"q": quest_id, "n": npc_id})).first() is None:
         raise HTTPException(status_code=400, detail=MSG_ACTION_MISCONFIGURED)
-    await crud.accept_quest(session, quest_id, character_id)
-    return {"message": "Квест принят", "quest_id": quest_id}
+    cq = await crud.accept_quest(session, quest_id, character_id)
+    # FEAT-229: items issued at accept
+    issued = quest_courier.issued_message(await quest_courier.deliver_issue(session, character_id, cq.id))
+    return {"message": f"Квест принят. {issued}" if issued else "Квест принят", "quest_id": quest_id}
 
 
 async def _action_teleport(session, character_id: int, npc_id: int, data: dict) -> dict:
@@ -4510,7 +4513,10 @@ async def _accept_and_notify(session: AsyncSession, quest_id: int, character_id:
         await quest_notify.notify_party_accepted(
             names.get(int(character_id)) or "", quest_id, quest.title if quest else "",
             [cid for cid in names if cid != int(character_id)])
-    return {"detail": "Квест принят", "character_quest_id": cq.id, "party": party or None}
+    # FEAT-229: items issued at accept (pending grants of this commit) go to the bag now — exactly once per row;
+    # a failed delivery stays in the journal banner «Награды не выданы»
+    issue = await quest_courier.deliver_issue(session, character_id, cq.id)
+    return {"detail": "Квест принят", "character_quest_id": cq.id, "party": party or None, **issue}
 
 
 # --------------------------------------------------------------------
@@ -5696,7 +5702,14 @@ async def abandon_quest(
     if outcome.get("party"):  # FEAT-221 decision 18: only this participant leaves the run, no cooldown
         return {"detail": MSG_PARTY_QUEST_LEFT, "failed": True}
     if outcome.get("failed"):
-        return {"detail": quest_failure.MSG_ABANDON_FAILED, "failed": True}
+        # FEAT-229: abandoning a courier quest = theft — the claimed penalty / stolen parcels are settled now
+        failures = outcome.get("failures") or []
+        await quest_courier.settle_failures(failures)
+        detail = quest_failure.MSG_ABANDON_FAILED
+        sentence = next((quest_courier.failure_sentence(f.get("penalty")) for f in failures if f.get("penalty")), None)
+        if sentence:
+            detail = f"{detail}. {sentence}"
+        return {"detail": detail, "failed": True}
     return {"detail": "Квест отменён", "failed": False}
 
 

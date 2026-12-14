@@ -77,6 +77,7 @@ import { ITEM_TAB_LABELS, isItemTabKey, itemTabsFor, type ItemTabKey } from "./i
 import ItemQuestTab from "./ItemQuestTab";
 import ReadPagesEditor, { cleanReadPages, readPagesProblem, sameReadPages, toEditableReadPages } from "./ReadPagesEditor";
 import type { ItemReadPage } from "../../api/items";
+import { ECON_GOODS_GROUPS } from "../../types/economy";
 
 /* ── State ── */
 
@@ -91,6 +92,9 @@ interface ItemFormState {
   is_food?: boolean;
   is_backpack?: boolean;
   is_mask?: boolean;
+  /** FEAT-229: «Краденое» — sold only to a fence, which buys it by `bale_group` (an economy goods group) */
+  is_stolen?: boolean;
+  bale_group?: string | null;
   description: string;
   /** FEAT-225: the pages a player reads («Прочитать»); loaded from the admin read only (titles as typed) */
   read_pages?: ItemReadPage[];
@@ -116,6 +120,8 @@ const initialState = (itemType: string): ItemFormState => {
     is_food: false,
     is_backpack: false,
     is_mask: false,
+    is_stolen: false,
+    bale_group: null,
     is_elite_trophy: false,
     is_home_teleport: false,
     description: "",
@@ -162,6 +168,11 @@ const initialState = (itemType: string): ItemFormState => {
 /* ── Small presentational helpers ── */
 
 const labelText = "text-white/50 text-xs font-medium uppercase tracking-[0.06em]";
+
+/* FEAT-229: stolen goods */
+const STOLEN_GROUP_MESSAGE = "Краденому предмету нужна группа товаров — по ней его покупает скупщик";
+const STOLEN_HINT =
+  "Краденое не продать торговцам и на аукционе — только скупщику, который принимает эту группу товаров (цена — от цены предмета). Подходит как «краденая версия» посылки курьерского задания.";
 
 const Field = ({ label, children, wide }: { label: string; children: React.ReactNode; wide?: boolean }) => (
   <label className={`flex flex-col gap-1 min-w-0 ${wide ? "col-span-full" : ""}`}>
@@ -489,6 +500,11 @@ const ItemForm = ({
       failOn("conversions", draft.invalid);
       return;
     }
+    // FEAT-229: the server refuses the same with 422
+    if (item.is_stolen && !item.bale_group) {
+      failOn("general", STOLEN_GROUP_MESSAGE);
+      return;
+    }
     const pagesError = readPagesProblem(item.read_pages);
     if (pagesError) {
       failOn("general", pagesError);
@@ -761,6 +777,46 @@ const ItemForm = ({
           </button>
         )}
       </fieldset>
+
+      {/* ── Stolen goods (FEAT-211 bales; editable since FEAT-229) ── */}
+      <fieldset className="border border-white/10 rounded-card p-4 bg-white/[0.03] min-w-0">
+        <legend className={`${labelText} px-2`}>Краденое</legend>
+        <label className="flex items-center gap-3 mt-2">
+          <input
+            type="checkbox"
+            name="is_stolen"
+            checked={Boolean(item.is_stolen)}
+            onChange={(e) => {
+              setField("is_stolen", e.target.checked);
+              if (!e.target.checked) setField("bale_group", null);
+            }}
+            className="w-5 h-5 accent-site-blue shrink-0"
+          />
+          <span className="text-sm text-white">Краденый товар</span>
+        </label>
+        {Boolean(item.is_stolen) && (
+          <div className="flex flex-col gap-3 mt-3 min-w-0">
+            <Field label="Группа товаров (для скупщика)">
+              <select
+                name="bale_group"
+                value={(item.bale_group as string | null) ?? ""}
+                onChange={handleNullableSelect}
+                className="input-underline bg-transparent min-w-0"
+              >
+                <option value="" className="bg-site-dark">— выберите группу —</option>
+                {ECON_GOODS_GROUPS.map((g) => (
+                  <option key={g.code} value={g.code} className="bg-site-dark">
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            {!item.bale_group && <p className="text-site-red text-xs">{STOLEN_GROUP_MESSAGE}</p>}
+            <p className="text-white/40 text-xs">{STOLEN_HINT}</p>
+          </div>
+        )}
+      </fieldset>
+
       </>)}
 
       {pane("props", <>

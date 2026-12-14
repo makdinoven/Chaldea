@@ -7,11 +7,13 @@ import { useAppSelector } from '../../../redux/store';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import QuestRewardChips, { QuestShadowChip } from '../../CommonComponents/QuestRewardChips';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
+import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
 import useQuestTurnIn from '../../ProfilePage/QuestsTab/useQuestTurnIn';
 import { AlertTriangle, Hourglass, Lock, RotateCcw, Users, XCircle } from 'lucide-react';
 import { type PartyAcceptOutcome, QuestPartyConfirmModal, QuestPartyResultModal } from './QuestPartyDialogs';
 import {
   type QuestAcceptResponse,
+  type QuestCourierInfo,
   type QuestFailConditionView,
   type QuestPlayerStatus,
   type QuestRequirement,
@@ -19,6 +21,7 @@ import {
   type RewardOption,
   type TurnInOffer,
   QUEST_UPDATED_EVENT,
+  acceptIssuedMessage,
   formatMinutes,
   formatServerDateTime,
 } from '../../../types/quests';
@@ -32,7 +35,7 @@ interface QuestRewardItem {
   quantity: number;
 }
 
-interface Quest {
+interface Quest extends QuestCourierInfo {
   id: number;
   title: string;
   description: string;
@@ -202,6 +205,8 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
       } else {
         toast.success('Задание принято!');
       }
+      const issued = res.data ? acceptIssuedMessage(res.data) : null; // FEAT-229: «Получено: …»
+      if (issued) toast(issued, { duration: 7000 });
       // Remove accepted quest from list
       setQuests((prev) => prev.filter((q) => q.id !== questId));
       window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail: { character_id: characterId } }));
@@ -425,6 +430,11 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                   ))}
                 </div>
               )}
+
+              {/* FEAT-229: issued at accept + the failure penalty */}
+              <div className="mb-3 empty:hidden">
+                <QuestCourierLines info={quest} />
+              </div>
 
               {/* FEAT-221: what fails the quest */}
               {(quest.fail_conditions?.length ?? 0) > 0 && (

@@ -14,6 +14,7 @@ import {
 } from '../../api/npcAdmin';
 import { useCurrency } from '../../hooks/useCurrency';
 import { useDirtyReport } from '../Admin/ExpandableList/useDirtyReport';
+import { ECON_GOODS_GROUPS as GOODS_GROUPS } from '../../types/economy';
 
 /*
   FEAT-211 — «Скупка» of a «Скупщик» NPC: what stolen goods he takes, at what
@@ -26,22 +27,6 @@ interface FenceSettingsPanelProps {
   /** forwards the unsaved-settings flag to the NPC panel (FEAT-208 dirty guard) */
   onDirtyChange?: (dirty: boolean) => void;
 }
-
-/** The 12 goods groups of the economy (`econ_goods_groups`); bales exist for each of them. */
-const GOODS_GROUPS: { code: string; name: string }[] = [
-  { code: 'food', name: 'Продовольствие' },
-  { code: 'ore_metal', name: 'Руда и металл' },
-  { code: 'wood', name: 'Древесина' },
-  { code: 'herbs', name: 'Травы и реагенты' },
-  { code: 'hides_textiles', name: 'Шкуры и ткани' },
-  { code: 'magic', name: 'Магические материалы' },
-  { code: 'weapons', name: 'Оружие' },
-  { code: 'armor', name: 'Броня и одежда' },
-  { code: 'jewelry', name: 'Украшения' },
-  { code: 'potions', name: 'Зелья' },
-  { code: 'tools', name: 'Ремесленный инвентарь' },
-  { code: 'household', name: 'Быт и мебель' },
-];
 
 interface FenceForm {
   isActive: boolean;

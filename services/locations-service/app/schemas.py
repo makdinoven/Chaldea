@@ -1694,6 +1694,40 @@ FAME_REWARD_LIMIT = 1000
 # FEAT-228: «тень» (character-service `character_renown.infamy`) for completing a quest / reaching an ending.
 # NULL / 0 = none (no default, unlike fame); positive only — the shadow never decays and is never laundered here.
 SHADOW_REWARD_LIMIT = 1000
+# FEAT-229: courier quests — items issued at accept and the penalty of a penalising failure
+ISSUE_ITEMS_MAX = 10
+ISSUE_QUANTITY_MAX = 999
+FAIL_PENALTY_LIMIT = 1000
+MSG_ISSUE_DUPLICATE = "Предмет повторяется в списке «Выдаётся при взятии»"
+MSG_ISSUE_STOLEN_SAME = "Краденая версия должна быть другим предметом"
+
+
+class QuestIssueItemWrite(BaseModel):
+    """FEAT-229: one line of «Выдаётся при взятии» — the item, how many, and optionally its stolen version
+    (an `items.is_stolen` item the parcel turns into after a penalising failure; checked in crud)."""
+    item_id: conint(ge=1)
+    quantity: conint(ge=1, le=ISSUE_QUANTITY_MAX) = 1
+    stolen_item_id: Optional[conint(ge=1)] = None
+
+    @root_validator(skip_on_failure=True)
+    def _stolen_differs(cls, values):
+        if values.get("stolen_item_id") is not None and values.get("stolen_item_id") == values.get("item_id"):
+            raise ValueError(MSG_ISSUE_STOLEN_SAME)
+        return values
+
+
+def validate_issue_items(value):
+    """FEAT-229: None stays None (PUT: unchanged); [] clears; ≤ 10 lines, each item once."""
+    if value is None:
+        return None
+    if len(value) > ISSUE_ITEMS_MAX:
+        raise ValueError(f"Не больше {ISSUE_ITEMS_MAX} предметов «Выдаётся при взятии»")
+    seen = set()
+    for line in value:
+        if line.item_id in seen:
+            raise ValueError(MSG_ISSUE_DUPLICATE)
+        seen.add(line.item_id)
+    return value
 
 
 def validate_fame_tier_code(code: Optional[str]) -> Optional[str]:
@@ -2235,6 +2269,10 @@ class QuestCreate(BaseModel):
     min_fame_tier: Optional[str] = None
     fame_reward: Optional[int] = Field(None, ge=0, le=FAME_REWARD_LIMIT)
     shadow_reward: Optional[int] = Field(None, ge=0, le=SHADOW_REWARD_LIMIT)  # FEAT-228: NULL / 0 = none
+    # FEAT-229: issued at accept (never taken back) + failure penalty (NULL / 0 = none). Cross-field rules in crud.
+    issue_items: Optional[List[QuestIssueItemWrite]] = None
+    fail_reputation_penalty: Optional[int] = Field(None, ge=0, le=FAIL_PENALTY_LIMIT)
+    fail_shadow_penalty: Optional[int] = Field(None, ge=0, le=FAIL_PENALTY_LIMIT)
     # FEAT-205: faction quest, the rank needed, faction points for completing (existence checked in crud)
     faction_id: Optional[int] = Field(None, ge=1)
     min_faction_rank_id: Optional[int] = Field(None, ge=1)
@@ -2288,6 +2326,7 @@ class QuestCreate(BaseModel):
     _prerequisites = validator("prerequisite_quest_ids", allow_reuse=True)(validate_prerequisite_ids)
     _reward_options = validator("reward_options", allow_reuse=True)(validate_reward_options)
     _stages = validator("stages", allow_reuse=True)(validate_quest_stages)
+    _issue_items = validator("issue_items", allow_reuse=True)(validate_issue_items)  # FEAT-229
     _fail_count = validator("fail_conditions", pre=True, allow_reuse=True)(_fail_conditions_count)
     _fail_plain = validator("fail_conditions", allow_reuse=True)(_fail_conditions_plain)
 
@@ -2316,6 +2355,10 @@ class QuestUpdate(BaseModel):
     min_fame_tier: Optional[str] = None
     fame_reward: Optional[int] = Field(None, ge=0, le=FAME_REWARD_LIMIT)
     shadow_reward: Optional[int] = Field(None, ge=0, le=SHADOW_REWARD_LIMIT)  # FEAT-228: NULL / 0 = none
+    # FEAT-229: issued at accept (never taken back) + failure penalty (NULL / 0 = none). Cross-field rules in crud.
+    issue_items: Optional[List[QuestIssueItemWrite]] = None
+    fail_reputation_penalty: Optional[int] = Field(None, ge=0, le=FAIL_PENALTY_LIMIT)
+    fail_shadow_penalty: Optional[int] = Field(None, ge=0, le=FAIL_PENALTY_LIMIT)
     # FEAT-205: faction quest, the rank needed, faction points for completing (existence checked in crud)
     faction_id: Optional[int] = Field(None, ge=1)
     min_faction_rank_id: Optional[int] = Field(None, ge=1)
@@ -2371,6 +2414,7 @@ class QuestUpdate(BaseModel):
     _prerequisites = validator("prerequisite_quest_ids", allow_reuse=True)(validate_prerequisite_ids)
     _reward_options = validator("reward_options", allow_reuse=True)(validate_reward_options)
     _stages = validator("stages", allow_reuse=True)(validate_quest_stages)
+    _issue_items = validator("issue_items", allow_reuse=True)(validate_issue_items)  # FEAT-229
     _fail_count = validator("fail_conditions", pre=True, allow_reuse=True)(_fail_conditions_count)
     _fail_plain = validator("fail_conditions", allow_reuse=True)(_fail_conditions_plain)
 
@@ -2406,10 +2450,25 @@ class QuestRead(BaseModel):
     min_fame_tier: Optional[str] = None
     fame_reward: Optional[int] = None
     shadow_reward: Optional[int] = None  # FEAT-228
+    # FEAT-229: [{item_id, quantity, stolen_item_id, item_name, stolen_item_name}] + the failure penalty
+    issue_items: List[dict] = []
+    fail_reputation_penalty: Optional[int] = None
+    fail_shadow_penalty: Optional[int] = None
     faction_id: Optional[int] = None
     min_faction_rank_id: Optional[int] = None
     faction_points_rewards: Optional[List[dict]] = None
     objectives: List[QuestObjectiveRead] = []
+
+    @validator("issue_items", pre=True, always=True)
+    def _issue_items_list(cls, value):  # FEAT-229: the ORM column is NULL for a quest without issued items
+        if value is None:
+            return []
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return []
+        return value if isinstance(value, list) else []
     # FEAT-219
     prerequisite_quest_ids: List[int] = []
     turn_in_mode: Optional[str] = QUEST_TURN_IN_JOURNAL
@@ -2806,6 +2865,7 @@ class RewardGrantRead(BaseModel):
     quantity: int
     status: str  # pending | failed | failed_permanent (dismissed ones are not listed)
     attempts: int = 0
+    kind: str = "reward"  # FEAT-229: reward | issue (given at accept) | stolen (a parcel turned stolen)
 
 
 class RewardRetryRequest(BaseModel):
@@ -3016,6 +3076,11 @@ class ActiveQuestRead(BaseModel):
     gm_message: Optional[str] = None
     is_world: bool = False  # FEAT-227: «Мировое событие»
     reward_shadow: int = 0  # FEAT-228: «Тень +N» this turn-in gives now (the reached ending's value wins)
+    # FEAT-229: the items issued at accept and the penalty of a failure (same shape as the quest card)
+    issued_items: List[dict] = []
+    issued_become_stolen: bool = False
+    fail_reputation_penalty: int = 0
+    fail_shadow_penalty: int = 0
 
     class Config:
         orm_mode = True
@@ -3159,6 +3224,10 @@ class FailedQuestRead(BaseModel):
     gm_signature: Optional[str] = None
     gm_message: Optional[str] = None
     is_world: bool = False  # FEAT-227
+    # FEAT-229: what THIS failure cost (0 for a non-penalising one) and the issued items that turned stolen
+    penalty_reputation: int = 0
+    penalty_shadow: int = 0
+    stolen_items: List[dict] = []
 
 
 class FailedQuestPage(BaseModel):
@@ -3314,6 +3383,12 @@ class QuestAvailableRead(BaseModel):
     fail_conditions: List[QuestFailConditionRead] = []
     is_world: bool = False  # FEAT-227: «Мировое событие» — the first who turns it in wins
     reward_shadow: int = 0  # FEAT-228: the quest-level shadow (endings' own values are not revealed)
+    # FEAT-229: «Вам выдадут: …» ([{item_id, item_name, item_image, quantity}]), whether they turn stolen after a
+    # failure, and «При провале: −N репутации, тень +M»
+    issued_items: List[dict] = []
+    issued_become_stolen: bool = False
+    fail_reputation_penalty: int = 0
+    fail_shadow_penalty: int = 0
 
 
 # -------------------------------

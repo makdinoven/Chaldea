@@ -48,7 +48,7 @@ export const durationFromMinutes = (minutes: number | null | undefined): Duratio
 };
 
 /** null = empty */
-const durationMinutes = (d: DurationForm): number | null =>
+export const durationMinutes = (d: DurationForm): number | null =>
   d.value.trim() === '' ? null : Number(d.value) * UNIT_MINUTES[d.unit];
 
 export const EMPTY_TIME_FAIL: QuestTimeFailForm = {

@@ -155,6 +155,7 @@ def list_items(
     item_types: Optional[str] = Query(None, description="Фильтр по типам (через запятую)"),
     exclude_types: Optional[str] = Query(None, description="Исключить типы (через запятую)"),
     resource_subcategory: Optional[schemas.ResourceSubcategory] = Query(None, description="Подкатегория ресурса"),
+    is_stolen: Optional[bool] = Query(None, description="FEAT-229: только краденое (true) / без краденого (false)"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=500),
     db: Session = Depends(get_db),
@@ -180,6 +181,8 @@ def list_items(
             query = query.filter(models.Items.item_type.notin_(exc_list))
     if resource_subcategory is not None:
         query = query.filter(models.Items.resource_subcategory == resource_subcategory.value)
+    if is_stolen is not None:
+        query = query.filter(models.Items.is_stolen == is_stolen)
     items = (
         query
         .order_by(models.Items.id.asc())
@@ -188,6 +191,16 @@ def list_items(
         .all()
     )
     return items
+
+def _settle_stolen_marks(db_item: models.Items) -> None:
+    """FEAT-229: a non-stolen item has no goods group; a stolen one must have a known one (422 otherwise)."""
+    if not db_item.is_stolen:
+        db_item.bale_group = None
+        return
+    problem = schemas.stolen_marks_problem(db_item.is_stolen, db_item.bale_group)
+    if problem:
+        raise HTTPException(status_code=422, detail=problem)
+
 
 def _ensure_linked_recipe_exists(db: Session, item_in: schemas.ItemCreate):
     if item_in.blueprint_recipe_id is None:
@@ -218,7 +231,10 @@ def create_item(item_in: schemas.ItemCreate, db: Session = Depends(get_db), curr
     payload = item_in.dict(exclude_unset=True)
     for field in crud.ITEM_NESTED_EFFECT_FIELDS:
         payload.pop(field, None)
+    if payload.get("is_stolen") is None:  # FEAT-229: null = the column default (not stolen)
+        payload.pop("is_stolen", None)
     db_item = models.Items(**payload)
+    _settle_stolen_marks(db_item)
     db.add(db_item)
     db.flush()
     crud.replace_item_effects(db, db_item, item_in.effects)
@@ -339,6 +355,8 @@ _ITEM_ADMIN_LIST_COLUMNS = (
     models.Items.admin_ready,
     models.Items.admin_ready_at,
     models.Items.admin_ready_by,
+    models.Items.is_stolen,  # FEAT-229
+    models.Items.bale_group,
 )
 
 
@@ -510,7 +528,10 @@ def update_item(item_id: int, item_in: schemas.ItemCreate, background_tasks: Bac
     for field, value in item_in.dict(exclude_unset=True).items():
         if field in crud.ITEM_NESTED_EFFECT_FIELDS:
             continue  # FEAT-168: child tables, written below
+        if field == "is_stolen" and value is None:
+            continue  # FEAT-229: null = unchanged
         setattr(db_item, field, value)
+    _settle_stolen_marks(db_item)  # FEAT-229
     if schemas._enum_value(db_item.item_type) != "resource":
         # FEAT-180 6a: only a resource is a seed (a partial update may have changed the type).
         for field in schemas.SEED_FIELDS:

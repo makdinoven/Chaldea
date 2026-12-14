@@ -2462,3 +2462,43 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
   (сеть / 5xx повторяется тем же ключом, 4xx — нет); провал только логируется, сдача не падает.
 - **Тесты**: `app/tests/test_quest_shadow.py`.
 
+
+## Курьерские задания (FEAT-229, миграция 074)
+
+- **Схема (`074_courier_quests`, revises `073_quest_shadow`)**: `quests.issue_items` JSON NULL
+  (`[{item_id, quantity, stolen_item_id}]`, ≤ 10 строк, 1…999 шт.), `quests.fail_reputation_penalty` /
+  `fail_shadow_penalty` INT NULL (0…1000); `character_quests.fail_penalty_state` VARCHAR(10) NULL (`pending`/`done`,
+  индекс `ix_cq_fail_penalty_state`) + `fail_penalty` JSON (снимок штрафа на момент провала);
+  `quest_reward_grants.kind` VARCHAR(10) NOT NULL DEFAULT 'reward' (`reward`/`issue`/`stolen`) + `source_item_id` INT
+  NULL (для `stolen` — исходный предмет). Миграция перезапускаемая; откат удаляет всё.
+- **Модуль `quest_courier.py`** (crud не импортирует на верхнем уровне).
+- **Выдача при взятии**: соло-`accept_quest` пишет строки `quest_reward_grants` `kind='issue'`, ключ
+  `issue:{cq}:{item}`, в той же транзакции; после коммита `_accept_and_notify` доставляет их (inventory key
+  `quest_reward:grant:{grant_key}` — повтор ничего не выдаёт дважды). Ответ взятия: `issued_items[]`,
+  `issued_pending` (часть не дошла → баннер «Невыданные награды» в журнале, `kind` виден). Выдача от ГМа и через
+  диалог («Получено: …» в сообщении) идёт тем же путём. Ничего не отбирается ни при каком провале.
+- **Анти-фарм (422 по-русски, `validate_courier`; при PUT проверяется итоговое состояние)**: предметы при взятии
+  нельзя у групповых и мировых заданий; обычное (standard) с выдачей — только «Провал окончательный»;
+  daily/weekly/repeatable — откат ≥ 1440 мин или «Провал окончательный»; предметы должны существовать, краденая версия —
+  предмет с `items.is_stolen = 1` и не равный исходному. Предупреждение админке: строка без краденой версии.
+- **Штраф за провал**: только для `PENALISING_REASONS` (timeout, condition, dialogue, admin, abandoned); world_closed /
+  target_gone / party_left / party_disbanded — без штрафа. `quest_failure.fail_rows` внутри захвата провала
+  (`UPDATE … WHERE status='active'`, один победитель) пишет снимок (`claim_penalties`, `WHERE fail_penalty_state IS
+  NULL`) → ровно один раз на строку. Расчёт после коммита (`settle_failures` из `notify_failures` и маршрута отказа;
+  шаг «fail consequences» фоновой проверки добирает офлайн-игроков и потерянные вызовы):
+  репутация `POST /characters/internal/reputation/apply` (`action=quest_complete`, `delta=-N`, регион квестодателя /
+  доски как у награды, ключ `questfail:cq:{id}`), тень `POST /characters/internal/infamy/apply` (ключ
+  `infamy:questfail:cq:{id}`). Сеть/5xx — повтор позже тем же ключом; 4xx — окончательно.
+- **Краденая посылка**: при штрафном провале каждый выданный предмет с краденой версией: недоставленная строка выдачи
+  просто переключается на краденый предмет; доставленный — `POST /inventory/internal/characters/{id}/items/take`
+  (ключ `quest_stolen_take:{cq}:{item}`, количество = min(выдано, в сумке)), затем выдача краденого (`kind='stolen'`,
+  ключ `stolen:{cq}:{item}`). 409 (уже нет в сумке) → `not_taken`, ничего не выдаётся. Сбыт краденого — только у
+  скупщика (FEAT-216), если его `bale_group` принимается.
+  Краденую версию админ делает сам: галочка «Краденое» + группа товаров в редакторе предметов (inventory-service);
+  выбор в редакторе задания — по `GET /inventory/items?is_stolen=true`.
+- **ГМ-выдача**: при прямой выдаче задания с предметами пуш «… выдал вам задание «X»» дополняется «. Получено: …».
+- **Игроку**: карточки (`_quest_cards`, NPC/доска/записка/находка/ГМ) и журнал — `issued_items`,
+  `issued_become_stolen`, `fail_reputation_penalty`, `fail_shadow_penalty`; «Проваленные» — `penalty_reputation`,
+  `penalty_shadow`, `stolen_items`; уведомление о провале дописывает «Штраф: −N репутации, тень +M. Выданное стало
+  краденым.».
+- **Тесты**: `app/tests/test_courier_quests.py`.

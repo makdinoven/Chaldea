@@ -977,6 +977,8 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
+      'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
+      'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
       'fail_conditions': [{'kind': 'npc_dead', 'text': 'погиб «Хранитель тропы»'}]},
      {'id': 2,
       'title': 'Квест 2',
@@ -1010,6 +1012,8 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'is_party': True,
       'is_world': False,  # FEAT-227 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
+      'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
+      'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
       'fail_conditions': []},
      {'id': 3,
       'title': 'Квест 3',
@@ -1041,6 +1045,8 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
+      'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
+      'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
       'fail_conditions': []},
      {'id': 4,
       'title': 'Квест 4',
@@ -1072,6 +1078,8 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
+      'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
+      'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
       'fail_conditions': []},
      {'id': 5,
       'title': 'Квест 5',
@@ -1103,6 +1111,8 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
+      'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
+      'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
       'fail_conditions': []}]
 
 
@@ -1142,6 +1152,6 @@ class TestNpcRegression:
         async with _api(db, PLAYER) as c:
             resp = await c.post("/locations/quests/1/accept", json={"character_id": CHAR})
             assert (resp.status_code, resp.json()) == (200, {"detail": "Квест принят", "character_quest_id": 1,
-                                                             "party": None})
+                                                             "party": None, "issued_items": [], "issued_pending": False})
             again = await c.post("/locations/quests/1/accept", json={"character_id": CHAR})
         assert (again.status_code, again.json()["detail"]) == (400, crud.MSG_QUEST_ALREADY_ACCEPTED)

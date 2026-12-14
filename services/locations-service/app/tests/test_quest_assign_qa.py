@@ -1016,7 +1016,7 @@ class TestRegression:
         async with _api(qdb, PLAYER) as c:
             resp = await c.post("/locations/quests/1/accept", json={"character_id": CHAR})
         assert (resp.status_code, resp.json()) == (200, {"detail": "Квест принят", "character_quest_id": 1,
-                                                         "party": None})
+                                                         "party": None, "issued_items": [], "issued_pending": False})
         assert await scalar(qdb, "SELECT assignment_id FROM character_quests WHERE id = 1") is None
         assert await scalar(qdb, "SELECT COUNT(*) FROM quest_assignments") == 0
 

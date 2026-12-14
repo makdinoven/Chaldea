@@ -28,6 +28,7 @@ import quest_requirements
 import quest_stages
 import quest_failure
 import quest_anchor
+import quest_courier
 import quest_party
 import quest_world
 import party_read
@@ -7778,6 +7779,9 @@ async def quest_admin_warnings(session: AsyncSession, quests, prereqs: Dict[int,
     # FEAT-225 D13: a riddle without a question (fine when the book / note / dialogue asks it)
     for qid in await riddles_without_question(session, [q.id for q in quests]):
         out.setdefault(int(qid), []).append(WARN_RIDDLE_NO_QUESTION)
+    # FEAT-229: issued items without a stolen version / gone
+    for qid, issue_warnings in (await quest_courier.issue_warnings(session, quests)).items():
+        out.setdefault(int(qid), []).extend(issue_warnings)
     return out
 
 
@@ -7858,6 +7862,7 @@ async def quest_admin_view(session: AsyncSession, quest: Quest) -> dict:
         world_state=(await quest_world.world_states(session, [quest.id])).get(int(quest.id))
         if quest.is_world else None,
         take_conditions=_fail_list(quest.take_conditions),
+        issue_items=await quest_courier.admin_issue_view(session, getattr(quest, "issue_items", None)),  # FEAT-229
     )
     return data
 
@@ -7928,6 +7933,12 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
     validate_fail_settings(bool(data.get("fail_is_final")), data.get("retry_cooldown_minutes"))
     validate_party_objectives(bool(data.get("is_party")), objectives_data)
     await validate_fail_conditions(session, data.get("fail_conditions"), stages_payload)
+    # FEAT-229: issued items — anti-farm rules (party / world / final / cooldown) and item references
+    issue_items = quest_courier.normalize_issue_items(data.get("issue_items"))
+    await quest_courier.validate_courier(
+        session, issue_items, quest_type=data.get("quest_type") or QUEST_TYPE_STANDARD,
+        fail_is_final=bool(data.get("fail_is_final")), retry_cooldown_minutes=data.get("retry_cooldown_minutes"),
+        is_party=bool(data.get("is_party")), is_world=bool(data.get("is_world")))
     # FEAT-222 D1 / D2 / D6 / D13 + FEAT-223 D1 / D2 / D8 / D13: the source (NPC giver, board, item, place) and
     # what depends on it — explicit 4-way, the other sources' fields forced off
     source_type = data.get("source_type") or schemas.QUEST_SOURCE_NPC
@@ -7983,6 +7994,9 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         min_fame_tier=data.get("min_fame_tier"),
         fame_reward=data.get("fame_reward"),
         shadow_reward=data.get("shadow_reward"),  # FEAT-228
+        issue_items=issue_items,  # FEAT-229
+        fail_reputation_penalty=data.get("fail_reputation_penalty"),
+        fail_shadow_penalty=data.get("fail_shadow_penalty"),
         faction_id=data.get("faction_id"),
         min_faction_rank_id=data.get("min_faction_rank_id"),
         faction_points_rewards=data.get("faction_points_rewards") or None,
@@ -8376,6 +8390,12 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
                                   from_payload=False)
     await validate_fail_conditions(session, data.get("fail_conditions"), stages_payload)
     await guard_fail_condition_references(session, quest_id, removed_stages)
+    # FEAT-229: issued items as the quest will end up (absent = stored; null / [] clears)
+    issue_items = quest_courier.normalize_issue_items(
+        data.get("issue_items") if "issue_items" in data else quest.issue_items)
+    await quest_courier.validate_courier(
+        session, issue_items, quest_type=effective_type, fail_is_final=bool(fail_is_final),
+        retry_cooldown_minutes=retry_cooldown, is_party=bool(is_party), is_world=effective_world)
 
     if "title" in data and data["title"] is not None:
         quest.title = data["title"]
@@ -8405,6 +8425,13 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         quest.fame_reward = data["fame_reward"]
     if "shadow_reward" in data:  # FEAT-228: null / 0 = no shadow
         quest.shadow_reward = data["shadow_reward"]
+    # FEAT-229: issued items (validated above; a new list applies to new accepts) + the failure penalty (null clears)
+    if "issue_items" in data:
+        quest.issue_items = issue_items
+    if "fail_reputation_penalty" in data:
+        quest.fail_reputation_penalty = data["fail_reputation_penalty"]
+    if "fail_shadow_penalty" in data:
+        quest.fail_shadow_penalty = data["fail_shadow_penalty"]
     # FEAT-205: nullable, an explicit null clears
     if "faction_id" in data:
         quest.faction_id = data["faction_id"]
@@ -9135,7 +9162,8 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
         session, character_id, [(q.faction_id, q.min_faction_rank_id) for q in all_quests])
     reward_lists = {q.id: parse_reward_items(q.reward_items) for q in all_quests}
     item_infos = await get_item_infos(
-        session, [ri["item_id"] for items in reward_lists.values() for ri in items])
+        session, [ri["item_id"] for items in reward_lists.values() for ri in items]
+        + quest_courier.issued_item_ids(all_quests))  # FEAT-229: «Вам выдадут: …»
     # FEAT-220: a staged quest previews only its FIRST stage's objectives (future stages stay hidden)
     stage_graphs = await quest_stages.stage_graphs(session, [q.id for q in all_quests]) if all_quests else {}
     # FEAT-227: a quest gone for the world (closed / its first target — a unique mob — dead) is shown only to a
@@ -9179,6 +9207,8 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
             "reward_items": _enrich_reward_list(reward_lists[q.id], item_infos),
             # FEAT-228: the quest-level shadow only (an ending's own value is a surprise until it is reached)
             "reward_shadow": int(q.shadow_reward or 0),
+            # FEAT-229: issued at accept + «При провале: …»
+            **quest_courier.card_fields(q, item_infos),
             "objectives": [
                 {"id": o.id, "description": o.description, "objective_type": o.objective_type, "target_count": o.target_count, "sort_order": o.sort_order}
                 for o in sorted(q.objectives, key=lambda x: x.sort_order)
@@ -9634,6 +9664,9 @@ async def accept_quest(
         cq = await _new_character_quest(session, quest, character_id, now,
                                         anchor_location_id=await _accept_anchor(session, quest, character_id),
                                         source_item_id=source_item_id, assignment_id=assignment_id)
+        # FEAT-229: issued items — pending grants in the SAME commit (delivered by the caller after it)
+        await quest_courier.create_issue_grants(session, cq.id, character_id, quest.id,
+                                                getattr(quest, "issue_items", None))
         await session.commit()
     except IntegrityError:
         await session.rollback()
@@ -9831,7 +9864,8 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
                    cq.deadline_at, q.time_limit_minutes, q.fail_conditions, qs.fail_conditions,
                    cq.party_run_id, q.board_id, q.source_type, q.customer_text,
                    q.turn_in_board_id, q.place_location_id, cq.source_item_id, cq.anchor_location_id,
-                   q.is_world, q.shadow_reward, qs.is_ending, qs.reward_shadow
+                   q.is_world, q.shadow_reward, qs.is_ending, qs.reward_shadow,
+                   q.issue_items, q.fail_reputation_penalty, q.fail_shadow_penalty
             FROM character_quests cq
             JOIN quests q ON cq.quest_id = q.id
             LEFT JOIN quest_stages qs ON qs.id = cq.current_stage_id AND qs.quest_id = cq.quest_id
@@ -9857,8 +9891,10 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
         by_cq.setdefault(r[0], []).append(state)
 
     reward_lists = {row[0]: parse_reward_items(row[10]) for row in rows}
+    courier_refs = {row[0]: _CourierRef(row[30], row[31], row[32]) for row in rows}  # FEAT-229
     item_infos = await get_item_infos(
-        session, [ri["item_id"] for items in reward_lists.values() for ri in items])
+        session, [ri["item_id"] for items in reward_lists.values() for ri in items]
+        + quest_courier.issued_item_ids(courier_refs.values()))
     # FEAT-219 §3.2 / §3.3: where each quest is turned in + its reward variants
     turn_ins = await resolve_turn_ins(
         session, [_TurnInRef(row[1], row[11], row[12], row[7], row[19], row[22], row[20]) for row in rows])
@@ -9894,7 +9930,18 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
         "is_world": bool(row[26]),  # FEAT-227
         # FEAT-228: the shadow this turn-in would give now (the reached ending's own value replaces the quest's)
         "reward_shadow": ending_shadow(_ShadowRef(row[27]), {"is_ending": bool(row[28]), "reward_shadow": row[29]}),
+        **quest_courier.card_fields(courier_refs[row[0]], item_infos),  # FEAT-229
     } for row in rows]
+
+
+class _CourierRef:
+    """FEAT-229: a quest-like holder of the courier columns for `quest_courier.card_fields` on raw rows."""
+    __slots__ = ("issue_items", "fail_reputation_penalty", "fail_shadow_penalty")
+
+    def __init__(self, issue_items, fail_reputation_penalty, fail_shadow_penalty):
+        self.issue_items = issue_items
+        self.fail_reputation_penalty = fail_reputation_penalty
+        self.fail_shadow_penalty = fail_shadow_penalty
 
 
 class _ShadowRef:
@@ -10653,10 +10700,14 @@ async def quest_has_fail_rules(session: AsyncSession, quest_id: int) -> bool:
     """FEAT-221 decision 8: a time limit, a retake cooldown, a final failure or fail conditions (quest or any
     stage) — abandoning such a quest is a failure (no dodging the timer / the cooldown)."""
     row = (await session.execute(
-        text("SELECT time_limit_minutes, retry_cooldown_minutes, fail_is_final, fail_conditions "
+        text("SELECT time_limit_minutes, retry_cooldown_minutes, fail_is_final, fail_conditions, "
+             "issue_items, fail_reputation_penalty, fail_shadow_penalty "
              "FROM quests WHERE id = :q"), {"q": int(quest_id)})).first()
     if row is None:
         return False
+    # FEAT-229: issued items / a failure penalty — abandoning is a failure too (abandon = theft)
+    if quest_courier.parse_issue_items(row[4]) or (row[5] or 0) > 0 or (row[6] or 0) > 0:
+        return True
     if row[0] or row[1] or row[2] or quest_failure.parse_conditions(row[3]):
         return True
     return (await session.execute(
@@ -10718,7 +10769,7 @@ async def get_failed_quests(session: AsyncSession, character_id: int, page: int 
         text(f"""
             SELECT cq.id, cq.quest_id, q.title, cq.accepted_at, cq.failed_at, cq.fail_reason, cq.fail_text,
                    cq.party_run_id, q.fail_is_final, q.retry_cooldown_minutes,
-                   q.source_type, cq.source_item_id, q.place_location_id, q.is_world
+                   q.source_type, cq.source_item_id, q.place_location_id, q.is_world, cq.fail_penalty
             FROM character_quests cq
             JOIN quests q ON q.id = cq.quest_id
             WHERE {where}
@@ -10731,6 +10782,7 @@ async def get_failed_quests(session: AsyncSession, character_id: int, page: int 
     latest = await quest_failure.last_failures(session, character_id, [r[1] for r in rows])
     source_extras = await quest_source_extras(session, [(r[0], r[10], r[1], r[11], r[12]) for r in rows])
     gm_fields = await gm_journal_fields(session, [r[0] for r in rows])  # FEAT-224 D10
+    stolen = await stolen_items_by_cq(session, [r[0] for r in rows])  # FEAT-229
     items = []
     for r in rows:
         failed_at = _as_datetime(r[4])
@@ -10753,8 +10805,34 @@ async def get_failed_quests(session: AsyncSession, character_id: int, page: int 
             **source_extras[r[0]],
             **gm_fields[int(r[0])],  # FEAT-224 D10
             "is_world": bool(r[13]),  # FEAT-227
+            # FEAT-229: what this failure cost (snapshot of the claim; a non-penalising failure has none)
+            "penalty_reputation": quest_courier._int(quest_courier.parse_snapshot(r[14]).get("reputation"))
+            if penalising else 0,
+            "penalty_shadow": quest_courier._int(quest_courier.parse_snapshot(r[14]).get("shadow"))
+            if penalising else 0,
+            "stolen_items": stolen.get(int(r[0]), []),
         })
     return {"total": total, "page": page, "page_size": page_size, "items": items}
+
+
+async def stolen_items_by_cq(session: AsyncSession, cq_ids) -> Dict[int, List[dict]]:
+    """FEAT-229: {cq_id: [{item_id, item_name, quantity}]} — the stolen versions the failure turned parcels into
+    (taken from the bag; delivered or still in the journal banner)."""
+    ids = sorted({int(i) for i in cq_ids})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("sc", ids)
+    rows = (await session.execute(
+        text(f"SELECT character_quest_id, item_id, quantity FROM quest_reward_grants "
+             f"WHERE kind = :k AND status IN (:p, :f, :g, :fp) AND character_quest_id IN ({placeholders}) ORDER BY id"),
+        {**params, "k": quest_courier.KIND_STOLEN, "p": REWARD_GRANT_PENDING, "f": REWARD_GRANT_FAILED,
+         "g": REWARD_GRANT_GRANTED, "fp": REWARD_GRANT_FAILED_PERMANENT})).fetchall()
+    infos = await get_item_infos(session, [r[1] for r in rows])
+    out: Dict[int, List[dict]] = {}
+    for cq_id, item_id, quantity in rows:
+        out.setdefault(int(cq_id), []).append({"item_id": int(item_id), "quantity": int(quantity),
+                                               "item_name": (infos.get(int(item_id)) or (None, None))[0]})
+    return out
 
 
 MSG_ADMIN_FAIL_NOT_FOUND = "Активное задание не найдено"
@@ -11030,7 +11108,7 @@ async def list_reward_grants(
     rows = (await session.execute(
         text(f"""
             SELECT g.id, g.character_quest_id, g.quest_id, q.title, g.item_id, g.quantity, g.status, g.attempts,
-                   g.grant_key
+                   g.grant_key, g.kind
             FROM quest_reward_grants g LEFT JOIN quests q ON q.id = g.quest_id
             WHERE {where}
             ORDER BY g.id ASC
@@ -11043,6 +11121,7 @@ async def list_reward_grants(
         "item_id": r[4], "item_name": infos.get(int(r[4]), (None, None))[0],
         "item_image": infos.get(int(r[4]), (None, None))[1],
         "quantity": int(r[5]), "status": r[6], "attempts": int(r[7] or 0), "grant_key": r[8],
+        "kind": r[9] or quest_courier.KIND_REWARD,  # FEAT-229
     } for r in rows]
 
 

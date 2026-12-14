@@ -4,7 +4,12 @@
 import { useState } from 'react';
 import toast from 'react-hot-toast';
 import { apiErrorMessage } from '../../../api/errors';
-import { type QuestAcceptResponse, type QuestOfferCardData, QUEST_UPDATED_EVENT } from '../../../types/quests';
+import {
+  type QuestAcceptResponse,
+  type QuestOfferCardData,
+  QUEST_UPDATED_EVENT,
+  acceptIssuedMessage,
+} from '../../../types/quests';
 import { type PartyAcceptOutcome, QuestPartyConfirmModal, QuestPartyResultModal } from './QuestPartyDialogs';
 
 interface UseQuestOfferTakeOptions {
@@ -32,6 +37,8 @@ const useQuestOfferTake = ({ characterId, take, onTaken, onFailed }: UseQuestOff
       } else {
         toast.success('Задание взято!');
       }
+      const issued = res ? acceptIssuedMessage(res) : null; // FEAT-229
+      if (issued) toast(issued, { duration: 7000 });
       window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail: { character_id: characterId } }));
       await onTaken?.(quest, res);
     } catch (err) {

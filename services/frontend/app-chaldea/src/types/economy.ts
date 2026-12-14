@@ -1865,3 +1865,20 @@ export interface CustomsAdmin {
   countries: CustomsCountry[];
   groups: CustomsGroup[];
 }
+
+/** The 12 goods groups of the economy (`econ_goods_groups`); bales exist for each of them;
+ * a stolen item (FEAT-229 «Краденое») is bought by a fence by one of them. */
+export const ECON_GOODS_GROUPS: { code: string; name: string }[] = [
+  { code: 'food', name: 'Продовольствие' },
+  { code: 'ore_metal', name: 'Руда и металл' },
+  { code: 'wood', name: 'Древесина' },
+  { code: 'herbs', name: 'Травы и реагенты' },
+  { code: 'hides_textiles', name: 'Шкуры и ткани' },
+  { code: 'magic', name: 'Магические материалы' },
+  { code: 'weapons', name: 'Оружие' },
+  { code: 'armor', name: 'Броня и одежда' },
+  { code: 'jewelry', name: 'Украшения' },
+  { code: 'potions', name: 'Зелья' },
+  { code: 'tools', name: 'Ремесленный инвентарь' },
+  { code: 'household', name: 'Быт и мебель' },
+];

@@ -289,9 +289,10 @@ class TestSchemaFields:
         plain = schemas.Item.from_orm(_row(bale_items, PLAIN_MISC)).dict()
         assert (plain["is_stolen"], plain["bale_group"]) == (False, None)
 
-    def test_item_create_cannot_carry_flags(self):
-        assert "is_stolen" not in schemas.ItemCreate.__fields__
-        assert "bale_group" not in schemas.ItemCreate.__fields__
+    def test_item_create_carries_optional_flags(self):
+        # FEAT-229: «Краденое» is editable; omitted = unchanged on a partial PUT
+        assert schemas.ItemCreate.__fields__["is_stolen"].default is None
+        assert schemas.ItemCreate.__fields__["bale_group"].default is None
 
     def test_public_items_list_carries_flags(self, bale_items, client):
         r = client.get("/inventory/items")
@@ -322,14 +323,18 @@ class TestItemEditKeepsFlags:
         assert row.price == 80
         assert (row.is_stolen, row.bale_group) == (True, "ore_metal")
 
-    def test_edit_payload_cannot_clear_or_set_flags(self, bale_items, client):
+    def test_edit_payload_can_change_and_clear_flags(self, bale_items, client):
+        """FEAT-229: the group can be changed; clearing «Краденое» drops the group."""
         app.dependency_overrides[get_current_user_via_http] = lambda: EDITOR
+        r = self._put(client, is_stolen=True, bale_group="food")
+        assert r.status_code == 200, r.text
+        assert (_row(bale_items, BALE).is_stolen, _row(bale_items, BALE).bale_group) == (True, "food")
         r = self._put(client, is_stolen=False, bale_group="food")
-        assert r.status_code in (200, 422), r.text
+        assert r.status_code == 200, r.text
         row = _row(bale_items, BALE)
-        assert (row.is_stolen, row.bale_group) == (True, "ore_metal")
+        assert (row.is_stolen, row.bale_group) == (False, None)
 
-    def test_edit_cannot_make_an_ordinary_item_stolen(self, bale_items, client):
+    def test_edit_can_make_an_ordinary_item_stolen(self, bale_items, client):
         app.dependency_overrides[get_current_user_via_http] = lambda: EDITOR
         body = {"name": "Старая монета", "item_type": "misc", "item_rarity": "common",
                 "item_level": 0, "max_stack_size": 99, "is_unique": False,
@@ -337,9 +342,9 @@ class TestItemEditKeepsFlags:
         with patch("main.apply_modifiers_in_attributes_service", new_callable=AsyncMock), \
              patch("main._reconcile_perks_async", new_callable=AsyncMock):
             r = client.put(f"/inventory/items/{PLAIN_MISC}", json=body)
-        assert r.status_code in (200, 422), r.text
+        assert r.status_code == 200, r.text  # FEAT-229
         row = _row(bale_items, PLAIN_MISC)
-        assert (row.is_stolen, row.bale_group) == (False, None)
+        assert (row.is_stolen, row.bale_group) == (True, "jewelry")
 
 
 # ===========================================================================

@@ -31,6 +31,7 @@ from sqlalchemy.orm import selectinload
 import crud
 import models
 import party_read
+import quest_courier
 import quest_notify
 import quest_world
 import schemas
@@ -240,7 +241,10 @@ async def assign(session: AsyncSession, quest_id: int, body: schemas.QuestAssign
         results.append({"character_id": cid, "character_name": name, "status": RESULT_ASSIGNED,
                         "reason": _party_skip_reason(outcome.get("party")), "assignment_id": assignment_id,
                         "delivered_to": delivered})
-        await notify_fn(target_user, target, quest_id, assignment_id, quest_notify.KIND_ASSIGNED, title, message)
+        # FEAT-229: what the quest put into the bag («Получено: …») rides on the «выдал вам задание» push
+        issued = quest_courier.issued_message(outcome)
+        await notify_fn(target_user, target, quest_id, assignment_id, quest_notify.KIND_ASSIGNED, title, message,
+                        **({"issued": issued} if issued else {}))
 
     tally: Dict[str, int] = {}
     for r in results:

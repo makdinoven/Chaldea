@@ -578,6 +578,11 @@ class Quest(Base):
     fame_reward = Column(Integer, nullable=True)
     # FEAT-228: «тень» (character-service `character_renown.infamy`) for completing; NULL / 0 = none
     shadow_reward = Column(Integer, nullable=True)
+    # FEAT-229: courier quests — items put into the bag at accept ([{item_id, quantity, stolen_item_id|null}];
+    # never taken back) and the penalty of a penalising failure (reputation subtracted, «тень» added; NULL / 0 = none)
+    issue_items = Column(JSON(none_as_null=True), nullable=True)
+    fail_reputation_penalty = Column(Integer, nullable=True)
+    fail_shadow_penalty = Column(Integer, nullable=True)
     # FEAT-205: faction quest (members only; character-service `factions.id`, no FK), the faction rank needed
     # to take it, and faction points for completing ([{faction_id, points}], paid by character-service)
     faction_id = Column(Integer, nullable=True)  # index ix_quests_faction (migration 058)
@@ -765,6 +770,10 @@ class CharacterQuest(Base):
     source_item_id = Column(Integer, nullable=True)
     # FEAT-224: the GM assignment the row was taken through (quest_assignments.id; no FK — history)
     assignment_id = Column(BigInteger, nullable=True)
+    # FEAT-229: the consequences of a penalising failure, claimed together with the failure (exactly once):
+    # state pending -> done (`quest_courier.settle`), snapshot {reputation, shadow, stolen: [{item_id, stolen_item_id}]}
+    fail_penalty_state = Column(String(10), nullable=True)
+    fail_penalty = Column(JSON(none_as_null=True), nullable=True)
 
     quest = relationship("Quest")
     progress = relationship("CharacterQuestProgress", back_populates="character_quest", cascade="all, delete-orphan")
@@ -778,6 +787,7 @@ class CharacterQuest(Base):
         Index('ix_cq_char_status_failed', 'character_id', 'status', 'failed_at'),
         Index('ix_cq_status_deadline', 'status', 'deadline_at'),
         Index('ix_cq_assignment', 'assignment_id'),  # FEAT-224
+        Index('ix_cq_fail_penalty_state', 'fail_penalty_state'),  # FEAT-229: the sweep's «consequences» step
     )
 
 
@@ -958,6 +968,10 @@ class QuestRewardGrant(Base):
     granted_at = Column(TIMESTAMP, nullable=True)
     # stable UUID: the inventory operation key is `quest_reward:grant:{grant_key}` (ids restart after a rebuild)
     grant_key = Column(CLAIM_KEY_TYPE, nullable=False, default=lambda: str(uuid.uuid4()))
+    # FEAT-229: reward (a completion) | issue (put into the bag at accept) | stolen (the stolen version of an issued
+    # item after a penalising failure; `source_item_id` = the issued item taken from the bag for it)
+    kind = Column(String(10), nullable=False, default='reward', server_default=text("'reward'"))
+    source_item_id = Column(Integer, nullable=True)
 
 
 class QuestEventReceipt(Base):

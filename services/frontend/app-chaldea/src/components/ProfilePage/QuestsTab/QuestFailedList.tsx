@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
-import { Ban, Globe, Hourglass, Lock, MessageCircle, RotateCcw, Users, XCircle } from 'lucide-react';
+import { AlertTriangle, Ban, Globe, Hourglass, Lock, MessageCircle, Package, RotateCcw, Users, XCircle } from 'lucide-react';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import { BASE_URL } from '../../../api/api';
 import { apiErrorMessage } from '../../../api/errors';
@@ -15,8 +15,10 @@ import {
   type FailedQuestPage,
   QUEST_HISTORY_PAGE_SIZE,
   QUEST_WORLD_FAIL_REASONS,
+  failPenaltyText,
   failReasonLabel,
   formatServerDateTime,
+  issuedItemsText,
   parseServerTime,
   questFoundSourceText,
   questGmText,
@@ -175,6 +177,24 @@ const QuestFailedList = ({ characterId, refreshKey = 0 }: QuestFailedListProps) 
 
             {q.fail_text && q.fail_text !== reason && (
               <p className="text-[13px] text-white/70 leading-snug break-words">{q.fail_text}</p>
+            )}
+
+            {/* FEAT-229: what the failure cost and what the parcel turned into */}
+            {failPenaltyText(q.penalty_reputation, q.penalty_shadow) && (
+              <p className="flex items-start gap-1.5 text-xs text-white/70 break-words">
+                <AlertTriangle size={13} strokeWidth={2} className="text-site-red shrink-0 mt-px" />
+                <span className="min-w-0">
+                  <span className="text-site-red">Штраф:</span> {failPenaltyText(q.penalty_reputation, q.penalty_shadow)}
+                </span>
+              </p>
+            )}
+            {(q.stolen_items?.length ?? 0) > 0 && (
+              <p className="flex items-start gap-1.5 text-xs text-white/70 break-words">
+                <Package size={13} strokeWidth={2} className="text-gold shrink-0 mt-px" />
+                <span className="min-w-0">
+                  <span className="text-gold">Стало краденым:</span> {issuedItemsText(q.stolen_items ?? [])}
+                </span>
+              </p>
             )}
 
             {/* FEAT-220 path of a staged quest, when the server sends it */}

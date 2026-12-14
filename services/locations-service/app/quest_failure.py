@@ -32,6 +32,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import quest_anchor
+import quest_courier
 import quest_party
 import quest_requirements as qr
 
@@ -174,6 +175,9 @@ async def fail_rows(
             "party_run_id": int(row[3]) if row[3] is not None else None,
             "reason": reason, "fail_text": fail_text, "failed_at": failed_at,
         })
+    # FEAT-229: the penalty / stolen parcels of a penalising failure are claimed with it (this call won the rows)
+    if reason in PENALISING_REASONS and failures:
+        await quest_courier.claim_penalties(session, failures)
     run_ids = {f["party_run_id"] for f in failures if f["party_run_id"] is not None}
     if run_ids:
         await quest_party.close_empty_runs(session, run_ids, reason, now)
@@ -466,6 +470,8 @@ async def sweep_once(session_factory=None, now: Optional[datetime] = None) -> Li
         ("party sync", lambda s: quest_party.sync_active_runs(s, now=now, limit=quest_party.SYNC_BATCH_LIMIT)),
         # FEAT-227: closed world quests' holders + rows standing before a dead unique mob
         ("world", lambda s: quest_world.sweep_world(s, now=now)),
+        # FEAT-229: failure consequences still pending (offline players, lost calls) — own commits per row
+        ("fail consequences", quest_courier.sweep_step),
     )
     for name, step in steps:
         try:

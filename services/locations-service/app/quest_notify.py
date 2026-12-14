@@ -43,6 +43,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import crud
 import faction_read
+import quest_courier
 import quest_failure
 import quest_requirements
 import quest_sources
@@ -438,7 +439,7 @@ async def build_failure_messages(session: AsyncSession, failures: List[dict]) ->
     rows = (await session.execute(
         text(f"""
             SELECT cq.id, cq.character_id, cq.quest_id, q.title, q.fail_is_final, q.retry_cooldown_minutes,
-                   c.user_id, c.is_npc
+                   c.user_id, c.is_npc, cq.fail_penalty
             FROM character_quests cq
             JOIN quests q ON q.id = cq.quest_id
             JOIN characters c ON c.id = cq.character_id
@@ -447,7 +448,7 @@ async def build_failure_messages(session: AsyncSession, failures: List[dict]) ->
         params,
     )).fetchall()
     messages: List[dict] = []
-    for cq_id, character_id, quest_id, title, final, cooldown, user_id, is_npc in rows:
+    for cq_id, character_id, quest_id, title, final, cooldown, user_id, is_npc, penalty in rows:
         if user_id is None or is_npc:
             continue
         failure = by_cq[int(cq_id)]
@@ -460,6 +461,10 @@ async def build_failure_messages(session: AsyncSession, failures: List[dict]) ->
                 message = _append_sentence(message, MSG_FAILED_FINAL)
             elif block is not None:
                 message = _append_sentence(message, MSG_FAILED_RETRY.format(when=quest_failure.format_msk(block[1])))
+            # FEAT-229: «Штраф: −50 репутации, тень +30. Выданное стало краденым.»
+            penalty_sentence = quest_courier.failure_sentence(penalty)
+            if penalty_sentence:
+                message = _append_sentence(message, penalty_sentence)
         messages.append({"user_id": int(user_id), "message": message, "character_id": int(character_id),
                          "quest_id": int(quest_id), "kind": KIND_FAILED})
     return messages
@@ -477,6 +482,8 @@ async def notify_failures(failures: Optional[List[dict]]) -> None:
             await _publish(m["user_id"], m["message"], m["character_id"], m["quest_id"], m["kind"])
     except Exception as exc:
         logger.warning("Quest failure notifications failed: %s", exc)
+    # FEAT-229: the claimed penalty / stolen parcels (own session, never raises; the sweep retries what is left)
+    await quest_courier.settle_failures(failures, async_session)
 
 
 async def _user_ids(session: AsyncSession, character_ids: Iterable[int]) -> Dict[int, int]:
@@ -547,12 +554,16 @@ def assignment_message(kind: str, title: str, message: Optional[str]) -> str:
 
 
 async def notify_assignment(user_id: Optional[int], character_id: int, quest_id: int, assignment_id: int,
-                            kind: str, title: str, message: Optional[str]) -> None:
-    """FEAT-224 D9: after the commit; errors logged and swallowed (a missing user = nothing to send)."""
+                            kind: str, title: str, message: Optional[str], issued: Optional[str] = None) -> None:
+    """FEAT-224 D9: after the commit; errors logged and swallowed (a missing user = nothing to send).
+    FEAT-229: ``issued`` = «Получено: …» of a courier quest, appended as its own sentence."""
     if not user_id:
         return
+    text_ = assignment_message(kind, title, message)
+    if issued:
+        text_ = f"{text_}. {issued}"
     try:
-        await _publish(int(user_id), assignment_message(kind, title, message), int(character_id), int(quest_id),
+        await _publish(int(user_id), text_, int(character_id), int(quest_id),
                        kind, {"assignment_id": int(assignment_id)})
     except Exception as exc:
         logger.warning("Quest assignment notification failed: %s", exc)

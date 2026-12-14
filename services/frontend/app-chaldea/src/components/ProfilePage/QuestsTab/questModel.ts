@@ -1,6 +1,7 @@
 // FEAT-151 — QuestsTab shared types, labels and progress helpers.
 // API shapes match locations-service GET /locations/quests/active.
 import type {
+  QuestIssuedItem,
   QuestCurrentStage,
   QuestEnding,
   QuestObjectiveParams,
@@ -53,6 +54,8 @@ export interface PendingRewardGrant {
   quantity: number;
   status: 'pending' | 'failed' | 'failed_permanent' | string;
   attempts?: number;
+  /** FEAT-229: 'reward' (turn-in), 'issue' (handed out at accept), 'stolen' (the parcel after a failure) */
+  kind?: 'reward' | 'issue' | 'stolen' | string;
 }
 
 /** FEAT-218 — POST /quests/{id}/complete */
@@ -116,6 +119,11 @@ export interface ActiveQuest {
   is_world?: boolean;
   /** FEAT-228: «тень» this turn-in would give now (the reached ending's own value replaces the quest's) */
   reward_shadow?: number;
+  /** FEAT-229: items issued at accept + the penalty of a failure */
+  issued_items?: QuestIssuedItem[];
+  issued_become_stolen?: boolean;
+  fail_reputation_penalty?: number;
+  fail_shadow_penalty?: number;
   /**
    * Client-only: `Date.now() + seconds_left` taken when the journal was loaded. The countdown runs from it, so a
    * skewed browser clock does not matter (the server already computed `seconds_left`).
