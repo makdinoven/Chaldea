@@ -922,6 +922,12 @@ UPDATE `users`, обнуление `characters.user_id`) объединены в
 
 ## LOW
 
+### Статьи Технобука упираются в 64 КБ: `game_rules.content` — MySQL `TEXT` (locations-service)
+- **Приоритет:** LOW · **Сервис:** locations-service · **Найдено:** обновление статьи «Задания» (id 21) после FEAT-227 (2026-12-14)
+- **Где:** `services/locations-service/app/models.py`, модель правил (`game_rules.content`, `Text`).
+- **Описание:** `TEXT` вмещает 65 535 байт. Статья «Задания» уже ~64 КБ в UTF-8 (кириллица — 2 байта на символ); попытка сохранить ~69 КБ дала 500 на `PUT /rules/{id}/update` без понятной ошибки. Пришлось урезать текст.
+- **Решение:** Alembic-миграция locations-service: `content` → `MEDIUMTEXT` (16 МБ); заодно отдавать 422 с понятным текстом вместо 500 при переполнении.
+
 ### Tailwind-класс `border` нигде не рисует рамку: глобальный сброс `* { border: none }` (frontend)
 - **Приоритет:** LOW · **Сервис:** frontend · **Найдено:** ревью FEAT-225 (2026-12-13)
 - **Где:** `services/frontend/app-chaldea/src/index.css` (~1209, `@layer base { * { padding: 0; margin: 0; border: none; } }`).

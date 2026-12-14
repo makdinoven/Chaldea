@@ -70,6 +70,8 @@ export interface QuestCompleteResult {
   ending?: QuestEnding | null;
   /** FEAT-221: a party quest — what every rewarded participant got (the caller included); [] = solo */
   party_rewards?: QuestPartyReward[];
+  /** FEAT-228: «тень» sent for this turn-in (0 = none) */
+  reward_shadow?: number;
 }
 
 /** FEAT-218 — POST /quests/rewards/retry */
@@ -112,6 +114,8 @@ export interface ActiveQuest {
   party?: QuestPartyInfo | null;
   /** FEAT-227: a world quest — someone else may turn it in first */
   is_world?: boolean;
+  /** FEAT-228: «тень» this turn-in would give now (the reached ending's own value replaces the quest's) */
+  reward_shadow?: number;
   /**
    * Client-only: `Date.now() + seconds_left` taken when the journal was loaded. The countdown runs from it, so a
    * skewed browser clock does not matter (the server already computed `seconds_left`).

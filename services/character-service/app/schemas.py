@@ -4735,6 +4735,18 @@ class FameApplyOut(BaseModel):
     tier_changed: bool
 
 
+# FEAT-228: «тень» (infamy) granted by a quest / a quest ending (locations-service, after its commit).
+# Positive only (the shadow never decays, and a quest must not launder it); same upper bound as quest fame.
+INFAMY_QUEST_POINTS_MAX = 1000
+
+
+class InfamyApplyIn(BaseModel):
+    character_id: int = Field(..., ge=1)
+    points: int = Field(..., ge=1, le=INFAMY_QUEST_POINTS_MAX)
+    idempotency_key: str = Field(..., min_length=1, max_length=191)
+    ref_id: Optional[int] = None
+
+
 # ========== FEAT-204: guard patrols (admin) ==========
 
 PATROL_MAX_LIST = 200                           # hard input bound; patrol_core holds the real (Russian) limits

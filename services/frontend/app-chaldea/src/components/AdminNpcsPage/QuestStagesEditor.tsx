@@ -8,6 +8,7 @@ import QuestConditionListEditor, {
 import {
   ENDING_FAME_MAX,
   ENDING_REPUTATION_LIMIT,
+  ENDING_SHADOW_MAX,
   FAIL_CONDITION_HINTS,
   FAIL_CONDITION_KIND_LABELS,
   FAIL_CONDITIONS_MAX,
@@ -53,6 +54,8 @@ export interface StageForm {
   /** FEAT-227: ending only — typed text; '' = the quest's value (replaces it, does not add) */
   reward_reputation: string;
   reward_fame: string;
+  /** FEAT-228: ending only — «тень» of this ending; '' = the quest's value, 0 = none for this ending */
+  reward_shadow: string;
 }
 
 export type StageKind = 'normal' | 'fork' | 'ending';
@@ -77,6 +80,7 @@ export const newStage = (title = ''): StageForm => {
     fail_conditions: [],
     reward_reputation: '',
     reward_fame: '',
+    reward_shadow: '',
   };
 };
 
@@ -96,6 +100,7 @@ export const stagesFromRead = (stages: QuestStage[]): StageForm[] =>
     fail_conditions: conditionsFromRead(s.fail_conditions),
     reward_reputation: s.reward_reputation == null ? '' : String(s.reward_reputation),
     reward_fame: s.reward_fame == null ? '' : String(s.reward_fame),
+    reward_shadow: s.reward_shadow == null ? '' : String(s.reward_shadow),
   }));
 
 export const stageKind = (stage: StageForm, objectiveCount: number): StageKind =>
@@ -137,6 +142,7 @@ export const buildStagesPayload = (
     let items: { item_id: number; quantity: number }[] = [];
     let reputation: number | null = null;
     let fame: number | null = null;
+    let shadow: number | null = null;
     if (s.is_ending) {
       reputation = optionalAmount(s.reward_reputation);
       fame = optionalAmount(s.reward_fame);
@@ -145,6 +151,10 @@ export const buildStagesPayload = (
       }
       if (fame !== null && (!Number.isInteger(fame) || fame < 0 || fame > ENDING_FAME_MAX)) {
         return `${where}: слава концовки — целое число от 0 до ${ENDING_FAME_MAX}`;
+      }
+      shadow = optionalAmount(s.reward_shadow);
+      if (shadow !== null && (!Number.isInteger(shadow) || shadow < 0 || shadow > ENDING_SHADOW_MAX)) {
+        return `${where}: тень концовки — целое число от 0 до ${ENDING_SHADOW_MAX}`;
       }
       gold = amount(s.reward_currency);
       exp = amount(s.reward_exp);
@@ -177,6 +187,7 @@ export const buildStagesPayload = (
       fail_conditions: s.fail_conditions.length ? s.fail_conditions.map(cleanCondition) : null,
       reward_reputation: reputation,
       reward_fame: fame,
+      reward_shadow: shadow,
     });
   }
   return out;
@@ -465,8 +476,8 @@ const QuestStagesEditor = ({
                   </span>
                   <RewardItemRows items={s.reward_items} onChange={(reward_items) => update(idx, { reward_items })} />
                 </div>
-                {/* FEAT-227: this ending's own reputation / fame — REPLACES the quest's values */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:max-w-[420px]">
+                {/* FEAT-227: this ending's own reputation / fame — REPLACES the quest's values (FEAT-228: + shadow) */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:max-w-[620px]">
                   <label className="flex flex-col gap-1 min-w-0">
                     <span className="text-white/50 text-xs">Репутация за концовку</span>
                     <input
@@ -491,9 +502,20 @@ const QuestStagesEditor = ({
                     />
                     <span className="text-white/40 text-xs">0…{ENDING_FAME_MAX}; пусто — как у задания</span>
                   </label>
+                  <label className="flex flex-col gap-1 min-w-0">
+                    <span className="text-white/50 text-xs">Тень за концовку</span>
+                    <input
+                      inputMode="numeric"
+                      value={s.reward_shadow}
+                      onChange={(e) => DIGITS_RE.test(e.target.value) && update(idx, { reward_shadow: e.target.value })}
+                      placeholder="как у задания"
+                      className="input-underline !text-sm w-full"
+                    />
+                    <span className="text-white/40 text-xs">0…{ENDING_SHADOW_MAX}; 0 — без тени; пусто — как у задания</span>
+                  </label>
                 </div>
                 <span className="text-white/40 text-xs leading-snug sm:max-w-[520px]">
-                  Заполненное значение заменяет репутацию / славу задания для этой концовки (не прибавляется).
+                  Заполненное значение заменяет репутацию / славу / тень задания для этой концовки (не прибавляется).
                 </span>
               </div>
             )}

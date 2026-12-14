@@ -976,6 +976,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'fail_is_final': False,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
+      'reward_shadow': 0,  # FEAT-228 (additive)
       'fail_conditions': [{'kind': 'npc_dead', 'text': 'погиб «Хранитель тропы»'}]},
      {'id': 2,
       'title': 'Квест 2',
@@ -1008,6 +1009,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'fail_is_final': False,
       'is_party': True,
       'is_world': False,  # FEAT-227 (additive)
+      'reward_shadow': 0,  # FEAT-228 (additive)
       'fail_conditions': []},
      {'id': 3,
       'title': 'Квест 3',
@@ -1038,6 +1040,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'fail_is_final': False,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
+      'reward_shadow': 0,  # FEAT-228 (additive)
       'fail_conditions': []},
      {'id': 4,
       'title': 'Квест 4',
@@ -1068,6 +1071,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'fail_is_final': False,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
+      'reward_shadow': 0,  # FEAT-228 (additive)
       'fail_conditions': []},
      {'id': 5,
       'title': 'Квест 5',
@@ -1098,6 +1102,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'fail_is_final': True,
       'is_party': False,
       'is_world': False,  # FEAT-227 (additive)
+      'reward_shadow': 0,  # FEAT-228 (additive)
       'fail_conditions': []}]
 
 

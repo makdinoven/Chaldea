@@ -4953,6 +4953,49 @@ async def _apply_quest_fame(character_id: int, character_quest_id: int, points: 
     return False
 
 
+QUEST_SHADOW_ATTEMPTS = 2           # FEAT-228: one retry (same policy as fame)
+
+
+async def _apply_quest_shadow(character_id: int, character_quest_id: int, points: int) -> bool:
+    """FEAT-228: POST /characters/internal/infamy/apply — «тень» (`character_renown.infamy`) for a completed quest.
+
+    Called AFTER the completion commit, independent of the quest giver's region (the shadow is one scale per
+    character). The idempotency key `infamy:quest:cq:{id}` makes the retry (and any later replay) safe. `points`
+    > 0 only (the caller skips 0). Network errors / 5xx are retried once; a failure is logged and never fails the
+    completion. True when character-service answered 200.
+    """
+    payload = {
+        "character_id": int(character_id),
+        "points": int(points),
+        "idempotency_key": f"infamy:quest:cq:{character_quest_id}",
+        "ref_id": int(character_quest_id),
+    }
+    for attempt in range(1, QUEST_SHADOW_ATTEMPTS + 1):
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    f"{settings.CHARACTER_SERVICE_URL}/characters/internal/infamy/apply",
+                    json=payload,
+                    headers=_internal_token_headers(),
+                )
+            if resp.status_code == 200:
+                return True
+            if resp.status_code < 500:
+                logger.error("Quest shadow refused for character %s (cq %s): status %s",
+                             character_id, character_quest_id, resp.status_code)
+                return False
+            logger.warning("Quest shadow attempt %s failed for cq %s: status %s",
+                           attempt, character_quest_id, resp.status_code)
+        except httpx.HTTPError as exc:
+            logger.warning("Quest shadow attempt %s failed for cq %s: %s", attempt, character_quest_id, exc)
+        except Exception:  # the quest is already committed — never turn this into a 500
+            logger.exception("Quest shadow failed unexpectedly for cq %s", character_quest_id)
+            return False
+    logger.error("Quest shadow NOT applied for character %s (cq %s) after %s attempts",
+                 character_id, character_quest_id, QUEST_SHADOW_ATTEMPTS)
+    return False
+
+
 QUEST_FACTION_ATTEMPTS = 2          # FEAT-205 §3.10: one retry
 
 
@@ -5296,6 +5339,7 @@ async def complete_quest(
         rep_region_id = None
         rep_delta = crud.ending_reputation(quest, ending_stage)  # FEAT-227: the ending's value replaces the quest's
         fame_points = crud.ending_fame(quest, ending_stage)
+        shadow_points = crud.ending_shadow(quest, ending_stage)  # FEAT-228 (same override rule)
         if rep_delta != 0:
             rep_region_id = await reputation_read.quest_reward_region(
                 session, quest.npc_id, body.character_id, board_id=getattr(quest, "board_id", None),
@@ -5310,7 +5354,8 @@ async def complete_quest(
         awarded_exp = crud.multiply_xp(total_exp, xp_multiplier) if total_exp > 0 else total_exp
         await crud.save_reward_choice(
             session, cq_id, int(chosen_option["id"]) if chosen_option else None,
-            crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending))
+            crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending,
+                                       shadow=shadow_points))
         # Award experience (add_experience commits — together with the completion, the gold, the grants and
         # the snapshot; the XP-book multiplier applies to base + option)
         if total_exp > 0:
@@ -5324,7 +5369,7 @@ async def complete_quest(
             await _after_world_close(session, quest_id)
         pending_rewards = await _after_quest_completion(
             session, body.character_id, quest, quest_id, cq_id, total_currency, has_reward_items, rep_region_id,
-            reputation_delta=rep_delta, fame_points=fame_points)
+            reputation_delta=rep_delta, fame_points=fame_points, shadow_points=shadow_points)
 
         return {
             "success": True,
@@ -5336,6 +5381,7 @@ async def complete_quest(
             "pending_rewards": pending_rewards,
             "chosen_option": chosen_option,
             "ending": ending,  # FEAT-220
+            "reward_shadow": shadow_points,  # FEAT-228
         }
 
     except HTTPException:
@@ -5375,7 +5421,7 @@ _FROM_QUEST = object()  # FEAT-227: «take the value from the quest» (an ending
 async def _after_quest_completion(session: AsyncSession, character_id: int, quest, quest_id: int, cq_id: int,
                                   total_currency: int, has_reward_items: bool,
                                   rep_region_id: Optional[int], *, reputation_delta=_FROM_QUEST,
-                                  fame_points=_FROM_QUEST) -> list:
+                                  fame_points=_FROM_QUEST, shadow_points=_FROM_QUEST) -> list:
     """Everything a completed quest does AFTER its commit (no transaction across HTTP; nothing here fails the
     completion): reward items, reputation, fame, faction points, cumulative stats, `complete_quest` progress,
     «Доступно новое задание». Returns the reward grants still open (retry from the journal)."""
@@ -5394,6 +5440,8 @@ async def _after_quest_completion(session: AsyncSession, character_id: int, ques
         reputation_delta = quest.reputation_reward
     if fame_points is _FROM_QUEST:
         fame_points = quest.fame_reward
+    if shadow_points is _FROM_QUEST:  # FEAT-228
+        shadow_points = crud.ending_shadow(quest, None)
     # FEAT-197: reputation in the quest giver's region (after the commit; never fails the completion)
     if rep_region_id:
         await _apply_quest_reputation(character_id, rep_region_id, cq_id, reputation_delta)
@@ -5401,6 +5449,10 @@ async def _after_quest_completion(session: AsyncSession, character_id: int, ques
     # FEAT-199: fame for the quest (after the commit, any region; 0 = none, NULL = the default)
     if fame_points != 0:
         await _apply_quest_fame(character_id, cq_id, fame_points)
+
+    # FEAT-228: «тень» for the quest / the reached ending (after the commit, any region; 0 / NULL = none)
+    if shadow_points:
+        await _apply_quest_shadow(character_id, cq_id, int(shadow_points))
 
     # FEAT-205: faction points + rank re-check (after the commit; never fails the completion)
     try:
@@ -5507,6 +5559,7 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
         await _lost_world_race(session, cq_id)
     rep_delta = crud.ending_reputation(quest, ending_stage)  # FEAT-227: the ending's value replaces the quest's
     fame_points = crud.ending_fame(quest, ending_stage)
+    shadow_points = crud.ending_shadow(quest, ending_stage)  # FEAT-228
 
     row_anchor = await crud.row_anchor_location(session, cq_id, quest)  # FEAT-223 D15 (the leader's, on every row)
     reward_location = await _quest_reward_location(session, quest, row_anchor)
@@ -5538,7 +5591,8 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
         awarded_exp = crud.multiply_xp(total_exp, multiplier) if total_exp > 0 else total_exp
         await crud.save_reward_choice(
             session, p_cq, int(chosen_option["id"]) if chosen_option else None,
-            crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending))
+            crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending,
+                                       shadow=shadow_points))
         if total_exp > 0:
             awarded_exp = await crud.add_experience(session, p_char, total_exp, xp_multiplier=multiplier,
                                                     commit=False)
@@ -5553,7 +5607,7 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
     for p in payouts:
         pending = await _after_quest_completion(
             session, p["character_id"], quest, quest_id, p["cq_id"], total_currency, bool(reward_item_list),
-            p["rep_region_id"], reputation_delta=rep_delta, fame_points=fame_points)
+            p["rep_region_id"], reputation_delta=rep_delta, fame_points=fame_points, shadow_points=shadow_points)
         if p["character_id"] == int(character_id):
             own_pending = pending
     party_rewards = [{"character_id": p["character_id"], "name": names.get(p["character_id"]),
@@ -5572,6 +5626,7 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
         "chosen_option": chosen_option,
         "ending": ending,
         "party_rewards": party_rewards,
+        "reward_shadow": shadow_points,  # FEAT-228
     }
 
 

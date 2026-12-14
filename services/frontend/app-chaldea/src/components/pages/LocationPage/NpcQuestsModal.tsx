@@ -5,7 +5,7 @@ import { BASE_URL } from '../../../api/api';
 import { apiErrorMessage } from '../../../api/errors';
 import { useAppSelector } from '../../../redux/store';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
-import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
+import QuestRewardChips, { QuestShadowChip } from '../../CommonComponents/QuestRewardChips';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import useQuestTurnIn from '../../ProfilePage/QuestsTab/useQuestTurnIn';
 import { AlertTriangle, Hourglass, Lock, RotateCcw, Users, XCircle } from 'lucide-react';
@@ -65,6 +65,8 @@ interface Quest {
   fail_conditions?: QuestFailConditionView[];
   /** FEAT-227: a world quest — the first to turn it in wins */
   is_world?: boolean;
+  /** FEAT-228: the quest-level «тень» (an ending's own value stays a surprise) */
+  reward_shadow?: number;
 }
 
 /** Small info chip of a quest card (FEAT-221) */
@@ -408,6 +410,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                     <span className="text-white/80">{ri.item_name || `Предмет #${ri.item_id}`} x{ri.quantity}</span>
                   </span>
                 ))}
+                <QuestShadowChip amount={quest.reward_shadow ?? 0} />
               </div>
 
               {/* FEAT-219: reward variants */}

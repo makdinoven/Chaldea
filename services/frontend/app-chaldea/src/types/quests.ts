@@ -179,6 +179,8 @@ export interface CompletedQuestRewards {
   exp: number;
   items: RewardOptionItem[];
   option: { id: number; title: string | null } | null;
+  /** FEAT-228: «тень» the completion gave (0 / absent = none) */
+  shadow?: number;
 }
 
 export interface CompletedQuest extends QuestFoundSourceInfo, QuestGmInfo {
@@ -364,6 +366,8 @@ export interface QuestStage {
   /** FEAT-227: ending only — replaces the quest's reputation / fame for this ending (null = the quest value) */
   reward_reputation?: number | null;
   reward_fame?: number | null;
+  /** FEAT-228: ending only — replaces the quest's «тень» for this ending (null = the quest value, 0 = none) */
+  reward_shadow?: number | null;
 }
 
 /** Admin save shape of a stage (`QuestStageWrite`); no id = a new stage */
@@ -384,11 +388,15 @@ export interface QuestStageWrite {
   /** FEAT-227: ending only; null = the quest value */
   reward_reputation: number | null;
   reward_fame: number | null;
+  /** FEAT-228: ending only; null = the quest value */
+  reward_shadow: number | null;
 }
 
 /** FEAT-227: per-ending limits (`schemas`: reputation −2000..2000, fame 0..1000) */
 export const ENDING_REPUTATION_LIMIT = 2000;
 export const ENDING_FAME_MAX = 1000;
+/** FEAT-228: per-ending «тень» (`schemas.SHADOW_REWARD_LIMIT`), 0..1000 */
+export const ENDING_SHADOW_MAX = 1000;
 
 /** Condition kinds of a dialogue option (all-of; each may be negated with `not`) */
 export type DialogueConditionKind =
@@ -534,6 +542,8 @@ export interface QuestEnding {
   /** FEAT-227: the ending's own reputation / fame (history; absent = the quest values) */
   reputation?: number | null;
   fame?: number | null;
+  /** FEAT-228: the ending's own «тень» (absent = the quest value) */
+  shadow?: number | null;
 }
 
 /**
@@ -842,6 +852,8 @@ export interface QuestCard {
   fail_conditions: QuestFailConditionView[];
   /** FEAT-227: a world quest — the first to turn it in wins */
   is_world?: boolean;
+  /** FEAT-228: the quest-level «тень» (an ending's own value stays a surprise) */
+  reward_shadow?: number;
 }
 
 /**

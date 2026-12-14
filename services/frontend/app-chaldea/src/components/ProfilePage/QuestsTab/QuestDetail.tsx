@@ -8,7 +8,7 @@ import { useState } from 'react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, Check, ChevronDown, Coins, Crown, Feather, Flag, GitFork, MapPin, MessageCircle, Scroll, Star, Users, X } from 'lucide-react';
-import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
+import QuestRewardChips, { QuestShadowChip } from '../../CommonComponents/QuestRewardChips';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import SectionHeader from '../shared/SectionHeader';
 import GoldIconFrame from '../shared/GoldIconFrame';
@@ -66,8 +66,9 @@ const QuestDetail = ({
   const typeLabel = QUEST_TYPE_LABELS[quest.quest_type] ?? quest.quest_type;
   const typeBadge = QUEST_TYPE_BADGES[quest.quest_type] ?? 'text-white/70 bg-white/10';
   const busy = completing || abandoning;
+  const shadow = quest.reward_shadow ?? 0; // FEAT-228
   const hasRewards =
-    quest.reward_currency > 0 || quest.reward_exp > 0 || (quest.reward_items?.length ?? 0) > 0;
+    quest.reward_currency > 0 || quest.reward_exp > 0 || (quest.reward_items?.length ?? 0) > 0 || shadow > 0;
   // FEAT-218 (R5): collect items leave the bag on turn-in
   const takesItems = quest.objectives.some((o) => BAG_COUNTED_TYPES.has(o.objective_type));
   // FEAT-219: NPC-mode quests are handed in at that NPC (in the dialogue / on its quest board)
@@ -450,6 +451,7 @@ const QuestDetail = ({
                   </span>
                 </span>
               ))}
+              <QuestShadowChip amount={shadow} size="md" />
             </div>
           </div>
         )}

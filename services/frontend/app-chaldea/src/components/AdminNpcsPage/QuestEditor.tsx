@@ -6,7 +6,7 @@ import useDebounce from '../../hooks/useDebounce';
 import { useCurrency } from '../../hooks/useCurrency';
 import ReputationTierSelect from '../Admin/ReputationPage/ReputationTierSelect';
 import { DEFAULT_QUEST_REPUTATION } from '../../api/reputationAdmin';
-import { QUEST_FAME_REWARD_DEFAULT, QUEST_FAME_REWARD_MAX } from '../../api/shadowAdmin';
+import { QUEST_FAME_REWARD_DEFAULT, QUEST_FAME_REWARD_MAX, QUEST_SHADOW_REWARD_MAX } from '../../api/shadowAdmin';
 import { useFameTierOptions } from '../Admin/ReputationPage/useShadowRefs';
 import { EntityListPicker, EntityPicker } from '../Admin/DungeonsPage/editor/pickers';
 import { useFactionOptions } from '../Admin/FactionsPage/adminShared';
@@ -121,6 +121,8 @@ interface QuestFormData {
   min_reputation_tier: string | null;
   /** FEAT-199: typed text; '' = the default fame (shadow settings «за задание по умолчанию») */
   fame_reward: string;
+  /** FEAT-228: typed text; '' / 0 = no shadow («тень», the hidden infamy scale) */
+  shadow_reward: string;
   /** FEAT-199: fame tier gate code, null = none */
   min_fame_tier: string | null;
   /** FEAT-205: members-only quest of this faction (null = anyone) */
@@ -288,6 +290,7 @@ const BASE_FORM: QuestFormData = {
   reputation_reward: '',
   min_reputation_tier: null,
   fame_reward: '',
+  shadow_reward: '',
   min_fame_tier: null,
   faction_id: null,
   min_faction_rank_id: null,
@@ -782,6 +785,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
         reputation_reward: q.reputation_reward == null ? '' : String(q.reputation_reward),
         min_reputation_tier: q.min_reputation_tier ?? null,
         fame_reward: q.fame_reward == null ? '' : String(q.fame_reward),
+        shadow_reward: q.shadow_reward == null ? '' : String(q.shadow_reward),
         min_fame_tier: q.min_fame_tier ?? null,
         faction_id: q.faction_id ?? null,
         min_faction_rank_id: q.min_faction_rank_id ?? null,
@@ -1055,6 +1059,12 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
       toast.error(`Слава за задание — целое число от 0 до ${QUEST_FAME_REWARD_MAX}`);
       return;
     }
+    const shadowText = form.shadow_reward.trim();
+    const shadowReward = shadowText === '' ? null : Number(shadowText);
+    if (shadowReward !== null && (!Number.isInteger(shadowReward) || shadowReward < 0 || shadowReward > QUEST_SHADOW_REWARD_MAX)) {
+      toast.error(`Тень за задание — целое число от 0 до ${QUEST_SHADOW_REWARD_MAX}`);
+      return;
+    }
 
     for (let i = 0; i < form.objectives.length; i += 1) {
       const problem = objectiveProblem(form.objectives[i]);
@@ -1247,6 +1257,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
       reputation_reward: reputationReward,
       min_reputation_tier: form.min_reputation_tier,
       fame_reward: fameReward,
+      shadow_reward: shadowReward,
       min_fame_tier: form.min_fame_tier,
       faction_id: form.faction_id,
       min_faction_rank_id: form.faction_id ? form.min_faction_rank_id : null,
@@ -2001,6 +2012,24 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
                 className="input-underline"
               />
               <span className="text-white/40 text-xs">Пусто — значение по умолчанию; 0 — без славы</span>
+            </label>
+
+            {/* FEAT-228: shadow («тень» — the hidden infamy scale) for completing */}
+            <label className="flex flex-col gap-1">
+              <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Тень за задание</span>
+              <input
+                inputMode="numeric"
+                value={form.shadow_reward}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (UNSIGNED_INT_RE.test(v)) setForm((prev) => ({ ...prev, shadow_reward: v }));
+                }}
+                placeholder="без тени"
+                className="input-underline"
+              />
+              <span className="text-white/40 text-xs">
+                Дурная слава в подполье, 0–{QUEST_SHADOW_REWARD_MAX}; пусто или 0 — без тени
+              </span>
             </label>
           </div>
 

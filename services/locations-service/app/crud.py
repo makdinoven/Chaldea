@@ -6835,6 +6835,7 @@ def _stages_as_payload(stages: List["models.QuestStage"]) -> List[dict]:
         "reward_exp": s.reward_exp or 0, "reward_items": parse_reward_items(s.reward_items),
         "fail_conditions": _fail_list(s.fail_conditions),  # FEAT-221
         "reward_reputation": s.reward_reputation, "reward_fame": s.reward_fame,  # FEAT-227
+        "reward_shadow": s.reward_shadow,  # FEAT-228
     } for i, s in enumerate(stages)]
 
 
@@ -6874,6 +6875,7 @@ async def sync_quest_stages(session: AsyncSession, quest_id: int, existing: List
         # FEAT-227: ending only (the schema refuses them elsewhere)
         stage.reward_reputation = p.get("reward_reputation") if p.get("is_ending") else None
         stage.reward_fame = p.get("reward_fame") if p.get("is_ending") else None
+        stage.reward_shadow = p.get("reward_shadow") if p.get("is_ending") else None  # FEAT-228
         rows.append(stage)
     await session.flush()
     for idx, p in enumerate(payload):
@@ -7238,6 +7240,7 @@ async def quest_stages_view(session: AsyncSession, quest_id: int) -> List[dict]:
         "reward_exp": s.reward_exp or 0, "reward_items": _enrich_reward_list(parsed[s.id], infos),
         "fail_conditions": _fail_list(s.fail_conditions),  # FEAT-221
         "reward_reputation": s.reward_reputation, "reward_fame": s.reward_fame,  # FEAT-227
+        "reward_shadow": s.reward_shadow,  # FEAT-228
     } for s in stages]
 
 
@@ -7979,6 +7982,7 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         min_reputation_tier=data.get("min_reputation_tier"),
         min_fame_tier=data.get("min_fame_tier"),
         fame_reward=data.get("fame_reward"),
+        shadow_reward=data.get("shadow_reward"),  # FEAT-228
         faction_id=data.get("faction_id"),
         min_faction_rank_id=data.get("min_faction_rank_id"),
         faction_points_rewards=data.get("faction_points_rewards") or None,
@@ -8399,6 +8403,8 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         quest.min_fame_tier = data["min_fame_tier"]
     if "fame_reward" in data:
         quest.fame_reward = data["fame_reward"]
+    if "shadow_reward" in data:  # FEAT-228: null / 0 = no shadow
+        quest.shadow_reward = data["shadow_reward"]
     # FEAT-205: nullable, an explicit null clears
     if "faction_id" in data:
         quest.faction_id = data["faction_id"]
@@ -8705,9 +8711,9 @@ def merged_reward_items(base_items, option: Optional[dict]) -> List[dict]:
 
 
 def build_reward_snapshot(currency: int, exp: int, items: List[dict], option: Optional[dict],
-                          ending: Optional[dict] = None) -> dict:
+                          ending: Optional[dict] = None, shadow: Optional[int] = None) -> dict:
     """§3.3: what the completion really gave (the history reads it). FEAT-220: + the ending reached
-    ({stage_id, title} | None) — its bonus is already inside the totals."""
+    ({stage_id, title} | None) — its bonus is already inside the totals. FEAT-228: + `shadow` (only when > 0)."""
     snapshot = {
         "currency": int(currency),
         "exp": int(exp),
@@ -8716,6 +8722,8 @@ def build_reward_snapshot(currency: int, exp: int, items: List[dict], option: Op
     }
     if ending is not None:  # stageless snapshots keep their FEAT-219 shape
         snapshot["ending"] = ending
+    if shadow:  # FEAT-228: older snapshots / quests without shadow keep their shape
+        snapshot["shadow"] = int(shadow)
     return snapshot
 
 
@@ -8730,6 +8738,8 @@ def ending_ref(stage: Optional[dict]) -> Optional[dict]:
         ref["reputation"] = int(stage["reward_reputation"])
     if stage.get("reward_fame") is not None:
         ref["fame"] = int(stage["reward_fame"])
+    if stage.get("reward_shadow") is not None:  # FEAT-228
+        ref["shadow"] = int(stage["reward_shadow"])
     return ref
 
 
@@ -8745,6 +8755,15 @@ def ending_fame(quest, stage: Optional[dict]) -> Optional[int]:
     if stage and stage.get("is_ending") and stage.get("reward_fame") is not None:
         return int(stage["reward_fame"])
     return quest.fame_reward
+
+
+def ending_shadow(quest, stage: Optional[dict]) -> int:
+    """FEAT-228: the «тень» a turn-in gives — the ending's own value REPLACES the quest's when set (an ending
+    with 0 cancels the quest's shadow). NULL / 0 everywhere = none (there is no default, unlike fame)."""
+    if stage and stage.get("is_ending") and stage.get("reward_shadow") is not None:
+        return max(0, int(stage["reward_shadow"]))
+    value = getattr(quest, "shadow_reward", None)
+    return max(0, int(value)) if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def ending_bonus_items(stage: Optional[dict]) -> List[dict]:
@@ -8960,10 +8979,11 @@ async def get_completed_quests(session: AsyncSession, character_id: int, page: i
                 "currency": int(snap.get("currency") or 0), "exp": int(snap.get("exp") or 0),
                 "items": parse_reward_items(snap.get("items")),
                 "option": snap.get("option") if isinstance(snap.get("option"), dict) else None,
+                "shadow": int(snap.get("shadow") or 0),  # FEAT-228
             }
         else:
             rewards_by_cq[int(r[0])] = {"currency": int(r[10] or 0), "exp": int(r[11] or 0),
-                                        "items": parse_reward_items(r[12]), "option": None}
+                                        "items": parse_reward_items(r[12]), "option": None, "shadow": 0}
     infos = await get_item_infos(
         session, [it["item_id"] for rw in rewards_by_cq.values() for it in rw["items"]])
     # FEAT-220: the ending reached (snapshot first; else the stored ending stage, its title of now / of the
@@ -9157,6 +9177,8 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
             "reward_currency": q.reward_currency,
             "reward_exp": q.reward_exp,
             "reward_items": _enrich_reward_list(reward_lists[q.id], item_infos),
+            # FEAT-228: the quest-level shadow only (an ending's own value is a surprise until it is reached)
+            "reward_shadow": int(q.shadow_reward or 0),
             "objectives": [
                 {"id": o.id, "description": o.description, "objective_type": o.objective_type, "target_count": o.target_count, "sort_order": o.sort_order}
                 for o in sorted(q.objectives, key=lambda x: x.sort_order)
@@ -9809,7 +9831,7 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
                    cq.deadline_at, q.time_limit_minutes, q.fail_conditions, qs.fail_conditions,
                    cq.party_run_id, q.board_id, q.source_type, q.customer_text,
                    q.turn_in_board_id, q.place_location_id, cq.source_item_id, cq.anchor_location_id,
-                   q.is_world
+                   q.is_world, q.shadow_reward, qs.is_ending, qs.reward_shadow
             FROM character_quests cq
             JOIN quests q ON cq.quest_id = q.id
             LEFT JOIN quest_stages qs ON qs.id = cq.current_stage_id AND qs.quest_id = cq.quest_id
@@ -9870,7 +9892,17 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
         **source_extras[row[0]],
         **gm_fields[int(row[0])],
         "is_world": bool(row[26]),  # FEAT-227
+        # FEAT-228: the shadow this turn-in would give now (the reached ending's own value replaces the quest's)
+        "reward_shadow": ending_shadow(_ShadowRef(row[27]), {"is_ending": bool(row[28]), "reward_shadow": row[29]}),
     } for row in rows]
+
+
+class _ShadowRef:
+    """FEAT-228: a quest-like holder of `shadow_reward` for :func:`ending_shadow` on raw rows."""
+    __slots__ = ("shadow_reward",)
+
+    def __init__(self, shadow_reward):
+        self.shadow_reward = shadow_reward
 
 
 SOURCE_ITEM_FALLBACK_NAME = "записка"

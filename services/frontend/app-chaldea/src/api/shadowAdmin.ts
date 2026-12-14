@@ -39,6 +39,8 @@ export const RENOWN_ADJUST_MAX = 10_000;
 /** Quest `fame_reward` bounds (locations-service) and the default used when it is empty. */
 export const QUEST_FAME_REWARD_MAX = 1000;
 export const QUEST_FAME_REWARD_DEFAULT = 5;
+/** FEAT-228: quest / ending `shadow_reward` («тень» = infamy) bounds (locations-service); empty / 0 = none */
+export const QUEST_SHADOW_REWARD_MAX = 1000;
 
 export interface ShadowSettingsValues {
   witness_enabled: boolean;

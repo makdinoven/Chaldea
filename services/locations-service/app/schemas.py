@@ -1691,6 +1691,9 @@ def validate_tier_code(code: Optional[str]) -> Optional[str]:
 
 # FEAT-199: fame for completing a quest (NULL = the default, 0 = none)
 FAME_REWARD_LIMIT = 1000
+# FEAT-228: «тень» (character-service `character_renown.infamy`) for completing a quest / reaching an ending.
+# NULL / 0 = none (no default, unlike fame); positive only — the shadow never decays and is never laundered here.
+SHADOW_REWARD_LIMIT = 1000
 
 
 def validate_fame_tier_code(code: Optional[str]) -> Optional[str]:
@@ -2063,7 +2066,7 @@ class RewardOptionWrite(BaseModel):
 QUEST_STAGE_TITLE_MAX = 255
 # FEAT-227: per-ending reputation (character-service accepts ±2000) / fame (0..FAME_REWARD_LIMIT)
 ENDING_REPUTATION_LIMIT = 2000
-MSG_ENDING_REP_ONLY = "Репутация/слава концовки задаётся только у концовки"
+MSG_ENDING_REP_ONLY = "Репутация/слава/тень концовки задаётся только у концовки"
 QUEST_STAGE_ENDING_TITLE_MAX = 100
 
 
@@ -2084,6 +2087,7 @@ class QuestStageWrite(BaseModel):
     # FEAT-227: ending only — reputation / fame of this ending, REPLACING the quest's values (null = the quest's)
     reward_reputation: Optional[conint(ge=-ENDING_REPUTATION_LIMIT, le=ENDING_REPUTATION_LIMIT)] = None
     reward_fame: Optional[conint(ge=0, le=FAME_REWARD_LIMIT)] = None
+    reward_shadow: Optional[conint(ge=0, le=SHADOW_REWARD_LIMIT)] = None  # FEAT-228 (same override rule)
 
     _fail_count = validator("fail_conditions", pre=True, allow_reuse=True)(_fail_conditions_count)
     _fail_plain = validator("fail_conditions", allow_reuse=True)(_fail_conditions_plain)
@@ -2114,7 +2118,8 @@ class QuestStageWrite(BaseModel):
         if not values.get("is_ending"):
             if values.get("reward_currency") or values.get("reward_exp") or values.get("reward_items"):
                 raise ValueError("Награда концовки задаётся только у этапа-концовки")
-            if values.get("reward_reputation") is not None or values.get("reward_fame") is not None:
+            if values.get("reward_reputation") is not None or values.get("reward_fame") is not None \
+                    or values.get("reward_shadow") is not None:  # FEAT-228
                 raise ValueError(MSG_ENDING_REP_ONLY)  # FEAT-227
             values["ending_title"] = None  # fork / normal (decided by the objectives) is checked on save
         elif values.get("next_stage_index") is not None:
@@ -2229,6 +2234,7 @@ class QuestCreate(BaseModel):
     min_reputation_tier: Optional[str] = None
     min_fame_tier: Optional[str] = None
     fame_reward: Optional[int] = Field(None, ge=0, le=FAME_REWARD_LIMIT)
+    shadow_reward: Optional[int] = Field(None, ge=0, le=SHADOW_REWARD_LIMIT)  # FEAT-228: NULL / 0 = none
     # FEAT-205: faction quest, the rank needed, faction points for completing (existence checked in crud)
     faction_id: Optional[int] = Field(None, ge=1)
     min_faction_rank_id: Optional[int] = Field(None, ge=1)
@@ -2309,6 +2315,7 @@ class QuestUpdate(BaseModel):
     min_reputation_tier: Optional[str] = None
     min_fame_tier: Optional[str] = None
     fame_reward: Optional[int] = Field(None, ge=0, le=FAME_REWARD_LIMIT)
+    shadow_reward: Optional[int] = Field(None, ge=0, le=SHADOW_REWARD_LIMIT)  # FEAT-228: NULL / 0 = none
     # FEAT-205: faction quest, the rank needed, faction points for completing (existence checked in crud)
     faction_id: Optional[int] = Field(None, ge=1)
     min_faction_rank_id: Optional[int] = Field(None, ge=1)
@@ -2398,6 +2405,7 @@ class QuestRead(BaseModel):
     min_reputation_tier: Optional[str] = None
     min_fame_tier: Optional[str] = None
     fame_reward: Optional[int] = None
+    shadow_reward: Optional[int] = None  # FEAT-228
     faction_id: Optional[int] = None
     min_faction_rank_id: Optional[int] = None
     faction_points_rewards: Optional[List[dict]] = None
@@ -2778,6 +2786,7 @@ class QuestStageRead(BaseModel):
     fail_conditions: Optional[List[dict]] = None  # FEAT-221
     reward_reputation: Optional[int] = None  # FEAT-227 (ending only; null = the quest's value)
     reward_fame: Optional[int] = None
+    reward_shadow: Optional[int] = None  # FEAT-228
 
 
 QuestRead.update_forward_refs(RewardOptionRead=RewardOptionRead, QuestStageRead=QuestStageRead,
@@ -2891,6 +2900,7 @@ class QuestEndingRead(BaseModel):
     title: Optional[str] = None
     reputation: Optional[int] = None
     fame: Optional[int] = None
+    shadow: Optional[int] = None  # FEAT-228
 
 
 class QuestCurrentStageRead(BaseModel):
@@ -3005,6 +3015,7 @@ class ActiveQuestRead(BaseModel):
     gm_signature: Optional[str] = None
     gm_message: Optional[str] = None
     is_world: bool = False  # FEAT-227: «Мировое событие»
+    reward_shadow: int = 0  # FEAT-228: «Тень +N» this turn-in gives now (the reached ending's value wins)
 
     class Config:
         orm_mode = True
@@ -3031,6 +3042,7 @@ class QuestCompleteResponse(BaseModel):
     ending: Optional[QuestEndingRead] = None  # FEAT-220: the ending reached (bonus already in the totals)
     # FEAT-221 §3.4.5: a party quest — what every rewarded participant got (the caller included); [] = solo
     party_rewards: List[QuestPartyRewardRead] = []
+    reward_shadow: int = 0  # FEAT-228: the shadow sent to character-service (0 = none)
 
 
 # -------------------------------
@@ -3073,6 +3085,7 @@ class CompletedQuestRewards(BaseModel):
     exp: int = 0
     items: List[QuestRewardItemRead] = []
     option: Optional[CompletedQuestOption] = None
+    shadow: int = 0  # FEAT-228 (from the reward snapshot)
 
 
 class CompletedQuestStageRead(BaseModel):
@@ -3300,6 +3313,7 @@ class QuestAvailableRead(BaseModel):
     is_party: bool = False
     fail_conditions: List[QuestFailConditionRead] = []
     is_world: bool = False  # FEAT-227: «Мировое событие» — the first who turns it in wins
+    reward_shadow: int = 0  # FEAT-228: the quest-level shadow (endings' own values are not revealed)
 
 
 # -------------------------------

@@ -234,12 +234,12 @@ class TestCompletion:
         cq = await _to_fork(db)
         await db.execute(text("UPDATE character_quests SET current_stage_id = :s WHERE id = :c"),
                          {"s": S_PROFIT, "c": cq})
-        await db.execute(text("UPDATE character_quest_stages SET completed_at = '2026-12-14 10:00:00' "
+        await db.execute(text("UPDATE character_quest_stages SET completed_at = '2099-01-01 10:00:00' "
                               "WHERE character_quest_id = :c"), {"c": cq})
         await db.execute(text(
             "INSERT INTO character_quest_stages (character_quest_id, stage_id, stage_title, via, choice_text, "
             "npc_id, entered_at) VALUES (:c, :s, 'Выгода', 'dialogue', 'Хочу продать амулет', :n, "
-            "'2026-12-14 10:00:01')"), {"c": cq, "s": S_PROFIT, "n": NPC})
+            "'2099-01-01 10:00:01')"), {"c": cq, "s": S_PROFIT, "n": NPC})
         await db.commit()
         await turn_in(db, Q)
         page = await crud.get_completed_quests(db, CHAR)

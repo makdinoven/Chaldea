@@ -551,6 +551,7 @@ character-service), ответ содержит `law_slipped: true` (иначе 
 - `battle-service:8010` -> POST `/battles/internal/party/leave-on-move` (+ `X-Internal-Token` с FEAT-170; три места: обычное перемещение, быстрое перемещение и `POST /locations/internal/character-left-location`). Предбоевой отряд привязан к локации, уход из неё выводит персонажа из отряда (уход лидера распускает отряд). Все три вызова best-effort (два `except: pass`, третий пишет WARNING и ставит `party_pruned=False`) — потеря заголовка молча оставила бы «призрака» в отряде
 - `character-service:8005` -> POST `/characters/internal/reputation/apply` (+ `X-Internal-Token`, FEAT-197) — репутация за выполненное задание после коммита, 2 попытки, ключ `quest_reward:cq:{id}`; провал только логируется (см. «Региональная репутация»)
 - `character-service:8005` -> POST `/characters/internal/fame/apply` (+ `X-Internal-Token`, FEAT-199) — слава за выполненное задание после коммита, 2 попытки, ключ `fame:quest:cq:{id}`; провал только логируется (см. «Слава»)
+- `character-service:8005` -> POST `/characters/internal/infamy/apply` (+ `X-Internal-Token`, FEAT-228) — тень за задание / концовку после коммита, 2 попытки, ключ `infamy:quest:cq:{id}`; провал только логируется (см. «Тень за задание»)
 - `battle-pass-service:8012` -> POST `/battle-pass/internal/track-event` (+ `X-Internal-Token` с FEAT-170; два места: обычное и быстрое перемещение, событие `location_visit`). Fire-and-forget под `except: pass` — без заголовка прогресс боевого пропуска встал бы молча
 
 ### Книги опыта (FEAT-168 #6)
@@ -2439,3 +2440,25 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
   (`get_admin_user`, новые сверху). `QuestRead`/`QuestListItem` + `is_world`, `world_state`, `take_conditions`.
   Игроку: `is_world` в карточках, журнале, выполненных и проваленных.
 - **Тесты**: `app/tests/test_world_quests.py`.
+
+## Тень за задание (FEAT-228, миграция 073)
+
+- **Схема (`073_quest_shadow`, revises `072_world_quests`)**: `quests.shadow_reward` INT NULL (NULL / 0 = без тени,
+  значения по умолчанию нет) и `quest_stages.reward_shadow` INT NULL (только у концовок; NULL = как у задания,
+  0 = у этой концовки тени нет). Откат удаляет обе колонки.
+- **Что это**: «тень» = скрытая шкала `character_renown.infamy` в character-service (FEAT-199, «Слухи в подполье»):
+  одна на персонажа (не по краю), ≥ 0, не убывает. Задание её только прибавляет (0…1000, `SHADOW_REWARD_LIMIT`);
+  отрицательной тени нет.
+- **Схемы**: `QuestCreate` / `QuestUpdate` / `QuestRead` + `shadow_reward` (0…1000, null в PUT очищает);
+  `QuestStageWrite` / `QuestStageRead` + `reward_shadow` (0…1000; не у концовки → 422 «Репутация/слава/тень концовки
+  задаётся только у концовки»). Игроку: `reward_shadow` в карточке задания (`_quest_cards` — только значение задания,
+  своё значение концовки заранее не раскрывается), в журнале (`ActiveQuestRead.reward_shadow` — значение достигнутой
+  концовки, иначе задания), в ответе сдачи (`QuestCompleteResponse.reward_shadow`), в концовке (`ending.shadow`, если
+  концовка задаёт своё) и в истории (`rewards.shadow` из `reward_snapshot.shadow`, ключ пишется только при > 0).
+- **Начисление** (`crud.ending_shadow` + `main._apply_quest_shadow`): значение концовки ЗАМЕНЯЕТ значение задания (как
+  репутация/слава FEAT-227). После коммита завершения, независимо от региона, у отряда — каждому участнику: `POST
+  {CHARACTER_SERVICE_URL}/characters/internal/infamy/apply` с `X-Internal-Token`, тело `{character_id, points,
+  idempotency_key: "infamy:quest:cq:{character_quest_id}", ref_id}`; при 0 вызова нет. Таймаут 5 с, 2 попытки
+  (сеть / 5xx повторяется тем же ключом, 4xx — нет); провал только логируется, сдача не падает.
+- **Тесты**: `app/tests/test_quest_shadow.py`.
+

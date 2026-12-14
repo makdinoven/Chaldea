@@ -73,6 +73,8 @@ export const announceTurnIn = (result: QuestCompleteResult): void => {
   // FEAT-220: the ending reached (its bonus is already in the paid totals)
   if (result.ending?.title && !base.includes(result.ending.title)) parts.push(`Концовка: «${result.ending.title}».`);
   if (chosen) parts.push(`Выбрано: «${chosen}»`);
+  // FEAT-228: the shadow grows (the hidden infamy scale — only the owner ever sees it)
+  if ((result.reward_shadow ?? 0) > 0) parts.push(`Тень +${result.reward_shadow}.`);
   // FEAT-221: a party quest — every participant got the full reward
   const party = result.party_rewards ?? [];
   if (party.length > 1) {

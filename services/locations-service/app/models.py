@@ -576,6 +576,8 @@ class Quest(Base):
     # (NULL = character-service default `shadow_settings.fame_quest_default`; 0 = none)
     min_fame_tier = Column(String(20), nullable=True)
     fame_reward = Column(Integer, nullable=True)
+    # FEAT-228: «тень» (character-service `character_renown.infamy`) for completing; NULL / 0 = none
+    shadow_reward = Column(Integer, nullable=True)
     # FEAT-205: faction quest (members only; character-service `factions.id`, no FK), the faction rank needed
     # to take it, and faction points for completing ([{faction_id, points}], paid by character-service)
     faction_id = Column(Integer, nullable=True)  # index ix_quests_faction (migration 058)
@@ -658,6 +660,7 @@ class QuestStage(Base):
     # FEAT-227: ending only — reputation / fame of this ending, REPLACING the quest's values (NULL = the quest's)
     reward_reputation = Column(Integer, nullable=True)
     reward_fame = Column(Integer, nullable=True)
+    reward_shadow = Column(Integer, nullable=True)  # FEAT-228: same override rule (0 = no shadow for this ending)
 
     quest = relationship("Quest", back_populates="stages")
 

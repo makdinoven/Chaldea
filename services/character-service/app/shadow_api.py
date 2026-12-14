@@ -13,6 +13,7 @@ Admin (no new permissions — reputation:read / manage / settings):
     POST    /characters/admin/shadow/characters/{id}/renown-adjust (reputation:manage)
 Internal (X-Internal-Token; nginx answers 403 on /characters/internal/ from outside):
     POST /characters/internal/fame/apply                         (quest completion in locations-service)
+    POST /characters/internal/infamy/apply                       (FEAT-228: quest «тень», locations-service)
 
 Notifications are published after the commit (sync pika in the threadpool).
 """
@@ -181,6 +182,29 @@ async def post_internal_fame(body: schemas.FameApplyIn, db: Session = Depends(ge
         raise
     if result.change is not None:
         await run_in_threadpool(renown_crud.publish_fame_changes, [result.change])
+    applied = not result.duplicate and not result.skipped
+    return {"applied": applied, "duplicate": result.duplicate, "tier_changed": result.change is not None}
+
+
+@router.post("/internal/infamy/apply", response_model=schemas.FameApplyOut)
+def post_internal_infamy(body: schemas.InfamyApplyIn, db: Session = Depends(get_db),
+                         _: None = Depends(verify_internal_token)):
+    """FEAT-228: «тень» (infamy) of a completed quest (locations-service, after its commit). Retry-safe by
+    ``idempotency_key`` (``infamy:quest:cq:{id}``). Silent like every infamy change (FEAT-199 Q3)."""
+    if db.execute(text("SELECT 1 FROM characters WHERE id = :c"), {"c": body.character_id}).first() is None:
+        raise HTTPException(status_code=404, detail=law_crud.MSG_CHARACTER_NOT_FOUND)
+
+    def action():
+        return renown_crud.add_renown(db, character_id=body.character_id, scale=sc.SCALE_INFAMY,
+                                      delta=int(body.points), source=sc.SOURCE_QUEST,
+                                      event_key=body.idempotency_key, ref_id=body.ref_id)
+
+    try:
+        result = _write(db, action)
+    except HTTPException as exc:
+        if exc.status_code == 409:                  # concurrent duplicate on the UNIQUE key
+            return {"applied": False, "duplicate": True, "tier_changed": False}
+        raise
     applied = not result.duplicate and not result.skipped
     return {"applied": applied, "duplicate": result.duplicate, "tier_changed": result.change is not None}
 

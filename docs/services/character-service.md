@@ -2344,6 +2344,13 @@ Internal: `POST /characters/internal/fame/apply` (`X-Internal-Token`; nginx 403 
 tier_changed}`; 404 неизвестный персонаж; NPC → `applied=false`; гонка на UNIQUE → `duplicate=true`. Вызывающий —
 locations-service при завершении задания. Рост ступени публикуется после коммита.
 
+Internal (FEAT-228): `POST /characters/internal/infamy/apply` (`X-Internal-Token`; nginx 403 снаружи) — тень
+(`character_renown.infamy`) за задание / концовку: `{character_id ≥ 1, points: 1…1000, idempotency_key ≤ 191, ref_id?}`
+→ `{applied, duplicate, tier_changed}`; `renown_log` источник `quest`, шкала `infamy`; повтор с тем же ключом
+(`infamy:quest:cq:{id}`) → `duplicate=true`, ничего не добавляет; 404 неизвестный персонаж; NPC → `applied=false`;
+0 / отрицательное → 422 (тень заданием не уменьшается). Без уведомлений (смена ступени дурной славы молчит, как и
+у преступлений). Вызывающий — locations-service при завершении задания.
+
 ### Уведомления (`law_notify`, после коммита, best effort)
 | ws_type | Категория | Текст |
 |---|---|---|

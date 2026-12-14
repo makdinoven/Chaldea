@@ -1,6 +1,7 @@
 // FEAT-219 — reward chips of a quest (gold / XP / items), shared by the reward choice
 // modal, the NPC turn-in block and the «Выполненные» history.
-import { Coins, Star } from 'lucide-react';
+// FEAT-228 — + «Тень +N» (the hidden infamy scale) in a neutral, dark chip.
+import { Coins, Moon, Star } from 'lucide-react';
 import GoldIconFrame from '../ProfilePage/shared/GoldIconFrame';
 
 export interface QuestRewardChipItem {
@@ -14,6 +15,8 @@ interface QuestRewardChipsProps {
   currency?: number;
   exp?: number;
   items?: QuestRewardChipItem[] | null;
+  /** FEAT-228: «тень» the quest gives (0 = none) */
+  shadow?: number;
   /** Text when there is nothing to show (omit to render nothing) */
   emptyText?: string;
   className?: string;
@@ -21,9 +24,41 @@ interface QuestRewardChipsProps {
 
 const itemName = (ri: QuestRewardChipItem): string => ri.item_name || `Предмет #${ri.item_id}`;
 
-const QuestRewardChips = ({ currency = 0, exp = 0, items, emptyText, className = '' }: QuestRewardChipsProps) => {
+interface QuestShadowChipProps {
+  amount: number;
+  /** `md` matches the larger journal chips */
+  size?: 'sm' | 'md';
+}
+
+/** FEAT-228: «Тень +N» — neutral and dark on purpose: it is notoriety in the underworld, not a prize. */
+export const QuestShadowChip = ({ amount, size = 'sm' }: QuestShadowChipProps) => {
+  if (amount <= 0) return null;
+  const md = size === 'md';
+  return (
+    <span
+      className={`flex items-center rounded-[10px] border border-white/15 bg-white/[0.03] ${
+        md ? 'gap-2 px-3 py-2' : 'gap-1.5 px-2.5 py-1.5'
+      }`}
+      title="Дурная слава в подполье растёт"
+    >
+      <Moon size={md ? 14 : 13} strokeWidth={1.6} className="text-white/55 shrink-0" />
+      <span className={`font-medium text-white/70 ${md ? 'text-[13px]' : 'text-xs'}`}>
+        Тень <span className="font-mono tabular-nums">+{amount}</span>
+      </span>
+    </span>
+  );
+};
+
+const QuestRewardChips = ({
+  currency = 0,
+  exp = 0,
+  items,
+  shadow = 0,
+  emptyText,
+  className = '',
+}: QuestRewardChipsProps) => {
   const list = items ?? [];
-  if (currency <= 0 && exp <= 0 && list.length === 0) {
+  if (currency <= 0 && exp <= 0 && list.length === 0 && shadow <= 0) {
     return emptyText ? <span className={`text-xs text-white/40 ${className}`}>{emptyText}</span> : null;
   }
   return (
@@ -58,6 +93,7 @@ const QuestRewardChips = ({ currency = 0, exp = 0, items, emptyText, className =
           </span>
         </span>
       ))}
+      <QuestShadowChip amount={shadow} />
     </div>
   );
 };
