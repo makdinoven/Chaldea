@@ -455,7 +455,7 @@ async def sweep_once(session_factory=None, now: Optional[datetime] = None) -> Li
     ``fail_checked_at`` first, stamped), (3) party membership sync of up to 200 active runs (oldest
     ``checked_at`` first, stamped), (4) FEAT-227 world: holders of closed world quests -> ``world_closed``, the
     dead-unique-target rule (killers progress, the rest ``target_gone``), then the reconciliation of deaths /
-    resets without their chronicle entry. Each step its own
+    resets without their chronicle entry, (5) FEAT-231 staff alerts still pending. Each step its own
     commit, notifications after it; a failing step is logged and the next one still runs. Returns the
     failures of the pass."""
     import quest_notify  # lazy: quest_notify -> crud -> this module
@@ -493,6 +493,12 @@ async def sweep_once(session_factory=None, now: Optional[datetime] = None) -> Li
     if failures:
         all_failures += failures
         await quest_notify.notify_failures(failures)
+    # FEAT-231: staff alerts about world events a lost call left pending (own sessions; never raises)
+    try:
+        import world_alerts  # lazy: world_alerts -> region_quests -> quest_world -> this module
+        await world_alerts.sweep_step(session_factory, now=now)
+    except Exception:
+        logger.exception("Quest sweep step 'world alerts' failed")
     return all_failures
 
 

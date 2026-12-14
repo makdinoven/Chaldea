@@ -47,6 +47,7 @@ import AdminModerationPage from "../AdminModerationPage/AdminModerationPage";
 import AdminNpcsPage from "../AdminNpcsPage/AdminNpcsPage";
 import AdminPersonalQuestsPage from "../Admin/PersonalQuestsPage/AdminPersonalQuestsPage";
 import AdminWorldPage from "../Admin/WorldPage/AdminWorldPage";
+import AdminRegionQuestsPage from "../Admin/RegionQuestsPage/AdminRegionQuestsPage";
 import { WORLD_PAGE_MIN_ROLE, WORLD_PAGE_PERMISSIONS } from "../../api/world";
 import AdminMobTemplates from "../Admin/MobsPage/AdminMobTemplates";
 import AdminLevelsPage from "../Admin/LevelsPage/AdminLevelsPage";
@@ -306,6 +307,12 @@ const App = () => {
             <Route path="admin/world" element={
               <ProtectedRoute requiredRole={WORLD_PAGE_MIN_ROLE} requiredPermissions={WORLD_PAGE_PERMISSIONS}>
                 <AdminWorldPage />
+              </ProtectedRoute>
+            } />
+            {/* FEAT-231: region quest map, «Требует внимания» */}
+            <Route path="admin/region-quests" element={
+              <ProtectedRoute requiredPermission="quests:monitor">
+                <AdminRegionQuestsPage />
               </ProtectedRoute>
             } />
             <Route path="admin/levels" element={

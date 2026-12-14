@@ -100,10 +100,11 @@ user-service/
 | `0033_reputation_permissions` (FEAT-197) | `reputation:read` (просмотр репутации и журнала), `reputation:manage` (ручное изменение с причиной), `reputation:settings` (ступени, веса действий, роли NPC) | `read`, `manage` | — |
 | `0036_quest_progress_perm` (FEAT-218) | `quests:progress` (просмотр держателей задания, ручная отметка особых целей, перевод на этап, провал) | `progress` | — |
 | `0037_quest_assign_perm` (FEAT-224) | `quests:assign` (выдача заданий выбранным персонажам — предложением или сразу в журнал, журнал выдач, отзыв предложения, поиск персонажей для выбора) | `assign` | — |
+| `0038_quest_monitor_perm` (FEAT-231) | `quests:monitor` (страница «Квесты краёв»: карта заданий края, «Требует внимания» с отметками, заметки к заданиям) | `monitor` | — |
 
 `reputation:settings` — только админ (решение A3). Потребитель — админ-API репутации character-service (`/characters/admin/reputation/*`). Тест: явная секция репутации в `tests/test_rbac_permissions.py` (счётчики обновлены вручную, см. CLAUDE.md §10.13).
 
-`quests:progress` и `quests:assign` проверяет locations-service (`require_permission`) на админ-маршрутах заданий; CRUD самих заданий по-прежнему `get_admin_user`. Тесты: секции `TestQuestProgressPermission` и `TestQuestAssignPermission` в `tests/test_rbac_permissions.py` — у каждой своя фикстура, обе гоняют настоящий код миграции на SQLite (повторный upgrade, достройка недостающей выдачи, downgrade → upgrade).
+`quests:progress`, `quests:assign` и `quests:monitor` проверяет locations-service (`require_permission`) на админ-маршрутах заданий; CRUD самих заданий по-прежнему `get_admin_user`. Тесты: секции `TestQuestProgressPermission`, `TestQuestAssignPermission` и `TestQuestMonitorPermission` в `tests/test_rbac_permissions.py` — у каждой своя фикстура, все гоняют настоящий код миграции на SQLite (повторный upgrade, достройка недостающей выдачи, downgrade → upgrade).
 
 ## Приватность (миграция 0030)
 

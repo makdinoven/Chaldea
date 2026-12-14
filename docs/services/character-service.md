@@ -90,6 +90,7 @@ PUT заменяет таблицу целиком (уровни подряд с
 | POST | `/characters/requests/{id}/approve` | `characters:approve` | Одобрить заявку (полный workflow, см. ниже) |
 | POST | `/characters/requests/{id}/reject` | `characters:approve` | Отклонить заявку. Тело `{"reason": "..."}` необязательно, ≤1000 символов (иначе **400** с русским текстом, не 422). Отклонить можно только `pending` — иначе **409**. Публикует уведомление игроку |
 | GET | `/characters/moderation-requests` | админ | Все заявки на модерации (без пагинации) |
+| GET | `/characters/moderation-requests/count` | `characters:approve` | FEAT-232: `{pending}` — число заявок (создание и присвоение) в статусе `pending`, счётчик плитки «Заявки» |
 
 ### Управление персонажами
 | Метод | Путь | Описание |

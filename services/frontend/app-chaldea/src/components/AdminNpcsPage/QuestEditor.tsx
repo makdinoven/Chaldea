@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { BASE_URL } from '../../api/api';
@@ -291,6 +291,8 @@ interface QuestEditorProps {
   embedded?: boolean;
   /** FEAT-208: reports an open quest form with unsaved changes */
   onDirtyChange?: (dirty: boolean) => void;
+  /** FEAT-231: open this quest's form right away (the «Квесты краёв» page edits one quest of the source) */
+  initialQuestId?: number;
 }
 
 const BASE_FORM: QuestFormData = {
@@ -617,7 +619,7 @@ const describeQuestLoc = (stages: StageForm[]) => (loc: (string | number)[]): st
 
 /* ── Component ── */
 
-const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: QuestEditorProps) => {
+const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initialQuestId }: QuestEditorProps) => {
   const sourceId = sourceKey(source);
   const { forms } = useCurrency();
   const permissions = useAppSelector(selectPermissions);
@@ -868,6 +870,16 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange }: Quest
       toast.error(apiErrorMessage(e, 'Не удалось загрузить данные квеста'));
     }
   };
+
+  // FEAT-231: opened for one quest — its form, once per quest id
+  const openedInitialRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!initialQuestId || openedInitialRef.current === initialQuestId) return;
+    openedInitialRef.current = initialQuestId;
+    void openEditForm(initialQuestId);
+    // openEditForm is recreated every render; the quest id is what matters
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialQuestId]);
 
   const handleDeleteQuest = async (questId: number) => {
     if (!window.confirm('Удалить квест? Это действие нельзя отменить.')) return;

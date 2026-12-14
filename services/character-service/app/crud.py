@@ -1016,6 +1016,21 @@ def get_moderation_requests(db: Session):
         raise
 
 
+def count_pending_moderation_requests(db: Session) -> int:
+    """FEAT-232: how many character requests (creation and claims) await moderation — the admin tile counter.
+
+    A single COUNT instead of loading every request with its joins, as the admin page used to do.
+    """
+    from sqlalchemy import func as sa_func
+
+    return int(
+        db.query(sa_func.count(CharacterRequest.id))
+        .filter(CharacterRequest.status == "pending")
+        .scalar()
+        or 0
+    )
+
+
 # Функция для создания титула
 def create_title(db: Session, name: str, description: str = None):
     """

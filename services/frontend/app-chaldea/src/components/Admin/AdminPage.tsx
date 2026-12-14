@@ -1,152 +1,311 @@
-import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
-import axios from 'axios';
-import { useAppDispatch, useAppSelector } from '../../redux/store';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import toast from 'react-hot-toast';
+import { useAppSelector } from '../../redux/store';
 import { selectPermissions, selectRole } from '../../redux/slices/userSlice';
-import { fetchAdminOpenCount, selectAdminOpenCount } from '../../redux/slices/ticketSlice';
-import { hasAnyPermission, hasModuleAccess, hasPermission } from '../../utils/permissions';
-import { WORLD_PAGE_PERMISSIONS } from '../../api/world';
-import { BASE_URL_DEFAULT } from '../../api/api';
+import { ADMIN_GROUPS, ADMIN_SECTIONS, isSectionVisible } from './adminPanel/adminSections';
+import type { AdminSection } from './adminPanel/adminSections';
+import { searchSections } from './adminPanel/adminSearch';
+import {
+  effectiveView,
+  emptyPrefs,
+  loadPrefs,
+  setView,
+  toggleCollapsed,
+  toggleFavorite,
+  updatePrefs,
+} from './adminPanel/adminPrefs';
+import type { AdminPrefs, AdminView } from './adminPanel/adminPrefs';
+import { useAdminCounters } from './adminPanel/useAdminCounters';
+import type { AdminCounters } from './adminPanel/useAdminCounters';
+import AdminSectionCard, { CounterBadge } from './adminPanel/AdminSectionCard';
 
-interface AdminSection {
-  label: string;
-  path: string;
-  description: string;
-  module: string;
-  /** A single permission the route needs (stricter than any permission of the module) */
-  permission?: string;
-  /** FEAT-227: any of these permissions, and the role must be admin / moderator (the route's own check) */
-  anyPermissions?: string[];
-  staffOnly?: boolean;
+/** Below Tailwind's `sm` the compact list is the default view. */
+const NARROW_SCREEN_QUERY = '(max-width: 639px)';
+
+const useIsNarrowScreen = (): boolean => {
+  const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_SCREEN_QUERY).matches);
+  useEffect(() => {
+    const media = window.matchMedia(NARROW_SCREEN_QUERY);
+    const onChange = (e: MediaQueryListEvent) => setNarrow(e.matches);
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
+  return narrow;
+};
+
+const isTypingTarget = (target: EventTarget | null): boolean => {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+};
+
+const resultDomId = (id: string) => `admin-search-result-${id}`;
+
+interface SectionGridProps {
+  sections: AdminSection[];
+  view: AdminView;
+  counters: AdminCounters;
+  favorites: string[];
+  onToggleFavorite: (id: string) => void;
+  activeId?: string;
+  withDomIds?: boolean;
 }
 
-const sections: AdminSection[] = [
-  { label: 'Тикеты', path: '/admin/tickets', description: 'Управление тикетами поддержки', module: 'tickets' },
-  { label: 'Заявки', path: '/requestsPage', description: 'Модерация заявок на создание персонажей', module: 'characters' },
-  { label: 'Предметы', path: '/admin/items', description: 'Экипировка, украшения, расходуемое, крафт и инструменты', module: 'items' },
-  { label: 'Экипировка классов', path: '/admin/equipment-rules', description: 'Что может носить каждый класс и подкласс: броня, основная и доп. рука', module: 'items' },
-  { label: 'Локации', path: '/admin/locations', description: 'Редактирование мира, регионов и локаций', module: 'locations' },
-  { label: 'Дома и участки', path: '/admin/houses', description: 'Участки под дома игроков: цена, комнаты, точка на карте', module: 'locations' },
-  { label: 'Корабли', path: '/admin/ships', description: 'Корабли-локации, капитаны, маршруты между портами и настройки моря', module: 'locations' },
-  { label: 'Плавающие структуры', path: '/admin/floating-structures', description: 'Управление плавающими структурами и телепортами', module: 'locations' },
-  { label: 'Навыки', path: '/home/admin/skills', description: 'Редактирование деревьев навыков', module: 'skills' },
-  { label: 'Деревья классов', path: '/admin/class-trees', description: 'Визуальный редактор деревьев навыков классов и подклассов', module: 'skill_trees' },
-  { label: 'Стартовые наборы', path: '/admin/starter-kits', description: 'Настройка стартовых предметов и навыков по классам', module: 'characters' },
-  { label: 'Персонажи', path: '/admin/characters', description: 'Управление персонажами всех игроков', module: 'characters' },
-  { label: 'Уровни и опыт', path: '/admin/levels', description: 'Сколько опыта нужно на каждый уровень, заполнение по формуле', module: 'characters' },
-  { label: 'Правила', path: '/admin/rules', description: 'Управление блоками правил игры', module: 'rules' },
-  { label: 'Пользователи и роли', path: '/admin/users-roles', description: 'Управление ролями, правами доступа и разрешениями', module: 'users' },
-  { label: 'Расы', path: '/admin/races', description: 'Управление расами, подрасами и пресетами статов', module: 'races' },
-  { label: 'Происхождения', path: '/admin/origins', description: 'Справочник родных стран для создания персонажа', module: 'origins' },
-  { label: 'Игровое время', path: '/admin/game-time', description: 'Настройка внутриигрового календаря', module: 'gametime' },
-  { label: 'Модерация постов', path: '/admin/moderation', description: 'Жалобы и запросы на удаление постов локаций', module: 'moderation' },
-  { label: 'НПС', path: '/admin/npcs', description: 'Управление НПС: создание, редактирование, размещение на локациях', module: 'npcs' },
-  { label: 'Персональные задания', path: '/admin/personal-quests', description: 'Сюжетные задания от ГМа: создание, выдача персонажам, журнал выдач', module: 'quests', permission: 'quests:assign' },
-  { label: 'Мир', path: '/admin/world', description: 'Мировые события, уникальные мобы и летопись: кто, когда и какой концовкой; сброс для тестов и ивентов', module: 'quests', anyPermissions: WORLD_PAGE_PERMISSIONS, staffOnly: true },
-  { label: 'Мобы', path: '/admin/mobs', description: 'Управление шаблонами мобов: создание, навыки, лут, спавн', module: 'mobs' },
-  { label: 'Активные мобы', path: '/admin/active-mobs', description: 'Мониторинг активных мобов, ручное размещение и удаление', module: 'mobs' },
-  { label: 'Стаи мобов', path: '/admin/mob-packs', description: 'Сборка стай из разных мобов и размещение на локациях', module: 'mobs' },
-  { label: 'Бои', path: '/admin/battles', description: 'Мониторинг активных боёв, принудительное завершение', module: 'battles' },
-  { label: 'Архив', path: '/admin/archive', description: 'Управление статьями и категориями архива', module: 'archive' },
-  { label: 'Перки', path: '/admin/perks', description: 'Управление перками персонажей', module: 'perks' },
-  { label: 'Титулы', path: '/admin/titles', description: 'Управление титулами персонажей', module: 'titles' },
-  { label: 'Профессии', path: '/admin/professions', description: 'Управление профессиями и рангами', module: 'professions' },
-  { label: 'Рецепты', path: '/admin/recipes', description: 'Управление рецептами крафта', module: 'professions' },
-  { label: 'Экономика', path: '/admin/economy', description: 'Где лежат деньги мира: казны, журнал операций, эмиссия, название валюты', module: 'economy' },
-  { label: 'Фракции', path: '/admin/factions', description: 'Ордена и гильдии: звания, условия вступления, враждебность, заявки, участники', module: 'factions' },
-  { label: 'Репутация', path: '/admin/reputation', description: 'Ступени репутации регионов, влияние на торговлю, вес действий и убийства НПС', module: 'reputation' },
-  { label: 'Батл Пасс', path: '/admin/battle-pass', description: 'Управление сезонами, наградами и заданиями', module: 'battlepass' },
-  { label: 'Косметика', path: '/admin/cosmetics', description: 'Управление рамками и подложками', module: 'cosmetics' },
-  { label: 'Подземелья', path: '/admin/dungeons', description: 'Управление подземельями: создание, комнаты, коридоры', module: 'dungeons' },
-];
+const SectionGrid = ({
+  sections, view, counters, favorites, onToggleFavorite, activeId, withDomIds = false,
+}: SectionGridProps) => (
+  <div
+    className={view === 'tiles'
+      ? 'grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4'
+      : 'grid grid-cols-1 lg:grid-cols-2 gap-x-4 gap-y-1'}
+  >
+    {sections.map((section) => (
+      <AdminSectionCard
+        key={section.id}
+        section={section}
+        view={view}
+        counter={section.counter ? counters[section.counter] : undefined}
+        isFavorite={favorites.includes(section.id)}
+        onToggleFavorite={onToggleFavorite}
+        active={section.id === activeId}
+        domId={withDomIds ? resultDomId(section.id) : undefined}
+      />
+    ))}
+  </div>
+);
 
 const AdminPage = () => {
-  const dispatch = useAppDispatch();
+  const navigate = useNavigate();
   const role = useAppSelector(selectRole);
   const permissions = useAppSelector(selectPermissions);
-  const openTicketCount = useAppSelector(selectAdminOpenCount);
-  const [pendingRequestsCount, setPendingRequestsCount] = useState(0);
-  const [pendingBattleJoinCount, setPendingBattleJoinCount] = useState(0);
+  const userId = useAppSelector((state) => state.user.id) as number | null;
+  const counters = useAdminCounters(role, permissions);
+  const isNarrow = useIsNarrowScreen();
+
+  const [prefs, setPrefs] = useState<AdminPrefs>(() =>
+    userId !== null ? loadPrefs(window.localStorage, userId) : emptyPrefs());
+  useEffect(() => {
+    setPrefs(userId !== null ? loadPrefs(window.localStorage, userId) : emptyPrefs());
+  }, [userId]);
+
+  const changePrefs = useCallback((change: (p: AdminPrefs) => AdminPrefs) => {
+    if (userId === null) {
+      setPrefs((p) => change(p));
+      return;
+    }
+    const { prefs: next, saved } = updatePrefs(window.localStorage, userId, change);
+    setPrefs(next);
+    if (!saved) toast.error('Не удалось сохранить настройки панели в браузере');
+  }, [userId]);
+
+  const onToggleFavorite = useCallback((id: string) => changePrefs((p) => toggleFavorite(p, id)), [changePrefs]);
+
+  const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  const visibleSections = useMemo(
+    () => ADMIN_SECTIONS.filter((s) => isSectionVisible(s, role, permissions)),
+    [role, permissions],
+  );
+  const byId = useMemo(() => new Map(visibleSections.map((s) => [s.id, s])), [visibleSections]);
+  const results = useMemo(() => searchSections(visibleSections, query), [visibleSections, query]);
+  const searching = query.trim().length > 0;
+  const activeResult = results[Math.min(activeIndex, results.length - 1)];
+
+  useEffect(() => setActiveIndex(0), [query]);
 
   useEffect(() => {
-    if (role === 'admin' || hasModuleAccess(permissions, 'tickets')) {
-      dispatch(fetchAdminOpenCount());
-    }
-    if (role === 'admin' || hasModuleAccess(permissions, 'characters')) {
-      const token = localStorage.getItem('accessToken');
-      axios.get(`${BASE_URL_DEFAULT}/characters/moderation-requests`, {
-        headers: { Authorization: `Bearer ${token}` },
-      }).then((res) => {
-        const data = res.data as Record<string, { status: string }>;
-        const pending = Object.values(data).filter((r) => r.status === 'pending').length;
-        setPendingRequestsCount(pending);
-      }).catch(() => { /* ignore */ });
-    }
-    if (role === 'admin' || hasModuleAccess(permissions, 'battles')) {
-      const token = localStorage.getItem('accessToken');
-      axios.get<{ total: number }>(`${BASE_URL_DEFAULT}/battles/admin/join-requests`, {
-        headers: { Authorization: `Bearer ${token}` },
-        params: { status: 'pending', per_page: 1 },
-      }).then((res) => {
-        setPendingBattleJoinCount(res.data.total);
-      }).catch(() => { /* ignore */ });
-    }
-  }, [dispatch, role, permissions]);
+    if (activeResult) document.getElementById(resultDomId(activeResult.id))?.scrollIntoView({ block: 'nearest' });
+  }, [activeResult]);
 
-  // Tile visibility must be an exact preview of route access (FEAT-158):
-  // ProtectedRoute is strict and has no admin bypass, so neither does this filter.
-  // Admins receive every registered permission automatically, so they still see every tile.
-  const visibleSections = sections.filter((section) =>
-    section.anyPermissions
-      ? (!section.staffOnly || role === 'admin' || role === 'moderator') &&
-        hasAnyPermission(permissions, section.anyPermissions)
-      : section.permission
-        ? hasPermission(permissions, section.permission)
-        : hasModuleAccess(permissions, section.module)
-  );
+  // «/» focuses the search, unless the user is typing somewhere
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
+      e.preventDefault();
+      searchRef.current?.focus();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const onSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (query) setQuery('');
+      else searchRef.current?.blur();
+    } else if (e.key === 'ArrowDown' && results.length > 0) {
+      e.preventDefault();
+      setActiveIndex((i) => (Math.min(i, results.length - 1) + 1) % results.length);
+    } else if (e.key === 'ArrowUp' && results.length > 0) {
+      e.preventDefault();
+      setActiveIndex((i) => (Math.min(i, results.length - 1) - 1 + results.length) % results.length);
+    } else if (e.key === 'Enter' && activeResult) {
+      e.preventDefault();
+      navigate(activeResult.route);
+    }
+  };
+
+  const view = effectiveView(prefs, isNarrow);
+  const favorites = prefs.favorites.map((id) => byId.get(id)).filter((s): s is AdminSection => !!s);
+  const recents = prefs.recents.map((id) => byId.get(id)).filter((s): s is AdminSection => !!s);
+  const groups = ADMIN_GROUPS
+    .map((group) => ({ group, sections: visibleSections.filter((s) => s.group === group.id) }))
+    .filter((g) => g.sections.length > 0);
+  const failedCounters = Object.values(counters).filter((c) => c?.error).length;
+
+  if (visibleSections.length === 0) {
+    return (
+      <div className="w-full max-w-container mx-auto">
+        <h1 className="gold-text text-2xl sm:text-3xl font-semibold uppercase tracking-[0.06em] mb-8">Админ-панель</h1>
+        <p className="text-white/60 text-base">У вас нет доступа к модулям администрирования</p>
+      </div>
+    );
+  }
 
   return (
     <div className="w-full max-w-container mx-auto">
-      <h1 className="gold-text text-3xl font-semibold uppercase tracking-[0.06em] mb-8">
-        Админ-панель
-      </h1>
-      {visibleSections.length === 0 ? (
-        <p className="text-white/60 text-base">
-          У вас нет доступа к модулям администрирования
-        </p>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
-          {visibleSections.map((section) => (
-            <Link
-              key={section.path}
-              to={section.path}
-              className="bg-black/50 backdrop-blur-md rounded-card p-6 hover:bg-white/10 transition-colors duration-200 ease-site relative"
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4 sm:mb-6">
+        <h1 className="gold-text text-2xl sm:text-3xl font-semibold uppercase tracking-[0.06em]">
+          Админ-панель
+        </h1>
+        {/* Same dark surface as the tiles; the active option takes the design system's gold chip state */}
+        <div className="flex gap-1 p-1 rounded-full bg-black/50 backdrop-blur-md" role="group" aria-label="Вид разделов">
+          {(['tiles', 'list'] as AdminView[]).map((v) => (
+            <button
+              key={v}
+              type="button"
+              onClick={() => changePrefs((p) => setView(p, v))}
+              aria-pressed={view === v}
+              className={`rounded-full px-4 py-2 min-h-[36px] text-xs font-medium transition-colors duration-200 ease-site focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gold/60 ${
+                view === v
+                  ? 'chip-outline chip-outline-active'
+                  : 'border border-transparent text-white/70 hover:text-white hover:bg-white/10'
+              }`}
             >
-              <div className="flex items-center gap-2 mb-2">
-                <h2 className="text-white text-lg font-semibold uppercase tracking-[0.06em]">
-                  {section.label}
-                </h2>
-                {section.module === 'tickets' && openTicketCount > 0 && (
-                  <span className="bg-site-red text-white text-xs font-medium px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
-                    {openTicketCount}
-                  </span>
-                )}
-                {section.path === '/requestsPage' && pendingRequestsCount > 0 && (
-                  <span className="bg-site-red text-white text-xs font-medium px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
-                    {pendingRequestsCount}
-                  </span>
-                )}
-                {section.module === 'battles' && pendingBattleJoinCount > 0 && (
-                  <span className="bg-site-red text-white text-xs font-medium px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
-                    {pendingBattleJoinCount}
-                  </span>
-                )}
-              </div>
-              <p className="text-white/60 text-sm">
-                {section.description}
-              </p>
-            </Link>
+              {v === 'tiles' ? '▦ Плитки' : '☰ Список'}
+            </button>
           ))}
+        </div>
+      </div>
+
+      <div className="relative mb-6">
+        <input
+          ref={searchRef}
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={onSearchKeyDown}
+          placeholder="Найти раздел…"
+          aria-label="Найти раздел админ-панели"
+          autoComplete="off"
+          className="input-underline pr-10"
+        />
+        <kbd
+          className="hidden sm:flex absolute right-2 top-1/2 -translate-y-1/2 items-center justify-center w-6 h-6 rounded border border-white/20 text-white/40 text-xs pointer-events-none"
+          title="Нажмите «/», чтобы перейти к поиску"
+        >
+          /
+        </kbd>
+      </div>
+
+      {failedCounters > 0 && (
+        <p className="text-site-red/80 text-xs mb-4">
+          Часть счётчиков не загрузилась — значок «!» на плитке, подробности в подсказке.
+        </p>
+      )}
+
+      {searching ? (
+        <section aria-label="Результаты поиска">
+          {results.length === 0 ? (
+            <p className="text-white/60 text-sm">Ничего не найдено</p>
+          ) : (
+            <>
+              <p className="text-white/40 text-xs mb-3 hidden sm:block">
+                ↑ ↓ — выбрать, Enter — открыть, Esc — очистить
+              </p>
+              <SectionGrid
+                sections={results}
+                view={view}
+                counters={counters}
+                favorites={prefs.favorites}
+                onToggleFavorite={onToggleFavorite}
+                activeId={activeResult?.id}
+                withDomIds
+              />
+            </>
+          )}
+        </section>
+      ) : (
+        <div className="flex flex-col gap-6 sm:gap-8">
+          {favorites.length > 0 && (
+            <section aria-label="Избранное">
+              <h2 className="gold-text text-lg sm:text-xl font-semibold uppercase tracking-[0.06em] mb-3">★ Избранное</h2>
+              <SectionGrid
+                sections={favorites}
+                view={view}
+                counters={counters}
+                favorites={prefs.favorites}
+                onToggleFavorite={onToggleFavorite}
+              />
+            </section>
+          )}
+
+          {recents.length > 0 && (
+            <section aria-label="Недавние" className="flex flex-wrap items-center gap-2">
+              <span className="text-white/50 text-xs uppercase tracking-[0.06em] mr-1">🕘 Недавние:</span>
+              {recents.map((s) => (
+                <Link
+                  key={s.id}
+                  to={s.route}
+                  className="chip-outline rounded-full px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                >
+                  <span aria-hidden="true">{s.icon}</span>
+                  {s.label}
+                </Link>
+              ))}
+            </section>
+          )}
+
+          {groups.map(({ group, sections }) => {
+            const collapsed = prefs.collapsed.includes(group.id);
+            const waiting = sections.reduce((sum, s) => sum + ((s.counter && counters[s.counter]?.value) || 0), 0);
+            return (
+              <section key={group.id} aria-label={group.label}>
+                <button
+                  type="button"
+                  onClick={() => changePrefs((p) => toggleCollapsed(p, group.id))}
+                  aria-expanded={!collapsed}
+                  className="w-full flex items-center gap-2 py-2 mb-2 text-left border-b border-white/10 hover:border-white/30 transition-colors duration-200 ease-site"
+                >
+                  <span className="text-lg leading-none" aria-hidden="true">{group.icon}</span>
+                  <h2 className="gold-text text-lg sm:text-xl font-semibold uppercase tracking-[0.06em]">{group.label}</h2>
+                  <span className="text-white/40 text-sm">{sections.length}</span>
+                  {collapsed && waiting > 0 && (
+                    <CounterBadge counter={{ value: waiting, error: null, hint: 'Ждут внимания в свёрнутой группе' }} />
+                  )}
+                  <span
+                    className={`ml-auto text-white/50 text-sm transition-transform duration-200 ease-site ${collapsed ? '-rotate-90' : ''}`}
+                    aria-hidden="true"
+                  >
+                    ▾
+                  </span>
+                </button>
+                {!collapsed && (
+                  <SectionGrid
+                    sections={sections}
+                    view={view}
+                    counters={counters}
+                    favorites={prefs.favorites}
+                    onToggleFavorite={onToggleFavorite}
+                  />
+                )}
+              </section>
+            );
+          })}
         </div>
       )}
     </div>

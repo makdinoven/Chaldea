@@ -155,6 +155,9 @@ const bellLink = (type: string, data: BellEventData): string | undefined => {
     case 'quest_update':
       if (data.kind === 'discovered' && typeof data.location_id === 'number') return `/location/${data.location_id}`;
       return '/profile?tab=quests';
+    // FEAT-231: staff alert «край: закрыто «…» / убит уникальный «…»» — that region's quest page
+    case 'world_admin_alert':
+      return `/admin/region-quests?region=${typeof data.region_id === 'number' ? data.region_id : 'none'}`;
     default:
       return undefined;
   }

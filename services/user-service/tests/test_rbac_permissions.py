@@ -2375,3 +2375,190 @@ class TestQuestAssignPermission:
         assert _quest_assign_rows(rbac_db) == ([], [])
         perms, role_ids = _quest_progress_rows(rbac_db)
         assert len(perms) == 1 and role_ids == [3]
+
+
+# ---------------------------------------------------------------------------
+# 18. FEAT-231: quests:monitor permission (migration 0038)
+# ---------------------------------------------------------------------------
+#
+# Seeded explicitly (CLAUDE.md §10.13): TestAdminAutoPermissions never reads
+# the migration tree, so the new `permissions` row is not covered by it.
+# Own fixture, so the other quests:* sections keep their own module counts.
+
+QUEST_MONITOR_PERMISSIONS = [
+    ("quests", "monitor"),
+]
+
+# Mirrors ROLE_ACTIONS from migration 0038. Admin (4) gets it automatically;
+# editor (2) gets nothing.
+QUEST_MONITOR_ROLE_ACTIONS = {
+    3: ["monitor"],  # Moderator
+}
+
+
+def _seed_quest_monitor_permission(db):
+    """Seed quests:monitor and its role grants (mirrors 0038)."""
+    perm_objects = []
+    for module, action in QUEST_MONITOR_PERMISSIONS:
+        perm = models.Permission(module=module, action=action,
+                                 description=f"Quests: {action}")
+        db.add(perm)
+        perm_objects.append(perm)
+    db.flush()
+
+    for perm in perm_objects:
+        for role_id, actions in QUEST_MONITOR_ROLE_ACTIONS.items():
+            if perm.action in actions:
+                db.add(models.RolePermission(role_id=role_id, permission_id=perm.id))
+    db.commit()
+    return perm_objects
+
+
+@pytest.fixture()
+def rbac_db_with_quest_monitor(rbac_db):
+    """Base RBAC seed + quests:monitor (0038)."""
+    _seed_quest_monitor_permission(rbac_db)
+    return rbac_db
+
+
+def _load_migration_0038():
+    import importlib.util
+    from pathlib import Path
+    path = (Path(__file__).resolve().parents[1] / "alembic" / "versions"
+            / "0038_quest_monitor_perm.py")
+    spec = importlib.util.spec_from_file_location("mig_0038", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    return mig
+
+
+def _quest_monitor_rows(db):
+    perms = db.query(models.Permission).filter(
+        models.Permission.module == "quests",
+        models.Permission.action == "monitor",
+    ).all()
+    ids = [p.id for p in perms]
+    grants = db.query(models.RolePermission).filter(
+        models.RolePermission.permission_id.in_(ids)).all() if ids else []
+    return perms, sorted(g.role_id for g in grants)
+
+
+class TestQuestMonitorPermission:
+    """FEAT-231: quests:monitor (the «Квесты краёв» admin page)."""
+
+    def test_seed_mirrors_the_migration(self):
+        """Migration 0038 lists exactly quests:monitor, moderator only."""
+        mig = _load_migration_0038()
+        assert [(m, a) for m, a, _ in mig.PERMISSIONS] == QUEST_MONITOR_PERMISSIONS
+        assert mig.ROLE_ACTIONS == QUEST_MONITOR_ROLE_ACTIONS
+        assert mig.revision == "0038" and mig.down_revision == "0037"
+        assert len(mig.revision) <= 32  # alembic_version column limit
+
+    def test_quests_module_has_one(self, rbac_db_with_quest_monitor):
+        db = rbac_db_with_quest_monitor
+        assert db.query(models.Permission).filter(
+            models.Permission.module == "quests").count() == 1
+
+    def test_admin_gets_it(self, rbac_db_with_quest_monitor):
+        db = rbac_db_with_quest_monitor
+        admin = _make_user(db, id=880, username="qmadmin", email="qmadmin@test.com",
+                           role_id=4, role_str="admin")
+        perms = get_effective_permissions(db, admin)
+        assert "quests:monitor" in perms
+        # 8 base + 1 quests:monitor = 9
+        assert len(perms) == 9
+
+    def test_moderator_gets_it(self, rbac_db_with_quest_monitor):
+        db = rbac_db_with_quest_monitor
+        mod = _make_user(db, id=881, username="qmmod", email="qmmod@test.com",
+                         role_id=3, role_str="moderator")
+        perms = get_effective_permissions(db, mod)
+        assert "quests:monitor" in perms
+        # 4 base items:* + 1 quests:monitor = 5
+        assert len(perms) == 5
+
+    def test_editor_and_user_do_not(self, rbac_db_with_quest_monitor):
+        db = rbac_db_with_quest_monitor
+        editor = _make_user(db, id=882, username="qmeditor", email="qmeditor@test.com",
+                            role_id=2, role_str="editor")
+        user = _make_user(db, id=883, username="qmuser", email="qmuser@test.com",
+                          role_id=1, role_str="user")
+        assert "quests:monitor" not in get_effective_permissions(db, editor)
+        assert len(get_effective_permissions(db, editor)) == 2  # base *:read
+        assert get_effective_permissions(db, user) == []
+
+    def test_require_permission_matrix(self, rbac_db_with_quest_monitor):
+        db = rbac_db_with_quest_monitor
+        admin = _make_user(db, id=884, username="qmadmin2", email="qmadmin2@test.com",
+                           role_id=4, role_str="admin")
+        mod = _make_user(db, id=885, username="qmmod2", email="qmmod2@test.com",
+                         role_id=3, role_str="moderator")
+        editor = _make_user(db, id=886, username="qmeditor2", email="qmeditor2@test.com",
+                            role_id=2, role_str="editor")
+        user = _make_user(db, id=887, username="qmuser2", email="qmuser2@test.com",
+                          role_id=1, role_str="user")
+        require_permission(db, admin, "quests:monitor")
+        require_permission(db, mod, "quests:monitor")
+        for blocked in (editor, user):
+            with pytest.raises(HTTPException) as exc_info:
+                require_permission(db, blocked, "quests:monitor")
+            assert exc_info.value.status_code == 403
+
+    def test_can_be_revoked_per_person(self, rbac_db_with_quest_monitor):
+        db = rbac_db_with_quest_monitor
+        perm = db.query(models.Permission).filter(
+            models.Permission.module == "quests",
+            models.Permission.action == "monitor",
+        ).one()
+        mod = _make_user(db, id=888, username="qmmod3", email="qmmod3@test.com",
+                         role_id=3, role_str="moderator")
+        db.add(models.UserPermission(user_id=mod.id, permission_id=perm.id, granted=False))
+        db.commit()
+        assert "quests:monitor" not in get_effective_permissions(db, mod)
+
+    def test_with_other_quest_permissions(self, rbac_db_with_quest_monitor):
+        """Combined with quests:progress (0036) and quests:assign (0037): three rows."""
+        db = rbac_db_with_quest_monitor
+        _seed_quest_progress_permission(db)
+        _seed_quest_assign_permission(db)
+        assert db.query(models.Permission).filter(
+            models.Permission.module == "quests").count() == 3
+        admin = _make_user(db, id=889, username="qmadmin3", email="qmadmin3@test.com",
+                           role_id=4, role_str="admin")
+        # 8 base + 3 quests:* = 11
+        assert len(get_effective_permissions(db, admin)) == 11
+        mod = _make_user(db, id=890, username="qmmod4", email="qmmod4@test.com",
+                         role_id=3, role_str="moderator")
+        # 4 base items:* + 3 quests:* = 7
+        assert len(get_effective_permissions(db, mod)) == 7
+
+    # -- the real migration code, executed on SQLite --------------------------
+
+    def test_migration_upgrade_is_idempotent(self, rbac_db):
+        mig = _load_migration_0038()
+        _run_0036(mig, rbac_db, "upgrade")
+        _run_0036(mig, rbac_db, "upgrade")
+        perms, role_ids = _quest_monitor_rows(rbac_db)
+        assert len(perms) == 1
+        assert perms[0].description.startswith("Задания: квесты краёв")
+        assert role_ids == [3]
+
+    def test_migration_downgrade_then_upgrade(self, rbac_db):
+        mig = _load_migration_0038()
+        _run_0036(mig, rbac_db, "upgrade")
+        _run_0036(mig, rbac_db, "downgrade")
+        assert _quest_monitor_rows(rbac_db) == ([], [])
+        assert rbac_db.query(models.Permission).count() == 8
+        _run_0036(mig, rbac_db, "upgrade")
+        perms, role_ids = _quest_monitor_rows(rbac_db)
+        assert len(perms) == 1 and role_ids == [3]
+
+    def test_downgrade_leaves_quests_assign_alone(self, rbac_db):
+        mig37 = _load_migration_0037()
+        mig38 = _load_migration_0038()
+        _run_0036(mig37, rbac_db, "upgrade")
+        _run_0036(mig38, rbac_db, "upgrade")
+        _run_0036(mig38, rbac_db, "downgrade")
+        assert _quest_monitor_rows(rbac_db) == ([], [])
+        perms, role_ids = _quest_assign_rows(rbac_db)
+        assert len(perms) == 1 and role_ids == [3]

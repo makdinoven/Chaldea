@@ -520,6 +520,11 @@ class ClaimRequestResponse(BaseModel):
         orm_mode = True
 
 
+class PendingRequestsCount(BaseModel):
+    """FEAT-232: the «Заявки» admin tile counter."""
+    pending: int = 0
+
+
 class CharacterCountResponse(BaseModel):
     count: int
     # None = лимита нет (settings.MAX_CHARACTERS_PER_USER <= 0, значение по умолчанию)

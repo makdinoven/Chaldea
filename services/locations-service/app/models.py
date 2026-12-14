@@ -1929,6 +1929,7 @@ class WorldEvent(Base):
         Index('ix_we_type_created', 'event_type', 'created_at'),
         Index('ix_we_quest', 'quest_id'),
         Index('ix_we_mob', 'mob_template_id'),
+        Index('ix_we_staff_notified', 'staff_notified_at'),  # FEAT-231
     )
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
@@ -1948,3 +1949,37 @@ class WorldEvent(Base):
     closed_by = Column(String(12), nullable=True)
     actor_user_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, nullable=False)
+    # FEAT-231: when admins / moderators were alerted about this event (the claim of `world_alerts`; NULL = pending;
+    # resets are never alerted). Rows older than the feature were stamped by migration 077.
+    staff_notified_at = Column(DateTime, nullable=True)
+
+
+class QuestAttentionAck(Base):
+    """FEAT-231: the admin's mark on a «Требует внимания» item (``quest_attention.py``). ``item_key`` is the item's
+    stable key, which embeds the fact (closure time, reason hash, …) — a changed fact is a new key, i.e. a new item.
+    status accepted («Принято») | in_progress («В работе») | open (reopened, keeps the note). ``resolved_at`` = the
+    whole-world computation no longer produced the key; if it comes back the item reads as new again. No FKs."""
+    __tablename__ = 'quest_attention_acks'
+    __table_args__ = (
+        UniqueConstraint('item_key', name='uq_quest_attention_acks_key'),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    item_key = Column(String(191), nullable=False)
+    status = Column(String(12), nullable=False)
+    note = Column(String(2000), nullable=True)
+    region_id = Column(BigInteger, nullable=True)
+    updated_by_user_id = Column(Integer, nullable=True)
+    updated_at = Column(DateTime, nullable=False)
+    resolved_at = Column(DateTime, nullable=True)
+
+
+class QuestAdminNote(Base):
+    """FEAT-231: a free-form admin note of a quest (region quest page). The PK doubles as the FK index."""
+    __tablename__ = 'quest_admin_notes'
+
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_qan_quest'),
+                      primary_key=True, autoincrement=False)
+    note = Column(Text, nullable=False)
+    updated_by_user_id = Column(Integer, nullable=True)
+    updated_at = Column(DateTime, nullable=False)

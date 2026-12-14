@@ -10,6 +10,7 @@ import { fetchNotificationPreferences } from '../../../redux/slices/notification
 import ChatWidget from '../../Chat/ChatWidget';
 import ConnectionStatus from '../../common/ConnectionStatus';
 import ActivityLockBanner from '../../CommonComponents/ActivityLockBanner';
+import { useTrackAdminRecent } from '../../Admin/adminPanel/useTrackAdminRecent';
 
 const Layout = () => {
   const { connected } = useWebSocket();
@@ -17,6 +18,8 @@ const Layout = () => {
   const userId = useAppSelector((state) => state.user.id) as number | null;
   const totalUnread = useAppSelector(selectTotalUnread);
   const baseTitleRef = useRef('');
+  // FEAT-232: «Недавние» of the admin panel
+  useTrackAdminRecent();
 
   // For logged-in users: load the unread count and how they want to be notified.
   // System notifications are asked for from the settings page, not on arrival.

@@ -35,6 +35,9 @@ import quest_assign
 import quest_riddles
 import quest_world
 import quest_pools  # FEAT-230
+import quest_attention  # FEAT-231
+import region_quests  # FEAT-231
+import world_alerts  # FEAT-231
 from database import get_db, async_session
 from fastapi.middleware.cors import CORSMiddleware
 from auth_http import (
@@ -2751,6 +2754,15 @@ async def report_post(
 # --------------------------------------------------------------------
 # POST MODERATION — Admin endpoints
 # --------------------------------------------------------------------
+@router.get("/admin/moderation/count", response_model=schemas.PostModerationCount)
+async def get_moderation_count(
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("moderation:read")),
+):
+    """FEAT-232: сколько всего ждёт модерации (удаления, жалобы, намерения) — счётчик плитки админки."""
+    return await crud.count_pending_moderation(session)
+
+
 @router.get("/admin/moderation/deletion-requests", response_model=List[schemas.PostDeletionRequestRead])
 async def get_deletion_requests(
     session: AsyncSession = Depends(get_db),
@@ -4401,6 +4413,95 @@ async def list_world_events_admin(
 
 
 # --------------------------------------------------------------------
+# FEAT-231: «Квесты краёв» — the region quest map, «Требует внимания», admin notes (`quests:monitor`)
+# --------------------------------------------------------------------
+QUEST_MONITOR = "quests:monitor"
+
+
+@router.get("/admin/region-quests/regions", response_model=schemas.RegionTreeRead)
+async def region_quests_regions_admin(
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(QUEST_MONITOR)),
+):
+    """FEAT-231: countries -> regions with their quest counts and NEW attention items, plus «Без края»."""
+    snap, regions_of, items = await quest_attention.world_view(session)
+    tree = region_quests.regions_tree(snap, regions_of, quest_attention.new_by_region(items))
+    totals = quest_attention.counts(items)
+    return {**tree, "attention_new": totals[quest_attention.STATE_NEW],
+            "attention_in_progress": totals[quest_attention.STATE_IN_PROGRESS]}
+
+
+@router.get("/admin/region-quests", response_model=schemas.RegionQuestPage)
+async def region_quests_admin(
+    region: str = Query(region_quests.REGION_ALL, pattern=region_quests.REGION_PATTERN),
+    group: Optional[str] = Query(None, pattern="^(world|one_time|routine|courier|inactive)$"),
+    state: Optional[str] = Query(None, pattern="^(open|closed|waiting|off|gone)$"),
+    closed_within_days: Optional[int] = Query(None, ge=1, le=region_quests.CLOSED_WITHIN_MAX_DAYS),
+    q: Optional[str] = Query(None, max_length=region_quests.SEARCH_MAX),
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(QUEST_MONITOR)),
+):
+    """FEAT-231: the quests of a region (`region` = id | none («Без края») | all), grouped, with state, holders /
+    completed / failed / last completion, world result, pool view, editor ref, admin note and attention count."""
+    snap = await region_quests.load_snapshot(session)
+    regions_of = region_quests.quest_regions(snap)
+    items = await quest_attention.compute(session, snap, regions_of)
+    items = await quest_attention.annotate(session, snap, items, await quest_attention.load_acks(session))
+    return await region_quests.region_page(
+        session, snap, region=region, group=group, state=state, closed_within_days=closed_within_days, search=q,
+        attention_by_quest=quest_attention.per_quest(items))
+
+
+@router.get("/admin/region-quests/attention", response_model=schemas.AttentionPage)
+async def region_quests_attention_admin(
+    region: str = Query(region_quests.REGION_ALL, pattern=region_quests.REGION_PATTERN),
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(QUEST_MONITOR)),
+):
+    """FEAT-231: «Требует внимания» of a region / «Без края» / all, red -> orange -> yellow, with the marks."""
+    _snap, _regions, items = await quest_attention.world_view(session)
+    picked = quest_attention.filter_region(items, region)
+    totals = quest_attention.counts(picked)
+    return {"items": picked, "new": totals[quest_attention.STATE_NEW],
+            "in_progress": totals[quest_attention.STATE_IN_PROGRESS],
+            "accepted": totals[quest_attention.STATE_ACCEPTED]}
+
+
+@router.get("/admin/region-quests/attention/count", response_model=schemas.AttentionCount)
+async def region_quests_attention_count_admin(
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(QUEST_MONITOR)),
+):
+    """FEAT-231: the admin tile badge — new and in-progress items of the whole world."""
+    _snap, _regions, items = await quest_attention.world_view(session)
+    totals = quest_attention.counts(items)
+    return {"new": totals[quest_attention.STATE_NEW], "in_progress": totals[quest_attention.STATE_IN_PROGRESS]}
+
+
+@router.post("/admin/region-quests/attention/ack", response_model=schemas.AttentionAckRead)
+async def region_quests_attention_ack_admin(
+    body: schemas.AttentionAckWrite,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(QUEST_MONITOR)),
+):
+    """FEAT-231: «Принято» / «В работе» / reopen (`open`) an item, with a note."""
+    result = await quest_attention.save_ack(session, body.key, body.status, body.note, body.region_id, admin.id)
+    logger.info("Attention item %s marked %s by user %s", body.key, body.status, admin.id)
+    return result
+
+
+@router.put("/admin/region-quests/quests/{quest_id}/note", response_model=schemas.QuestAdminNoteRead)
+async def region_quests_note_admin(
+    quest_id: int,
+    body: schemas.QuestAdminNoteWrite,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(QUEST_MONITOR)),
+):
+    """FEAT-231: the admin note of a quest (empty = delete). 404 «Квест не найден»."""
+    return await region_quests.save_note(session, quest_id, body.note, admin.id)
+
+
+# --------------------------------------------------------------------
 # FEAT-222: QUEST BOARDS — Admin endpoints (a board is a location object: `locations:read` / `locations:update`)
 # --------------------------------------------------------------------
 @router.get("/admin/locations/{location_id}/boards", response_model=List[schemas.QuestBoardAdmin])
@@ -5464,6 +5565,7 @@ async def _after_world_close(session: AsyncSession, quest_id: int) -> None:
             pass
         return
     await quest_notify.notify_failures(failures)
+    await world_alerts.notify_after(session)  # FEAT-231: admins / moderators learn about the closure
 
 
 _FROM_QUEST = object()  # FEAT-227: «take the value from the quest» (an ending value may be None = default)
@@ -5897,6 +5999,8 @@ async def unique_mob_sync_internal(
     другими») and closes the open world quests nobody can finish any more; the failures are notified."""
     processed, failures = await quest_world.sync_unique_death(session, body.death_id)
     await quest_notify.notify_failures(failures)
+    if processed:
+        await world_alerts.notify_after(session)  # FEAT-231: the death (and a target_gone closure) to the staff
     return {"ok": True, "processed": processed}
 
 

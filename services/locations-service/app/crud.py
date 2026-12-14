@@ -3879,6 +3879,26 @@ async def _enrich_moderation_items(items: List[dict]) -> List[dict]:
     return items
 
 
+async def count_pending_moderation(session: AsyncSession) -> dict:
+    """FEAT-232: how many items wait in each post-moderation queue — the admin tile counter.
+
+    Plain COUNTs over the same three queues the moderation page lists (status ``pending``),
+    without the post joins and the name enrichment of the list endpoints.
+    """
+    counts = {}
+    for key, model in (
+        ("deletion_requests", PostDeletionRequest),
+        ("reports", PostReport),
+        ("gate_requests", PostGateRequest),
+    ):
+        result = await session.execute(
+            select(sa_func.count(model.id)).where(model.status == "pending")
+        )
+        counts[key] = int(result.scalar() or 0)
+    counts["total"] = sum(counts.values())
+    return counts
+
+
 async def get_pending_deletion_requests(session: AsyncSession) -> List[dict]:
     """List all pending deletion requests with post content."""
     result = await session.execute(

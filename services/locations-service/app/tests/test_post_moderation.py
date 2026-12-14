@@ -930,3 +930,66 @@ class TestModerationResponseContract:
             )
         assert r.status_code == 200
         assert r.json()["post_id"] is None
+
+
+# ===========================================================================
+# FEAT-232 — GET /locations/admin/moderation/count (the admin tile counter)
+# ===========================================================================
+
+MODERATION_COUNT_URL = "/locations/admin/moderation/count"
+
+
+async def _add_gate_request(session, status="pending") -> PostGateRequest:
+    req = PostGateRequest(
+        post_id=None, character_id=CHARACTER_ID, location_id=LOCATION_ID,
+        user_id=AUTHOR_USER_ID, gates=[{"action_type": "combat", "targets": [1]}],
+        status=status,
+    )
+    session.add(req)
+    await session.commit()
+    return req
+
+
+class TestModerationCountCrud:
+    """The counter counts exactly what the three queues list: `pending` rows only."""
+
+    @pytest.mark.asyncio
+    async def test_empty_queues_are_zero(self, session):
+        assert await crud.count_pending_moderation(session) == {
+            "deletion_requests": 0, "reports": 0, "gate_requests": 0, "total": 0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_counts_pending_rows_per_queue(self, session):
+        await _add_post(session, 1)
+        await _add_post(session, 2)
+        await _add_deletion_request(session, 1)
+        await _add_deletion_request(session, 2, status="approved")
+        await _add_report(session, 1)
+        await _add_report(session, 2, user_id=REPORTER_USER_ID + 3)
+        await _add_report(session, 1, user_id=REPORTER_USER_ID + 2, status="dismissed")
+        await _add_gate_request(session)
+        await _add_gate_request(session, status="rejected")
+        assert await crud.count_pending_moderation(session) == {
+            "deletion_requests": 1, "reports": 2, "gate_requests": 1, "total": 4,
+        }
+
+
+class TestModerationCountEndpoint:
+    def test_no_token_is_401(self, moderation_client):
+        assert moderation_client.get(MODERATION_COUNT_URL).status_code == 401
+
+    @patch("auth_http.requests.get")
+    def test_ordinary_player_is_403(self, mock_get, moderation_client):
+        mock_get.return_value = _me(PLAYER_ME)
+        assert moderation_client.get(MODERATION_COUNT_URL, headers=AUTH_HEADER).status_code == 403
+
+    @patch("auth_http.requests.get")
+    def test_moderator_reads_the_count(self, mock_get, moderation_client):
+        """Same access as the queues: `moderation:read` (moderators included)."""
+        mock_get.return_value = _me(READ_ONLY_ME)
+        payload = {"deletion_requests": 1, "reports": 2, "gate_requests": 0, "total": 3}
+        with patch("main.crud.count_pending_moderation", new_callable=AsyncMock, return_value=payload):
+            r = moderation_client.get(MODERATION_COUNT_URL, headers=AUTH_HEADER)
+        assert r.status_code == 200
+        assert r.json() == payload

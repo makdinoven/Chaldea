@@ -1830,6 +1830,16 @@ async def get_races_and_subraces(db: Session = Depends(get_db)):
 
 
 
+@router.get("/moderation-requests/count", response_model=schemas.PendingRequestsCount)
+def count_moderation_requests(db: Session = Depends(get_db), current_user = Depends(require_permission("characters:approve"))):
+    """FEAT-232: the number of pending character requests — the «Заявки» admin tile counter."""
+    try:
+        return {"pending": crud.count_pending_moderation_requests(db)}
+    except SQLAlchemyError as e:
+        logger.error(f"Ошибка при подсчёте заявок на модерацию: {e}")
+        raise HTTPException(status_code=500, detail="Ошибка при подсчёте заявок на модерацию.")
+
+
 @router.get("/moderation-requests", response_model=Dict)
 async def get_moderation_requests(db: Session = Depends(get_db), current_user = Depends(require_permission("characters:approve"))):
     """

@@ -922,6 +922,12 @@ UPDATE `users`, обнуление `characters.user_id`) объединены в
 
 ## LOW
 
+### Плитки админки шире маршрутов для трёх разделов (обнаружено в FEAT-232)
+- **Сервис:** frontend, `components/Admin/adminPanel/adminSections.ts` (правило перенесено из старого `AdminPage.tsx` без изменений)
+- **Описание:** видимость плитки «Заявки» — любое `characters:*`, а маршрут `/requestsPage` требует `characters:approve`; «Стартовые наборы» и «Уровни и опыт» видны по `characters:*`, а маршруты требуют `characters:update`; «Расы» — по `races:*`, маршрут — `races:create`. Пользователь с частью прав видит плитку и упирается в отказ.
+- **Решение:** задать этим разделам `permission` в реестре (одна строка на раздел). В FEAT-232 не трогали — задача требовала оставить права как есть.
+
+
 ### Курьерская посылка может не стать краденой, если ответ на выдачу потерялся (locations-service)
 - **Приоритет:** LOW · **Сервис:** locations-service · **Найдено:** ревью FEAT-229 (2026-12-14)
 - **Где:** `services/locations-service/app/quest_courier.py`, `convert_to_stolen` (первый `UPDATE ... kind = 'stolen'`).

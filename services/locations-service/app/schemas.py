@@ -1051,6 +1051,14 @@ class PostGateRequestRead(BaseModel):
     class Config:
         orm_mode = True
 
+class PostModerationCount(BaseModel):
+    """FEAT-232: pending items per post-moderation queue (the «Модерация постов» admin tile counter)."""
+    deletion_requests: int = 0
+    reports: int = 0
+    gate_requests: int = 0
+    total: int = 0
+
+
 class PostModerationReview(BaseModel):
     action: str
 
@@ -4463,3 +4471,148 @@ class UniqueMobSyncRequest(BaseModel):
 class UniqueMobSyncResponse(BaseModel):
     ok: bool = True
     processed: bool = False
+
+
+# -------------------------------
+#   FEAT-231: «Квесты краёв» — region quest map, «Требует внимания», admin notes
+# -------------------------------
+class RegionQuestSourceRead(BaseModel):
+    kind: str  # npc | board | item | place | personal
+    id: Optional[int] = None
+    name: Optional[str] = None
+    location_id: Optional[int] = None
+    location_name: Optional[str] = None
+
+
+class RegionQuestEditorRef(BaseModel):
+    kind: str
+    id: Optional[int] = None
+    name: Optional[str] = None
+    location_id: Optional[int] = None
+
+
+class RegionQuestWorldRead(BaseModel):
+    closed_at: Optional[datetime] = None
+    closed_by: Optional[str] = None
+    winner_character_id: Optional[int] = None
+    winner_name: Optional[str] = None
+    ending_title: Optional[str] = None
+
+
+class RegionQuestPoolRead(BaseModel):
+    rotation: str  # daily | weekly
+    in_today: bool
+    pinned: bool = False
+
+
+class RegionQuestRow(BaseModel):
+    quest_id: int
+    title: str
+    group: str  # world | one_time | routine | courier | inactive
+    quest_type: str
+    is_world: bool = False
+    is_active: bool = True
+    state: str  # open | closed | waiting | off | gone
+    source: RegionQuestSourceRead
+    region_id: Optional[int] = None
+    anchor: Optional[str] = None  # source | turn_in | customer | objective
+    holders: int = 0
+    completed: int = 0
+    failed: int = 0
+    last_completed_at: Optional[datetime] = None
+    avg_completion_minutes: Optional[float] = None
+    fail_rate: Optional[float] = None
+    world: Optional[RegionQuestWorldRead] = None
+    pool: Optional[RegionQuestPoolRead] = None
+    editor: Optional[RegionQuestEditorRef] = None
+    admin_note: Optional[str] = None
+    attention_count: int = 0
+
+
+class RegionInfoRead(BaseModel):
+    id: int
+    name: str
+    country_id: Optional[int] = None
+    country_name: Optional[str] = None
+
+
+class RegionQuestPage(BaseModel):
+    region: Optional[RegionInfoRead] = None
+    items: List[RegionQuestRow] = []
+    counts: Dict[str, int] = {}
+
+
+class RegionTreeRegion(BaseModel):
+    id: int
+    name: str
+    quest_count: int = 0
+    attention_new: int = 0
+
+
+class RegionTreeCountry(BaseModel):
+    id: int
+    name: str
+    regions: List[RegionTreeRegion] = []
+
+
+class RegionTreeNoRegion(BaseModel):
+    quest_count: int = 0
+    attention_new: int = 0
+
+
+class RegionTreeRead(BaseModel):
+    countries: List[RegionTreeCountry] = []
+    no_region: RegionTreeNoRegion = RegionTreeNoRegion()
+    attention_new: int = 0
+    attention_in_progress: int = 0
+
+
+class AttentionItemRead(BaseModel):
+    key: str
+    rule: str
+    severity: str  # red | orange | yellow
+    message: str
+    region_id: Optional[int] = None
+    region_name: Optional[str] = None
+    quest_id: Optional[int] = None
+    quest_title: Optional[str] = None
+    state: str  # new | in_progress | accepted
+    note: Optional[str] = None
+    updated_at: Optional[datetime] = None
+    updated_by: Optional[str] = None
+
+
+class AttentionPage(BaseModel):
+    items: List[AttentionItemRead] = []
+    new: int = 0
+    in_progress: int = 0
+    accepted: int = 0
+
+
+class AttentionCount(BaseModel):
+    new: int = 0
+    in_progress: int = 0
+
+
+class AttentionAckWrite(BaseModel):
+    key: constr(strip_whitespace=True, min_length=1, max_length=191)
+    status: Literal["accepted", "in_progress", "open"]
+    note: Optional[constr(max_length=2000)] = None
+    region_id: Optional[conint(ge=1)] = None
+
+
+class AttentionAckRead(BaseModel):
+    key: str
+    state: str
+    note: Optional[str] = None
+    updated_at: Optional[datetime] = None
+
+
+class QuestAdminNoteWrite(BaseModel):
+    note: constr(max_length=2000) = ""
+
+
+class QuestAdminNoteRead(BaseModel):
+    quest_id: int
+    note: Optional[str] = None
+    updated_at: Optional[datetime] = None
