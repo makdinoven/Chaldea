@@ -132,6 +132,62 @@ const packHp = (pack: MobPackInLocation): { current: number; max: number } | nul
   return max > 0 ? { current, max } : null;
 };
 
+const TIER_RANK: Record<string, number> = { boss: 3, elite: 2, normal: 1 };
+
+/** Members ordered strongest first: tier (boss > elite > normal), then level desc. */
+const sortMembersByStrength = (members: PackMemberInLocation[]): PackMemberInLocation[] =>
+  [...members].sort(
+    (a, b) =>
+      (TIER_RANK[b.tier] ?? 0) - (TIER_RANK[a.tier] ?? 0) || (b.level ?? 0) - (a.level ?? 0),
+  );
+
+const COLLAGE_MAX_IMAGES = 3;
+
+/**
+ * FEAT-235 — avatars for the collage of a pack without its own image.
+ * Distinct templates first (strongest first), then repeats of templates with
+ * count > 1 until three images are collected. Members without an avatar are skipped.
+ */
+const packCollageAvatars = (pack: MobPackInLocation): string[] => {
+  const withAvatar = sortMembersByStrength(pack.members).filter((m) => !!m.avatar);
+  const result: string[] = withAvatar.slice(0, COLLAGE_MAX_IMAGES).map((m) => m.avatar as string);
+  // Repeats: each extra copy of a template (count - 1) may fill a free slot.
+  for (const m of withAvatar) {
+    for (let i = 1; i < m.count && result.length < COLLAGE_MAX_IMAGES; i += 1) {
+      result.push(m.avatar as string);
+    }
+    if (result.length >= COLLAGE_MAX_IMAGES) break;
+  }
+  return result;
+};
+
+/**
+ * Collage filling the same box as a pack image: one large tile on the left,
+ * up to two smaller tiles stacked on the right. The parent box clips the
+ * outer rounded corners.
+ */
+const PackCollage = ({ avatars, name }: { avatars: string[]; name: string }) => {
+  const [main, ...rest] = avatars;
+  if (rest.length === 0) {
+    return <img src={main} alt={name} className="w-full h-full object-cover" />;
+  }
+  return (
+    <div className="w-full h-full flex gap-0.5">
+      <img src={main} alt={name} className="flex-[2] min-w-0 h-full object-cover" />
+      <div className="flex-1 min-w-0 h-full flex flex-col gap-0.5">
+        {rest.map((src, idx) => (
+          <img
+            key={`collage-${idx}`}
+            src={src}
+            alt=""
+            className="w-full flex-1 min-h-0 object-cover"
+          />
+        ))}
+      </div>
+    </div>
+  );
+};
+
 const cardVariants = {
   hidden: { opacity: 0, y: 10 },
   visible: { opacity: 1, y: 0 },
@@ -236,7 +292,8 @@ const EnemiesSection = ({
       return;
     }
     if (pack.status === 'in_battle') {
-      toast.error('Эта стая уже в бою');
+      const isSingle = pack.members.reduce((sum, m) => sum + m.count, 0) === 1;
+      toast.error(isSingle ? 'Этот монстр уже в бою' : 'Эта стая уже в бою');
       return;
     }
 
@@ -319,6 +376,59 @@ const EnemiesSection = ({
     );
   };
 
+  /**
+   * Single-enemy card. Used for standalone mobs and (FEAT-235) for packs holding
+   * exactly one mob — the caller supplies the battle-launch handler, so a pack
+   * of one still attacks through the pack path.
+   */
+  const renderSingleCard = (card: {
+    key: string;
+    name: string;
+    avatar: string | null;
+    level: number;
+    tier: string;
+    inBattle: boolean;
+    gated: boolean;
+    hp: { current: number; max: number } | null;
+    onAttack: (group: boolean) => void;
+  }) => {
+    const tier = TIER_CONFIG[card.tier] ?? TIER_CONFIG.normal;
+    return (
+      <motion.div
+        key={card.key}
+        variants={cardVariants}
+        className="flex flex-col items-center gap-2 p-2.5 pb-3 rounded-card bg-site-red/[0.06] border border-site-red/20 min-w-0"
+      >
+        <div className="relative w-full h-[72px] rounded-[10px] overflow-hidden bg-black/40 shrink-0">
+          {card.avatar ? (
+            <img src={card.avatar} alt={card.name} className="w-full h-full object-cover" />
+          ) : (
+            <div className="w-full h-full flex items-center justify-center text-white/20">
+              <SwordIcon className="w-7 h-7" />
+            </div>
+          )}
+          {card.inBattle && <InBattleBadge className="absolute top-1.5 right-1.5" />}
+        </div>
+
+        <div className="flex flex-col items-center gap-1 w-full min-w-0">
+          <span className="text-white text-[13px] font-medium text-center truncate w-full">
+            {card.name}
+          </span>
+          <div className="flex items-center gap-1.5 flex-wrap justify-center">
+            <span className="text-white/50 text-[10px] font-bold">LVL {card.level}</span>
+            <span className={`px-2 py-0.5 rounded-full text-[9px] font-medium ${tier.classes}`}>
+              {tier.label}
+            </span>
+          </div>
+        </div>
+
+        {card.hp && <HpBar current={card.hp.current} max={card.hp.max} />}
+
+        {renderActions(card.key, card.gated, card.inBattle, card.onAttack)}
+      </motion.div>
+    );
+  };
+
   return (
     // FEAT-153 §3.6: fixed 460px row-3 box from `sm` up; below it the height is
     // natural and the card grid caps at 320px. Error and empty states live
@@ -365,8 +475,27 @@ const EnemiesSection = ({
               const packInBattle = pack.status === 'in_battle';
               const gated = gatedMobIds.includes(pack.lead_character_id);
               const totalMobs = pack.members.reduce((sum, m) => sum + m.count, 0);
-              const levelLabel = packLevelLabel(pack);
               const hp = packHp(pack);
+
+              // FEAT-235: a pack of one looks exactly like a standalone mob,
+              // but still attacks through the pack path (battles/respawn).
+              if (totalMobs === 1 && pack.members.length === 1) {
+                const member = pack.members[0];
+                return renderSingleCard({
+                  key: entry.key,
+                  name: member.name,
+                  avatar: member.avatar || pack.avatar,
+                  level: member.level,
+                  tier: member.tier,
+                  inBattle: packInBattle,
+                  gated,
+                  hp,
+                  onAttack: (group) => handleAttackPack(pack, group),
+                });
+              }
+
+              const levelLabel = packLevelLabel(pack);
+              const collage = pack.avatar ? [] : packCollageAvatars(pack);
 
               return (
                 <motion.div
@@ -381,6 +510,8 @@ const EnemiesSection = ({
                         alt={pack.name}
                         className="w-full h-full object-cover"
                       />
+                    ) : collage.length > 0 ? (
+                      <PackCollage avatars={collage} name={pack.name} />
                     ) : (
                       <div className="w-full h-full flex items-center justify-center text-white/25 text-2xl">
                         ⚔
@@ -422,55 +553,18 @@ const EnemiesSection = ({
 
             // --- MOB branch ---
             const { mob } = entry;
-            const tier = TIER_CONFIG[mob.tier] ?? TIER_CONFIG.normal;
-            const mobInBattle = mob.status === 'in_battle';
-            const gated = gatedMobIds.includes(mob.character_id);
             const hasHp = mob.current_hp != null && mob.max_hp != null && mob.max_hp > 0;
-
-            return (
-              <motion.div
-                key={entry.key}
-                variants={cardVariants}
-                className="flex flex-col items-center gap-2 p-2.5 pb-3 rounded-card bg-site-red/[0.06] border border-site-red/20 min-w-0"
-              >
-                <div className="relative w-full h-[72px] rounded-[10px] overflow-hidden bg-black/40 shrink-0">
-                  {mob.avatar ? (
-                    <img
-                      src={mob.avatar}
-                      alt={mob.name}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-white/20">
-                      <SwordIcon className="w-7 h-7" />
-                    </div>
-                  )}
-                  {mobInBattle && <InBattleBadge className="absolute top-1.5 right-1.5" />}
-                </div>
-
-                <div className="flex flex-col items-center gap-1 w-full min-w-0">
-                  <span className="text-white text-[13px] font-medium text-center truncate w-full">
-                    {mob.name}
-                  </span>
-                  <div className="flex items-center gap-1.5 flex-wrap justify-center">
-                    <span className="text-white/50 text-[10px] font-bold">LVL {mob.level}</span>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[9px] font-medium ${tier.classes}`}
-                    >
-                      {tier.label}
-                    </span>
-                  </div>
-                </div>
-
-                {hasHp && (
-                  <HpBar current={mob.current_hp as number} max={mob.max_hp as number} />
-                )}
-
-                {renderActions(entry.key, gated, mobInBattle, (group) =>
-                  handleAttackMob(mob, group),
-                )}
-              </motion.div>
-            );
+            return renderSingleCard({
+              key: entry.key,
+              name: mob.name,
+              avatar: mob.avatar,
+              level: mob.level,
+              tier: mob.tier,
+              inBattle: mob.status === 'in_battle',
+              gated: gatedMobIds.includes(mob.character_id),
+              hp: hasHp ? { current: mob.current_hp as number, max: mob.max_hp as number } : null,
+              onAttack: (group) => handleAttackMob(mob, group),
+            });
           })}
         </motion.div>
       )}

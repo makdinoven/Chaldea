@@ -922,6 +922,12 @@ UPDATE `users`, обнуление `characters.user_id`) объединены в
 
 ## LOW
 
+### Метка «В бою» у мобов и стай на странице локации никогда не появляется (обнаружено на ревью FEAT-235)
+- **Приоритет:** LOW · **Сервисы:** battle-service, character-service · **Найдено:** ревью FEAT-235 (2026-12-15)
+- **Где:** `services/battle-service/app/main.py` — `/battles/pack-attack`, `/battles/party/pack-attack` и одиночные атаки мобов; `services/character-service/app/crud.py` — `_recalc_pack_status` и `/characters/internal/active-mob-status/{id}`.
+- **Описание:** при старте боя `active_mobs.status` участников остаётся `alive` (battle-service шлёт в character-service только `dead` по итогам боя), поэтому `active_mob_packs.status` тоже не становится `in_battle`. Фронтенд (`EnemiesSection.tsx`) рисует метку «В бою» и блокирует «Напасть» по этому статусу — вживую этого никогда не видно. Двойного нападения нет: battle-service сам отклоняет его по активному бою лидера («Эта стая уже в бою» / «Этот моб уже в бою»). Проверено локально: стая во время боя 422/423 отдавалась со статусом `alive`.
+- **Исправление:** ставить `in_battle` участникам при создании боя (и возвращать `alive` при ничьей/побеге), либо считать статус в `get_packs_at_location`/`by_location` по активным боям.
+
 ### Редактор титула грузит титул запросом `per_page=1000`, а API принимает максимум 100 (обнаружено в FEAT-233)
 - **Сервис:** frontend, `src/api/titles.ts` → `fetchTitle` (вызывается из `components/Admin/TitlesPage/TitleForm.tsx`)
 - **Описание:** `GET /characters/admin/titles?per_page=1000` — у эндпоинта `per_page` ограничен `le=100`, поэтому запрос отвечает 422 и форма редактирования существующего титула, вероятно, показывает ошибку вместо данных. Не проверялось вживую. Выбор титула в редакторе заданий и званий (`TitleSelect`) в FEAT-233 уже читает все страницы по 100.
@@ -1657,8 +1663,8 @@ autobattle-service такого пути нет (есть `/register` под JWT
 | CRITICAL | 1 |
 | HIGH | 10 |
 | MEDIUM | 23 |
-| LOW | 40 |
-| **Итого** | **74** |
+| LOW | 41 |
+| **Итого** | **75** |
 
 _Пересчитано 2026-09-14 (FEAT-163): таблица разошлась с содержимым файла — считаются только
 незакрытые записи (`###`-заголовки без зачёркивания) в секциях CRITICAL/HIGH/MEDIUM/LOW._
