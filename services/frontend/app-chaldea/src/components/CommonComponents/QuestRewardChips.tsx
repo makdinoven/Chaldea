@@ -1,8 +1,10 @@
 // FEAT-219 — reward chips of a quest (gold / XP / items), shared by the reward choice
 // modal, the NPC turn-in block and the «Выполненные» history.
 // FEAT-228 — + «Тень +N» (the hidden infamy scale) in a neutral, dark chip.
-import { Coins, Moon, Star } from 'lucide-react';
+// FEAT-233 — + «Титул: <name>» (a title granted by the quest / its ending).
+import { Coins, Crown, Moon, Star } from 'lucide-react';
 import GoldIconFrame from '../ProfilePage/shared/GoldIconFrame';
+import type { QuestRewardTitle } from '../../types/quests';
 
 export interface QuestRewardChipItem {
   item_id: number;
@@ -17,6 +19,8 @@ interface QuestRewardChipsProps {
   items?: QuestRewardChipItem[] | null;
   /** FEAT-228: «тень» the quest gives (0 = none) */
   shadow?: number;
+  /** FEAT-233: titles the quest gives */
+  titles?: QuestRewardTitle[] | null;
   /** Text when there is nothing to show (omit to render nothing) */
   emptyText?: string;
   className?: string;
@@ -49,16 +53,50 @@ export const QuestShadowChip = ({ amount, size = 'sm' }: QuestShadowChipProps) =
   );
 };
 
+/** FEAT-233: «Титул: <name>» (`name` null = the title was deleted since). */
+export const questTitleLabel = (t: QuestRewardTitle): string => t.name || `Титул #${t.id}`;
+
+interface QuestTitleChipsProps {
+  titles?: QuestRewardTitle[] | null;
+  /** `md` matches the larger journal chips */
+  size?: 'sm' | 'md';
+}
+
+/** FEAT-233: one gold-outlined chip per title — «Титул: <name>». Renders nothing for an empty list. */
+export const QuestTitleChips = ({ titles, size = 'sm' }: QuestTitleChipsProps) => {
+  const list = titles ?? [];
+  if (list.length === 0) return null;
+  const md = size === 'md';
+  return (
+    <>
+      {list.map((t) => (
+        <span
+          key={`title-${t.id}`}
+          className={`flex items-center rounded-[10px] border border-gold/30 bg-gold/[0.05] min-w-0 max-w-full ${
+            md ? 'gap-2 px-3 py-2' : 'gap-1.5 px-2.5 py-1.5'
+          }`}
+        >
+          <Crown size={md ? 14 : 13} strokeWidth={1.6} className="text-gold shrink-0" />
+          <span className={`text-white/85 break-words min-w-0 ${md ? 'text-[13px]' : 'text-xs'}`}>
+            Титул: <span className="font-medium gold-text">{questTitleLabel(t)}</span>
+          </span>
+        </span>
+      ))}
+    </>
+  );
+};
+
 const QuestRewardChips = ({
   currency = 0,
   exp = 0,
   items,
   shadow = 0,
+  titles,
   emptyText,
   className = '',
 }: QuestRewardChipsProps) => {
   const list = items ?? [];
-  if (currency <= 0 && exp <= 0 && list.length === 0 && shadow <= 0) {
+  if (currency <= 0 && exp <= 0 && list.length === 0 && shadow <= 0 && (titles?.length ?? 0) === 0) {
     return emptyText ? <span className={`text-xs text-white/40 ${className}`}>{emptyText}</span> : null;
   }
   return (
@@ -93,6 +131,7 @@ const QuestRewardChips = ({
           </span>
         </span>
       ))}
+      <QuestTitleChips titles={titles} />
       <QuestShadowChip amount={shadow} />
     </div>
   );

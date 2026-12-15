@@ -597,6 +597,8 @@ class Quest(Base):
     fame_reward = Column(Integer, nullable=True)
     # FEAT-228: «тень» (character-service `character_renown.infamy`) for completing; NULL / 0 = none
     shadow_reward = Column(Integer, nullable=True)
+    # FEAT-233: a title (character-service `titles.id_title`, no FK) for completing; NULL = none
+    reward_title_id = Column(Integer, nullable=True)
     # FEAT-229: courier quests — items put into the bag at accept ([{item_id, quantity, stolen_item_id|null}];
     # never taken back) and the penalty of a penalising failure (reputation subtracted, «тень» added; NULL / 0 = none)
     issue_items = Column(JSON(none_as_null=True), nullable=True)
@@ -688,6 +690,7 @@ class QuestStage(Base):
     reward_reputation = Column(Integer, nullable=True)
     reward_fame = Column(Integer, nullable=True)
     reward_shadow = Column(Integer, nullable=True)  # FEAT-228: same override rule (0 = no shadow for this ending)
+    reward_title_id = Column(Integer, nullable=True)  # FEAT-233: ending only — a title IN ADDITION to the quest's
 
     quest = relationship("Quest", back_populates="stages")
 

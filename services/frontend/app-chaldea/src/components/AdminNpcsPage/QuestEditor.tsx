@@ -9,7 +9,7 @@ import { DEFAULT_QUEST_REPUTATION } from '../../api/reputationAdmin';
 import { QUEST_FAME_REWARD_DEFAULT, QUEST_FAME_REWARD_MAX, QUEST_SHADOW_REWARD_MAX } from '../../api/shadowAdmin';
 import { useFameTierOptions } from '../Admin/ReputationPage/useShadowRefs';
 import { EntityListPicker, EntityPicker } from '../Admin/DungeonsPage/editor/pickers';
-import { useFactionOptions } from '../Admin/FactionsPage/adminShared';
+import { TitleSelect, useFactionOptions } from '../Admin/FactionsPage/adminShared';
 import { useDirtyReport, useOpenSnapshotDirty } from '../Admin/ExpandableList/useDirtyReport';
 import { FACTION_LIMITS, adminGetFaction, type FactionRankAdmin } from '../../api/factions';
 import { apiErrorMessage } from '../../api/errors';
@@ -133,6 +133,8 @@ interface QuestFormData {
   fame_reward: string;
   /** FEAT-228: typed text; '' / 0 = no shadow («тень», the hidden infamy scale) */
   shadow_reward: string;
+  /** FEAT-233: a title (character-service) for completing; null = none */
+  reward_title_id: number | null;
   /** FEAT-199: fame tier gate code, null = none */
   min_fame_tier: string | null;
   /** FEAT-205: members-only quest of this faction (null = anyone) */
@@ -309,6 +311,7 @@ const BASE_FORM: QuestFormData = {
   min_reputation_tier: null,
   fame_reward: '',
   shadow_reward: '',
+  reward_title_id: null,
   min_fame_tier: null,
   faction_id: null,
   min_faction_rank_id: null,
@@ -806,6 +809,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
         min_reputation_tier: q.min_reputation_tier ?? null,
         fame_reward: q.fame_reward == null ? '' : String(q.fame_reward),
         shadow_reward: q.shadow_reward == null ? '' : String(q.shadow_reward),
+        reward_title_id: q.reward_title_id ?? null,
         min_fame_tier: q.min_fame_tier ?? null,
         faction_id: q.faction_id ?? null,
         min_faction_rank_id: q.min_faction_rank_id ?? null,
@@ -1298,6 +1302,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
       min_reputation_tier: form.min_reputation_tier,
       fame_reward: fameReward,
       shadow_reward: shadowReward,
+      reward_title_id: form.reward_title_id,
       min_fame_tier: form.min_fame_tier,
       faction_id: form.faction_id,
       min_faction_rank_id: form.faction_id ? form.min_faction_rank_id : null,
@@ -2097,6 +2102,16 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
                 Дурная слава в подполье, 0–{QUEST_SHADOW_REWARD_MAX}; пусто или 0 — без тени
               </span>
             </label>
+
+            {/* FEAT-233: a title for completing (character-service titles) */}
+            <TitleSelect
+              value={form.reward_title_id}
+              onChange={(id) => setForm((prev) => ({ ...prev, reward_title_id: id }))}
+              label="Титул за задание"
+              hint="Выдаётся при сдаче; у концовки можно задать свой титул — он добавится к этому"
+              labelClassName="text-white/50 text-xs font-medium uppercase tracking-[0.06em]"
+              fieldClassName="input-underline w-full"
+            />
           </div>
 
           {/* FEAT-227: «Мировое событие» — one in the world, a race: the first to turn it in wins */}

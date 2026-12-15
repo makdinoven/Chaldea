@@ -48,6 +48,8 @@ interface DialogueTreeSummary {
   title: string;
   npc_id: number;
   nodes_count: number;
+  /** FEAT-234: an NPC has at most one active tree (the server refuses a second one with 409) */
+  is_active?: boolean;
 }
 
 interface ApiDialogueOption {
@@ -75,6 +77,7 @@ interface ApiDialogueTree {
   id: number;
   title: string;
   npc_id: number;
+  is_active?: boolean;
   nodes: ApiDialogueNode[];
   /** FEAT-220: dangling quest / stage / item references of option conditions and branches */
   warnings?: string[];
@@ -152,6 +155,10 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
   /** FEAT-220: warnings of the open tree + inline 422 messages per option */
   const [treeWarnings, setTreeWarnings] = useState<string[]>([]);
   const [optionErrors, setOptionErrors] = useState<Record<string, string>>({});
+  /** FEAT-234: the tree is shown to players; only one active tree per NPC */
+  const [isActive, setIsActive] = useState(true);
+  /** FEAT-234: the last save refusal (e.g. «уже есть активное дерево»), shown above the buttons */
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useDirtyReport(useOpenSnapshotDirty(editorOpen, { title, nodes }, openSeq), onDirtyChange);
 
@@ -197,6 +204,8 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
     setOptionErrors({});
     setEditingTreeId(null);
     setTitle('');
+    setSaveError(null);
+    setIsActive(!trees.some((t) => t.is_active)); // FEAT-234: a second tree starts switched off
     setNodes([
       {
         id: null,
@@ -220,6 +229,8 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
       setOptionErrors({});
       setEditingTreeId(treeId);
       setTitle(t);
+      setSaveError(null);
+      setIsActive(res.data.is_active !== false);
       setNodes(n);
       setEditorOpen(true);
       setOpenSeq((n) => n + 1);
@@ -373,6 +384,7 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
     const payload = {
       title: title.trim(),
       npc_id: npcId,
+      is_active: isActive, // FEAT-234
       nodes: nodes.map((node) => ({
         // a node without id is new; ids of this tree's nodes keep their claim key on the server
         ...(node.id ? { id: node.id } : {}),
@@ -391,6 +403,7 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
 
     setSaving(true);
     setOptionErrors({});
+    setSaveError(null);
     try {
       const res = editingTreeId
         ? await axios.put<{ warnings?: string[] }>(`${BASE_URL}/locations/admin/dialogues/${editingTreeId}`, payload)
@@ -402,7 +415,9 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
       setEditingTreeId(null);
       fetchTrees();
     } catch (err) {
-      toast.error(adminSaveErrorMessage(err, 'Не удалось сохранить дерево диалога', describeDialogueLoc));
+      const message = adminSaveErrorMessage(err, 'Не удалось сохранить дерево диалога', describeDialogueLoc);
+      toast.error(message);
+      setSaveError(message); // FEAT-234: stays visible next to the save button
       // FEAT-220: also on the option the error is about
       const inline: Record<string, string> = {};
       for (const { loc, msg } of validationEntries(err)) {
@@ -420,6 +435,11 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
   };
 
   /* ── Render ── */
+
+  // FEAT-234: another active tree of this NPC (a second active one is refused by the server)
+  // (the oldest one — the same tree the server names in its 409 and shows to players)
+  const otherActiveTree =
+    trees.filter((t) => t.is_active && t.id !== editingTreeId).sort((a, b) => a.id - b.id)[0] ?? null;
 
   return (
     <div className="flex flex-col gap-6">
@@ -463,7 +483,19 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
                   className="flex flex-col sm:flex-row items-start sm:items-center gap-3 bg-white/[0.03] rounded-card p-4"
                 >
                   <div className="flex flex-col gap-1 min-w-0 flex-1">
-                    <span className="text-white text-sm font-medium">{tree.title}</span>
+                    <span className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="text-white text-sm font-medium break-words">{tree.title}</span>
+                      {/* FEAT-234: which tree the players see */}
+                      {tree.is_active === false ? (
+                        <span className="text-[11px] uppercase tracking-[0.06em] text-white/40 border border-white/15 rounded-full px-2 py-0.5">
+                          Выключено
+                        </span>
+                      ) : (
+                        <span className="text-[11px] uppercase tracking-[0.06em] text-stat-energy border border-stat-energy/40 rounded-full px-2 py-0.5">
+                          Активно
+                        </span>
+                      )}
+                    </span>
                     <span className="text-white/40 text-xs">
                       ID: {tree.id} | Узлов: {tree.nodes_count}
                     </span>
@@ -703,6 +735,33 @@ const DialogueEditor = ({ npcId, npcName, onClose, embedded = false, onDirtyChan
               + Добавить узел
             </button>
           </div>
+
+          {/* FEAT-234: one active tree per NPC */}
+          <label className="flex items-start gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={isActive}
+              onChange={(e) => setIsActive(e.target.checked)}
+              className="mt-1 accent-gold"
+            />
+            <span className="flex flex-col gap-0.5 min-w-0">
+              <span className="text-white text-sm">Активно — игроки видят это дерево</span>
+              {isActive && otherActiveTree ? (
+                <span className="text-site-red text-xs break-words">
+                  У этого НПС уже активно дерево «{otherActiveTree.title}» (id {otherActiveTree.id}) — сохранение
+                  будет отклонено. Выключите то дерево или добавьте варианты в него.
+                </span>
+              ) : (
+                <span className="text-white/40 text-xs">У НПС может быть только одно активное дерево диалога</span>
+              )}
+            </span>
+          </label>
+
+          {saveError && (
+            <div role="alert" className="rounded-card border border-site-red/50 bg-site-red/10 px-3 py-2.5 text-site-red text-sm break-words">
+              {saveError}
+            </div>
+          )}
 
           {/* Actions */}
           <div className="flex flex-col sm:flex-row gap-3 sm:gap-4 pt-2">

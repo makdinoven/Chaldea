@@ -375,6 +375,19 @@ class TitleGrantRequest(BaseModel):
     title_id: int
 
 
+class InternalTitleGrantIn(BaseModel):
+    """FEAT-233: POST /characters/internal/titles/grant — a quest reward title (locations-service, after its
+    commit). Idempotent: a character who already holds the title gets ``already_had`` and nothing else."""
+    character_id: int = Field(..., ge=1)
+    title_id: int = Field(..., ge=1)
+
+
+class InternalTitleGrantOut(BaseModel):
+    granted: bool
+    already_had: bool
+    title_name: Optional[str] = None
+
+
 class LevelProgress(BaseModel):
     # Earned within the current level (never below 0) and the experience left to the next one.
     current_exp_in_level: int

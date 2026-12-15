@@ -342,10 +342,10 @@ class TestHistory:
     async def test_snapshot_and_legacy_rewards(self, db):
         await self._seed(db)
         items = {i["id"]: i for i in (await crud.get_completed_quests(db, CHAR))["items"]}
-        assert items[51]["rewards"] == {"currency": 120, "exp": 0, "shadow": 0, "option": {"id": 7, "title": "Кошель марок"},
+        assert items[51]["rewards"] == {"currency": 120, "exp": 0, "shadow": 0, "titles": [], "option": {"id": 7, "title": "Кошель марок"},
                                         "items": [{"item_id": RING, "quantity": 1, "item_name": "Кольцо",
                                                    "item_image": "ring.png"}]}
-        assert items[50]["rewards"] == {"currency": 7, "exp": 0, "shadow": 0, "option": None,
+        assert items[50]["rewards"] == {"currency": 7, "exp": 0, "shadow": 0, "titles": [], "option": None,
                                         "items": [{"item_id": HERB, "quantity": 2, "item_name": "Трава",
                                                    "item_image": "herb.png"}]}
         assert (items[50]["title"], items[50]["npc_name"], items[50]["quest_type"]) == \

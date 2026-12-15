@@ -1561,6 +1561,58 @@ async def internal_evaluate_titles(
         raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
 
 
+@router.post("/internal/titles/grant", response_model=schemas.InternalTitleGrantOut)
+async def internal_grant_title(
+    body: schemas.InternalTitleGrantIn,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+):
+    """FEAT-233: выдача титула-награды за задание (locations-service, после коммита сдачи).
+
+    Идемпотентно: если титул у персонажа уже есть — 200 с ``already_had`` (повтор запроса,
+    титул за другое задание или выданный вручную — не ошибка). Новый титул выдаётся как
+    админский (``is_custom``, через ``crud.grant_title``: опыт за титул с книгой опыта,
+    запись в журнал персонажа) и игрок получает то же уведомление «Вы получили новый титул»,
+    что и при автовыдаче. 404 — титула или персонажа нет.
+    """
+    title = db.query(models.Title).filter(models.Title.id_title == body.title_id).first()
+    if title is None:
+        raise HTTPException(status_code=404, detail="Титул не найден")
+    character = db.query(models.Character).filter(models.Character.id == body.character_id).first()
+    if character is None:
+        raise HTTPException(status_code=404, detail="Персонаж не найден")
+    title_name, user_id = title.name, character.user_id
+    has_it = db.query(models.CharacterTitle).filter(
+        models.CharacterTitle.character_id == body.character_id,
+        models.CharacterTitle.title_id == body.title_id,
+    ).first() is not None
+    if has_it:
+        return {"granted": False, "already_had": True, "title_name": title_name}
+
+    # FEAT-168 #6: the XP-book multiplier is resolved before the check-and-insert (and only when the title
+    # carries XP at all — no needless call to inventory-service)
+    xp_multiplier = None
+    if (title.reward_passive_exp or 0) > 0 or (title.reward_active_exp or 0) > 0:
+        xp_multiplier = await crud.get_character_xp_multiplier_async(body.character_id, crud.XP_SOURCE_TITLE)
+    try:
+        result, status = crud.grant_title(db, body.character_id, body.title_id, xp_multiplier=xp_multiplier)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error(f"Ошибка при выдаче титула {body.title_id} персонажу {body.character_id}: {e}")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
+    if status == "title_not_found":
+        raise HTTPException(status_code=404, detail="Титул не найден")
+    if status == "character_not_found":
+        raise HTTPException(status_code=404, detail="Персонаж не найден")
+    granted = status == "granted"
+    if granted and user_id:
+        try:
+            await send_title_unlocked_notification(user_id, title_name)
+        except Exception as e:  # the title is already committed — a lost notification is not an error
+            logger.warning(f"Не удалось отправить уведомление о титуле: {e}")
+    return {"granted": granted, "already_had": not granted, "title_name": title_name}
+
+
 # Эндпоинт для удаления персонажа (enhanced with cascade cleanup)
 @router.delete("/{character_id}")
 async def delete_character(

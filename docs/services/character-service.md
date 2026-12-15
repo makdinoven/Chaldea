@@ -343,6 +343,7 @@ PUT заменяет таблицу целиком (уровни подряд с
 | `POST /admin/titles/grant` | `def` | блокирующий вызов до любой работы с БД — поэтому проверка «титул уже есть» и вставка остаются в одной транзакции |
 | `PUT /admin/{cid}` (смена уровня) | `async def` | через `_evaluate_titles_with_book` — только если титул открылся |
 | `GET /{cid}/full_profile` | `async def` | **дважды лениво**: сама автовыдача запускается лишь при реальном повышении уровня, и уже внутри неё множитель берётся только при открытии титула. Обычное чтение профиля запросов не делает |
+| `POST /internal/titles/grant` (FEAT-233, зовёт locations) | `async def` | `get_character_xp_multiplier_async`, только если у титула есть опыт и его ещё нет у персонажа |
 | `POST /internal/evaluate-titles` (зовут inventory и char-attrs) | `async def` | через `_evaluate_titles_with_book` — на обычном надевании предмета обращений нет |
 | `GET /{cid}/titles` | `async def` | то же самое — горячее чтение платит за запрос только в тот редкий раз, когда титул открылся |
 
@@ -2351,6 +2352,14 @@ Internal (FEAT-228): `POST /characters/internal/infamy/apply` (`X-Internal-Token
 (`infamy:quest:cq:{id}`) → `duplicate=true`, ничего не добавляет; 404 неизвестный персонаж; NPC → `applied=false`;
 0 / отрицательное → 422 (тень заданием не уменьшается). Без уведомлений (смена ступени дурной славы молчит, как и
 у преступлений). Вызывающий — locations-service при завершении задания.
+
+Internal (FEAT-233): `POST /characters/internal/titles/grant` (`X-Internal-Token`; nginx 403 снаружи; `main.py`) —
+титул-награда за задание / концовку: `{character_id ≥ 1, title_id ≥ 1}` → `{granted, already_had, title_name}`.
+Идемпотентно: титул уже есть (повтор, выдан вручную, за другое задание) → 200 `already_had=true`, ничего не меняется.
+Новый титул выдаётся через `crud.grant_title` (`is_custom`, опыт за титул с книгой опыта — множитель спрашивается
+только если у титула есть опыт, запись в журнал персонажа) и игрок получает уведомление «Вы получили новый титул:
+…!» (`send_title_unlocked_notification`, сбой уведомления не ломает выдачу). 404 «Титул не найден» / «Персонаж не
+найден». Вызывающий — locations-service при завершении задания. Тесты: `app/tests/test_quest_title_grant.py`.
 
 ### Уведомления (`law_notify`, после коммита, best effort)
 | ws_type | Категория | Текст |

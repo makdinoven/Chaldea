@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { RewardItemRows } from './QuestRewardOptionsEditor';
+import { TitleSelect } from '../Admin/FactionsPage/adminShared';
 import QuestConditionListEditor, {
   cleanCondition,
   conditionListProblem,
@@ -56,6 +57,8 @@ export interface StageForm {
   reward_fame: string;
   /** FEAT-228: ending only — «тень» of this ending; '' = the quest's value, 0 = none for this ending */
   reward_shadow: string;
+  /** FEAT-233: ending only — a title for this ending, IN ADDITION to the quest's title (null = none) */
+  reward_title_id: number | null;
 }
 
 export type StageKind = 'normal' | 'fork' | 'ending';
@@ -81,6 +84,7 @@ export const newStage = (title = ''): StageForm => {
     reward_reputation: '',
     reward_fame: '',
     reward_shadow: '',
+    reward_title_id: null,
   };
 };
 
@@ -101,6 +105,7 @@ export const stagesFromRead = (stages: QuestStage[]): StageForm[] =>
     reward_reputation: s.reward_reputation == null ? '' : String(s.reward_reputation),
     reward_fame: s.reward_fame == null ? '' : String(s.reward_fame),
     reward_shadow: s.reward_shadow == null ? '' : String(s.reward_shadow),
+    reward_title_id: s.reward_title_id ?? null,
   }));
 
 export const stageKind = (stage: StageForm, objectiveCount: number): StageKind =>
@@ -188,6 +193,7 @@ export const buildStagesPayload = (
       reward_reputation: reputation,
       reward_fame: fame,
       reward_shadow: shadow,
+      reward_title_id: s.is_ending ? s.reward_title_id : null, // FEAT-233
     });
   }
   return out;
@@ -475,6 +481,17 @@ const QuestStagesEditor = ({
                     Предметы ({s.reward_items.length}/{QUEST_REWARD_OPTION_ITEMS_MAX})
                   </span>
                   <RewardItemRows items={s.reward_items} onChange={(reward_items) => update(idx, { reward_items })} />
+                </div>
+                {/* FEAT-233: this ending's own title — added to the quest's title (not replacing it) */}
+                <div className="sm:max-w-[320px]">
+                  <TitleSelect
+                    value={s.reward_title_id}
+                    onChange={(id) => update(idx, { reward_title_id: id })}
+                    label="Титул за концовку"
+                    hint="Выдаётся вместе с титулом задания"
+                    labelClassName="text-white/50 text-xs"
+                    fieldClassName="input-underline !text-sm w-full"
+                  />
                 </div>
                 {/* FEAT-227: this ending's own reputation / fame — REPLACES the quest's values (FEAT-228: + shadow) */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:max-w-[620px]">

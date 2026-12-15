@@ -20,7 +20,7 @@ rule                   severity  fires when
                                  a kill template missing or placed nowhere (no enabled chance spawn, no live or
                                  respawning pack / non-dungeon mob, no room / corridor of an active dungeon, no sea
                                  pirates, no dialogue ``start_battle``; scoped to the objective's location / region); a ``deliver`` receiver missing, dead or without an
-                                 active dialogue tree
+                                 active dialogue tree; FEAT-233: a reward title (quest / ending) deleted
 ``pool_pointless``     yellow    a source pool shows N of M rotating quests with N >= M
 ``fence``              yellow    a region with live courier quests that have stolen versions has no fence, or its
                                  fence is dead / switched off / out of cash
@@ -449,8 +449,16 @@ def _quest_item_ids(snap: rq.Snapshot, q, option_items: Dict[int, List[int]]) ->
     return ids
 
 
+def _quest_title_ids(snap: rq.Snapshot, q) -> List[int]:
+    """FEAT-233: the reward titles of a quest (its own + its endings')."""
+    ids = [getattr(q, "reward_title_id", None)]
+    ids += [getattr(s, "reward_title_id", None) for s in snap.stages.get(q.id, []) if s.is_ending]
+    return [i for i in ids if i is not None]
+
+
 def rule_blocked(snap: rq.Snapshot, regions_of: Dict[int, Optional[int]], existing_items: Optional[set],
-                 option_items: Dict[int, List[int]], placement: Placement, tree_npcs: Optional[set]) -> List[dict]:
+                 option_items: Dict[int, List[int]], placement: Placement, tree_npcs: Optional[set],
+                 existing_titles: Optional[set] = None) -> List[dict]:
     out = []
     for q in snap.quests.values():
         if not _live(snap, q):
@@ -487,6 +495,9 @@ def rule_blocked(snap: rq.Snapshot, regions_of: Dict[int, Optional[int]], existi
         if existing_items is not None:
             for item_id in sorted(set(_quest_item_ids(snap, q, option_items)) - existing_items):
                 reasons.append((f"item:{item_id}", f"предмета #{item_id} больше нет"))
+        if existing_titles is not None:  # FEAT-233: the title is silently not granted at the turn-in
+            for title_id in sorted(set(_quest_title_ids(snap, q)) - existing_titles):
+                reasons.append((f"title:{title_id}", f"титула-награды #{title_id} больше нет"))
         for o in snap.objectives.get(q.id, []):
             if o.objective_type == quest_world.KILL_MOB and o.target_id is not None and placement.known:
                 if o.target_id not in placement.templates:
@@ -640,12 +651,19 @@ async def compute(session: AsyncSession, snap: rq.Snapshot,
         placeholders, params = quest_world._in("it", sorted(wanted))
         rows = await _optional(session, f"SELECT id FROM items WHERE id IN ({placeholders})", params)
         existing_items = {int(r[0]) for r in rows} if rows is not None else None
+    # FEAT-233: reward titles (character-service `titles`); unreadable -> the check is skipped
+    wanted_titles = {t for q in snap.quests.values() for t in _quest_title_ids(snap, q)}
+    existing_titles: Optional[set] = set()
+    if wanted_titles:
+        placeholders, params = quest_world._in("ti", sorted(wanted_titles))
+        rows = await _optional(session, f"SELECT id_title FROM titles WHERE id_title IN ({placeholders})", params)
+        existing_titles = {int(r[0]) for r in rows} if rows is not None else None
     trees = await _optional(session, "SELECT DISTINCT npc_id FROM dialogue_trees WHERE is_active = 1")
     tree_npcs = {int(r[0]) for r in trees} if trees is not None else None
 
     items = (rule_no_continuation(snap, refs, regions_of)
              + rule_unreachable(snap, refs, regions_of, mobs)
-             + rule_blocked(snap, regions_of, existing_items, option_items, placement, tree_npcs)
+             + rule_blocked(snap, regions_of, existing_items, option_items, placement, tree_npcs, existing_titles)
              + await rule_pools(session, snap)
              + await rule_fences(session, snap, regions_of)
              + await rule_treasury(session, snap))

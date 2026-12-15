@@ -261,7 +261,12 @@ const QuestBoardModal = ({
                   {offer.ending?.title && (
                     <span className="text-xs text-gold-light break-words">Концовка: «{offer.ending.title}»</span>
                   )}
-                  <QuestRewardChips currency={offer.reward_currency} exp={offer.reward_exp} items={offer.reward_items} />
+                  <QuestRewardChips
+                    currency={offer.reward_currency}
+                    exp={offer.reward_exp}
+                    items={offer.reward_items}
+                    titles={offer.reward_titles}
+                  />
                   {offer.reward_options?.length > 0 && (
                     <span className="text-xs text-gold/80">+ награда на выбор ({offer.reward_options.length} вар.)</span>
                   )}

@@ -172,6 +172,7 @@ const QuestOfferCard = ({
           exp={quest.reward_exp}
           items={quest.reward_items ?? []}
           shadow={quest.reward_shadow ?? 0}
+          titles={quest.reward_titles}
           emptyText={rewardOptions.length > 0 ? undefined : 'Без награды'}
         />
         {rewardOptions.length > 0 && (

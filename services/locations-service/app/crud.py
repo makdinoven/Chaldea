@@ -15,7 +15,7 @@ from sqlalchemy.future import select
 from typing import List, NamedTuple, Optional, Dict, Tuple
 from sqlalchemy.orm import selectinload
 from sqlalchemy import text, delete, and_, or_, func as sa_func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 import os
 from config import settings
 import econ_core
@@ -4446,9 +4446,26 @@ async def review_gate_request(
 # -------------------------------
 #   DIALOGUE TREE CRUD
 # -------------------------------
+MSG_SECOND_ACTIVE_TREE = ("У этого НПС уже есть активное дерево диалога (id {tree_id}). "
+                          "Выключите его или добавьте варианты в него.")
+
+
+async def ensure_single_active_tree(session: AsyncSession, npc_id: int, exclude_tree_id: Optional[int] = None) -> None:
+    """FEAT-234: an NPC has at most ONE active dialogue tree (the player sees only one). 409 with the id of the active
+    tree already there. App-level check (no DB constraint: a partial unique on `is_active` is awkward in MySQL)."""
+    query = select(DialogueTree.id).where(DialogueTree.npc_id == npc_id, DialogueTree.is_active == True)  # noqa: E712
+    if exclude_tree_id is not None:
+        query = query.where(DialogueTree.id != exclude_tree_id)
+    existing = (await session.execute(query.order_by(DialogueTree.id).limit(1))).scalars().first()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail=MSG_SECOND_ACTIVE_TREE.format(tree_id=int(existing)))
+
+
 async def create_dialogue_tree(session: AsyncSession, data: dict) -> DialogueTree:
     """Create a dialogue tree with nodes and options, resolving index-based links."""
     nodes_data = data.get("nodes", [])
+    if data.get("is_active", True):  # FEAT-234: one active tree per NPC
+        await ensure_single_active_tree(session, data["npc_id"])
     await validate_dialogue_action_targets(session, data["npc_id"], nodes_data)
     tree = DialogueTree(
         npc_id=data["npc_id"],
@@ -4552,6 +4569,10 @@ async def update_dialogue_tree(session: AsyncSession, tree_id: int, data: dict) 
     if data.get("title") is not None:
         tree.title = data["title"]
     if data.get("is_active") is not None:
+        # FEAT-234: switching a tree ON while the NPC already has another active one -> 409 (re-saving an already
+        # active tree is not a switch and is never refused)
+        if data["is_active"] and not tree.is_active:
+            await ensure_single_active_tree(session, tree.npc_id, exclude_tree_id=tree.id)
         tree.is_active = data["is_active"]
 
     if data.get("nodes") is not None:
@@ -4646,6 +4667,7 @@ async def get_active_dialogue_for_npc(session: AsyncSession, npc_id: int) -> Opt
             selectinload(DialogueTree.nodes).selectinload(DialogueNode.options)
         )
         .where(DialogueTree.npc_id == npc_id, DialogueTree.is_active == True)
+        .order_by(DialogueTree.id)  # FEAT-234: deterministic (the oldest) even if legacy data has two active trees
         .limit(1)
     )
     tree = result.scalars().first()
@@ -6839,6 +6861,50 @@ async def validate_stage_reward_items(session: AsyncSession, stages: List[dict])
                             detail=f"{MSG_STAGE_REWARD_ITEM_NOT_FOUND}: id {', '.join(map(str, missing))}")
 
 
+MSG_QUEST_TITLE_NOT_FOUND = "Титул за задание не найден"
+MSG_STAGE_TITLE_NOT_FOUND = "Титул концовки не найден"
+
+
+async def title_names(session: AsyncSession, title_ids, *, on_error=None) -> Optional[Dict[int, str]]:
+    """FEAT-233: {id_title: name} of the given titles (character-service `titles`, shared DB). Missing ids are absent.
+    Player reads never fail on it: a SQL error is logged and returns `on_error` (default None → callers treat it
+    as «no names»)."""
+    ids = sorted({t for t in title_ids or [] if isinstance(t, int) and not isinstance(t, bool) and t > 0})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("ti", ids)
+    try:
+        rows = (await session.execute(
+            text(f"SELECT id_title, name FROM titles WHERE id_title IN ({placeholders})"), params)).fetchall()
+    except SQLAlchemyError:
+        logger.exception("FEAT-233: title names read failed")
+        return on_error
+    return {int(r[0]): r[1] for r in rows}
+
+
+async def validate_quest_titles(session: AsyncSession, quest_title_id: Optional[int], stages: Optional[List[dict]],
+                                known: Optional[set] = None) -> None:
+    """FEAT-233: the quest title and every ending title exist in `titles`. 422 with a Russian message.
+    `known` — ids already stored on this quest (an unchanged reference to a since-deleted title is tolerated so the
+    quest stays editable; «Требует внимания» reports it)."""
+    known = {int(k) for k in known or set() if k is not None}
+    quest_id_ = int(quest_title_id) if quest_title_id is not None and int(quest_title_id) not in known else None
+    stage_ids = sorted({int(st["reward_title_id"]) for st in stages or []
+                        if st.get("is_ending") and st.get("reward_title_id") is not None}
+                       - known)
+    wanted = ({quest_id_} if quest_id_ is not None else set()) | set(stage_ids)
+    if not wanted:
+        return
+    placeholders, params = _in_params("vt", sorted(wanted))
+    found = {int(r[0]) for r in (await session.execute(
+        text(f"SELECT id_title FROM titles WHERE id_title IN ({placeholders})"), params)).fetchall()}
+    if quest_id_ is not None and quest_id_ not in found:
+        raise HTTPException(status_code=422, detail=MSG_QUEST_TITLE_NOT_FOUND)
+    missing = [i for i in stage_ids if i not in found]
+    if missing:
+        raise HTTPException(status_code=422, detail=f"{MSG_STAGE_TITLE_NOT_FOUND}: id {', '.join(map(str, missing))}")
+
+
 async def load_quest_stages(session: AsyncSession, quest_id: int) -> List["models.QuestStage"]:
     return list((await session.execute(
         select(models.QuestStage).where(models.QuestStage.quest_id == quest_id)
@@ -6858,6 +6924,7 @@ def _stages_as_payload(stages: List["models.QuestStage"]) -> List[dict]:
         "fail_conditions": _fail_list(s.fail_conditions),  # FEAT-221
         "reward_reputation": s.reward_reputation, "reward_fame": s.reward_fame,  # FEAT-227
         "reward_shadow": s.reward_shadow,  # FEAT-228
+        "reward_title_id": s.reward_title_id,  # FEAT-233
     } for i, s in enumerate(stages)]
 
 
@@ -6898,6 +6965,7 @@ async def sync_quest_stages(session: AsyncSession, quest_id: int, existing: List
         stage.reward_reputation = p.get("reward_reputation") if p.get("is_ending") else None
         stage.reward_fame = p.get("reward_fame") if p.get("is_ending") else None
         stage.reward_shadow = p.get("reward_shadow") if p.get("is_ending") else None  # FEAT-228
+        stage.reward_title_id = p.get("reward_title_id") if p.get("is_ending") else None  # FEAT-233
         rows.append(stage)
     await session.flush()
     for idx, p in enumerate(payload):
@@ -7263,6 +7331,7 @@ async def quest_stages_view(session: AsyncSession, quest_id: int) -> List[dict]:
         "fail_conditions": _fail_list(s.fail_conditions),  # FEAT-221
         "reward_reputation": s.reward_reputation, "reward_fame": s.reward_fame,  # FEAT-227
         "reward_shadow": s.reward_shadow,  # FEAT-228
+        "reward_title_id": s.reward_title_id,  # FEAT-233
     } for s in stages]
 
 
@@ -7952,6 +8021,7 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
     if stages_payload:
         validate_stage_plan(stages_payload, objectives_data)
         await validate_stage_reward_items(session, stages_payload)
+    await validate_quest_titles(session, data.get("reward_title_id"), stages_payload)  # FEAT-233
     # FEAT-221: final failure vs cooldown, no `collect` in a party quest, fail-condition references
     validate_fail_settings(bool(data.get("fail_is_final")), data.get("retry_cooldown_minutes"))
     validate_party_objectives(bool(data.get("is_party")), objectives_data)
@@ -8017,6 +8087,7 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         min_fame_tier=data.get("min_fame_tier"),
         fame_reward=data.get("fame_reward"),
         shadow_reward=data.get("shadow_reward"),  # FEAT-228
+        reward_title_id=data.get("reward_title_id"),  # FEAT-233
         issue_items=issue_items,  # FEAT-229
         fail_reputation_penalty=data.get("fail_reputation_penalty"),
         fail_shadow_penalty=data.get("fail_shadow_penalty"),
@@ -8399,6 +8470,10 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         validate_stage_plan(plan_stages, plan_objectives)
     if stages_payload:
         await validate_stage_reward_items(session, stages_payload)
+    # FEAT-233: new title references exist (the ones already stored on this quest are tolerated)
+    if "reward_title_id" in data or stages_payload:
+        stored_titles = {quest.reward_title_id} | {st.reward_title_id for st in existing_stages}
+        await validate_quest_titles(session, data.get("reward_title_id"), stages_payload, known=stored_titles)
     await guard_stage_deletion(session, quest_id, removed_stages)
     await guard_take_condition_references(session, quest_id, removed_stages)  # FEAT-227
     # FEAT-221: as the quest will end up (absent = stored; an explicit null flag = unchanged)
@@ -8449,6 +8524,8 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         quest.fame_reward = data["fame_reward"]
     if "shadow_reward" in data:  # FEAT-228: null / 0 = no shadow
         quest.shadow_reward = data["shadow_reward"]
+    if "reward_title_id" in data:  # FEAT-233: null clears
+        quest.reward_title_id = data["reward_title_id"]
     # FEAT-229: issued items (validated above; a new list applies to new accepts) + the failure penalty (null clears)
     if "issue_items" in data:
         quest.issue_items = issue_items
@@ -8764,9 +8841,11 @@ def merged_reward_items(base_items, option: Optional[dict]) -> List[dict]:
 
 
 def build_reward_snapshot(currency: int, exp: int, items: List[dict], option: Optional[dict],
-                          ending: Optional[dict] = None, shadow: Optional[int] = None) -> dict:
+                          ending: Optional[dict] = None, shadow: Optional[int] = None,
+                          titles: Optional[List[dict]] = None) -> dict:
     """§3.3: what the completion really gave (the history reads it). FEAT-220: + the ending reached
-    ({stage_id, title} | None) — its bonus is already inside the totals. FEAT-228: + `shadow` (only when > 0)."""
+    ({stage_id, title} | None) — its bonus is already inside the totals. FEAT-228: + `shadow` (only when > 0).
+    FEAT-233: + `titles` [{id, name}] (only when any; the name as of the completion)."""
     snapshot = {
         "currency": int(currency),
         "exp": int(exp),
@@ -8777,6 +8856,8 @@ def build_reward_snapshot(currency: int, exp: int, items: List[dict], option: Op
         snapshot["ending"] = ending
     if shadow:  # FEAT-228: older snapshots / quests without shadow keep their shape
         snapshot["shadow"] = int(shadow)
+    if titles:  # FEAT-233: same — only when the completion gave a title
+        snapshot["titles"] = [{"id": int(t["id"]), "name": t.get("name")} for t in titles]
     return snapshot
 
 
@@ -8808,6 +8889,38 @@ def ending_fame(quest, stage: Optional[dict]) -> Optional[int]:
     if stage and stage.get("is_ending") and stage.get("reward_fame") is not None:
         return int(stage["reward_fame"])
     return quest.fame_reward
+
+
+def ending_title_ids(quest, stage: Optional[dict]) -> List[int]:
+    """FEAT-233: the titles a turn-in gives — the quest's title, then the reached ending's own title (IN ADDITION:
+    titles are distinct rewards, nothing is replaced). The same id twice is given once. [] = none."""
+    out: List[int] = []
+    for value in (getattr(quest, "reward_title_id", None),
+                  stage.get("reward_title_id") if stage and stage.get("is_ending") else None):
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0 and value not in out:
+            out.append(value)
+    return out
+
+
+async def reward_titles(session: AsyncSession, title_ids: List[int]) -> List[dict]:
+    """FEAT-233: [{id, name}] in the given order. A title deleted since the save is dropped (nothing to grant; the
+    «Требует внимания» list reports it); when the names cannot be read at all every id is kept (name None) and
+    character-service decides."""
+    if not title_ids:
+        return []
+    names = await title_names(session, title_ids)
+    if names is None:
+        return [{"id": int(t), "name": None} for t in title_ids]
+    return [{"id": int(t), "name": names[int(t)]} for t in title_ids if int(t) in names]
+
+
+def snapshot_titles(raw) -> List[dict]:
+    """FEAT-233: the `titles` of a reward snapshot as [{id, name}] (malformed rows dropped)."""
+    out = []
+    for t in raw if isinstance(raw, list) else []:
+        if isinstance(t, dict) and isinstance(t.get("id"), int):
+            out.append({"id": int(t["id"]), "name": t.get("name")})
+    return out
 
 
 def ending_shadow(quest, stage: Optional[dict]) -> int:
@@ -8898,6 +9011,14 @@ async def _turn_in_offers(session: AsyncSession, character_id: int, rows, boards
         stage = _own_stage(stages, r[9], r[1])
         reward_lists[int(r[0])] = parse_reward_items(r[8]) + ending_bonus_items(stage)
     infos = await get_item_infos(session, [ri["item_id"] for items in reward_lists.values() for ri in items])
+    # FEAT-233: the titles of the turn-in (the quest's + the current ending's)
+    quest_ids = sorted({int(r[1]) for r in rows})
+    q_placeholders, q_params = _in_params("ot", quest_ids)
+    quest_titles = {int(q[0]): q[1] for q in (await session.execute(
+        text(f"SELECT id, reward_title_id FROM quests WHERE id IN ({q_placeholders})"), q_params)).fetchall()}
+    offer_titles = {int(r[0]): ending_title_ids(_TitleRef(quest_titles.get(int(r[1]))), _own_stage(stages, r[9], r[1]))
+                    for r in rows}
+    offer_title_names = await title_names(session, [t for ids in offer_titles.values() for t in ids]) or {}
 
     offers = []
     for r in rows:
@@ -8934,6 +9055,8 @@ async def _turn_in_offers(session: AsyncSession, character_id: int, rows, boards
             "reward_items": _enrich_reward_list(reward_lists[cq_id], infos),
             "reward_options": options.get(int(r[1]), []),
             "ending": ending_ref(stage),
+            "reward_titles": [{"id": t, "name": offer_title_names[t]}
+                              for t in offer_titles[cq_id] if t in offer_title_names],  # FEAT-233
         })
         if boards is not None:  # FEAT-222: a board offer
             board = boards.get(int(r[10])) if r[10] is not None else None
@@ -9033,10 +9156,12 @@ async def get_completed_quests(session: AsyncSession, character_id: int, page: i
                 "items": parse_reward_items(snap.get("items")),
                 "option": snap.get("option") if isinstance(snap.get("option"), dict) else None,
                 "shadow": int(snap.get("shadow") or 0),  # FEAT-228
+                "titles": snapshot_titles(snap.get("titles")),  # FEAT-233
             }
         else:
             rewards_by_cq[int(r[0])] = {"currency": int(r[10] or 0), "exp": int(r[11] or 0),
-                                        "items": parse_reward_items(r[12]), "option": None, "shadow": 0}
+                                        "items": parse_reward_items(r[12]), "option": None, "shadow": 0,
+                                        "titles": []}
     infos = await get_item_infos(
         session, [it["item_id"] for rw in rewards_by_cq.values() for it in rw["items"]])
     # FEAT-220: the ending reached (snapshot first; else the stored ending stage, its title of now / of the
@@ -9192,6 +9317,8 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
     faction_gates = await faction_read.quest_faction_gates(
         session, character_id, [(q.faction_id, q.min_faction_rank_id) for q in all_quests])
     reward_lists = {q.id: parse_reward_items(q.reward_items) for q in all_quests}
+    # FEAT-233: the quest-level titles (one read for the list; an ending's own title stays a surprise)
+    card_title_names = await title_names(session, [getattr(q, "reward_title_id", None) for q in all_quests]) or {}
     item_infos = await get_item_infos(
         session, [ri["item_id"] for items in reward_lists.values() for ri in items]
         + quest_courier.issued_item_ids(all_quests))  # FEAT-229: «Вам выдадут: …»
@@ -9243,6 +9370,8 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
             "reward_items": _enrich_reward_list(reward_lists[q.id], item_infos),
             # FEAT-228: the quest-level shadow only (an ending's own value is a surprise until it is reached)
             "reward_shadow": int(q.shadow_reward or 0),
+            "reward_titles": [{"id": t, "name": card_title_names.get(t)}
+                              for t in ending_title_ids(q, None) if t in card_title_names],  # FEAT-233
             # FEAT-229: issued at accept + «При провале: …»
             **quest_courier.card_fields(q, item_infos),
             "objectives": [
@@ -9902,7 +10031,8 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
                    cq.party_run_id, q.board_id, q.source_type, q.customer_text,
                    q.turn_in_board_id, q.place_location_id, cq.source_item_id, cq.anchor_location_id,
                    q.is_world, q.shadow_reward, qs.is_ending, qs.reward_shadow,
-                   q.issue_items, q.fail_reputation_penalty, q.fail_shadow_penalty
+                   q.issue_items, q.fail_reputation_penalty, q.fail_shadow_penalty,
+                   q.reward_title_id, qs.reward_title_id
             FROM character_quests cq
             JOIN quests q ON cq.quest_id = q.id
             LEFT JOIN quest_stages qs ON qs.id = cq.current_stage_id AND qs.quest_id = cq.quest_id
@@ -9943,6 +10073,10 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
     # FEAT-223 D16: the note read / the place of the «находка»
     source_extras = await quest_source_extras(session, [(row[0], row[20], row[1], row[24], row[23]) for row in rows])
     gm_fields = await gm_journal_fields(session, [row[0] for row in rows])  # FEAT-224 D10
+    # FEAT-233: the titles this turn-in would give now (the quest's + the reached ending's)
+    journal_titles = {row[0]: ending_title_ids(_TitleRef(row[33]), {"is_ending": bool(row[28]),
+                                                                    "reward_title_id": row[34]}) for row in rows}
+    journal_title_names = await title_names(session, [t for ids in journal_titles.values() for t in ids]) or {}
 
     return [{
         **timer_fields[int(row[0])],
@@ -9967,8 +10101,18 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
         "is_world": bool(row[26]),  # FEAT-227
         # FEAT-228: the shadow this turn-in would give now (the reached ending's own value replaces the quest's)
         "reward_shadow": ending_shadow(_ShadowRef(row[27]), {"is_ending": bool(row[28]), "reward_shadow": row[29]}),
+        "reward_titles": [{"id": t, "name": journal_title_names[t]}
+                          for t in journal_titles[row[0]] if t in journal_title_names],  # FEAT-233
         **quest_courier.card_fields(courier_refs[row[0]], item_infos),  # FEAT-229
     } for row in rows]
+
+
+class _TitleRef:
+    """FEAT-233: a quest-like holder of `reward_title_id` for :func:`ending_title_ids` on raw rows."""
+    __slots__ = ("reward_title_id",)
+
+    def __init__(self, reward_title_id):
+        self.reward_title_id = reward_title_id
 
 
 class _CourierRef:

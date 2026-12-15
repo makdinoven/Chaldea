@@ -255,14 +255,14 @@ async def seat_first_stage(session: AsyncSession, cq_id: int, character_id: int,
 
 async def stage_details(session: AsyncSession, stage_ids: Iterable[int]) -> Dict[int, dict]:
     """{stage_id: {id, quest_id, title, description, is_ending, ending_title, reward_currency, reward_exp,
-    reward_items (raw), reward_reputation, reward_fame, reward_shadow}} — one query. Missing ids are absent."""
+    reward_items (raw), reward_reputation, reward_fame, reward_shadow, reward_title_id}} — one query. Missing ids are absent."""
     ids = sorted({int(s) for s in stage_ids if s is not None})
     if not ids:
         return {}
     placeholders = ", ".join(f":sd{i}" for i in range(len(ids)))
     rows = (await session.execute(
         text(f"SELECT id, quest_id, title, description, is_ending, ending_title, reward_currency, reward_exp, "
-             f"reward_items, reward_reputation, reward_fame, reward_shadow FROM quest_stages WHERE id IN ({placeholders})"),
+             f"reward_items, reward_reputation, reward_fame, reward_shadow, reward_title_id FROM quest_stages WHERE id IN ({placeholders})"),
         {f"sd{i}": s for i, s in enumerate(ids)},
     )).fetchall()
     return {int(r[0]): {
@@ -273,6 +273,7 @@ async def stage_details(session: AsyncSession, stage_ids: Iterable[int]) -> Dict
         "reward_reputation": int(r[9]) if r[9] is not None else None,
         "reward_fame": int(r[10]) if r[10] is not None else None,
         "reward_shadow": int(r[11]) if r[11] is not None else None,  # FEAT-228
+        "reward_title_id": int(r[12]) if r[12] is not None else None,  # FEAT-233
     } for r in rows}
 
 

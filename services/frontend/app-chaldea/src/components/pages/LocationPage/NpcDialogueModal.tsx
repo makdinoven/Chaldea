@@ -517,6 +517,7 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
                       currency={offer.reward_currency}
                       exp={offer.reward_exp}
                       items={offer.reward_items}
+                      titles={offer.reward_titles}
                       className="pl-1"
                     />
                   )}

@@ -2147,6 +2147,9 @@ class QuestStageWrite(BaseModel):
     reward_reputation: Optional[conint(ge=-ENDING_REPUTATION_LIMIT, le=ENDING_REPUTATION_LIMIT)] = None
     reward_fame: Optional[conint(ge=0, le=FAME_REWARD_LIMIT)] = None
     reward_shadow: Optional[conint(ge=0, le=SHADOW_REWARD_LIMIT)] = None  # FEAT-228 (same override rule)
+    # FEAT-233: ending only — a title (character-service `titles`) for reaching this ending, IN ADDITION to the
+    # quest's title; existence is checked on save (422)
+    reward_title_id: Optional[conint(ge=1)] = None
 
     _fail_count = validator("fail_conditions", pre=True, allow_reuse=True)(_fail_conditions_count)
     _fail_plain = validator("fail_conditions", allow_reuse=True)(_fail_conditions_plain)
@@ -2175,7 +2178,8 @@ class QuestStageWrite(BaseModel):
     @root_validator(skip_on_failure=True)
     def _bonus_only_on_endings(cls, values):
         if not values.get("is_ending"):
-            if values.get("reward_currency") or values.get("reward_exp") or values.get("reward_items"):
+            if values.get("reward_currency") or values.get("reward_exp") or values.get("reward_items") \
+                    or values.get("reward_title_id") is not None:  # FEAT-233
                 raise ValueError("Награда концовки задаётся только у этапа-концовки")
             if values.get("reward_reputation") is not None or values.get("reward_fame") is not None \
                     or values.get("reward_shadow") is not None:  # FEAT-228
@@ -2294,6 +2298,7 @@ class QuestCreate(BaseModel):
     min_fame_tier: Optional[str] = None
     fame_reward: Optional[int] = Field(None, ge=0, le=FAME_REWARD_LIMIT)
     shadow_reward: Optional[int] = Field(None, ge=0, le=SHADOW_REWARD_LIMIT)  # FEAT-228: NULL / 0 = none
+    reward_title_id: Optional[int] = Field(None, ge=1)  # FEAT-233: a title for completing (existence checked in crud)
     # FEAT-229: issued at accept (never taken back) + failure penalty (NULL / 0 = none). Cross-field rules in crud.
     issue_items: Optional[List[QuestIssueItemWrite]] = None
     fail_reputation_penalty: Optional[int] = Field(None, ge=0, le=FAIL_PENALTY_LIMIT)
@@ -2382,6 +2387,7 @@ class QuestUpdate(BaseModel):
     min_fame_tier: Optional[str] = None
     fame_reward: Optional[int] = Field(None, ge=0, le=FAME_REWARD_LIMIT)
     shadow_reward: Optional[int] = Field(None, ge=0, le=SHADOW_REWARD_LIMIT)  # FEAT-228: NULL / 0 = none
+    reward_title_id: Optional[int] = Field(None, ge=1)  # FEAT-233: a title for completing (existence checked in crud)
     # FEAT-229: issued at accept (never taken back) + failure penalty (NULL / 0 = none). Cross-field rules in crud.
     issue_items: Optional[List[QuestIssueItemWrite]] = None
     fail_reputation_penalty: Optional[int] = Field(None, ge=0, le=FAIL_PENALTY_LIMIT)
@@ -2479,6 +2485,7 @@ class QuestRead(BaseModel):
     min_fame_tier: Optional[str] = None
     fame_reward: Optional[int] = None
     shadow_reward: Optional[int] = None  # FEAT-228
+    reward_title_id: Optional[int] = None  # FEAT-233
     # FEAT-229: [{item_id, quantity, stolen_item_id, item_name, stolen_item_name}] + the failure penalty
     issue_items: List[dict] = []
     fail_reputation_penalty: Optional[int] = None
@@ -2886,6 +2893,12 @@ class QuestRewardItemRead(BaseModel):
     item_image: Optional[str] = None
 
 
+class QuestRewardTitleRead(BaseModel):
+    """FEAT-233: a title a quest gives («Титул: <name>»); `name` is None only when the title was deleted."""
+    id: int
+    name: Optional[str] = None
+
+
 class RewardOptionRead(BaseModel):
     """FEAT-219: a reward variant of a quest (items enriched with name / image)."""
     id: int
@@ -2913,6 +2926,7 @@ class QuestStageRead(BaseModel):
     reward_reputation: Optional[int] = None  # FEAT-227 (ending only; null = the quest's value)
     reward_fame: Optional[int] = None
     reward_shadow: Optional[int] = None  # FEAT-228
+    reward_title_id: Optional[int] = None  # FEAT-233 (ending only; granted in addition to the quest's title)
 
 
 QuestRead.update_forward_refs(RewardOptionRead=RewardOptionRead, QuestStageRead=QuestStageRead,
@@ -3143,6 +3157,8 @@ class ActiveQuestRead(BaseModel):
     gm_message: Optional[str] = None
     is_world: bool = False  # FEAT-227: «Мировое событие»
     reward_shadow: int = 0  # FEAT-228: «Тень +N» this turn-in gives now (the reached ending's value wins)
+    # FEAT-233: titles this turn-in would give now (the quest's + the reached ending's)
+    reward_titles: List[QuestRewardTitleRead] = []
     # FEAT-229: the items issued at accept and the penalty of a failure (same shape as the quest card)
     issued_items: List[dict] = []
     issued_become_stolen: bool = False
@@ -3175,6 +3191,7 @@ class QuestCompleteResponse(BaseModel):
     # FEAT-221 §3.4.5: a party quest — what every rewarded participant got (the caller included); [] = solo
     party_rewards: List[QuestPartyRewardRead] = []
     reward_shadow: int = 0  # FEAT-228: the shadow sent to character-service (0 = none)
+    reward_titles: List[QuestRewardTitleRead] = []  # FEAT-233: titles sent to character-service ([] = none)
 
 
 # -------------------------------
@@ -3199,6 +3216,7 @@ class TurnInOffer(BaseModel):
     reward_items: List[QuestRewardItemRead] = []
     reward_options: List[RewardOptionRead] = []
     ending: Optional[QuestEndingRead] = None  # FEAT-220: the current stage when it is an ending
+    reward_titles: List[QuestRewardTitleRead] = []  # FEAT-233: the quest's + the current ending's titles
     # FEAT-222: the board of a `board`-mode offer (None for NPC offers)
     board_id: Optional[int] = None
     board_name: Optional[str] = None
@@ -3218,6 +3236,7 @@ class CompletedQuestRewards(BaseModel):
     items: List[QuestRewardItemRead] = []
     option: Optional[CompletedQuestOption] = None
     shadow: int = 0  # FEAT-228 (from the reward snapshot)
+    titles: List[QuestRewardTitleRead] = []  # FEAT-233 (from the reward snapshot)
 
 
 class CompletedQuestStageRead(BaseModel):
@@ -3451,6 +3470,7 @@ class QuestAvailableRead(BaseModel):
     is_world: bool = False  # FEAT-227: «Мировое событие» — the first who turns it in wins
     rotates: Optional[str] = None  # FEAT-230: 'daily' | 'weekly' — part of its source's rotating pool
     reward_shadow: int = 0  # FEAT-228: the quest-level shadow (endings' own values are not revealed)
+    reward_titles: List[QuestRewardTitleRead] = []  # FEAT-233: the quest-level title (an ending's stays a surprise)
     # FEAT-229: «Вам выдадут: …» ([{item_id, item_name, item_image, quantity}]), whether they turn stolen after a
     # failure, and «При провале: −N репутации, тень +M»
     issued_items: List[dict] = []

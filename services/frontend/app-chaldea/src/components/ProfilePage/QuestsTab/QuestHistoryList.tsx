@@ -170,6 +170,7 @@ const QuestHistoryList = ({ characterId }: QuestHistoryListProps) => {
                 exp={r?.exp ?? 0}
                 items={r?.items ?? []}
                 shadow={r?.shadow ?? 0}
+                titles={r?.titles}
                 emptyText="Без награды"
               />
               {r?.option && (

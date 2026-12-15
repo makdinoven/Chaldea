@@ -215,7 +215,7 @@ async def load_snapshot(session: AsyncSession, quest_ids: Optional[Iterable[int]
     for r in await _rows(session,
                          "SELECT id, title, quest_type, source_type, npc_id, board_id, place_location_id, "
                          "turn_in_mode, turn_in_npc_id, turn_in_board_id, customer_npc_id, is_active, is_world, "
-                         "world_closed_at, issue_items, pool_pinned, take_conditions, reward_items "
+                         "world_closed_at, issue_items, pool_pinned, take_conditions, reward_items, reward_title_id "
                          f"FROM quests{where} ORDER BY id", params):
         snap.quests[int(r[0])] = SimpleNamespace(
             id=int(r[0]), title=r[1], quest_type=r[2] or "standard", source_type=r[3] or SOURCE_NPC,
@@ -223,7 +223,7 @@ async def load_snapshot(session: AsyncSession, quest_ids: Optional[Iterable[int]
             turn_in_npc_id=_int(r[8]), turn_in_board_id=_int(r[9]), customer_npc_id=_int(r[10]),
             is_active=_flag(r[11]), is_world=_flag(r[12]), world_closed_at=_dt(r[13]),
             issue_items=_json(r[14]) or [], pool_pinned=_flag(r[15]), take_conditions=_json(r[16]) or [],
-            reward_items=_json(r[17]) or [])
+            reward_items=_json(r[17]) or [], reward_title_id=_int(r[18]))  # FEAT-233
     if not snap.quests:
         return snap
     placeholders, params = _in("rq", sorted(snap.quests))
@@ -237,11 +237,12 @@ async def load_snapshot(session: AsyncSession, quest_ids: Optional[Iterable[int]
             target_npc_id=_int(r[5]), params=_json(r[6]) if isinstance(_json(r[6]), dict) else {},
             target_count=_int(r[7]) or 1))
     for r in await _rows(session,
-                         f"SELECT id, quest_id, title, is_ending, ending_title, reward_items FROM quest_stages "
+                         f"SELECT id, quest_id, title, is_ending, ending_title, reward_items, reward_title_id "
+                         f"FROM quest_stages "
                          f"WHERE quest_id IN ({placeholders}) ORDER BY quest_id, sort_order, id", params):
         snap.stages.setdefault(int(r[1]), []).append(SimpleNamespace(
             id=int(r[0]), quest_id=int(r[1]), title=r[2], is_ending=_flag(r[3]), ending_title=r[4],
-            reward_items=_json(r[5]) or []))
+            reward_items=_json(r[5]) or [], reward_title_id=_int(r[6])))  # FEAT-233
     for r in await _rows(session,
                          f"SELECT quest_id, item_id FROM quest_source_items WHERE quest_id IN ({placeholders}) "
                          f"ORDER BY id", params):

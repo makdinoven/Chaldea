@@ -5,7 +5,7 @@ import { BASE_URL } from '../../../api/api';
 import { apiErrorMessage } from '../../../api/errors';
 import { useAppSelector } from '../../../redux/store';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
-import QuestRewardChips, { QuestShadowChip } from '../../CommonComponents/QuestRewardChips';
+import QuestRewardChips, { QuestShadowChip, QuestTitleChips } from '../../CommonComponents/QuestRewardChips';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
 import QuestRotationHint from '../../CommonComponents/QuestRotationHint';
@@ -19,6 +19,7 @@ import {
   type QuestPlayerStatus,
   type QuestPoolRotation,
   type QuestRequirement,
+  type QuestRewardTitle,
   type QuestTurnInMode,
   type RewardOption,
   type TurnInOffer,
@@ -72,6 +73,8 @@ interface Quest extends QuestCourierInfo {
   is_world?: boolean;
   /** FEAT-228: the quest-level «тень» (an ending's own value stays a surprise) */
   reward_shadow?: number;
+  /** FEAT-233: the quest-level title (an ending's own title stays a surprise) */
+  reward_titles?: QuestRewardTitle[];
   /** FEAT-230: part of the NPC's rotating pool */
   rotates?: QuestPoolRotation | null;
 }
@@ -271,6 +274,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                 currency={offer.reward_currency}
                 exp={offer.reward_exp}
                 items={offer.reward_items}
+                titles={offer.reward_titles}
               />
               {offer.reward_options?.length > 0 && (
                 <span className="text-xs text-gold/80">
@@ -420,6 +424,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                     <span className="text-white/80">{ri.item_name || `Предмет #${ri.item_id}`} x{ri.quantity}</span>
                   </span>
                 ))}
+                <QuestTitleChips titles={quest.reward_titles} />
                 <QuestShadowChip amount={quest.reward_shadow ?? 0} />
               </div>
 

@@ -978,6 +978,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'is_world': False,  # FEAT-227 (additive)
       'rotates': None,  # FEAT-230 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
+      'reward_titles': [],  # FEAT-233 (additive)
       'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
       'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
       'fail_conditions': [{'kind': 'npc_dead', 'text': 'погиб «Хранитель тропы»'}]},
@@ -1014,6 +1015,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'is_world': False,  # FEAT-227 (additive)
       'rotates': None,  # FEAT-230 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
+      'reward_titles': [],  # FEAT-233 (additive)
       'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
       'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
       'fail_conditions': []},
@@ -1048,6 +1050,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'is_world': False,  # FEAT-227 (additive)
       'rotates': None,  # FEAT-230 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
+      'reward_titles': [],  # FEAT-233 (additive)
       'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
       'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
       'fail_conditions': []},
@@ -1082,6 +1085,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'is_world': False,  # FEAT-227 (additive)
       'rotates': None,  # FEAT-230 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
+      'reward_titles': [],  # FEAT-233 (additive)
       'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
       'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
       'fail_conditions': []},
@@ -1116,6 +1120,7 @@ NPC_LIST_GOLDEN = [{'id': 1,
       'is_world': False,  # FEAT-227 (additive)
       'rotates': None,  # FEAT-230 (additive)
       'reward_shadow': 0,  # FEAT-228 (additive)
+      'reward_titles': [],  # FEAT-233 (additive)
       'issued_items': [], 'issued_become_stolen': False,  # FEAT-229 (additive)
       'fail_reputation_penalty': 0, 'fail_shadow_penalty': 0,
       'fail_conditions': []}]

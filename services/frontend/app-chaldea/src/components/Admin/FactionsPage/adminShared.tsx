@@ -134,18 +134,30 @@ export const NonRepeatableQuestSelect = ({
   );
 };
 
-/* ── Title select (rank reward) ── */
+/* ── Title select (rank reward; FEAT-233: quest / ending reward) ── */
+
+/** The admin list endpoint pages by at most 100 — read every page (FEAT-233). */
+const TITLES_PAGE_SIZE = 100;
+const TITLES_MAX_PAGES = 50;
 
 let titlesPromise: Promise<{ id: number; name: string }[]> | null = null;
 
+const loadAllTitles = async (): Promise<{ id: number; name: string }[]> => {
+  const out: { id: number; name: string }[] = [];
+  for (let page = 1; page <= TITLES_MAX_PAGES; page += 1) {
+    const r = await fetchTitles({ page, per_page: TITLES_PAGE_SIZE });
+    out.push(...r.items.map((t) => ({ id: t.id_title, name: t.name })));
+    if (r.items.length < TITLES_PAGE_SIZE || out.length >= r.total) break;
+  }
+  return out;
+};
+
 const loadTitles = (): Promise<{ id: number; name: string }[]> => {
   if (!titlesPromise) {
-    titlesPromise = fetchTitles({ page: 1, per_page: 100 })
-      .then((r) => r.items.map((t) => ({ id: t.id_title, name: t.name })))
-      .catch((e: unknown) => {
-        titlesPromise = null;
-        throw e;
-      });
+    titlesPromise = loadAllTitles().catch((e: unknown) => {
+      titlesPromise = null;
+      throw e;
+    });
   }
   return titlesPromise;
 };
@@ -154,10 +166,19 @@ export const TitleSelect = ({
   value,
   onChange,
   disabled = false,
+  label = 'Титул за звание',
+  hint,
+  labelClassName = LABEL,
+  fieldClassName = FIELD,
 }: {
   value: number | null;
   onChange: (id: number | null) => void;
   disabled?: boolean;
+  label?: string;
+  /** Grey help text under the select (hidden while an error is shown) */
+  hint?: string;
+  labelClassName?: string;
+  fieldClassName?: string;
 }) => {
   const [titles, setTitles] = useState<{ id: number; name: string }[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -183,12 +204,12 @@ export const TitleSelect = ({
   const known = value == null || (titles ?? []).some((t) => t.id === value);
   return (
     <label className="flex flex-col gap-1 min-w-0">
-      <span className={LABEL}>Титул за звание</span>
+      <span className={labelClassName}>{label}</span>
       <select
         value={value ?? ''}
         disabled={disabled || titles === null}
         onChange={(e) => onChange(e.target.value === '' ? null : Number(e.target.value))}
-        className={FIELD}
+        className={fieldClassName}
       >
         <option value="" className={OPTION}>
           {titles === null && !error ? 'Загрузка...' : '— Без титула —'}
@@ -200,11 +221,15 @@ export const TitleSelect = ({
         ))}
         {!known && value != null && (
           <option value={value} className={OPTION}>
-            #{value}
+            {titles === null ? `#${value}` : `#${value} (удалён)`}
           </option>
         )}
       </select>
-      {error && <span className="text-site-red text-xs">{error}</span>}
+      {error ? (
+        <span className="text-site-red text-xs">{error}</span>
+      ) : (
+        hint && <span className="text-white/40 text-xs">{hint}</span>
+      )}
     </label>
   );
 };

@@ -168,6 +168,8 @@ export interface TurnInOffer {
   reward_options: RewardOption[];
   /** FEAT-220: the current stage when it is an ending (totals above already include its bonus) */
   ending?: QuestEnding | null;
+  /** FEAT-233: titles of this turn-in (the quest's + the current ending's) */
+  reward_titles?: QuestRewardTitle[];
   /** FEAT-222: the board of a `board`-mode offer (null for NPC offers) */
   board_id?: number | null;
   board_name?: string | null;
@@ -181,6 +183,14 @@ export interface CompletedQuestRewards {
   option: { id: number; title: string | null } | null;
   /** FEAT-228: «тень» the completion gave (0 / absent = none) */
   shadow?: number;
+  /** FEAT-233: titles the completion gave (absent / [] = none) */
+  titles?: QuestRewardTitle[];
+}
+
+/** FEAT-233: a title a quest gives («Титул: <name>»); name null = deleted since */
+export interface QuestRewardTitle {
+  id: number;
+  name: string | null;
 }
 
 export interface CompletedQuest extends QuestFoundSourceInfo, QuestGmInfo {
@@ -368,6 +378,8 @@ export interface QuestStage {
   reward_fame?: number | null;
   /** FEAT-228: ending only — replaces the quest's «тень» for this ending (null = the quest value, 0 = none) */
   reward_shadow?: number | null;
+  /** FEAT-233: ending only — a title for this ending, in addition to the quest's title (null = none) */
+  reward_title_id?: number | null;
 }
 
 /** Admin save shape of a stage (`QuestStageWrite`); no id = a new stage */
@@ -390,6 +402,8 @@ export interface QuestStageWrite {
   reward_fame: number | null;
   /** FEAT-228: ending only; null = the quest value */
   reward_shadow: number | null;
+  /** FEAT-233: ending only; null = none */
+  reward_title_id: number | null;
 }
 
 /** FEAT-227: per-ending limits (`schemas`: reputation −2000..2000, fame 0..1000) */
@@ -923,6 +937,8 @@ export interface QuestCard extends QuestCourierInfo {
   is_world?: boolean;
   /** FEAT-228: the quest-level «тень» (an ending's own value stays a surprise) */
   reward_shadow?: number;
+  /** FEAT-233: the quest-level title (an ending's own title stays a surprise) */
+  reward_titles?: QuestRewardTitle[];
   /** FEAT-230: 'daily' / 'weekly' — the quest takes part in its source's rotating pool (null = always shown) */
   rotates?: QuestPoolRotation | null;
 }

@@ -9,6 +9,7 @@ import type {
   QuestPartyInfo,
   QuestPartyReward,
   QuestPastStage,
+  QuestRewardTitle,
   QuestSourceInfo,
   QuestTurnInPlace,
   RewardOption,
@@ -75,6 +76,8 @@ export interface QuestCompleteResult {
   party_rewards?: QuestPartyReward[];
   /** FEAT-228: «тень» sent for this turn-in (0 = none) */
   reward_shadow?: number;
+  /** FEAT-233: titles granted for this turn-in ([] = none) */
+  reward_titles?: QuestRewardTitle[];
 }
 
 /** FEAT-218 — POST /quests/rewards/retry */
@@ -119,6 +122,8 @@ export interface ActiveQuest {
   is_world?: boolean;
   /** FEAT-228: «тень» this turn-in would give now (the reached ending's own value replaces the quest's) */
   reward_shadow?: number;
+  /** FEAT-233: titles this turn-in would give now (the quest's + the reached ending's) */
+  reward_titles?: QuestRewardTitle[];
   /** FEAT-229: items issued at accept + the penalty of a failure */
   issued_items?: QuestIssuedItem[];
   issued_become_stolen?: boolean;
