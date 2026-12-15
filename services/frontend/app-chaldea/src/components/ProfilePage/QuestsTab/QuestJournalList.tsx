@@ -84,6 +84,17 @@ const QuestJournalList = ({ quests, selectedId, onSelect, onExpire }: QuestJourn
                     </span>
                   )}
                 </span>
+                {/* FEAT-236: ready to turn in — same look as the «готово к сдаче» counter of the tab */}
+                {complete && (
+                  <span className="flex min-w-0">
+                    <span className="flex items-center gap-1 px-2 py-0.5 rounded-full border border-stat-energy/[0.35] bg-stat-energy/10 shrink-0">
+                      <Check size={11} strokeWidth={2.8} className="text-stat-energy shrink-0" />
+                      <span className="text-[10px] font-medium uppercase tracking-[0.05em] text-stat-energy whitespace-nowrap">
+                        Можно сдать
+                      </span>
+                    </span>
+                  </span>
+                )}
                 {/* FEAT-221: time left */}
                 {quest.ends_at_ms != null && (
                   <span className="flex min-w-0">
@@ -112,9 +123,6 @@ const QuestJournalList = ({ quests, selectedId, onSelect, onExpire }: QuestJourn
                 </span>
               </span>
 
-              {complete && (
-                <Check size={18} strokeWidth={2.6} className="text-stat-energy shrink-0" />
-              )}
             </span>
           </MotionProfileCard>
         );

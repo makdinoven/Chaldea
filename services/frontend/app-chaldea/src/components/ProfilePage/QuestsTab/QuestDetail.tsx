@@ -104,6 +104,27 @@ const QuestDetail = ({
   const partyLeader = party?.participants.find((p) => p.character_id === party.leader_character_id) ?? null;
   const failConditions = quest.fail_conditions ?? [];
   const partyHint = complete && party !== null && !partyMayTurnIn;
+  // FEAT-236: the quest can be handed in right here, from the journal
+  const canTurnInHere = complete && fromJournal && partyMayTurnIn;
+  const leaderLabel = partyLeader?.name ? ` «${partyLeader.name}»` : '';
+  const turnInPlace = quest.turn_in_location_name ? ` (${quest.turn_in_location_name})` : '';
+
+  // FEAT-236: one «Сдать задание» button, rendered in the top banner and at the bottom of the card
+  const renderTurnInButton = (className: string) => (
+    <button
+      type="button"
+      onClick={onComplete}
+      disabled={busy}
+      className={`w-full flex items-center justify-center gap-2 px-4 py-3 rounded-[10px] border border-stat-energy/50 bg-stat-energy/[0.14] text-stat-energy text-[13px] font-medium uppercase tracking-[0.04em] cursor-pointer transition-colors duration-200 ease-site hover:bg-stat-energy/[0.24] disabled:opacity-50 disabled:cursor-not-allowed ${className}`}
+    >
+      {completing ? (
+        <LoadingState size="xs" />
+      ) : (
+        <Check size={16} strokeWidth={2.4} className="shrink-0" />
+      )}
+      Сдать задание
+    </button>
+  );
 
   return (
     <motion.div
@@ -148,6 +169,52 @@ const QuestDetail = ({
           )}
         </div>
       </div>
+
+      {/* FEAT-236: «Готово к сдаче» — pinned under the header so a long quest does not hide the turn-in */}
+      {complete && (
+        <div className="shrink-0 px-4 pt-4 lg:px-5">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3 p-3 rounded-[10px] border border-stat-energy/[0.35] bg-stat-energy/10">
+            <div className="flex items-start gap-2.5 flex-1 min-w-0">
+              <span className="mt-[5px] w-2 h-2 shrink-0 rounded-full bg-stat-energy shadow-[0_0_8px_rgba(136,179,50,0.8)]" />
+              <div className="flex flex-col gap-1 min-w-0 text-[13px] leading-snug">
+                {canTurnInHere ? (
+                  <>
+                    <span className="text-stat-energy font-medium">Готово к сдаче</span>
+                    <span className="text-white/55 text-xs break-words">
+                      {takesItems
+                        ? 'Все задачи выполнены. При сдаче предметы для задач «Собрать» будут забраны из сумки.'
+                        : 'Все задачи выполнены — можно сдать прямо отсюда.'}
+                    </span>
+                  </>
+                ) : partyHint ? (
+                  <span className="flex items-start gap-1.5 text-stat-energy font-medium break-words min-w-0">
+                    <Crown size={14} strokeWidth={2} className="text-gold shrink-0 mt-px" />
+                    <span className="min-w-0">Готово — сдаёт лидер отряда{leaderLabel}</span>
+                  </span>
+                ) : atNpc || atBoard ? (
+                  <>
+                    <span className="text-stat-energy font-medium break-words">
+                      Готово к сдаче — {atNpc ? `у НПС${npcLabel ? ` ${npcLabel}` : ''}` : `на доске${boardLabel ? ` ${boardLabel}` : ''}`}
+                      {turnInPlace}
+                    </span>
+                    {quest.turn_in_location_id != null && (
+                      <Link
+                        to={`/location/${quest.turn_in_location_id}`}
+                        className="site-link text-xs self-start"
+                      >
+                        Перейти в локацию
+                      </Link>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-stat-energy font-medium">Готово к сдаче</span>
+                )}
+              </div>
+            </div>
+            {canTurnInHere && renderTurnInButton('sm:w-auto sm:shrink-0')}
+          </div>
+        </div>
+      )}
 
       {/* Scrollable body */}
       <div className="flex-1 min-h-0 lg:overflow-y-auto gold-scrollbar-wide p-4 lg:p-5 flex flex-col gap-6">
@@ -551,28 +618,14 @@ const QuestDetail = ({
           <p className="flex items-start gap-2 text-xs leading-snug text-white/60 mt-auto pt-4">
             <Crown size={14} strokeWidth={2} className="text-gold shrink-0 mt-px" />
             <span className="min-w-0 break-words">
-              Сдаёт лидер отряда{partyLeader?.name ? ` «${partyLeader.name}»` : ''} — награду получат все участники.
+              Сдаёт лидер отряда{leaderLabel} — награду получат все участники.
             </span>
           </p>
         )}
 
         {/* Actions */}
         <div className={`flex flex-col sm:flex-row gap-2.5 ${(complete && takesItems) || partyHint ? 'pt-1' : 'mt-auto pt-4'}`}>
-          {complete && fromJournal && partyMayTurnIn && (
-            <button
-              type="button"
-              onClick={onComplete}
-              disabled={busy}
-              className="w-full sm:w-auto sm:flex-1 flex items-center justify-center gap-2 px-4 py-3 rounded-[10px] border border-stat-energy/50 bg-stat-energy/[0.14] text-stat-energy text-[13px] font-medium uppercase tracking-[0.04em] cursor-pointer transition-colors duration-200 ease-site hover:bg-stat-energy/[0.24] disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {completing ? (
-                <LoadingState size="xs" />
-              ) : (
-                <Check size={16} strokeWidth={2.4} className="shrink-0" />
-              )}
-              Сдать задание
-            </button>
-          )}
+          {canTurnInHere && renderTurnInButton('sm:w-auto sm:flex-1')}
           <button
             type="button"
             onClick={onAbandon}
