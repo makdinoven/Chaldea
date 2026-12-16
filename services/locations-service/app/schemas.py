@@ -386,6 +386,10 @@ class LocationNeighbor(BaseModel):
         orm_mode = True
 
 
+# FEAT-237: at most this many quest objectives can be selected in one post
+POST_QUEST_OBJECTIVES_MAX = 20
+
+
 class GateSpec(BaseModel):
     """One intent gate in a post (FEAT-145 v2): action + its chosen targets
     (mob/npc/player character_ids, gathering node_id, dungeon_id)."""
@@ -402,6 +406,35 @@ class PostCreate(BaseModel):
     gates: List[GateSpec] = []
     post_type: str = "regular"
     targets: List[int] = []
+    # FEAT-237: the author's `rp_post` quest objectives this post is written for (strict: only these advance).
+    quest_objective_ids: conlist(conint(gt=0), max_items=POST_QUEST_OBJECTIVES_MAX) = []
+
+
+class QuestMark(BaseModel):
+    """FEAT-237: a quest objective a post was written for (badge on the post card)."""
+    quest_title: str
+    objective_id: int
+
+
+class PostQuestOption(BaseModel):
+    """FEAT-237: one «Задания» chip of the post composer — an eligible `rp_post` objective."""
+    objective_id: int
+    character_quest_id: int
+    quest_id: int
+    quest_title: str
+    description: Optional[str] = None
+    min_chars: int
+    intent: Optional[str] = None
+    intent_target_id: Optional[int] = None
+    intent_target_name: Optional[str] = None
+    current_count: int
+    target_count: int
+    party: bool = False
+
+
+class PostQuestOptionsResponse(BaseModel):
+    options: List[PostQuestOption] = []
+
 
 class PostResponse(BaseModel):
     id: int
@@ -413,6 +446,13 @@ class PostResponse(BaseModel):
     law_encounter: Optional[dict] = None
     # FEAT-203: the guards did not notice the character on arrival (True only; absent / None otherwise)
     law_slipped: Optional[bool] = None
+    # FEAT-237: quest objectives this post was written for
+    quest_marks: List[QuestMark] = []
+
+    @validator("quest_marks", pre=True)
+    def _quest_marks_list(cls, value):
+        # an ORM `Post` has no such attribute — whatever orm_mode reads that is not a list means «none»
+        return value if isinstance(value, list) else []
 
     class Config:
         orm_mode = True
@@ -745,6 +785,8 @@ class ClientPost(BaseModel):
     # {action_type: count}. They grant nothing yet — only `gates` above does.
     # Only `pending` requests appear here.
     pending_gates: dict = {}
+    # FEAT-237: quest objectives this post was written for ([{quest_title, objective_id}])
+    quest_marks: List[QuestMark] = []
     # FEAT-159: the «изменено» marker. None on posts that were never edited.
     edited_at: Optional[datetime] = None
     # Derived in crud.get_post_details by comparing posts.edited_by_user_id with
@@ -841,6 +883,8 @@ class MovementPostRequest(BaseModel):
     gates: List[GateSpec] = []
     post_type: str = "regular"
     targets: List[int] = []
+    # FEAT-237: same as PostCreate (objectives of the DESTINATION location)
+    quest_objective_ids: conlist(conint(gt=0), max_items=POST_QUEST_OBJECTIVES_MAX) = []
 
 class QuickMoveRequest(BaseModel):
     character_id: int

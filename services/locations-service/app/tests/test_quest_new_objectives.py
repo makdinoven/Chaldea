@@ -160,12 +160,13 @@ class TestNewObjectiveTypes:
     ])
     async def test_rp_post(self, db, params, meta, counts):
         await _quest(db, 1, [(11, "rp_post", LOC_A, 1, params)])
-        await _batch(db, [_ev("rp_post", LOC_A, meta=meta)])
+        # FEAT-237: the post selected this objective (strict mode — see test_post_quest_objectives.py)
+        await _batch(db, [_ev("rp_post", LOC_A, meta={**meta, "quest_objective_ids": [11]})])
         assert (await _count(db, 11))[0] == (1 if counts else 0)
 
     async def test_rp_post_location_target(self, db):
         await _quest(db, 1, [(11, "rp_post", LOC_A, 2, {"min_chars": 300}), (12, "rp_post", None, 2, None)])
-        await _batch(db, [_ev("rp_post", LOC_B, meta={"chars": 400})])
+        await _batch(db, [_ev("rp_post", LOC_B, meta={"chars": 400, "quest_objective_ids": [11, 12]})])
         assert await _count(db, 11) == (0, False)
         assert await _count(db, 12) == (1, False)
 
@@ -281,12 +282,14 @@ class TestPerEventKeys:
 class TestEmitters:
 
     def test_post_events_carry_counters_and_rp_post(self):
-        events = main._post_quest_events(LOC_A, 640, [{"action_type": "npc_dialogue", "targets": [NPC]}])
+        # FEAT-237: one rp_post per objective selected in the post, keyed per post + objective
+        events = main._post_quest_events(LOC_A, 640, [{"action_type": "npc_dialogue", "targets": [NPC]}], 7, [11])
         assert [e["event_type"] for e in events] == [
             "write_posts", "write_post_in_location", "write_chars", "write_chars_in_location", "rp_post"]
-        assert events[-1] == {"event_type": "rp_post", "target_id": LOC_A,
+        assert events[-1] == {"event_type": "rp_post", "target_id": LOC_A, "source_key": "rpq:7:11",
                               "meta": {"chars": 640, "intents": [{"action_type": "npc_dialogue",
-                                                                  "targets": [NPC]}]}}
+                                                                  "targets": [NPC]}],
+                                       "quest_objective_ids": [11]}}
 
     @pytest.mark.real_quest_emit
     async def test_emit_runs_one_batch_in_its_own_session_and_notifies(self, db):
@@ -304,7 +307,7 @@ class TestEmitters:
         with patch.object(main, "async_session", lambda: _Own()), \
                 patch.object(main.quest_notify, "notify_transitions", notify):
             await main._emit_quest_events(CHAR, main._post_quest_events(
-                LOC_A, 700, [{"action_type": "npc_dialogue", "targets": [NPC]}]))
+                LOC_A, 700, [{"action_type": "npc_dialogue", "targets": [NPC]}], 1, [11]))
         assert await _count(db, 11) == (1, True)
         assert await _count(db, 12) == (1, True)
         assert sorted(t["objective_id"] for t in notify.await_args.args[0]) == [11, 12]
@@ -539,6 +542,8 @@ class TestEngineMatrixQA:
     ])
     async def test_one_event(self, db, otype, target, params, event, ev_target, meta, counts):
         await _quest(db, 1, [(11, otype, target, 5, params)])
+        if event == "rp_post" and isinstance(meta, dict):
+            meta = {**meta, "quest_objective_ids": [11]}  # FEAT-237: selected in the post
         await _batch(db, [_ev(event, ev_target, meta=meta)])
         assert (await _count(db, 11))[0] == counts
 
@@ -734,12 +739,12 @@ class TestNotificationsQA:
 class TestEmittersQA:
 
     def test_post_without_intents(self):
-        events = main._post_quest_events(LOC_B, 450, [])
-        assert events[-1]["meta"] == {"chars": 450, "intents": []}
-        assert main._post_quest_events(LOC_B, 450, None)[-1]["meta"]["intents"] == []
+        events = main._post_quest_events(LOC_B, 450, [], 3, [11])
+        assert events[-1]["meta"] == {"chars": 450, "intents": [], "quest_objective_ids": [11]}
+        assert main._post_quest_events(LOC_B, 450, None, 3, [11])[-1]["meta"]["intents"] == []
 
     def test_post_intent_without_targets(self):
-        events = main._post_quest_events(LOC_B, 450, [{"action_type": "combat"}])
+        events = main._post_quest_events(LOC_B, 450, [{"action_type": "combat"}], 3, [11])
         assert events[-1]["meta"]["intents"] == [{"action_type": "combat", "targets": []}]
 
     def test_post_routes_use_one_in_process_batch(self):
@@ -922,4 +927,4 @@ class TestMigration065:
     def test_test_fixtures_pin_the_new_head(self):
         for name in ("test_customs_posts.py", "test_pirate_havens.py"):
             src = open(os.path.join(os.path.dirname(__file__), name), encoding="utf-8").read()
-            assert 'HEAD_REVISION = "078_quest_title_reward"' in src, name  # FEAT-233 (078 quest title reward) moved the head
+            assert 'HEAD_REVISION = "079_post_quest_objectives"' in src, name  # FEAT-237 (079 post quest objectives) moved the head

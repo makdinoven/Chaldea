@@ -10,6 +10,7 @@ import { usePostDraft } from '../../../hooks/usePostDraft';
 import { htmlToSpellText, replaceWordInHtml } from '../../../api/spellcheck';
 import { useAppSelector } from '../../../redux/store';
 import { NpcInLocation } from './types';
+import type { PostQuestOption } from './types';
 import ConfirmDialog from './ConfirmDialog';
 import DraftsPanel from './DraftsPanel';
 import {
@@ -20,8 +21,9 @@ import {
   GATE_ORDER,
   stripHtmlTags,
   isContentEmpty,
-  requiredSymbolsForGates,
+  requiredSymbolsForPost,
   TARGETLESS_GATES,
+  TARGETLESS_CHIP_ID,
   toWireGate,
 } from './gateConstants';
 // FEAT-159 (T5a): the gate cost table, labels, styles and `stripHtmlTags` moved
@@ -31,7 +33,7 @@ export type { GateOption, GateOptions, PostGate } from './gateConstants';
 import type { GateOptions, PostGate } from './gateConstants';
 
 interface PostCreateFormProps {
-  onSubmit: (content: string, gates?: PostGate[]) => Promise<void>;
+  onSubmit: (content: string, gates?: PostGate[], questObjectiveIds?: number[]) => Promise<void>;
   onSubmitAsNpc?: (npcId: number, content: string) => Promise<void>;
   disabled?: boolean;
   isStaff?: boolean;
@@ -40,7 +42,53 @@ interface PostCreateFormProps {
   gateOptions?: GateOptions;
   /** Location name for the collapsed placeholder / «пишет из …» line (FEAT-152). */
   locationName?: string;
+  /** FEAT-237: rp_post quest objectives this post may claim (one chip each). */
+  questOptions?: PostQuestOption[];
+  /** FEAT-237: the options failed to load — shown inline in the «Задания» section. */
+  questOptionsError?: string | null;
+  onRetryQuestOptions?: () => void;
 }
+
+/** FEAT-237: is the action a quest chip requires available on this location at all? */
+const questIntentBlocker = (opt: PostQuestOption, gateOptions: GateOptions): string | null => {
+  const intent = opt.intent;
+  if (!intent) return null;
+  const label = GATE_LABEL[intent] ?? intent;
+  const targets = gateOptions[intent] ?? [];
+  if (!(GATE_ORDER as readonly string[]).includes(intent) || targets.length === 0) {
+    return `Действие «${label}» сейчас недоступно на этой локации`;
+  }
+  if (TARGETLESS_GATES.has(intent) || opt.intent_target_id === null) return null;
+  return targets.some((t) => t.id === opt.intent_target_id) ? null : 'Цель действия сейчас не на локации';
+};
+
+/** FEAT-237: the selected gates lack the action a selected quest chip requires (mirrors the server's 400). */
+const questIntentUnmet = (opt: PostQuestOption, selectedGates: Record<string, number[]>): string | null => {
+  const intent = opt.intent;
+  if (!intent) return null;
+  const sel = selectedGates[intent] ?? [];
+  const ok = TARGETLESS_GATES.has(intent) || opt.intent_target_id === null
+    ? sel.length > 0
+    : sel.includes(opt.intent_target_id);
+  if (ok) return null;
+  const label = GATE_LABEL[intent] ?? intent;
+  const target =
+    !TARGETLESS_GATES.has(intent) && opt.intent_target_id !== null
+      ? ` с целью «${opt.intent_target_name ?? `#${opt.intent_target_id}`}»`
+      : '';
+  return `Для задания «${opt.quest_title}» отметьте в посте действие «${label}»${target}`;
+};
+
+/** FEAT-237: «нужно действие: Нападение на мобов → Волк». */
+const questIntentHint = (opt: PostQuestOption): string | null => {
+  if (!opt.intent) return null;
+  const label = GATE_LABEL[opt.intent] ?? opt.intent;
+  const target =
+    !TARGETLESS_GATES.has(opt.intent) && opt.intent_target_id !== null
+      ? ` → ${opt.intent_target_name ?? `#${opt.intent_target_id}`}`
+      : '';
+  return `нужно действие: ${label}${target}`;
+};
 
 
 /** «Черновик сохранён · 14:30» — time only, the draft is always recent. */
@@ -50,7 +98,18 @@ const formatSavedAt = (epochMs: number): string =>
 /** Tabs of the expanded editor (FEAT-156, section 3.6). */
 type EditorTab = 'post' | 'drafts';
 
-const PostCreateForm = ({ onSubmit, onSubmitAsNpc, disabled, isStaff, npcs = [], gateOptions = {}, locationName }: PostCreateFormProps) => {
+const PostCreateForm = ({
+  onSubmit,
+  onSubmitAsNpc,
+  disabled,
+  isStaff,
+  npcs = [],
+  gateOptions = {},
+  locationName,
+  questOptions = [],
+  questOptionsError = null,
+  onRetryQuestOptions,
+}: PostCreateFormProps) => {
   const [content, setContent] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
@@ -59,6 +118,8 @@ const PostCreateForm = ({ onSubmit, onSubmitAsNpc, disabled, isStaff, npcs = [],
   const [selectedNpcId, setSelectedNpcId] = useState<number | null>(null);
   // FEAT-145 v2: multiple intent gates — action_type → chosen target ids.
   const [selectedGates, setSelectedGates] = useState<Record<string, number[]>>({});
+  // FEAT-237: quest objectives this post claims (strict — unselected ones do not advance).
+  const [selectedQuestIds, setSelectedQuestIds] = useState<number[]>([]);
   // FEAT-156: «Отмена» must not silently destroy a written post.
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   // FEAT-156 (T13): «Пост» / «Черновики» switch and the draft-related dialogs.
@@ -153,7 +214,12 @@ const PostCreateForm = ({ onSubmit, onSubmitAsNpc, disabled, isStaff, npcs = [],
   const activeGates: PostGate[] = GATE_ORDER
     .filter((t) => (selectedGates[t]?.length ?? 0) > 0)
     .map((t) => toWireGate(t, selectedGates[t]));
-  const requiredSymbols = requiredSymbolsForGates(activeGates);
+  // Only chips still offered count — a refetch may have dropped an objective.
+  const selectedQuests = questOptions.filter((o) => selectedQuestIds.includes(o.objective_id));
+  const requiredSymbols = requiredSymbolsForPost(
+    activeGates,
+    selectedQuests.map((o) => o.min_chars),
+  );
   const meetsMinLength = charCount >= requiredSymbols;
   const xpPreview = charCount >= MIN_POST_LENGTH ? Math.round(charCount / 100) : 0;
   const progressPct = Math.min(100, Math.round((charCount / requiredSymbols) * 100));
@@ -163,6 +229,42 @@ const PostCreateForm = ({ onSubmit, onSubmitAsNpc, disabled, isStaff, npcs = [],
       const cur = prev[actionType] ?? [];
       const next = cur.includes(id) ? cur.filter((t) => t !== id) : [...cur, id];
       return { ...prev, [actionType]: next };
+    });
+  };
+
+  // FEAT-237: drop selections whose objective is no longer offered (stage changed, expired, completed).
+  useEffect(() => {
+    setSelectedQuestIds((prev) => {
+      const next = prev.filter((id) => questOptions.some((o) => o.objective_id === id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [questOptions]);
+
+  /**
+   * FEAT-237: toggle a quest chip. Selecting a chip whose objective requires an
+   * action auto-selects that action's target when it is unambiguous; deselecting
+   * never removes a gate (the author may still want the action itself).
+   */
+  const toggleQuest = (opt: PostQuestOption) => {
+    const on = selectedQuestIds.includes(opt.objective_id);
+    if (on) {
+      setSelectedQuestIds((prev) => prev.filter((id) => id !== opt.objective_id));
+      return;
+    }
+    if (questIntentBlocker(opt, gateOptions)) return;
+    setSelectedQuestIds((prev) => [...prev, opt.objective_id]);
+    const intent = opt.intent;
+    if (!intent) return;
+    const targets = gateOptions[intent] ?? [];
+    let autoId: number | null = null;
+    if (TARGETLESS_GATES.has(intent)) autoId = TARGETLESS_CHIP_ID;
+    else if (opt.intent_target_id !== null) autoId = opt.intent_target_id;
+    else if (targets.length === 1) autoId = targets[0].id;
+    if (autoId === null) return;
+    const id = autoId;
+    setSelectedGates((prev) => {
+      const cur = prev[intent] ?? [];
+      return cur.includes(id) ? prev : { ...prev, [intent]: [...cur, id] };
     });
   };
 
@@ -205,14 +307,22 @@ const PostCreateForm = ({ onSubmit, onSubmitAsNpc, disabled, isStaff, npcs = [],
       return;
     }
 
+    const unmetIntent = selectedQuests.map((o) => questIntentUnmet(o, selectedGates)).find(Boolean);
+    if (unmetIntent) {
+      toast.error(unmetIntent);
+      return;
+    }
+
     if (!meetsMinLength) {
-      toast.error(`Для выбранных действий нужно минимум ${requiredSymbols} символов (сейчас: ${charCount})`);
+      toast.error(
+        `Для выбранных действий${selectedQuests.length > 0 ? ' и заданий' : ''} нужно минимум ${requiredSymbols} символов (сейчас: ${charCount})`,
+      );
       return;
     }
 
     setSubmitting(true);
     try {
-      await onSubmit(content, activeGates);
+      await onSubmit(content, activeGates, selectedQuests.map((o) => o.objective_id));
       // Reset only after a genuine success — see the catch below.
       // The server archives the live draft inside `move_and_post`; `markSent`
       // only drops the local mirror and the pending autosave.
@@ -221,6 +331,7 @@ const PostCreateForm = ({ onSubmit, onSubmitAsNpc, disabled, isStaff, npcs = [],
       setEditorKey((k) => k + 1);
       setIsEditorOpen(false);
       setSelectedGates({});
+      setSelectedQuestIds([]);
       setActiveTab('post');
     } catch {
       // The parent already showed the error toast. Keep the text and keep the
@@ -269,6 +380,7 @@ const PostCreateForm = ({ onSubmit, onSubmitAsNpc, disabled, isStaff, npcs = [],
     setNpcMode(false);
     setSelectedNpcId(null);
     setSelectedGates({});
+    setSelectedQuestIds([]);
     setActiveTab('post');
     spellCheck.reset();
     // «Очистить поле» retires the text instead of destroying it (3.13): the
@@ -497,6 +609,69 @@ const PostCreateForm = ({ onSubmit, onSubmitAsNpc, disabled, isStaff, npcs = [],
                       </option>
                     ))}
                   </select>
+                )}
+              </div>
+            )}
+
+            {/* FEAT-237 (stage 1): «Задания» — a post advances only the rp_post
+                objectives whose chips are selected; each adds its minimum. */}
+            {!npcMode && (questOptions.length > 0 || questOptionsError) && (
+              <div className="flex flex-col gap-2.5 p-3.5 rounded-card bg-white/[0.02] border border-white/[0.06]">
+                <span className="text-xs font-medium text-white/70">
+                  Задания{' '}
+                  <span className="text-white/40 font-normal">
+                    — пост засчитается только в отмеченные, их минимумы складываются
+                  </span>
+                </span>
+                {questOptionsError && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-site-red break-words">
+                    <span>Не удалось загрузить задания: {questOptionsError}</span>
+                    {onRetryQuestOptions && (
+                      <button
+                        type="button"
+                        onClick={onRetryQuestOptions}
+                        className="text-site-blue hover:text-white transition-colors duration-200 ease-site underline underline-offset-2"
+                      >
+                        Повторить
+                      </button>
+                    )}
+                  </div>
+                )}
+                {questOptions.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {questOptions.map((opt) => {
+                      const on = selectedQuestIds.includes(opt.objective_id);
+                      const blocker = on ? null : questIntentBlocker(opt, gateOptions);
+                      const unmet = on ? questIntentUnmet(opt, selectedGates) : null;
+                      const hint = blocker ?? questIntentHint(opt);
+                      return (
+                        <button
+                          key={opt.objective_id}
+                          type="button"
+                          onClick={() => toggleQuest(opt)}
+                          disabled={blocker !== null}
+                          title={opt.description ?? undefined}
+                          aria-pressed={on}
+                          className={`chip-outline rounded-card px-3 py-1.5 min-h-[32px] max-w-full text-left flex flex-col gap-0.5 disabled:opacity-40 disabled:cursor-not-allowed ${
+                            on ? 'chip-outline-active' : ''
+                          }`}
+                        >
+                          <span className="text-[11.5px] font-medium break-words">
+                            📜 {opt.quest_title} — {opt.min_chars} симв.
+                            {opt.target_count > 1 && (
+                              <span className="opacity-70"> · {opt.current_count}/{opt.target_count}</span>
+                            )}
+                            {opt.party && <span className="opacity-70"> · отряд</span>}
+                          </span>
+                          {hint && (
+                            <span className={`text-[10.5px] break-words ${blocker || unmet ? 'text-site-red' : 'opacity-60'}`}>
+                              {hint}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             )}

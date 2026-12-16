@@ -9,6 +9,7 @@ import { setCharacterLocation, getMe } from '../../../redux/slices/userSlice';
 import { isStaff } from '../../../utils/permissions';
 import { parseServerDate } from '../../../utils/serverDate';
 import { LocationData, NeighborLocation, NpcInLocation, Post } from './types';
+import type { PostQuestOption, PostQuestOptionsResponse } from './types';
 import type { PostGate } from './gateConstants';
 import { TARGETLESS_CHIP_ID, TARGETLESS_CHIP_LABEL } from './gateConstants';
 import LocationHeader from './LocationHeader';
@@ -540,6 +541,34 @@ const LocationPage = () => {
     refetchGates();
   }, [refetchGates]);
 
+  // FEAT-237: rp_post quest objectives the post being written here can claim.
+  const [questOptions, setQuestOptions] = useState<PostQuestOption[]>([]);
+  const [questOptionsError, setQuestOptionsError] = useState<string | null>(null);
+  const refetchQuestOptions = useCallback(() => {
+    if (!character?.id || !locationId) {
+      setQuestOptions([]);
+      setQuestOptionsError(null);
+      return;
+    }
+    axios
+      .get<PostQuestOptionsResponse>(`${BASE_URL}/locations/${locationId}/post-quest-options`, {
+        params: { character_id: character.id },
+      })
+      .then((r) => {
+        setQuestOptions(r.data?.options ?? []);
+        setQuestOptionsError(null);
+      })
+      .catch((err) => {
+        setQuestOptions([]);
+        const message = apiErrorMessage(err, 'Не удалось загрузить задания');
+        setQuestOptionsError(message);
+        toast.error(`Не удалось загрузить задания для поста: ${message}`);
+      });
+  }, [character?.id, locationId]);
+  useEffect(() => {
+    refetchQuestOptions();
+  }, [refetchQuestOptions]);
+
   // --- Post edit (FEAT-159) ---
 
   /**
@@ -623,7 +652,11 @@ const LocationPage = () => {
   );
 
   const handleSubmitPost = useCallback(
-    async (content: string, gates: { action_type: string; targets: number[] }[] = []) => {
+    async (
+      content: string,
+      gates: { action_type: string; targets: number[] }[] = [],
+      questObjectiveIds: number[] = [],
+    ) => {
       try {
         const { data } = await axios.post<LawArrivalResponse>(
           `${BASE_URL}/locations/${locationId}/move_and_post`,
@@ -632,6 +665,7 @@ const LocationPage = () => {
             location_id: locationId,
             content,
             gates,
+            quest_objective_ids: questObjectiveIds,
           },
         );
         // FEAT-198: the guards met the character on arrival — the refreshed
@@ -655,17 +689,21 @@ const LocationPage = () => {
         toast.success('Пост отправлен');
         await fetchLocationData();
         refetchGates();
+        refetchQuestOptions();
       } catch (err) {
         const message =
           axios.isAxiosError(err) && err.response?.data?.detail
             ? err.response.data.detail
             : 'Не удалось отправить пост';
         toast.error(message);
+        // A quest may have changed stage / expired while the post was written —
+        // refresh the chips so the next attempt offers only what is still valid.
+        if (questObjectiveIds.length > 0) refetchQuestOptions();
         // Rethrow so PostCreateForm can tell failure from success and keep the text.
         throw err;
       }
     },
-    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData]
+    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions]
   );
 
   // --- NPC post submit (admin only) ---
@@ -1235,6 +1273,9 @@ const LocationPage = () => {
                   onSubmit={handleSubmitPost}
                   onSubmitAsNpc={userIsStaff ? handleSubmitNpcPost : undefined}
                   gateOptions={gateOptions}
+                  questOptions={questOptions}
+                  questOptionsError={questOptionsError}
+                  onRetryQuestOptions={refetchQuestOptions}
                   disabled={
                     (actionsLocked && !jailPostingAllowed) ||
                     (!isCharacterHere && !isNeighborLocation && !userIsStaff)

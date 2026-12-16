@@ -197,3 +197,31 @@ export interface PostVersionHistory {
   /** Ascending by `version_no`; the current text is last. */
   versions: PostVersionEntry[];
 }
+
+/**
+ * FEAT-237 (stage 1): one eligible `rp_post` quest objective the author can
+ * claim with the post being written — `GET /locations/{id}/post-quest-options`.
+ * A post advances ONLY the objectives whose chips were selected.
+ */
+export interface PostQuestOption {
+  objective_id: number;
+  character_quest_id: number;
+  quest_id: number;
+  quest_title: string;
+  description: string | null;
+  /** Added to the post's required length when the chip is selected. */
+  min_chars: number;
+  /** Gate type the post must also carry; `null` = no action required. */
+  intent: string | null;
+  /** Required target of `intent`; `null` = any target of that type. */
+  intent_target_id: number | null;
+  intent_target_name: string | null;
+  current_count: number;
+  target_count: number;
+  /** Objective of a party run — the post advances the whole party. */
+  party: boolean;
+}
+
+export interface PostQuestOptionsResponse {
+  options: PostQuestOption[];
+}

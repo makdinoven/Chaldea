@@ -144,6 +144,17 @@ def required_symbols_for_gates(gate_list) -> int:
     return max(MIN_POST_LENGTH, total)
 
 
+def required_symbols_for_post(gate_list, quest_min_chars: int = 0) -> int:
+    """FEAT-237 3.1.4: required length of a NEW post = its gates' summed per-target cost plus the summed
+    ``min_chars`` of the quest objectives selected in it, floored at the general minimum. Pure (mirrored by the
+    frontend ``requiredSymbolsForPost``); ``required_symbols_for_gates`` keeps its own contract (edit path)."""
+    total = 0
+    for g in gate_list or []:
+        cost = GATE_SYMBOL_COST.get(g["action_type"], 500)
+        total += cost * max(1, len(g["targets"]))
+    return max(MIN_POST_LENGTH, total + max(0, int(quest_min_chars or 0)))
+
+
 # Russian names of the intent types, used in the "choose a target" error. Lives
 # here so the create path (`main._validate_intent_post`) and the edit path
 # (`edit_post`) share one wording instead of drifting apart.
@@ -152,6 +163,13 @@ GATE_LABELS = {
     "gathering": "сбора", "dungeon": "входа в подземелье", "pvp": "PvP",
     "caravan": "налёта на караван",
     "board": "изучения доски",
+}
+# FEAT-237: nominative names (as in the composer), for «отметьте в посте действие «…»».
+GATE_LABELS_NOMINATIVE = {
+    "combat": "Нападение на мобов", "npc_dialogue": "Диалог с НПС",
+    "gathering": "Сбор ресурсов", "dungeon": "Вход в подземелье", "pvp": "PvP",
+    "caravan": "Налёт на караван",
+    "board": "Изучить доску",
 }
 
 
@@ -2176,6 +2194,7 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
     post_ids = [d["post_id"] for d in detailed_posts]
     likes_map = await get_likes_for_posts(session, post_ids)
     pending_gates_map = await pending_gates_for_posts(session, post_ids)
+    quest_marks_map = await quest_marks_for_posts(session, post_ids)  # FEAT-237
 
     for detailed, post in zip(detailed_posts, posts):
         detailed["location_id"] = post.location_id
@@ -2183,6 +2202,7 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
         detailed["likes_count"] = likes_map.get(post.id, {}).get("likes_count", 0)
         detailed["liked_by"] = likes_map.get(post.id, {}).get("liked_by", [])
         detailed["pending_gates"] = pending_gates_map.get(post.id, {})
+        detailed["quest_marks"] = quest_marks_map.get(post.id, [])
 
     return detailed_posts
 
@@ -2811,12 +2831,14 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
     # alongside the granted ones — a per-post query here would put N round-trips
     # on every location page.
     pending_gates_map = await pending_gates_for_posts(session, post_ids)
+    quest_marks_map = await quest_marks_for_posts(session, post_ids)  # FEAT-237: one batch too
     for post_dict in detailed_posts:
         pid = post_dict["post_id"]
         post_dict["likes_count"] = likes_map.get(pid, {}).get("likes_count", 0)
         post_dict["liked_by"] = likes_map.get(pid, {}).get("liked_by", [])
         post_dict["gates"] = gates_map.get(pid, {})
         post_dict["pending_gates"] = pending_gates_map.get(pid, {})
+        post_dict["quest_marks"] = quest_marks_map.get(pid, [])
 
     # 6. Получаем лут в локации
     loot_items = await get_location_loot(session, location_id)
@@ -10580,8 +10602,32 @@ def _params_match(objective_type: str, params: dict, meta: dict, region_of_event
     return True
 
 
+def _rp_post_selected(objective_id, meta: dict) -> bool:
+    """FEAT-237 strict mode: an `rp_post` event advances only the objectives its post was written for
+    (`meta.quest_objective_ids`, chosen by the author). No list (old clients, other emitters) = nothing."""
+    if objective_id is None:
+        return False
+    selected = set()
+    for raw in (meta.get("quest_objective_ids") or []) if isinstance(meta, dict) else []:
+        if isinstance(raw, bool):
+            continue
+        try:
+            selected.add(int(raw))
+        except (TypeError, ValueError):
+            continue
+    try:
+        return int(objective_id) in selected
+    except (TypeError, ValueError):
+        return False
+
+
 def _objective_matches(objective_type: str, obj_target_id, target_id, meta: dict,
-                       params: Optional[dict] = None, region_of_event: Optional[int] = None) -> bool:
+                       params: Optional[dict] = None, region_of_event: Optional[int] = None,
+                       objective_id=None) -> bool:
+    # FEAT-237: checked here — BEFORE the party branch of `_advance_matching_objectives` — so an unselected
+    # objective never advances nor mirrors to the party; the length / intent checks below stay (defence in depth).
+    if objective_type == "rp_post" and not _rp_post_selected(objective_id, meta):
+        return False
     if objective_type == "kill_mob_tier":
         target_ok = obj_target_id is None or MOB_TIER_CODES.get(meta.get("tier")) == obj_target_id
     elif objective_type in QUEST_TARGETED_TYPES:
@@ -10668,7 +10714,8 @@ async def _advance_matching_objectives(
         if _needs_event_region(objective_type, obj_params) and not region_loaded:
             region_of_event = await _event_region(session, meta, region_cache)
             region_loaded = True
-        if not _objective_matches(objective_type, obj_target_id, target_id, meta, obj_params, region_of_event):
+        if not _objective_matches(objective_type, obj_target_id, target_id, meta, obj_params, region_of_event,
+                                  objective_id=objective_id):
             continue
         if run_id is not None:
             updated += await _advance_party_objective(
@@ -10798,6 +10845,228 @@ async def _claim_event_key(session: AsyncSession, key: str) -> bool:
     result = await session.execute(
         text(f"{insert} INTO quest_event_receipts (source_key) VALUES (:k)"), {"k": key})
     return result.rowcount == 1
+
+
+# -------------------------------
+#   FEAT-237: QUESTS THROUGH GATES (posts written for chosen rp_post objectives)
+# -------------------------------
+MSG_POST_QUEST_UNAVAILABLE = "Задание недоступно для этого поста"
+MSG_POST_QUEST_NOT_HERE = "Задание «{title}» нельзя засчитать в этом посте"
+MSG_POST_QUEST_NEEDS_INTENT = "Для задания «{title}» отметьте в посте действие «{label}»{target}"
+RP_POST_EVENT_KEY = "rpq:{post_id}:{objective_id}"
+
+
+async def eligible_post_quest_objectives(session: AsyncSession, character_id: int, location_id: int,
+                                         now: Optional[datetime] = None) -> List[dict]:
+    """FEAT-237 3.1.2 — the single source of truth for «which quest objectives can this post count for»:
+    the character's unfinished `rp_post` objectives of active quests on the current stage, not overdue, whose
+    location is this one (or none). Sorted by quest title, then objective order. Party membership is NOT
+    synced here (the engine still drops a participant who left)."""
+    now = now or _utcnow()
+    rows = (await session.execute(
+        text(f"""
+            SELECT qo.id, cq.id, cq.quest_id, q.title, qo.description, qo.params,
+                   cqp.current_count, qo.target_count, cq.party_run_id
+            FROM character_quest_progress cqp
+            JOIN character_quests cq ON cq.id = cqp.character_quest_id
+            JOIN quest_objectives qo ON qo.id = cqp.objective_id
+            JOIN quests q ON q.id = cq.quest_id
+            WHERE cq.character_id = :cid
+              AND cq.status = 'active'
+              AND cqp.is_completed = 0
+              AND qo.objective_type = 'rp_post'
+              AND (qo.target_id IS NULL OR qo.target_id = :loc)
+              AND {quest_stages.STAGE_SCOPE_SQL}
+              AND {quest_stages.NOT_OVERDUE_SQL}
+            ORDER BY q.title, qo.sort_order, qo.id
+        """),
+        {"cid": int(character_id), "loc": int(location_id), quest_stages.DEADLINE_NOW_PARAM: now},
+    )).fetchall()
+    out = []
+    for (objective_id, cq_id, quest_id, title, description, raw_params, current, target, run_id) in rows:
+        params = _objective_params(raw_params)
+        intent_target = params.get("intent_target_id")
+        out.append({
+            "objective_id": int(objective_id),
+            "character_quest_id": int(cq_id),
+            "quest_id": int(quest_id),
+            "quest_title": title,
+            "description": description,
+            "min_chars": int(params.get("min_chars") or QUEST_RP_POST_DEFAULT_MIN_CHARS),
+            "intent": params.get("intent") or None,
+            "intent_target_id": int(intent_target) if intent_target is not None else None,
+            "current_count": int(current or 0),
+            "target_count": int(target or 1),
+            "party": run_id is not None,
+        })
+    return out
+
+
+async def _intent_target_names(session: AsyncSession, location_id: int, pairs) -> Dict[Tuple[str, int], str]:
+    """{(intent, target_id): name} via the moderation resolver (characters / nodes / dungeons / caravans).
+    Best effort: an unknown target simply has no name."""
+    pairs = [(at, int(t)) for at, t in pairs if at and t is not None]
+    if not pairs:
+        return {}
+    gates: Dict[str, list] = {}
+    for at, t in pairs:
+        bucket = gates.setdefault(at, [])
+        if t not in bucket:
+            bucket.append(t)
+    item = {"location_id": location_id,
+            "gates": [{"action_type": at, "targets": tg} for at, tg in gates.items()]}
+    await _resolve_gate_targets(session, [item])
+    out = {}
+    for at, resolved in (item.get("targets_resolved") or {}).items():
+        for r in resolved:
+            if r.get("id") is not None and r.get("name"):
+                out[(at, int(r["id"]))] = r["name"]
+    return out
+
+
+async def post_quest_options(session: AsyncSession, character_id: int, location_id: int) -> List[dict]:
+    """FEAT-237 3.1.3: the composer chips — eligible objectives + the resolved name of a required intent target."""
+    options = await eligible_post_quest_objectives(session, character_id, location_id)
+    names = await _intent_target_names(
+        session, location_id, [(o["intent"], o["intent_target_id"]) for o in options])
+    for o in options:
+        o["intent_target_name"] = (names.get((o["intent"], o["intent_target_id"]))
+                                   if o["intent_target_id"] is not None else None)
+    return options
+
+
+def _gate_has_intent(gate_list, intent: str, intent_target_id) -> bool:
+    for g in gate_list or []:
+        if g.get("action_type") != intent:
+            continue
+        if intent_target_id is None or intent in TARGETLESS_GATE_TYPES:
+            return True
+        if int(intent_target_id) in {int(t) for t in (g.get("targets") or []) if t is not None}:
+            return True
+    return False
+
+
+async def select_post_quest_objectives(session: AsyncSession, character_id: int, location_id: int,
+                                       objective_ids, gate_list) -> List[dict]:
+    """FEAT-237 3.1.4 steps 1–2: the objectives a new post claims. Ids are deduplicated; every one must be
+    eligible here (else 400 — the title only when it is the character's own quest, nothing leaks), and an
+    objective with a required intent needs that intent (and its target) among the post's gates (400).
+    Returns the eligible rows in the requested order (their `min_chars` feed the budget, step 3)."""
+    ids: List[int] = []
+    for raw in objective_ids or []:
+        value = int(raw)
+        if value not in ids:
+            ids.append(value)
+    if not ids:
+        return []
+    eligible = {o["objective_id"]: o for o in
+                await eligible_post_quest_objectives(session, character_id, location_id)}
+    missing = [i for i in ids if i not in eligible]
+    if missing:
+        placeholders, params = _in_params("oid", missing)
+        own = (await session.execute(
+            text(f"""
+                SELECT qo.id, q.title FROM quest_objectives qo
+                JOIN quests q ON q.id = qo.quest_id
+                WHERE qo.id IN ({placeholders})
+                  AND EXISTS (SELECT 1 FROM character_quests cq
+                              WHERE cq.quest_id = q.id AND cq.character_id = :cid)
+            """),
+            {**params, "cid": int(character_id)},
+        )).fetchall()
+        titles = {int(r[0]): r[1] for r in own}
+        for i in missing:
+            if i in titles:
+                raise HTTPException(status_code=400, detail=MSG_POST_QUEST_NOT_HERE.format(title=titles[i]))
+        raise HTTPException(status_code=400, detail=MSG_POST_QUEST_UNAVAILABLE)
+    selected = [eligible[i] for i in ids]
+    for o in selected:
+        intent = o["intent"]
+        if not intent or _gate_has_intent(gate_list, intent, o["intent_target_id"]):
+            continue
+        target = ""
+        if o["intent_target_id"] is not None and intent not in TARGETLESS_GATE_TYPES:
+            names = await _intent_target_names(session, location_id, [(intent, o["intent_target_id"])])
+            name = names.get((intent, o["intent_target_id"]))
+            target = f" с целью «{name}»" if name else " с нужной целью"
+        raise HTTPException(status_code=400, detail=MSG_POST_QUEST_NEEDS_INTENT.format(
+            title=o["quest_title"], label=GATE_LABELS_NOMINATIVE.get(intent, intent), target=target))
+    return selected
+
+
+async def record_post_quest_objectives(session: AsyncSession, post_id: int, character_id: int,
+                                       selected: List[dict], post_obj=None) -> List[int]:
+    """FEAT-237 3.1.4 step 4: `post_quest_objectives` rows of a just-created post (one commit). The post is
+    already accepted, so a failure is logged and returns [] — and then no quest event is emitted for them.
+    `post_obj` (the created ORM post) is reloaded after the rollback, which expires it — the caller still
+    serialises it into the response."""
+    if not selected:
+        return []
+    try:
+        for o in selected:
+            session.add(models.PostQuestObjective(
+                post_id=int(post_id), character_id=int(character_id),
+                character_quest_id=int(o["character_quest_id"]), objective_id=int(o["objective_id"]),
+            ))
+        await session.commit()
+    except Exception as e:
+        logger.warning(f"post_quest_objectives insert failed for post {post_id}: {e}")
+        try:
+            await session.rollback()
+            if post_obj is not None:
+                await session.refresh(post_obj)
+        except Exception:
+            pass
+        return []
+    return [int(o["objective_id"]) for o in selected]
+
+
+def post_quest_events(location_id: int, char_count: int, gates: list, post_id: Optional[int] = None,
+                      selected_objective_ids=None) -> List[dict]:
+    """FEAT-218/219/237: quest events of one created RP post — the four counters, then ONE `rp_post` per
+    selected objective (receipt `rpq:{post}:{objective}`: a replay is skipped). No selection — no `rp_post`."""
+    events = [
+        {"event_type": "write_posts"},
+        {"event_type": "write_post_in_location", "target_id": location_id},
+        {"event_type": "write_chars", "increment": char_count},
+        {"event_type": "write_chars_in_location", "increment": char_count, "target_id": location_id},
+    ]
+    intents = [{"action_type": g["action_type"], "targets": list(g.get("targets") or [])} for g in (gates or [])]
+    for objective_id in selected_objective_ids or []:
+        event = {"event_type": "rp_post", "target_id": location_id,
+                 "meta": {"chars": char_count, "intents": [dict(i, targets=list(i["targets"])) for i in intents],
+                          "quest_objective_ids": [int(objective_id)]}}
+        if post_id is not None:
+            event["source_key"] = RP_POST_EVENT_KEY.format(post_id=int(post_id), objective_id=int(objective_id))
+        events.append(event)
+    return events
+
+
+async def quest_marks_for_posts(session: AsyncSession, post_ids: list) -> Dict[int, List[dict]]:
+    """FEAT-237 3.1.6: {post_id: [{quest_title, objective_id}]} for a feed — one batch query. Best effort:
+    a failed read gives no marks (the feed must not break on a badge)."""
+    if not post_ids:
+        return {}
+    try:
+        placeholders, params = _in_params("pid", [int(p) for p in post_ids])
+        rows = (await session.execute(
+            text(f"""
+                SELECT pqo.post_id, pqo.objective_id, q.title
+                FROM post_quest_objectives pqo
+                JOIN quest_objectives qo ON qo.id = pqo.objective_id
+                JOIN quests q ON q.id = qo.quest_id
+                WHERE pqo.post_id IN ({placeholders})
+                ORDER BY pqo.post_id, pqo.id
+            """),
+            params,
+        )).fetchall()
+    except Exception as e:
+        logger.warning(f"quest_marks_for_posts failed: {e}")
+        return {}
+    out: Dict[int, List[dict]] = {}
+    for pid, objective_id, title in rows or []:
+        out.setdefault(int(pid), []).append({"quest_title": title, "objective_id": int(objective_id)})
+    return out
 
 
 VISIT_LOCATION_EVENT = "visit_location"

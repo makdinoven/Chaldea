@@ -174,18 +174,11 @@ async def _emit_quest_events(character_id: int, events: list, source_key: Option
     await quest_notify.notify_transitions(transitions)
 
 
-def _post_quest_events(location_id: int, char_count: int, gates: list) -> list:
-    """FEAT-218/219: quest events of one created RP post (counters + `rp_post` with its intents)."""
-    return [
-        {"event_type": "write_posts"},
-        {"event_type": "write_post_in_location", "target_id": location_id},
-        {"event_type": "write_chars", "increment": char_count},
-        {"event_type": "write_chars_in_location", "increment": char_count, "target_id": location_id},
-        {"event_type": "rp_post", "target_id": location_id,
-         "meta": {"chars": char_count,
-                  "intents": [{"action_type": g["action_type"], "targets": list(g.get("targets") or [])}
-                              for g in (gates or [])]}},
-    ]
+def _post_quest_events(location_id: int, char_count: int, gates: list, post_id: Optional[int] = None,
+                       selected_objective_ids=None) -> list:
+    """FEAT-218/219: quest events of one created RP post (counters + `rp_post` with its intents).
+    FEAT-237: one `rp_post` per objective selected in the post (`rpq:{post}:{objective}`), none without."""
+    return crud.post_quest_events(location_id, char_count, gates, post_id, selected_objective_ids)
 
 
 async def _count_unique_locations(session: AsyncSession, character_id: int) -> int:
@@ -1128,19 +1121,47 @@ async def update_location_neighbors(
 # --------------------------------------------------------------------
 # POSTS
 # --------------------------------------------------------------------
-def _validate_intent_post(char_count: int, gate_list: list) -> None:
+def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int = 0) -> None:
     """FEAT-145 v2: every gate needs at least one target, and the post must be
     long enough for the summed per-target cost (floored at the 300 minimum).
 
     The shape half lives in ``crud.validate_gate_shape`` so the edit path
-    (FEAT-159) rejects a malformed gate with exactly the same wording."""
+    (FEAT-159) rejects a malformed gate with exactly the same wording.
+
+    FEAT-237: the selected quest objectives' ``min_chars`` add to the budget
+    (``crud.required_symbols_for_post``)."""
     crud.validate_gate_shape(gate_list)
-    required = crud.required_symbols_for_gates(gate_list)
+    required = crud.required_symbols_for_post(gate_list, quest_min_chars)
     if char_count < required:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Для выбранных действий нужно минимум {required} символов (сейчас: {char_count})",
-        )
+        if quest_min_chars:
+            detail = f"Для выбранных действий и заданий нужно минимум {required} символов (сейчас: {char_count})"
+        else:
+            detail = f"Для выбранных действий нужно минимум {required} символов (сейчас: {char_count})"
+        raise HTTPException(status_code=400, detail=detail)
+
+
+async def _select_post_quests(session: AsyncSession, character_id: int, location_id: int,
+                              objective_ids, gate_list: list) -> list:
+    """FEAT-237 3.1.4 steps 1–2 (shape of the gates first — the intent check reads their targets)."""
+    if not objective_ids:
+        return []
+    crud.validate_gate_shape(gate_list)
+    return await crud.select_post_quest_objectives(session, character_id, location_id, objective_ids, gate_list)
+
+
+def _quest_min_chars(selected: list) -> int:
+    return sum(int(o["min_chars"]) for o in selected or [])
+
+
+def _with_quest_marks(response, selected: list, recorded: list):
+    """FEAT-237: `quest_marks` of a just-created post (only the objectives really recorded)."""
+    marks = [{"quest_title": o["quest_title"], "objective_id": o["objective_id"]}
+             for o in selected or [] if o["objective_id"] in set(recorded or [])]
+    if not marks:
+        return response
+    data = response if isinstance(response, dict) else schemas.PostResponse.from_orm(response).dict()
+    data["quest_marks"] = marks
+    return data
 
 
 MSG_NPC_GATE = "Нужен пост-намерение «Диалог с НПС» с этим персонажем"
@@ -1292,7 +1313,11 @@ async def create_new_post(
         getattr(post_data, "targets", []),
         getattr(post_data, "gates", []),
     )
-    _validate_intent_post(char_count, gate_list)
+    # FEAT-237: quest objectives this post is written for (eligibility + required intents), then the budget.
+    quest_selected = await _select_post_quests(
+        session, post_data.character_id, post_data.location_id,
+        getattr(post_data, "quest_objective_ids", None) or [], gate_list)
+    _validate_intent_post(char_count, gate_list, _quest_min_chars(quest_selected))
     # FEAT-211 3.12: caravan targets must stand in this location right now.
     await crud.validate_caravan_targets(session, gate_list, post_data.location_id)
 
@@ -1307,6 +1332,10 @@ async def create_new_post(
             )
         except Exception as e:
             logger.warning(f"create_action_gates failed for post {result.id}: {e}")
+    # FEAT-237: record the claimed objectives (a failure keeps the post, but those objectives get no event)
+    post_id = result.id
+    quest_recorded = await crud.record_post_quest_objectives(
+        session, post_id, post_data.character_id, quest_selected, post_obj=result)
 
     # Calculate XP and schedule background award + log
     char_count, xp = crud.calculate_post_xp(post_data.content)
@@ -1342,10 +1371,10 @@ async def create_new_post(
     # `char_count` here is the XP count of calculate_post_xp — the same plain-text length as above.
     background_tasks.add_task(
         _emit_quest_events, post_data.character_id,
-        _post_quest_events(post_data.location_id, char_count, gate_list),
+        _post_quest_events(post_data.location_id, char_count, gate_list, post_id, quest_recorded),
     )
 
-    return result
+    return _with_quest_marks(result, quest_selected, quest_recorded)
 
 @router.get("/posts/latest", response_model=List[schemas.LatestPostResponse])
 async def get_latest_posts(
@@ -1753,7 +1782,11 @@ async def move_and_post(
         getattr(movement, "targets", []),
         getattr(movement, "gates", []),
     )
-    _validate_intent_post(plain_char_count, mp_gates)
+    # FEAT-237 (Q3 default): quest objectives of the DESTINATION — the post is written there.
+    mp_quests = await _select_post_quests(
+        session, movement.character_id, destination_location_id,
+        getattr(movement, "quest_objective_ids", None) or [], mp_gates)
+    _validate_intent_post(plain_char_count, mp_gates, _quest_min_chars(mp_quests))
     # FEAT-211 3.12: a caravan target must stand in the destination location.
     await crud.validate_caravan_targets(session, mp_gates, destination_location_id)
 
@@ -1787,6 +1820,10 @@ async def move_and_post(
             )
         except Exception as e:
             logger.warning(f"create_action_gates failed for post {new_post.id}: {e}")
+    # FEAT-237: record the claimed objectives (a failure keeps the post, but those objectives get no event)
+    new_post_id = new_post.id
+    mp_quests_recorded = await crud.record_post_quest_objectives(
+        session, new_post_id, movement.character_id, mp_quests, post_obj=new_post)
 
     # 6. Обновляем текущую локацию персонажа через Character‑service
     # FEAT-162 §3.4: internal-эндпоинт, требует X-Internal-Token.
@@ -1914,10 +1951,10 @@ async def move_and_post(
     # FEAT-219: one in-process batch — post counters + `rp_post` with the post's intents
     background_tasks.add_task(
         _emit_quest_events, movement.character_id,
-        _post_quest_events(destination_location_id, move_char_count, mp_gates),
+        _post_quest_events(destination_location_id, move_char_count, mp_gates, new_post_id, mp_quests_recorded),
     )
 
-    return _post_response(new_post, law_arrival)
+    return _with_quest_marks(_post_response(new_post, law_arrival), mp_quests, mp_quests_recorded)
 
 
 @router.post("/{destination_location_id}/quick_move", response_model=schemas.PostResponse)
@@ -6627,6 +6664,20 @@ async def action_gate_status(
     own character."""
     await visibility.require_private_access(session, character_id, current_user)
     return await crud.open_gates_detail(session, character_id, location_id)
+
+
+@router.get("/{location_id}/post-quest-options", response_model=schemas.PostQuestOptionsResponse)
+async def post_quest_options(
+    location_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-237 3.1.3: the composer's «Задания» chips — the character's `rp_post` objectives a post in this
+    location can count for (active quest, current stage, not overdue, this location or none). Owner / admin
+    only, like the gate status (it describes one character's quests)."""
+    await visibility.require_private_access(session, character_id, current_user)
+    return {"options": await crud.post_quest_options(session, character_id, location_id)}
 
 
 # --------------------------------------------------------------------

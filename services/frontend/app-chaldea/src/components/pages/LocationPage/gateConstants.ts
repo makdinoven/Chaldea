@@ -142,3 +142,19 @@ export const requiredSymbolsForGates = (gates: PostGate[]): number =>
       0,
     ),
   );
+
+/**
+ * FEAT-237: symbols the server demands for a post with gates AND selected quest
+ * chips. Mirror of `crud.required_symbols_for_post`:
+ * `max(MIN_POST_LENGTH, Σ gate costs + Σ min_chars of the selected objectives)`.
+ * Two 1000-chip objectives → 2000; a 1000 chip + one mob (200) → 1200.
+ */
+export const requiredSymbolsForPost = (gates: PostGate[], questMinChars: number[] = []): number =>
+  Math.max(
+    MIN_POST_LENGTH,
+    gates.reduce(
+      (sum, g) =>
+        sum + (GATE_COST[g.action_type] ?? DEFAULT_GATE_COST) * Math.max(1, g.targets.length),
+      0,
+    ) + questMinChars.reduce((sum, n) => sum + n, 0),
+  );

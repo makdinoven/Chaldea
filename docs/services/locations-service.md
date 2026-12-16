@@ -82,7 +82,8 @@ locations-service/app/
 ### Посты
 | Метод | Путь | Описание |
 |-------|------|----------|
-| POST | `/locations/posts/` | Создать пост в локации |
+| POST | `/locations/posts/` | Создать пост в локации. FEAT-237: необязательное `quest_objective_ids` (≤20, см. «Задания через гейты») |
+| GET | `/locations/{location_id}/post-quest-options?character_id=` | FEAT-237. Плашки «Задания» редактора: цели `rp_post`, в которые может пойти пост на этой локации. Гейт владельца / админа (403 иначе) |
 | GET | `/locations/{id}/posts/` | Посты в локации (newest first) |
 | PUT | `/locations/posts/{post_id}` | Редактировать текст своего поста (FEAT-159, см. ниже) |
 | GET | `/locations/posts/{post_id}/versions` | История правок поста — `posts:history`, фактически только админ (FEAT-160, см. ниже) |
@@ -494,6 +495,7 @@ Country -> Region -> District -> Location
   - Отдельного `idx_post_versions_post` нет: ведущая колонка уникального ключа — `post_id`, она обслуживает и FK, и все запросы фичи.
   - `version_no` считается как `COALESCE(MAX(version_no), 0) + 1` под тем же `SELECT ... FOR UPDATE`, что уже сериализует правки одного поста; уникальный ключ — страховка.
   - Откат: `DROP TABLE post_versions` (уникальный ключ по отдельности не дропнуть — он держит FK, MySQL отвечает ERROR 1553). Больше эту таблицу в системе никто не читает.
+- **post_quest_objectives** (FEAT-237, миграция `079_post_quest_objectives`, модель `PostQuestObjective`) - id BIGINT PK AI, post_id INT NOT NULL, character_id INT NOT NULL, character_quest_id BIGINT NOT NULL (строка автора на момент публикации), objective_id BIGINT NOT NULL (`quest_objectives.id`), created_at TIMESTAMP DEFAULT `CURRENT_TIMESTAMP`; `UNIQUE uq_pqo_post_objective (post_id, objective_id)` (его префикс обслуживает выборку по постам). **Без FK** (посты могут удаляться физически). Строки не удаляются вместе с постом (аудит), прогресс заданий при удалении поста не откатывается. Откат: `DROP TABLE`
 - **post_drafts** (FEAT-156) - id, character_id (cross-service, **без FK**), location_id (FK `Locations.id` CASCADE), content **MEDIUMTEXT**, active TINYINT NULL, sent_at TIMESTAMP NULL, created_at, updated_at; `UNIQUE (character_id, location_id, active)` = `uq_post_drafts_active`, индекс `idx_post_drafts_char_updated (character_id, updated_at)`
   - `content` — `MEDIUMTEXT`, а не `TEXT`: кириллица в `utf8mb4` стоит 2 байта на символ плюс разметка TipTap, длинный ролевой пост упёрся бы в 64 КБ и молча обрезался.
   - `active` — намеренно **nullable-флаг**, а не boolean. MySQL не умеет частично уникальные индексы, но считает `NULL` различными внутри UNIQUE-ключа, поэтому `UNIQUE (character_id, location_id, active)` даёт ровно один живой черновик на пару «персонаж + локация» и не ограничивает число архивных строк. Код пишет только `1` или `NULL`, никогда `0`.
@@ -2645,3 +2647,36 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
   задании (`QuestEditor initialQuestId`); кнопка и ссылки «Открыть» видны только админам и модераторам — эндпоинты
   редактора проверяют роль (`get_admin_user`), одного `quests:monitor` для них мало.
 - **Тесты**: `app/tests/test_region_quests.py`.
+
+
+## Задания через гейты (FEAT-237, этап 1, миграция 079)
+
+Пост засчитывается **только** в те цели «написать пост» (`rp_post`), которые автор выбрал в нём (строгий режим).
+Пост без выбора (в т.ч. от старого клиента) принимается, но цели `rp_post` не продвигает. Счётчики
+(`write_posts` / `write_chars` / `..._in_location`) работают как раньше, без выбора.
+
+- **Подходящие цели** (`crud.eligible_post_quest_objectives`, единый источник истины): `rp_post`, не выполнена,
+  задание `active` у этого персонажа, текущий этап (`STAGE_SCOPE_SQL`), не просрочено (`NOT_OVERDUE_SQL`), локация
+  цели = локация поста или не задана. Минимум — `params.min_chars` (по умолчанию 300).
+- **`GET /locations/{location_id}/post-quest-options?character_id=`** → `{options: [{objective_id, character_quest_id,
+  quest_id, quest_title, description, min_chars, intent, intent_target_id, intent_target_name, current_count,
+  target_count, party}]}`, сортировка по названию задания и порядку целей. Имя цели действия — тем же резолвером, что
+  и очередь модерации гейтов (`_resolve_gate_targets`).
+- **`POST /locations/posts/` и `POST /locations/{dest}/move_and_post`** принимают `quest_objective_ids: [int]`
+  (≤20, положительные, дубли схлопываются; у `move_and_post` — цели **локации назначения**). Порядок проверок:
+  форма гейтов → каждая цель подходит (иначе 400 «Задание «X» нельзя засчитать в этом посте»; чужая / несуществующая
+  цель — 400 «Задание недоступно для этого поста», название не раскрывается) → требуемое действие цели отмечено в
+  посте (400 «Для задания «X» отметьте в посте действие «Нападение на мобов» с целью «Волк»») → бюджет
+  `crud.required_symbols_for_post = max(300, Σ стоимости гейтов + Σ min_chars выбранных)` (400 «Для выбранных
+  действий и заданий нужно минимум N символов (сейчас: M)»). После создания поста — строки `post_quest_objectives`
+  (сбой записи логируется, пост остаётся, но события по этим целям не отправляются).
+- **События**: по одному `rp_post` на каждую выбранную цель, `source_key = rpq:{post_id}:{objective_id}`,
+  `meta.quest_objective_ids = [objective_id]`. Без выбора `rp_post` не отправляется вовсе. Движок
+  (`crud._objective_matches` → `_rp_post_selected`) требует id цели в `meta.quest_objective_ids` **до** групповой
+  ветки, поэтому невыбранная цель не продвигается и не зеркалится отряду; длина и действие поста проверяются как
+  раньше. Повтор события с тем же ключом пропускается (`quest_event_receipts`).
+- **Отряд**: выбранная участником цель продвигается у всех активных строк прогона (как раньше).
+- **Правка поста** выбор заданий не меняет, одобрение ретро-гейтов модерацией события заданий не шлёт.
+- **Лента**: `ClientPost.quest_marks` и `PostResponse.quest_marks` = `[{quest_title, objective_id}]` — один пакетный
+  запрос `crud.quest_marks_for_posts` (страница локации и «последние посты»).
+- **Тесты**: `app/tests/test_post_quest_objectives.py`.

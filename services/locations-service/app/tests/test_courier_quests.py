@@ -775,4 +775,4 @@ def test_single_alembic_head():
         revisions.add(mod.revision)
         down = mod.down_revision
         downs.update(down if isinstance(down, (tuple, list)) else [down])
-    assert revisions - downs == {"078_quest_title_reward"}  # FEAT-233 (078 quest title reward) moved the head
+    assert revisions - downs == {"079_post_quest_objectives"}  # FEAT-237 (079 post quest objectives) moved the head

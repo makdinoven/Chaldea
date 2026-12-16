@@ -247,6 +247,24 @@ class ActionGate(Base):
     )
 
 
+class PostQuestObjective(Base):
+    """FEAT-237: a quest objective (``rp_post``) a post was written for — chosen by the author at publication,
+    immutable afterwards. Audit + the feed's ``quest_marks``; ``UNIQUE(post_id, objective_id)`` = one post counts
+    once per objective. No FKs (posts may be hard-deleted)."""
+    __tablename__ = "post_quest_objectives"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    post_id = Column(Integer, nullable=False)
+    character_id = Column(Integer, nullable=False)
+    character_quest_id = Column(BigInteger, nullable=False)   # the author's row at publication time
+    objective_id = Column(BigInteger, nullable=False)         # quest_objectives.id
+    created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint('post_id', 'objective_id', name='uq_pqo_post_objective'),
+    )
+
+
 class PostLike(Base):
     __tablename__ = "post_likes"
 
