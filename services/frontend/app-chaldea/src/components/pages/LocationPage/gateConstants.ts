@@ -197,6 +197,73 @@ export const SKILL_GATE_COST = 300;
 /** FEAT-238: at most this many skills per post (server `POST_SKILLS_MAX`). */
 export const POST_SKILLS_MAX = 10;
 
+/** FEAT-244: what `questGateOverlap` reads of a quest chip (a composer option or a post's quest mark). */
+export interface QuestGateChip {
+  objective_type?: string | null;
+  min_chars?: number | null;
+  intent?: string | null;
+  intent_target_id?: number | null;
+}
+
+/**
+ * FEAT-244: characters a quest chip and the gate it REQUIRES share. Mirror of
+ * `crud.quest_gate_overlap`: an `rp_post` chip with an `intent` requires one
+ * unit of that gate — `(intent, intent_target_id)`, or `(intent, any)` for a
+ * targetless intent / no target. Chips requiring the same unit form a group,
+ * covered once by its largest minimum: overlap = Σ min(unit cost, max min_chars).
+ * Independently chosen gates, counters and skills stay additive.
+ *
+ * `targetsKnown = false` (edit modal): the targets of the post's held gates are
+ * not on the wire (synthetic ids) — a recorded / added chip was validated by
+ * the server against them, so its unit is taken as present when the gate type is.
+ */
+export const questGateOverlap = (
+  gates: PostGate[],
+  chips: QuestGateChip[],
+  targetsKnown = true,
+): number => {
+  const byType: Record<string, number[]> = {};
+  gates.forEach((g) => {
+    const cur = byType[g.action_type] ?? [];
+    g.targets.forEach((t) => {
+      if (!cur.includes(t)) cur.push(t);
+    });
+    byType[g.action_type] = cur;
+  });
+  const groups = new Map<string, { intent: string; target: number | null; need: number }>();
+  chips.forEach((c) => {
+    if ((c.objective_type ?? 'rp_post') !== 'rp_post') return;
+    const intent = c.intent;
+    if (!intent || !(intent in byType)) return;
+    const t = c.intent_target_id ?? null;
+    let target: number | null = null;
+    if (!TARGETLESS_GATES.has(intent) && t !== null) {
+      if (targetsKnown && !byType[intent].includes(t)) return;
+      target = t;
+    }
+    const key = `${intent}:${target ?? '*'}`;
+    const need = Math.max(0, c.min_chars ?? 0);
+    const prev = groups.get(key);
+    groups.set(key, { intent, target, need: Math.max(prev?.need ?? 0, need) });
+  });
+  // An «any target» group whose every unit is claimed by specific-target chips joins the first of them.
+  Array.from(groups.entries()).forEach(([key, grp]) => {
+    if (grp.target !== null || TARGETLESS_GATES.has(grp.intent)) return;
+    const specific = Array.from(groups.values())
+      .filter((g) => g.intent === grp.intent && g.target !== null)
+      .sort((a, b) => (a.target as number) - (b.target as number));
+    if (specific.length > 0 && specific.length >= Math.max(1, byType[grp.intent].length)) {
+      specific[0].need = Math.max(specific[0].need, grp.need);
+      groups.delete(key);
+    }
+  });
+  let overlap = 0;
+  groups.forEach((g) => {
+    overlap += Math.min(GATE_COST[g.intent] ?? DEFAULT_GATE_COST, g.need);
+  });
+  return overlap;
+};
+
 /**
  * FEAT-237: symbols the server demands for a post with gates AND selected quest
  * chips. Mirror of `crud.required_symbols_for_post`:
@@ -204,13 +271,23 @@ export const POST_SKILLS_MAX = 10;
  * Two 1000-chip objectives → 2000; a 1000 chip + one mob (200) → 1200.
  * Stage 1b: a counter chip (write_posts / write_chars …) comes with `min_chars` 300.
  * FEAT-238: each selected skill is passed in `questMinChars` as SKILL_GATE_COST.
+ * FEAT-244: `questChips` (the selected chips) — a gate a chip requires is inside
+ * that chip's minimum: `questGateOverlap` is subtracted (500 chip + its 500
+ * dialogue gate → 500, not 1000).
  */
-export const requiredSymbolsForPost = (gates: PostGate[], questMinChars: number[] = []): number =>
+export const requiredSymbolsForPost = (
+  gates: PostGate[],
+  questMinChars: number[] = [],
+  questChips: QuestGateChip[] = [],
+  targetsKnown = true,
+): number =>
   Math.max(
     MIN_POST_LENGTH,
     gates.reduce(
       (sum, g) =>
         sum + (GATE_COST[g.action_type] ?? DEFAULT_GATE_COST) * Math.max(1, g.targets.length),
       0,
-    ) + questMinChars.reduce((sum, n) => sum + n, 0),
+    ) +
+      questMinChars.reduce((sum, n) => sum + n, 0) -
+      questGateOverlap(gates, questChips, targetsKnown),
   );

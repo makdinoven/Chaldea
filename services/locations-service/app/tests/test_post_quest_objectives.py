@@ -374,7 +374,9 @@ class TestCreatePost:
         assert await crud.quest_marks_for_posts(db, [post_id]) == {
             post_id: [{"quest_title": "Патруль на реке", "objective_id": PATROL,
                        # FEAT-243: + type and characters (the edit modal's budget)
-                       "objective_type": "rp_post", "min_chars": 1000}]}
+                       "objective_type": "rp_post", "min_chars": 1000,
+                       # FEAT-244: + the gate the chip required (none here)
+                       "intent": None, "intent_target_id": None}]}
 
     @pytest.mark.asyncio
     async def test_two_chips_sum_their_minimums(self, db):

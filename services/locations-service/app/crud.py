@@ -165,13 +165,62 @@ def gate_symbol_total(gate_list) -> int:
     return total
 
 
-def required_symbols_for_post(gate_list, quest_min_chars: int = 0) -> int:
+def _chip_field(chip, name, default=None):
+    return chip.get(name, default) if isinstance(chip, dict) else getattr(chip, name, default)
+
+
+def quest_gate_overlap(gate_list, quest_chips) -> int:
+    """FEAT-244: characters a quest chip and the gate it REQUIRES share — subtracted once from «Σ gates + Σ chips».
+
+    A selected ``rp_post`` chip with an ``intent`` requires one gate unit of the post: ``(intent, intent_target_id)``
+    (one target's worth, ``GATE_SYMBOL_COST[intent]``), or ``(intent, any)`` for a targetless intent / a chip with
+    no target. The chip's text IS the text of that action, so the pair costs ``max(chip min_chars, unit cost)``
+    instead of their sum. Chips requiring the SAME unit form a group; the unit is covered once, by the group's
+    largest minimum: group cost = ``max(unit cost, max min_chars) + the other chips' minimums``. Hence the overlap
+    is ``Σ over groups min(unit cost, max min_chars of the group)``.
+
+    Units nobody requires (gates the player chose independently, other targets of the same intent), counter chips,
+    skills and the ``write_chars*`` reserves are untouched — still additive. A chip whose required unit is not
+    among the gates (should not pass validation) covers nothing. An ``(intent, any)`` group of a targeted intent
+    whose every target is already required by specific-target chips joins the first of those groups (by target id)
+    — it cannot claim a unit that is not there. Pure; mirrored by the frontend ``questGateOverlap``."""
+    gates: Dict[str, list] = {}
+    for g in merge_gate_lists(gate_list or []):
+        gates[g["action_type"]] = [t for t in g["targets"]]
+    groups: Dict[tuple, int] = {}  # (intent, target | None) -> the largest min_chars requiring it
+    for chip in quest_chips or []:
+        if (_chip_field(chip, "objective_type") or "rp_post") != "rp_post":
+            continue
+        intent = _chip_field(chip, "intent")
+        if not intent or intent not in gates:
+            continue
+        target = _chip_field(chip, "intent_target_id")
+        if intent in TARGETLESS_GATE_TYPES or target is None:
+            key = (intent, None)
+        elif int(target) in {int(t) for t in gates[intent] if t is not None}:
+            key = (intent, int(target))
+        else:
+            continue
+        need = max(0, int(_chip_field(chip, "min_chars") or 0))
+        groups[key] = max(groups.get(key, 0), need)
+    for (intent, target) in [k for k in groups if k[1] is None and k[0] not in TARGETLESS_GATE_TYPES]:
+        specific = sorted(t for (i, t) in groups if i == intent and t is not None)
+        if specific and len(specific) >= max(1, len(gates[intent])):
+            into = (intent, specific[0])
+            groups[into] = max(groups[into], groups.pop((intent, None)))
+    return sum(min(GATE_SYMBOL_COST.get(intent, 500), need) for (intent, _t), need in groups.items())
+
+
+def required_symbols_for_post(gate_list, quest_min_chars: int = 0, quest_chips=None) -> int:
     """FEAT-237 3.1.4: required length of a NEW post = its gates' summed per-target cost plus the summed
     ``min_chars`` of the quest objectives selected in it, floored at the general minimum. Pure (mirrored by the
     frontend ``requiredSymbolsForPost``); ``required_symbols_for_gates`` keeps its own contract (edit path).
     Stage 1b: a selected post-counter chip carries ``min_chars`` = POST_COUNTER_RESERVE_CHARS (300), so
-    ``max(300, Σgates + Σrp_min_chars + 300 × counter chips)``."""
-    return max(MIN_POST_LENGTH, gate_symbol_total(gate_list) + max(0, int(quest_min_chars or 0)))
+    ``max(300, Σgates + Σrp_min_chars + 300 × counter chips)``.
+    FEAT-244: ``quest_chips`` (the selected chip rows, with ``intent`` / ``intent_target_id``) — a gate a chip
+    requires is included in that chip's minimum, not added on top (``quest_gate_overlap`` is subtracted)."""
+    return max(MIN_POST_LENGTH, gate_symbol_total(gate_list) + max(0, int(quest_min_chars or 0))
+               - quest_gate_overlap(gate_list, quest_chips))
 
 
 # Russian names of the intent types, used in the "choose a target" error. Lives
@@ -2071,7 +2120,7 @@ async def edit_post(
     # every quest chip (recorded + new) and 300 per skill used; gates only = the old FEAT-159 figure.
     if merged_gates or all_quests or skill_count:
         required = required_symbols_for_post(
-            merged_gates, sum(int(o["min_chars"]) for o in all_quests) + skill_reserve)
+            merged_gates, sum(int(o["min_chars"]) for o in all_quests) + skill_reserve, all_quests)
         if char_count < required:
             what = "действий и заданий" if all_quests else "действий"
             raise HTTPException(
@@ -11231,6 +11280,17 @@ def _objective_chip_min_chars(objective_type: str, raw_params) -> int:
     return int(_objective_params(raw_params).get("min_chars") or QUEST_RP_POST_DEFAULT_MIN_CHARS)
 
 
+def _objective_chip_intent(objective_type: str, raw_params) -> dict:
+    """FEAT-244: the gate ONE chip of this objective requires — `intent` / `intent_target_id` as in
+    `eligible_post_quest_objectives` (counters require none). Feeds `quest_gate_overlap`."""
+    if objective_type in POST_COUNTER_OBJECTIVE_TYPES:
+        return {"intent": None, "intent_target_id": None}
+    params = _objective_params(raw_params)
+    target = params.get("intent_target_id")
+    return {"intent": params.get("intent") or None,
+            "intent_target_id": int(target) if target is not None else None}
+
+
 async def post_recorded_quest_objectives(session: AsyncSession, post_id: int) -> List[dict]:
     """FEAT-243: the chips a post already holds (`post_quest_objectives`), whatever their state now (a completed
     objective still costs its characters) — rows shaped like the eligible ones for the budget / char share."""
@@ -11249,7 +11309,8 @@ async def post_recorded_quest_objectives(session: AsyncSession, post_id: int) ->
         objective_type, raw_params = objectives.get(int(objective_id), (None, None))
         otype = objective_type or "rp_post"
         out.append({"objective_id": int(objective_id), "character_quest_id": int(cq_id),
-                    "objective_type": otype, "min_chars": _objective_chip_min_chars(otype, raw_params)})
+                    "objective_type": otype, "min_chars": _objective_chip_min_chars(otype, raw_params),
+                    **_objective_chip_intent(otype, raw_params)})
     return out
 
 
@@ -11342,7 +11403,13 @@ async def post_quest_options_for_edit(session: AsyncSession, character_id: int, 
     options = [o for o in await post_quest_options(session, character_id, location_id)
                if o["objective_id"] not in recorded]
     late = {id(o) for o in await _quests_taken_after(session, options, post.created_at)}
-    return [o for o in options if id(o) not in late]
+    options = [o for o in options if id(o) not in late]
+    # FEAT-244 (review): whether the post HOLDS the gate unit the chip requires (target included) — the edit modal
+    # knows only gate counts, so without this it would take a chip needing another target as covered by its gate
+    held = await gate_list_for_post(session, post_id)
+    for o in options:
+        o["intent_held"] = (not o["intent"]) or _gate_has_intent(held, o["intent"], o["intent_target_id"])
+    return options
 
 
 def _selected_post_objectives(selected) -> List[dict]:
@@ -11352,9 +11419,12 @@ def _selected_post_objectives(selected) -> List[dict]:
         if isinstance(item, dict):
             out.append({"objective_id": int(item["objective_id"]),
                         "objective_type": item.get("objective_type") or "rp_post",
-                        "min_chars": int(item.get("min_chars") or 0)})
+                        "min_chars": int(item.get("min_chars") or 0),
+                        "intent": item.get("intent") or None,
+                        "intent_target_id": item.get("intent_target_id")})
         else:
-            out.append({"objective_id": int(item), "objective_type": "rp_post", "min_chars": 0})
+            out.append({"objective_id": int(item), "objective_type": "rp_post", "min_chars": 0,
+                        "intent": None, "intent_target_id": None})
     return out
 
 
@@ -11367,7 +11437,8 @@ def post_char_counter_share(char_count: int, gates, selected, reserved_chars: in
     n_chars = sum(1 for o in rows if o["objective_type"] in CHAR_COUNT_OBJECTIVE_TYPES)
     if not n_chars:
         return 0
-    gate_cost = gate_symbol_total(gates)
+    # FEAT-244: a gate an rp_post chip requires is inside that chip's minimum — charged once, as in the budget
+    gate_cost = gate_symbol_total(gates) - quest_gate_overlap(gates, rows)
     rp_min = sum(o["min_chars"] for o in rows if o["objective_type"] == "rp_post")
     n_posts = sum(1 for o in rows if o["objective_type"] in POST_COUNT_OBJECTIVE_TYPES)
     # FEAT-238: `reserved_chars` = the «Навык» gates of the post (300 per skill) — not free characters either
@@ -11438,7 +11509,9 @@ async def quest_marks_for_posts(session: AsyncSession, post_ids: list) -> Dict[i
         otype = objective_type or "rp_post"
         out.setdefault(int(pid), []).append({"quest_title": title, "objective_id": int(objective_id),
                                              "objective_type": otype,
-                                             "min_chars": _objective_chip_min_chars(otype, raw_params)})
+                                             "min_chars": _objective_chip_min_chars(otype, raw_params),
+                                             # FEAT-244: the gate the chip required (inside its minimum)
+                                             **_objective_chip_intent(otype, raw_params)})
     return out
 
 

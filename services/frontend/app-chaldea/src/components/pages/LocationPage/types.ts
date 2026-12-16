@@ -229,6 +229,8 @@ export interface PostQuestOption {
   intent_target_name: string | null;
   current_count: number;
   target_count: number;
+  /** FEAT-244: edit options only — the post already holds the required gate unit (target included). */
+  intent_held?: boolean | null;
   /** Objective of a party run — the post advances the whole party. */
   party: boolean;
 }
@@ -241,6 +243,9 @@ export interface QuestMark {
   objective_type?: string;
   /** FEAT-243: characters the chip costs in the post's budget (the edit modal charges it). */
   min_chars?: number;
+  /** FEAT-244: the gate the chip required (its cost is inside `min_chars`). */
+  intent?: string | null;
+  intent_target_id?: number | null;
 }
 
 export interface PostQuestOptionsResponse {

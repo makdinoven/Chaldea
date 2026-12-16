@@ -1126,7 +1126,8 @@ async def update_location_neighbors(
 # --------------------------------------------------------------------
 # POSTS
 # --------------------------------------------------------------------
-def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int = 0, skill_count: int = 0) -> None:
+def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int = 0, skill_count: int = 0,
+                          quest_chips: Optional[list] = None) -> None:
     """FEAT-145 v2: every gate needs at least one target, and the post must be
     long enough for the summed per-target cost (floored at the 300 minimum).
 
@@ -1135,10 +1136,12 @@ def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int
 
     FEAT-237: the selected quest objectives' ``min_chars`` add to the budget
     (``crud.required_symbols_for_post``). FEAT-238: every skill used adds ``SKILL_GATE_SYMBOL_COST`` (an
-    «action», same wording)."""
+    «action», same wording). FEAT-244: `quest_chips` (the selected rows) — a gate a chip requires is inside
+    that chip's minimum (`crud.quest_gate_overlap`)."""
     crud.validate_gate_shape(gate_list)
     required = crud.required_symbols_for_post(
-        gate_list, quest_min_chars + post_skills.SKILL_GATE_SYMBOL_COST * max(0, int(skill_count or 0)))
+        gate_list, quest_min_chars + post_skills.SKILL_GATE_SYMBOL_COST * max(0, int(skill_count or 0)),
+        quest_chips)
     if char_count < required:
         if quest_min_chars:
             detail = f"Для выбранных действий и заданий нужно минимум {required} символов (сейчас: {char_count})"
@@ -1370,7 +1373,8 @@ async def create_new_post(
         getattr(post_data, "quest_objective_ids", None) or [], gate_list)
     skill_uses = getattr(post_data, "skill_uses", None) or []
     _check_skill_uses_shape(skill_uses)  # FEAT-238
-    _validate_intent_post(char_count, gate_list, _quest_min_chars(quest_selected), len(skill_uses))
+    _validate_intent_post(char_count, gate_list, _quest_min_chars(quest_selected), len(skill_uses),
+                          quest_selected)
     # FEAT-211 3.12: caravan targets must stand in this location right now.
     await crud.validate_caravan_targets(session, gate_list, post_data.location_id)
     # FEAT-237 3.3.1: player / NPC interaction targets must stand on this location.
@@ -1863,7 +1867,8 @@ async def move_and_post(
         getattr(movement, "quest_objective_ids", None) or [], mp_gates)
     mp_skill_uses = getattr(movement, "skill_uses", None) or []
     _check_skill_uses_shape(mp_skill_uses)  # FEAT-238
-    _validate_intent_post(plain_char_count, mp_gates, _quest_min_chars(mp_quests), len(mp_skill_uses))
+    _validate_intent_post(plain_char_count, mp_gates, _quest_min_chars(mp_quests), len(mp_skill_uses),
+                          mp_quests)
     # FEAT-211 3.12: a caravan target must stand in the destination location.
     await crud.validate_caravan_targets(session, mp_gates, destination_location_id)
     # FEAT-237 3.3.1: player / NPC interaction targets must stand in the destination location.

@@ -198,12 +198,19 @@ const PostEditModal = ({
   /**
    * FEAT-243: the publication budget over the whole post (server: `required_symbols_for_post` in
    * `crud.edit_post`) — every gate, every quest chip (recorded + new) and 300 per skill used.
+   * FEAT-244: a gate a chip requires is inside that chip's minimum. The held gates' targets are not on
+   * the wire (synthetic ids above), so the chips' units are taken as held — the server validated them.
    */
-  const requiredSymbols = requiredSymbolsForPost(mergedGates, [
-    ...(post.quest_marks ?? []).map((m) => m.min_chars ?? 0),
-    ...newQuests.map((o) => o.min_chars),
-    ...(post.skill_marks ?? []).map(() => SKILL_GATE_COST),
-  ]);
+  const requiredSymbols = requiredSymbolsForPost(
+    mergedGates,
+    [
+      ...(post.quest_marks ?? []).map((m) => m.min_chars ?? 0),
+      ...newQuests.map((o) => o.min_chars),
+      ...(post.skill_marks ?? []).map(() => SKILL_GATE_COST),
+    ],
+    [...(post.quest_marks ?? []), ...newQuests],
+    false,
+  );
   const meetsMinLength = charCount >= requiredSymbols;
   const progressPct = Math.min(100, Math.round((charCount / requiredSymbols) * 100));
   const isDirty = content !== post.content;
@@ -240,8 +247,12 @@ const PostEditModal = ({
     if (CHAR_COUNT_QUEST_TYPES.has(opt.objective_type) && hasCharsChip) {
       return 'Символы этого поста уже засчитаны в задание на символы';
     }
-    if (!opt.intent || (post.gates?.[opt.intent] ?? 0) > 0) return null;
-    return `Нужно действие «${GATE_LABEL[opt.intent] ?? opt.intent}», объявленное в этом посте`;
+    if (!opt.intent) return null;
+    // FEAT-244: the server says whether the post holds the exact unit (target included) — its targets are not on
+    // the wire, and the budget below takes an allowed chip's gate as inside the chip's minimum.
+    if ((post.gates?.[opt.intent] ?? 0) > 0 && opt.intent_held !== false) return null;
+    const target = opt.intent_target_name ? ` с целью «${opt.intent_target_name}»` : '';
+    return `Нужно действие «${GATE_LABEL[opt.intent] ?? opt.intent}»${target}, объявленное в этом посте`;
   };
 
   const toggleQuest = (opt: PostQuestOption) => {

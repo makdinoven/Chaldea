@@ -200,10 +200,12 @@ const PostCreateForm = ({
   const selectedQuests = questOptions.filter((o) => selectedQuestIds.includes(o.objective_id));
   // Only skills still offered count — a refetch may have dropped one.
   const activeSkills = selectedSkills.filter((u) => skillOptions.some((o) => o.skill_id === u.skill_id));
-  const requiredSymbols = requiredSymbolsForPost(activeGates, [
-    ...selectedQuests.map((o) => o.min_chars),
-    ...activeSkills.map(() => SKILL_GATE_COST),
-  ]);
+  // FEAT-244: a gate a selected chip requires is inside that chip's minimum (not added on top).
+  const requiredSymbols = requiredSymbolsForPost(
+    activeGates,
+    [...selectedQuests.map((o) => o.min_chars), ...activeSkills.map(() => SKILL_GATE_COST)],
+    selectedQuests,
+  );
   const skillSumHint = skillSumBlocker(activeSkills, skillOptions, currentMana, currentEnergy);
   const meetsMinLength = charCount >= requiredSymbols;
   const xpPreview = charCount >= MIN_POST_LENGTH ? Math.round(charCount / 100) : 0;

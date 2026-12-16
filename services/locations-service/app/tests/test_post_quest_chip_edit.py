@@ -355,3 +355,70 @@ class TestOptionsAndSchemas:
         assert schemas.PostEditRequest(content="x", quest_objective_ids=[1, 2]).quest_objective_ids == [1, 2]
         assert schemas.PostEditResponse(id=1, content="x", length=1,
                                         created_at=datetime(2026, 1, 1)).quest_objectives_added == []
+
+
+class TestGateInsideChip:
+    """FEAT-244 on the edit path: the gate a chip requires is inside the chip's minimum (recorded and new chips)."""
+
+    async def _dialogue_quest(self, db, oid=NEEDS_MOB, qid=8, min_chars=500):
+        await _quest(db, qid, "Отдать брёвна", [(oid, "rp_post", LOC_A, 1,
+                                                 {"min_chars": min_chars, "intent": "npc_dialogue",
+                                                  "intent_target_id": NPC})])
+
+    async def _held_dialogue(self, db, post_id=500):
+        db.add(models.ActionGate(character_id=CHAR, location_id=LOC_A, post_id=post_id, action_type="npc_dialogue",
+                                 target_ref=NPC, status="consumed"))
+        await db.commit()
+
+    @pytest.mark.asyncio
+    async def test_recorded_chip_text_edit_keeps_500(self, db):
+        await self._dialogue_quest(db)
+        await _post(db, content="ж" * 500, recorded=[(NEEDS_MOB, 8)])
+        await self._held_dialogue(db)
+        with pytest.raises(HTTPException) as e:
+            await _edit(db, None, content="ж" * 499)
+        assert "минимум 500 символов" in e.value.detail
+        assert (await _edit(db, None, content="я" * 500))["content"] == "я" * 500
+
+    @pytest.mark.asyncio
+    async def test_added_chip_uses_the_held_gate(self, db):
+        await self._dialogue_quest(db, min_chars=800)
+        await _post(db, content="ж" * 800)
+        await self._held_dialogue(db)
+        with pytest.raises(HTTPException) as e:
+            await _edit(db, [NEEDS_MOB], content="ж" * 799)
+        assert "минимум 800 символов" in e.value.detail
+        assert (await _edit(db, [NEEDS_MOB], content="ж" * 800))["quest_objectives_added"] == [NEEDS_MOB]
+        assert await _count(db, NEEDS_MOB) == 1
+
+    @pytest.mark.asyncio
+    async def test_char_chip_share_after_gate_inside_chip(self, db):
+        await self._dialogue_quest(db, min_chars=800)
+        await _quest(db, 6, "Символы", [(CHARS, "write_chars", None, 50000, None)])
+        await _post(db, content="ж" * 1100, recorded=[(NEEDS_MOB, 8)])
+        await self._held_dialogue(db)
+        await _edit(db, [NEEDS_MOB, CHARS], content="ж" * 1100)
+        assert await _count(db, CHARS) == 300   # 1100 - 800 (the chip, its 500 gate inside)
+
+    @pytest.mark.asyncio
+    async def test_marks_carry_the_intent(self, db):
+        await self._dialogue_quest(db)
+        await _post(db, recorded=[(NEEDS_MOB, 8)])
+        mark = (await crud.quest_marks_for_posts(db, [500]))[500][0]
+        assert mark["intent"] == "npc_dialogue" and mark["intent_target_id"] == NPC
+
+    @pytest.mark.asyncio
+    async def test_edit_options_say_whether_the_unit_is_held(self, db):
+        """Review: the edit modal knows only gate counts — the options tell it whether the post holds the exact
+        target the chip needs (else the modal would count a dialogue with another NPC as inside the chip)."""
+        await self._dialogue_quest(db)
+        await _quest(db, 5, "Летопись", [(POSTS, "write_posts", None, 5, None)])
+        await _post(db, content="ж" * 1000)
+        db.add(models.ActionGate(character_id=CHAR, location_id=LOC_A, post_id=500, action_type="npc_dialogue",
+                                 target_ref=NPC + 1, status="consumed"))
+        await db.commit()
+        held = {o["objective_id"]: o["intent_held"] for o in await crud.post_quest_options_for_edit(db, CHAR, LOC_A, 500)}
+        assert held == {NEEDS_MOB: False, POSTS: True}
+        await self._held_dialogue(db)
+        held = {o["objective_id"]: o["intent_held"] for o in await crud.post_quest_options_for_edit(db, CHAR, LOC_A, 500)}
+        assert held[NEEDS_MOB] is True

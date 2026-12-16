@@ -491,6 +491,9 @@ class QuestMark(BaseModel):
     # FEAT-243: the chip's type and the characters it costs (the edit modal's budget)
     objective_type: str = "rp_post"
     min_chars: int = 0
+    # FEAT-244: the gate the chip requires (its cost is inside `min_chars` — the edit modal's budget)
+    intent: Optional[str] = None
+    intent_target_id: Optional[int] = None
 
 
 class PostQuestOption(BaseModel):
@@ -510,6 +513,8 @@ class PostQuestOption(BaseModel):
     current_count: int
     target_count: int
     party: bool = False
+    # FEAT-244 (edit options only): the post already holds the gate unit this chip requires; None = composer
+    intent_held: Optional[bool] = None
 
 
 class PostQuestOptionsResponse(BaseModel):
