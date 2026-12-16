@@ -63,6 +63,11 @@ export interface Post {
    */
   pending_gates?: Record<string, number>;
   /**
+   * FEAT-237: quest objectives this post was written for (selected chips at
+   * publication). Read-only — the selection cannot change after publishing.
+   */
+  quest_marks?: QuestMark[];
+  /**
    * FEAT-159: set when the post's text was edited after publication.
    * `null` / absent for an untouched post. ISO timestamp from the server.
    */
@@ -220,6 +225,12 @@ export interface PostQuestOption {
   target_count: number;
   /** Objective of a party run — the post advances the whole party. */
   party: boolean;
+}
+
+/** FEAT-237: a quest objective a post was written for (`PostResponse.quest_marks`). */
+export interface QuestMark {
+  quest_title: string;
+  objective_id: number;
 }
 
 export interface PostQuestOptionsResponse {

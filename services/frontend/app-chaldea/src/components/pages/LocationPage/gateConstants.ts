@@ -66,6 +66,12 @@ export const FALLBACK_GATE_STYLE = {
   activeCls: 'border-gold/20 bg-gold/10 text-gold/90',
 };
 
+/**
+ * FEAT-237 (stage 2): a gate type with more targets than this gets a search
+ * field inside its accordion row of the post actions picker.
+ */
+export const GATE_SEARCH_THRESHOLD = 8;
+
 export const GATE_ORDER = ['combat', 'npc_dialogue', 'gathering', 'dungeon', 'caravan', 'board'] as const;
 
 /**

@@ -1,0 +1,415 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ChevronDown, X } from 'react-feather';
+import type { PostQuestOption, QuestMark } from '../types';
+import {
+  DEFAULT_GATE_COST,
+  FALLBACK_GATE_STYLE,
+  GATE_COST,
+  GATE_LABEL,
+  GATE_ORDER,
+  GATE_SEARCH_THRESHOLD,
+  GATE_STYLE,
+  TARGETLESS_CHIP_LABEL,
+  TARGETLESS_GATES,
+  type GateOptions,
+} from '../gateConstants';
+import { questIntentBlocker, questIntentHint, questIntentUnmet } from './questChips';
+
+/** A gate the edited post already owns (or has requested) — shown, never removable. */
+export interface LockedGate {
+  action_type: string;
+  /** Number of targets, as `post.gates` / `post.pending_gates` carry it. */
+  count: number;
+  /** `true` = filed through moderation and not yet ruled on. */
+  pending?: boolean;
+}
+
+export interface PostActionsPickerProps {
+  /** Targets available on this location, keyed by `action_type`. */
+  gateOptions: GateOptions;
+  /** Gate types offered in the panel; default = every `GATE_ORDER` type with targets here. */
+  pickableTypes?: readonly string[];
+  selectedGates: Record<string, number[]>;
+  onToggleGate: (actionType: string, targetId: number) => void;
+  /** Create mode only. Omitted (edit mode) → no «Задания» section. */
+  questOptions?: PostQuestOption[];
+  selectedQuestIds?: number[];
+  onToggleQuest?: (opt: PostQuestOption) => void;
+  questOptionsError?: string | null;
+  onRetryQuestOptions?: () => void;
+  /** Edit mode: gates the post already owns / has requested — read-only chips. */
+  lockedGates?: LockedGate[];
+  /** Edit mode: quest objectives chosen at publication — read-only chips (decision В1). */
+  lockedQuestMarks?: QuestMark[];
+  /** Total minimum the server will demand — shown in the summary line. */
+  requiredSymbols: number;
+  /** Blocks every toggle (e.g. while saving). */
+  disabled?: boolean;
+  /** Notice at the top of the expanded panel (edit mode: «не сработает сразу…»). */
+  panelNote?: ReactNode;
+  /** Under every selected gate type in the panel (edit mode: «после одобрения…»). */
+  selectedGateNote?: string;
+  /** Shown under the summary line, e.g. why nothing can be added. */
+  footerNote?: ReactNode;
+  /** Gate types that are listed but cannot be picked: type → hint. */
+  disabledTypes?: Record<string, string>;
+}
+
+const gateStyle = (at: string) => GATE_STYLE[at] ?? FALLBACK_GATE_STYLE;
+const gateLabel = (at: string) => GATE_LABEL[at] ?? at;
+const gateCost = (at: string) => GATE_COST[at] ?? DEFAULT_GATE_COST;
+
+const CHIP_BASE =
+  'inline-flex items-center gap-1 max-w-full min-h-[32px] pl-2.5 text-[11.5px] font-medium rounded-full border break-words';
+
+/**
+ * FEAT-237 (stage 2): compact «Действия в посту» block of the post composer and
+ * of the post edit modal.
+ *
+ * Collapsed by default to one line — the chosen actions and quest chips as
+ * removable chips plus the total minimum. «+ Добавить действие» opens a panel:
+ * the «Задания» chips first, then one accordion row per gate type with its
+ * targets inside (a search field when a type has many targets).
+ *
+ * The picker owns only presentation state (open / accordion / search); the
+ * selection lives in the parent, which also computes `requiredSymbols` and
+ * builds the wire payload — so the request body is exactly what it was.
+ */
+const PostActionsPicker = ({
+  gateOptions,
+  pickableTypes,
+  selectedGates,
+  onToggleGate,
+  questOptions,
+  selectedQuestIds = [],
+  onToggleQuest,
+  questOptionsError = null,
+  onRetryQuestOptions,
+  lockedGates = [],
+  lockedQuestMarks = [],
+  requiredSymbols,
+  disabled = false,
+  panelNote,
+  selectedGateNote,
+  footerNote,
+  disabledTypes = {},
+}: PostActionsPickerProps) => {
+  const [open, setOpen] = useState(false);
+  const [openTypes, setOpenTypes] = useState<string[]>([]);
+  const [search, setSearch] = useState<Record<string, string>>({});
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  const types = useMemo(
+    () =>
+      (pickableTypes ?? GATE_ORDER).filter((at) => (gateOptions[at]?.length ?? 0) > 0),
+    [pickableTypes, gateOptions],
+  );
+  const questMode = onToggleQuest !== undefined;
+  const quests = questOptions ?? [];
+  const hasQuestSection = questMode && (quests.length > 0 || questOptionsError !== null);
+  const canPick = types.length > 0 || hasQuestSection;
+
+  // A lone gate type needs no extra click to reach its targets.
+  useEffect(() => {
+    if (open && types.length === 1) setOpenTypes((prev) => (prev.length === 0 ? [types[0]] : prev));
+  }, [open, types]);
+
+  // «Готово» or a click anywhere outside closes the panel; the selection stays in the parent.
+  // `click`, not `mousedown`: collapsing on mousedown shifts the layout under the
+  // pointer, so the mouseup lands elsewhere and a click on «Опубликовать» below
+  // the panel is swallowed. A target already detached (a removed chip's ✕) is
+  // not an outside click.
+  useEffect(() => {
+    if (!open) return;
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target || !target.isConnected) return;
+      if (rootRef.current && !rootRef.current.contains(target)) setOpen(false);
+    };
+    document.addEventListener('click', onClick);
+    return () => document.removeEventListener('click', onClick);
+  }, [open]);
+
+  const targetName = (at: string, id: number) => {
+    if (TARGETLESS_GATES.has(at)) return TARGETLESS_CHIP_LABEL[at] ?? gateLabel(at);
+    return gateOptions[at]?.find((o) => o.id === id)?.name ?? `#${id}`;
+  };
+
+  const selectedGateChips = (pickableTypes ?? GATE_ORDER).flatMap((at) =>
+    (selectedGates[at] ?? []).map((id) => ({ at, id })),
+  );
+  const selectedQuests = quests.filter((o) => selectedQuestIds.includes(o.objective_id));
+  const nothingChosen =
+    selectedGateChips.length === 0 &&
+    selectedQuests.length === 0 &&
+    lockedGates.length === 0 &&
+    lockedQuestMarks.length === 0;
+
+  const toggleType = (at: string) =>
+    setOpenTypes((prev) => (prev.includes(at) ? prev.filter((t) => t !== at) : [...prev, at]));
+
+  const removeBtn = (label: string, onClick: () => void) => (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      aria-label={`Убрать: ${label}`}
+      title="Убрать"
+      className="w-8 h-8 -my-1.5 shrink-0 inline-flex items-center justify-center rounded-full opacity-70 hover:opacity-100 hover:bg-white/10 transition-opacity duration-200 ease-site disabled:opacity-30 disabled:cursor-not-allowed"
+    >
+      <X size={12} />
+    </button>
+  );
+
+  return (
+    <div
+      ref={rootRef}
+      className="flex flex-col gap-2.5 p-3 sm:p-3.5 rounded-card bg-white/[0.02] border border-white/[0.06] min-w-0"
+    >
+      {/* Summary line — always visible. */}
+      <div className="flex flex-wrap items-center gap-1.5 text-xs min-w-0">
+        <span className="text-white/70 font-medium">Действия в посту:</span>
+        {nothingChosen && <span className="text-white/45">нет</span>}
+
+        {lockedQuestMarks.map((m) => (
+          <span
+            key={`lq-${m.objective_id}`}
+            title="Задание выбрано при публикации — изменить нельзя"
+            className={`${CHIP_BASE} pr-2.5 chip-outline chip-outline-active cursor-default`}
+          >
+            <span aria-hidden="true">🔒</span>📜 {m.quest_title}
+          </span>
+        ))}
+        {lockedGates.map((g) =>
+          g.pending ? (
+            <span
+              key={`pg-${g.action_type}`}
+              title="Заявка на это намерение ждёт решения администратора"
+              className={`${CHIP_BASE} pr-2.5 border-dashed border-gold/40 bg-gold/[0.06] text-gold/90 cursor-default`}
+            >
+              <span aria-hidden="true">⏳</span>
+              {gateStyle(g.action_type).icon} {gateLabel(g.action_type)}
+              {g.count > 1 ? ` ×${g.count}` : ''}
+              <span className="text-white/45 font-normal">· на рассмотрении</span>
+            </span>
+          ) : (
+            <span
+              key={`lg-${g.action_type}`}
+              title="Уже объявленное намерение нельзя изменить или снять"
+              className={`${CHIP_BASE} pr-2.5 cursor-default ${gateStyle(g.action_type).activeCls}`}
+            >
+              <span aria-hidden="true">🔒</span>
+              {gateStyle(g.action_type).icon} {gateLabel(g.action_type)}
+              {g.count > 1 ? ` ×${g.count}` : ''}
+            </span>
+          ),
+        )}
+
+        {selectedQuests.map((o) => (
+          <span key={`q-${o.objective_id}`} className={`${CHIP_BASE} pr-0.5 chip-outline chip-outline-active`}>
+            📜 {o.quest_title}
+            {onToggleQuest && removeBtn(o.quest_title, () => onToggleQuest(o))}
+          </span>
+        ))}
+        {selectedGateChips.map(({ at, id }) => {
+          const name = targetName(at, id);
+          return (
+            <span key={`g-${at}-${id}`} className={`${CHIP_BASE} pr-0.5 ${gateStyle(at).activeCls}`}>
+              {gateStyle(at).icon} {name}
+              {removeBtn(`${gateLabel(at)} — ${name}`, () => onToggleGate(at, id))}
+            </span>
+          );
+        })}
+
+        <span className="text-white/45">· минимум {requiredSymbols} симв.</span>
+
+        {canPick && (
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}
+            disabled={disabled}
+            className="chip-outline rounded-full px-3.5 min-h-[32px] text-xs font-medium ml-auto disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {open ? 'Свернуть' : '+ Добавить действие'}
+          </button>
+        )}
+      </div>
+
+      {questOptionsError && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-site-red break-words">
+          <span>Не удалось загрузить задания: {questOptionsError}</span>
+          {onRetryQuestOptions && (
+            <button
+              type="button"
+              onClick={onRetryQuestOptions}
+              className="text-site-blue hover:text-white transition-colors duration-200 ease-site underline underline-offset-2"
+            >
+              Повторить
+            </button>
+          )}
+        </div>
+      )}
+
+      {footerNote}
+
+      {open && canPick && (
+        <div className="flex flex-col gap-3 pt-2.5 border-t border-white/[0.06] min-w-0">
+          {panelNote}
+
+          {/* «Задания» first — a post advances only the chips selected here. */}
+          {questMode && quests.length > 0 && (
+            <div className="flex flex-col gap-2 min-w-0">
+              <span className="text-[11.5px] font-medium text-white/70 break-words">
+                Задания{' '}
+                <span className="text-white/40 font-normal">
+                  — пост засчитается только в отмеченные, их минимумы складываются
+                </span>
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {quests.map((opt) => {
+                  const on = selectedQuestIds.includes(opt.objective_id);
+                  const blocker = on ? null : questIntentBlocker(opt, gateOptions);
+                  const unmet = on ? questIntentUnmet(opt, selectedGates) : null;
+                  const hint = blocker ?? questIntentHint(opt);
+                  return (
+                    <button
+                      key={opt.objective_id}
+                      type="button"
+                      onClick={() => onToggleQuest?.(opt)}
+                      disabled={disabled || blocker !== null}
+                      title={opt.description ?? undefined}
+                      aria-pressed={on}
+                      className={`chip-outline rounded-card px-3 py-1.5 min-h-[32px] max-w-full text-left flex flex-col gap-0.5 disabled:opacity-40 disabled:cursor-not-allowed ${
+                        on ? 'chip-outline-active' : ''
+                      }`}
+                    >
+                      <span className="text-[11.5px] font-medium break-words">
+                        {on ? '✓ ' : ''}📜 {opt.quest_title} — {opt.min_chars} симв.
+                        {opt.target_count > 1 && (
+                          <span className="opacity-70"> · {opt.current_count}/{opt.target_count}</span>
+                        )}
+                        {opt.party && <span className="opacity-70"> · отряд</span>}
+                      </span>
+                      {hint && (
+                        <span
+                          className={`text-[10.5px] break-words ${blocker || unmet ? 'text-site-red' : 'opacity-60'}`}
+                        >
+                          {hint}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* One collapsed accordion row per gate type; targets inside. */}
+          {types.length > 0 && (
+            <div className="flex flex-col gap-1.5 min-w-0">
+              {questMode && quests.length > 0 && (
+                <span className="text-[11.5px] font-medium text-white/70">
+                  Действия{' '}
+                  <span className="text-white/40 font-normal">— по желанию, увеличивают минимум символов</span>
+                </span>
+              )}
+              {types.map((at) => {
+                const opts = gateOptions[at] ?? [];
+                const sel = selectedGates[at] ?? [];
+                const expanded = openTypes.includes(at);
+                const blockedHint = disabledTypes[at];
+                const query = (search[at] ?? '').trim().toLowerCase();
+                const shown = query ? opts.filter((o) => o.name.toLowerCase().includes(query)) : opts;
+                const bodyId = `post-actions-${at}`;
+                return (
+                  <div key={at} className="rounded-[10px] bg-white/[0.02] border border-white/[0.05] min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => toggleType(at)}
+                      disabled={blockedHint !== undefined}
+                      aria-expanded={expanded}
+                      aria-controls={bodyId}
+                      title={blockedHint}
+                      className="w-full min-h-[40px] flex items-center gap-2 px-3 py-2 text-left text-[11.5px] rounded-[10px] hover:bg-white/[0.03] transition-colors duration-200 ease-site disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <span className="flex-1 min-w-0 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <span className="text-white/85">
+                          {gateStyle(at).icon} {gateLabel(at)}
+                        </span>
+                        <span className="text-white/35">
+                          · {gateCost(at)} {TARGETLESS_GATES.has(at) ? 'симв.' : 'симв./цель'}
+                        </span>
+                        {sel.length > 0 && <span className="text-gold">· выбрано {sel.length}</span>}
+                        {blockedHint && <span className="text-white/45">· {blockedHint}</span>}
+                      </span>
+                      <ChevronDown
+                        size={14}
+                        className={`shrink-0 text-white/50 transition-transform duration-200 ${expanded ? 'rotate-180' : ''}`}
+                      />
+                    </button>
+
+                    {expanded && !blockedHint && (
+                      <div id={bodyId} className="flex flex-col gap-2 px-3 pb-3 min-w-0">
+                        {opts.length > GATE_SEARCH_THRESHOLD && (
+                          <input
+                            type="search"
+                            value={search[at] ?? ''}
+                            onChange={(e) => setSearch((prev) => ({ ...prev, [at]: e.target.value }))}
+                            placeholder="Поиск цели…"
+                            aria-label={`Поиск: ${gateLabel(at)}`}
+                            className="input-underline w-full !text-xs"
+                          />
+                        )}
+                        <div className="flex flex-wrap gap-1.5">
+                          {shown.map((o) => {
+                            const on = sel.includes(o.id);
+                            return (
+                              <button
+                                key={o.id}
+                                type="button"
+                                aria-pressed={on}
+                                onClick={() => onToggleGate(at, o.id)}
+                                disabled={disabled}
+                                className={`text-[11.5px] px-3 min-h-[32px] max-w-full rounded-full border break-words transition-all duration-200 ease-site disabled:opacity-40 disabled:cursor-not-allowed ${
+                                  on
+                                    ? gateStyle(at).activeCls
+                                    : 'border-white/[0.16] text-white/60 hover:bg-white/5 hover:text-white/80'
+                                }`}
+                              >
+                                {on ? '✓ ' : ''}
+                                {o.name}
+                              </button>
+                            );
+                          })}
+                          {shown.length === 0 && (
+                            <span className="text-white/40 text-[11px]">Ничего не найдено</span>
+                          )}
+                        </div>
+                        {sel.length > 0 && selectedGateNote && (
+                          <span className="text-gold/70 text-[10.5px] break-words">{selectedGateNote}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="btn-blue !py-1.5 !px-5 !text-xs min-h-[32px]"
+            >
+              Готово
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default PostActionsPicker;

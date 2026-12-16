@@ -448,8 +448,19 @@ const PostCard = ({
           read as *not yet granted* — dashed outline, hourglass, «на
           рассмотрении» — because they unlock nothing until approval. */}
       {((post.gates && Object.keys(post.gates).length > 0) ||
-        (post.pending_gates && Object.keys(post.pending_gates).length > 0)) && (
+        (post.pending_gates && Object.keys(post.pending_gates).length > 0) ||
+        (post.quest_marks?.length ?? 0) > 0) && (
         <div className="flex flex-wrap gap-1.5">
+          {/* FEAT-237: quest objectives this post was written for. */}
+          {(post.quest_marks ?? []).map((m) => (
+            <span
+              key={`quest-${m.objective_id}`}
+              title="Пост написан в рамках задания"
+              className="flex items-center gap-1.5 max-w-full text-[11px] font-medium px-2.5 py-0.5 rounded-full border border-gold/40 bg-gold/10 text-gold break-words"
+            >
+              📜 {m.quest_title}
+            </span>
+          ))}
           {Object.entries(post.gates ?? {}).map(([at, count]) => {
             const m = GATE_BADGE_META[at] ?? { icon: '•', label: at, cls: 'border-gold/20 bg-gold/10 text-gold/90' };
             return (

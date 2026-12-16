@@ -380,8 +380,8 @@ Stages are sequential: stage N+1 starts after stage N is reviewed (and, per owne
 
 | # | Description | Agent | Status | Files | Depends On | Acceptance Criteria |
 |---|-------------|-------|--------|-------|------------|---------------------|
-| 8 | `PostActionsPicker` (3.2.1): collapsed one-line summary with removable chips and total minimum, «+ Добавить действие», accordion per type, search > 8 targets, «Задания» section, read DESIGN-SYSTEM first. Integrate into `PostCreateForm` (replace the grid + stage-1 section) and `PostEditModal` (edit mode: locked existing gates/quest marks). Quest badges on `PostCard` from `quest_marks`. | Frontend Developer | TODO | `PostActionsPicker/PostActionsPicker.tsx` (new), `PostCreateForm.tsx`, `PostEditModal.tsx`, `PostCard.tsx`, `gateConstants.ts` | Stage 1 done | tsc + build pass; collapsed by default; same wire payload as before; 360px no horizontal scroll; no new SCSS; no `React.FC`. |
-| 9 | Review stage 2 + live check (desktop + 360px emulation), create & edit flows, errors visible. | Reviewer | TODO | all | #8 | PASS. (No backend change → no QA task.) |
+| 8 | `PostActionsPicker` (3.2.1): collapsed one-line summary with removable chips and total minimum, «+ Добавить действие», accordion per type, search > 8 targets, «Задания» section, read DESIGN-SYSTEM first. Integrate into `PostCreateForm` (replace the grid + stage-1 section) and `PostEditModal` (edit mode: locked existing gates/quest marks). Quest badges on `PostCard` from `quest_marks`. | Frontend Developer | DONE | `PostActionsPicker/PostActionsPicker.tsx` (new), `PostCreateForm.tsx`, `PostEditModal.tsx`, `PostCard.tsx`, `gateConstants.ts` | Stage 1 done | tsc + build pass; collapsed by default; same wire payload as before; 360px no horizontal scroll; no new SCSS; no `React.FC`. |
+| 9 | Review stage 2 + live check (desktop + 360px emulation), create & edit flows, errors visible. | Reviewer | DONE | all | #8 | PASS. (No backend change → no QA task.) |
 
 ### Stage 3 — Player / NPC interactions through gates
 
@@ -436,6 +436,39 @@ locations-service: `079_post_quest_objectives.py`, `models.py` (`PostQuestObject
 - 360px (iframe emulation): chips wrap, no horizontal scroll (scrollWidth 341 < 356).
 - Console errors: NONE. All test data (posts, gates, rows, receipts, quests, character logs) removed.
 
+### Review #2 (stage 2, task #9) — 2026-12-16
+**Result:** PASS (after one reviewer fix)
+
+#### Scope reviewed
+Frontend only: new `PostActionsPicker/PostActionsPicker.tsx`, `PostActionsPicker/questChips.ts`; modified `PostCreateForm.tsx`, `PostEditModal.tsx`, `PostCard.tsx`, `gateConstants.ts` (`GATE_SEARCH_THRESHOLD = 8`), `LocationPage/types.ts` (`QuestMark`, `Post.quest_marks`). No backend change → no QA task required.
+
+#### Findings
+- **Owner requirements:** collapsed by default to «Действия в посту: нет · минимум 300 симв.» + «+ Добавить действие»; selected quests/gates are removable chips with the total minimum in the same line; panel shows «Задания» first, then one accordion row per gate type (`icon label · cost · выбрано N`), search when a type has > 8 targets; shared picker in create and edit (edit: no quest section, owned gates / quest marks / pending request are read-only 🔒/⏳ chips, new gates go to moderation with the notice before saving); 📜 badges on `PostCard` from `quest_marks`.
+- **Stage-1 behaviour preserved:** helpers moved verbatim to `questChips.ts`; `toggleQuest` (auto-select of the required intent), disabled chips with hints, client budget/intent checks and `requiredSymbolsForPost` untouched in `PostCreateForm`; wire payload of `move_and_post` / edit unchanged (selection state and payload building stay in the parents).
+- **Rules:** TypeScript, Tailwind only (no SCSS), no `React.FC`, no `any`; design-system classes (`chip-outline`, `btn-blue`, `input-underline`, `rounded-card`, `text-site-red`, `ease-site`); quest-options load error shown inline with «Повторить» (Russian); buttons `type="button"`, `aria-expanded` / `aria-pressed` / `aria-controls` / `aria-label` on remove buttons.
+- **Bug found and fixed by reviewer (BLOCKING before fix):** the outside-click handler closed the panel on `mousedown`. Collapsing the panel shifts the editor and the «Опубликовать» button up under the pointer, so `mouseup` lands on another element and the click is lost — reproduced live: with the panel open, clicking «Опубликовать» only collapsed the panel and sent no request (same for «Сохранить» in the edit modal). Fix in `PostActionsPicker.tsx`: close on `click` (after the target's own handler), ignoring targets already detached from the DOM (a removed chip's ✕ must not count as an outside click). Re-verified live: publish with the panel open sends the post; removing a chip via ✕ keeps the panel open.
+- **Notes (not blocking):** in the edit modal the minimum counts gates only (quest minimums are not re-checked on edit) — matches the server's `edit_post` budget, pre-existing semantics. A long target name that wraps inside a target chip is centre-aligned (cosmetic).
+
+#### Automated Check Results
+- [x] `npx tsc --noEmit` — PASS (before and after the fix)
+- [x] `npm run build` — PASS (before and after the fix)
+- [x] `py_compile` — N/A (no backend change)
+- [x] `pytest` — N/A (no backend change)
+- [x] `docker compose config` — PASS
+- [x] Live verification — PASS
+
+#### Live Verification Results
+- Page tested: `http://localhost/location/197` and `/location/196` (neighbour), character 761 (Аэлис); 3 temporary rp_post quests (1000×2 @197, 500 no location, 300 + intent «Диалог с НПС → Петя»).
+- Collapsed by default; Беседа chip auto-selected «Петя» → 300+1000+500 = 1800; removing «Петя» via ✕ → hint turns red; wolf 200 → 1200; 6 mob targets (no search at threshold 8).
+- Post with «Патруль» chip + wolf gate (1217/1200), published with the panel open (after fix) → only «Патруль» advanced (1/2), one `post_quest_objectives` row, combat gate created; card shows «📜 [РЕВЬЮ] Патруль у холма» + «⚔ Нападение на мобов».
+- Edit modal: 🔒 quest and gate chips, no quest section; added «Сбор ресурсов → Токсичная жила» (700) → «Пост изменён. Заявка … отправлена»; reopening shows «⏳ Сбор ресурсов · на рассмотрении» and the «уже есть заявка» note, no add button.
+- Post with movement (`/location/196`, no actions, 325 chars): published, character moved, nothing advanced; quest chip requiring an action absent there is disabled with «Действие … недоступно на этой локации».
+- NPC mode: picker hidden, button «Опубликовать от НПС»; picker returns after unticking.
+- Search: threshold temporarily set to 3 (restored to 8, diff verified) → «Поиск цели…» filters («мерз» → 2 targets, «zzz» → «Ничего не найдено»).
+- 360px (iframe 360 CSS px): `scrollWidth 341 = clientWidth`, no element past the viewport, all picker buttons ≥ 32px high, chips wrap.
+- Console errors: NONE (only React Router future-flag warnings).
+- Cleanup: posts 990225/990226, quest rows, gates, gate request, receipt, drafts, character logs removed; location restored to 197, XP (−15) and stamina (+1) reverted.
+
 ---
 
 ## 6. Logging (filled by all agents — in Russian)
@@ -457,6 +490,14 @@ locations-service: `079_post_quest_objectives.py`, `models.py` (`PostQuestObject
 [LOG] 2026-12-16 04:20 — Reviewer: живая проверка (Аэлис, лок. 197): сумма минимумов 2000/1800, автовыбор «Петя», без действия публикация блокируется; пост с одной плашкой продвинул только её, пост без плашек — ничего; ошибки сервера на русском; 360px и консоль чистые; тестовые данные удалены
 [LOG] 2026-12-16 04:20 — Reviewer: мелкая правка — тост бюджета в редакторе говорит «и заданий» только при выбранных плашках (как сервер)
 [LOG] 2026-12-16 04:20 — Reviewer: проверка этапа 1 завершена, результат PASS
+[LOG] 2026-12-16 05:00 — Frontend Dev: начал задачу #8 (этап 2 — компактный выбор действий)
+[LOG] 2026-12-16 05:40 — Frontend Dev: задача #8 — новый общий PostActionsPicker (свёрнутая строка «Действия в посту: … · минимум N симв.» с удаляемыми плашками, «+ Добавить действие», раздел «Задания» первым, аккордеон по типам, поиск при >8 целях, «Готово»/клик снаружи); хелперы плашек заданий вынесены в questChips.ts; подключён в PostCreateForm (сетка и отдельный раздел заданий убраны) и PostEditModal (объявленные гейты, заявки и задания — только чтение, новые гейты — в модерацию); значки 📜 заданий на карточке поста из quest_marks; тело запросов не изменилось
+[LOG] 2026-12-16 05:45 — Frontend Dev: tsc --noEmit и npm run build в контейнере прошли
+[LOG] 2026-12-16 06:10 — Frontend Dev: живая проверка на localhost (Аэлис 761, лок. 197, 3 временных задания): по умолчанию свёрнуто «нет · минимум 300»; плашки и сумма 1000+300+Петя 500 = 1800, автовыбор Пети; снятие Пети крестиком → клиентская ошибка «отметьте действие…»; пост опубликован — продвинулись только выбранные задания, создан гейт; значки 📜 на карточке; окно правки — задания/гейты с замком, новый гейт ушёл заявкой (⏳ на рассмотрении); поиск проверен при временно сниженном пороге (на локации нет типа с >8 целями); 360px без горизонтальной прокрутки, кнопки ≥32px; ошибок в консоли нет. Тестовые данные удалены
+[LOG] 2026-12-16 06:20 — Reviewer: начал проверку этапа 2 (задача #9)
+[LOG] 2026-12-16 06:50 — Reviewer: найдена ошибка — закрытие панели по mousedown сдвигало вёрстку и «Опубликовать»/«Сохранить» при открытой панели не срабатывали; исправлено (закрытие по click, удалённые плашки не считаются кликом снаружи), перепроверено вживую
+[LOG] 2026-12-16 07:10 — Reviewer: tsc, build, docker compose config — OK (до и после правки); живая проверка: свёрнуто по умолчанию, сумма 1800/1200, автовыбор Пети, пост с заданием и гейтом продвинул только выбранное, значки 📜, окно правки с замками и заявкой, пост с перемещением, режим НПС, поиск (порог временно 3, возвращён 8), 360px, консоль чистая; тестовые данные удалены
+[LOG] 2026-12-16 07:10 — Reviewer: проверка этапа 2 завершена, результат PASS
 ```
 
 ---

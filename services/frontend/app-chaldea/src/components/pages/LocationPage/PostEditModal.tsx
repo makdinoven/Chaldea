@@ -3,13 +3,9 @@ import WysiwygEditor from '../../CommonComponents/WysiwygEditor/WysiwygEditor';
 import ConfirmDialog from './ConfirmDialog';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import { Post } from './types';
+import PostActionsPicker, { type LockedGate } from './PostActionsPicker/PostActionsPicker';
 import {
-  GATE_COST,
-  GATE_LABEL,
-  GATE_STYLE,
   GATE_ORDER,
-  DEFAULT_GATE_COST,
-  FALLBACK_GATE_STYLE,
   MIN_POST_LENGTH,
   stripHtmlTags,
   requiredSymbolsForGates,
@@ -167,9 +163,14 @@ const PostEditModal = ({
   );
   const showGatePicker = canAddGates && !hasPendingRequest && pickableTypes.length > 0;
 
-  const gateCost = (actionType: string) => GATE_COST[actionType] ?? DEFAULT_GATE_COST;
-  const gateStyle = (actionType: string) => GATE_STYLE[actionType] ?? FALLBACK_GATE_STYLE;
-  const gateLabel = (actionType: string) => GATE_LABEL[actionType] ?? actionType;
+  /** Read-only chips of the picker: owned gates, then a pending request. */
+  const lockedGates: LockedGate[] = useMemo(
+    () => [
+      ...lockedEntries.map(([action_type, count]) => ({ action_type, count })),
+      ...pendingEntries.map(([action_type, count]) => ({ action_type, count, pending: true })),
+    ],
+    [lockedEntries, pendingEntries],
+  );
 
   const toggleGateTarget = (actionType: string, id: number) => {
     setSelectedGates((prev) => {
@@ -264,133 +265,50 @@ const PostEditModal = ({
           дополнительного опыта, сколько бы текста вы ни добавили.
         </p>
 
-        {/* Locked intent gates — declared once, never changed or removed. */}
-        {(lockedEntries.length > 0 || pendingEntries.length > 0) && (
-          <div className="flex flex-col gap-2">
-            <span className="text-white/40 text-[10.5px] uppercase tracking-[0.06em]">
-              Объявленные намерения
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {lockedEntries.map(([at, count]) => {
-                const style = gateStyle(at);
-                return (
-                  <span
-                    key={`locked-${at}`}
-                    role="checkbox"
-                    aria-checked="true"
-                    aria-disabled="true"
-                    aria-label={`${gateLabel(at)} — намерение уже объявлено и не может быть изменено`}
-                    title="Уже объявленное намерение нельзя изменить или снять"
-                    className={`flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full border
-                                cursor-not-allowed select-none break-words ${style.activeCls}`}
-                  >
-                    <span aria-hidden="true">🔒</span>
-                    <span aria-hidden="true">✓</span>
-                    {style.icon} {gateLabel(at)}
-                    {count > 1 ? ` ×${count}` : ''}
-                    <span className="text-white/40">· {gateCost(at) * count} симв.</span>
-                  </span>
-                );
-              })}
-              {pendingEntries.map(([at, count]) => (
-                <span
-                  key={`pending-${at}`}
-                  aria-label={`${gateLabel(at)} — заявка на намерение на рассмотрении`}
-                  title="Заявка на это намерение уже отправлена и ждёт решения администратора"
-                  className="flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full
-                             border border-dashed border-gold/40 bg-gold/[0.06] text-gold/90
-                             cursor-not-allowed select-none break-words"
-                >
-                  <span aria-hidden="true">⏳</span>
-                  {gateStyle(at).icon} {gateLabel(at)}
-                  {count > 1 ? ` ×${count}` : ''}
-                  <span className="text-white/40">· на рассмотрении · {gateCost(at) * count} симв.</span>
-                </span>
-              ))}
-            </div>
-            <span className="text-white/35 text-[11px] break-words">
-              Намерения нельзя изменить или снять при редактировании, и они по-прежнему
-              оплачиваются длиной текста.
-            </span>
-          </div>
-        )}
-
-        {/* Phase B: add an intent forgotten at publication. It does NOT fire —
-            it files a moderation request, and the player is told so here,
-            before saving, not after. */}
-        {showGatePicker && (
-          <div className="flex flex-col gap-2.5 p-3 sm:p-3.5 rounded-card bg-white/[0.02] border border-white/[0.06]">
-            <span className="text-xs font-medium text-white/70 break-words">
-              Добавить забытое намерение{' '}
-              <span className="text-white/40 font-normal">— увеличивает минимум символов</span>
-            </span>
+        {/* FEAT-237 (stage 2): the shared compact picker in edit mode. Declared
+            gates, pending requests and the quest chips chosen at publication are
+            read-only chips (decision В1); only NEW gates can be ticked, and they
+            go to moderation — the player is told so before saving. */}
+        <PostActionsPicker
+          gateOptions={gateOptions}
+          pickableTypes={showGatePicker ? pickableTypes : []}
+          selectedGates={selectedGates}
+          onToggleGate={toggleGateTarget}
+          lockedGates={lockedGates}
+          lockedQuestMarks={post.quest_marks ?? []}
+          requiredSymbols={requiredSymbols}
+          disabled={saving}
+          selectedGateNote="Появится после одобрения администратором"
+          panelNote={
             <p className="text-gold/80 text-[11px] leading-relaxed break-words">
               Новое намерение <b>не сработает сразу</b>: оно уходит заявкой в модерацию и
               появится после одобрения администратором. До решения механика остаётся
               недоступной.
             </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {pickableTypes.map((at) => {
-                const opts = gateOptions[at] ?? [];
-                const sel = selectedGates[at] ?? [];
-                return (
-                  <div
-                    key={at}
-                    className="flex flex-col gap-2 p-2.5 rounded-[10px] bg-white/[0.02] border border-white/[0.05]"
-                  >
-                    <span className="text-[11.5px] text-white/80 flex items-center gap-1.5 flex-wrap">
-                      {gateStyle(at).icon} {gateLabel(at)}{' '}
-                      <span className="text-white/35">
-                        · {gateCost(at)} {TARGETLESS_GATES.has(at) ? 'симв.' : 'симв./цель'}
-                      </span>
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {opts.map((o) => {
-                        const on = sel.includes(o.id);
-                        return (
-                          <button
-                            key={o.id}
-                            type="button"
-                            aria-pressed={on}
-                            onClick={() => toggleGateTarget(at, o.id)}
-                            disabled={saving}
-                            className={`text-[11.5px] px-3 py-1 rounded-full border transition-all duration-200 ease-site
-                                        disabled:opacity-40 disabled:cursor-not-allowed break-words ${
-                                          on
-                                            ? gateStyle(at).activeCls
-                                            : 'border-white/[0.16] text-white/60 hover:bg-white/5 hover:text-white/80'
-                                        }`}
-                          >
-                            {on ? '✓ ' : ''}
-                            {o.name}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    {sel.length > 0 && (
-                      <span className="text-gold/70 text-[10.5px] break-words">
-                        Появится после одобрения администратором
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Why the picker is absent — never a silently missing control. */}
-        {!showGatePicker && hasPendingRequest && (
-          <p className="text-white/45 text-[11px] leading-relaxed break-words">
-            По этому посту уже есть заявка на намерение — она на рассмотрении. Добавить ещё
-            одно можно будет после решения администратора.
-          </p>
-        )}
-        {!showGatePicker && !hasPendingRequest && !canAddGates && (
-          <p className="text-white/45 text-[11px] leading-relaxed break-words">
-            Добавить забытое намерение можно, только находясь в локации этого поста.
-          </p>
-        )}
+          }
+          footerNote={
+            <>
+              {(lockedEntries.length > 0 || pendingEntries.length > 0 || (post.quest_marks?.length ?? 0) > 0) && (
+                <span className="text-white/35 text-[11px] break-words">
+                  Объявленные намерения и задания нельзя изменить или снять при редактировании;
+                  намерения по-прежнему оплачиваются длиной текста.
+                </span>
+              )}
+              {/* Why nothing can be added — never a silently missing control. */}
+              {!showGatePicker && hasPendingRequest && (
+                <span className="text-white/45 text-[11px] leading-relaxed break-words">
+                  По этому посту уже есть заявка на намерение — она на рассмотрении. Добавить ещё
+                  одно можно будет после решения администратора.
+                </span>
+              )}
+              {!showGatePicker && !hasPendingRequest && !canAddGates && (
+                <span className="text-white/45 text-[11px] leading-relaxed break-words">
+                  Добавить забытое намерение можно, только находясь в локации этого поста.
+                </span>
+              )}
+            </>
+          }
+        />
 
         <WysiwygEditor content={post.content} onChange={setContent} enableArchiveLinks />
 

@@ -13,11 +13,10 @@ import { NpcInLocation } from './types';
 import type { PostQuestOption } from './types';
 import ConfirmDialog from './ConfirmDialog';
 import DraftsPanel from './DraftsPanel';
+import PostActionsPicker from './PostActionsPicker/PostActionsPicker';
+import { questIntentBlocker, questIntentUnmet } from './PostActionsPicker/questChips';
 import {
   MIN_POST_LENGTH,
-  GATE_COST,
-  GATE_LABEL,
-  GATE_STYLE,
   GATE_ORDER,
   stripHtmlTags,
   isContentEmpty,
@@ -48,48 +47,6 @@ interface PostCreateFormProps {
   questOptionsError?: string | null;
   onRetryQuestOptions?: () => void;
 }
-
-/** FEAT-237: is the action a quest chip requires available on this location at all? */
-const questIntentBlocker = (opt: PostQuestOption, gateOptions: GateOptions): string | null => {
-  const intent = opt.intent;
-  if (!intent) return null;
-  const label = GATE_LABEL[intent] ?? intent;
-  const targets = gateOptions[intent] ?? [];
-  if (!(GATE_ORDER as readonly string[]).includes(intent) || targets.length === 0) {
-    return `Действие «${label}» сейчас недоступно на этой локации`;
-  }
-  if (TARGETLESS_GATES.has(intent) || opt.intent_target_id === null) return null;
-  return targets.some((t) => t.id === opt.intent_target_id) ? null : 'Цель действия сейчас не на локации';
-};
-
-/** FEAT-237: the selected gates lack the action a selected quest chip requires (mirrors the server's 400). */
-const questIntentUnmet = (opt: PostQuestOption, selectedGates: Record<string, number[]>): string | null => {
-  const intent = opt.intent;
-  if (!intent) return null;
-  const sel = selectedGates[intent] ?? [];
-  const ok = TARGETLESS_GATES.has(intent) || opt.intent_target_id === null
-    ? sel.length > 0
-    : sel.includes(opt.intent_target_id);
-  if (ok) return null;
-  const label = GATE_LABEL[intent] ?? intent;
-  const target =
-    !TARGETLESS_GATES.has(intent) && opt.intent_target_id !== null
-      ? ` с целью «${opt.intent_target_name ?? `#${opt.intent_target_id}`}»`
-      : '';
-  return `Для задания «${opt.quest_title}» отметьте в посте действие «${label}»${target}`;
-};
-
-/** FEAT-237: «нужно действие: Нападение на мобов → Волк». */
-const questIntentHint = (opt: PostQuestOption): string | null => {
-  if (!opt.intent) return null;
-  const label = GATE_LABEL[opt.intent] ?? opt.intent;
-  const target =
-    !TARGETLESS_GATES.has(opt.intent) && opt.intent_target_id !== null
-      ? ` → ${opt.intent_target_name ?? `#${opt.intent_target_id}`}`
-      : '';
-  return `нужно действие: ${label}${target}`;
-};
-
 
 /** «Черновик сохранён · 14:30» — time only, the draft is always recent. */
 const formatSavedAt = (epochMs: number): string =>
@@ -613,114 +570,22 @@ const PostCreateForm = ({
               </div>
             )}
 
-            {/* FEAT-237 (stage 1): «Задания» — a post advances only the rp_post
-                objectives whose chips are selected; each adds its minimum. */}
-            {!npcMode && (questOptions.length > 0 || questOptionsError) && (
-              <div className="flex flex-col gap-2.5 p-3.5 rounded-card bg-white/[0.02] border border-white/[0.06]">
-                <span className="text-xs font-medium text-white/70">
-                  Задания{' '}
-                  <span className="text-white/40 font-normal">
-                    — пост засчитается только в отмеченные, их минимумы складываются
-                  </span>
-                </span>
-                {questOptionsError && (
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-site-red break-words">
-                    <span>Не удалось загрузить задания: {questOptionsError}</span>
-                    {onRetryQuestOptions && (
-                      <button
-                        type="button"
-                        onClick={onRetryQuestOptions}
-                        className="text-site-blue hover:text-white transition-colors duration-200 ease-site underline underline-offset-2"
-                      >
-                        Повторить
-                      </button>
-                    )}
-                  </div>
-                )}
-                {questOptions.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
-                    {questOptions.map((opt) => {
-                      const on = selectedQuestIds.includes(opt.objective_id);
-                      const blocker = on ? null : questIntentBlocker(opt, gateOptions);
-                      const unmet = on ? questIntentUnmet(opt, selectedGates) : null;
-                      const hint = blocker ?? questIntentHint(opt);
-                      return (
-                        <button
-                          key={opt.objective_id}
-                          type="button"
-                          onClick={() => toggleQuest(opt)}
-                          disabled={blocker !== null}
-                          title={opt.description ?? undefined}
-                          aria-pressed={on}
-                          className={`chip-outline rounded-card px-3 py-1.5 min-h-[32px] max-w-full text-left flex flex-col gap-0.5 disabled:opacity-40 disabled:cursor-not-allowed ${
-                            on ? 'chip-outline-active' : ''
-                          }`}
-                        >
-                          <span className="text-[11.5px] font-medium break-words">
-                            📜 {opt.quest_title} — {opt.min_chars} симв.
-                            {opt.target_count > 1 && (
-                              <span className="opacity-70"> · {opt.current_count}/{opt.target_count}</span>
-                            )}
-                            {opt.party && <span className="opacity-70"> · отряд</span>}
-                          </span>
-                          {hint && (
-                            <span className={`text-[10.5px] break-words ${blocker || unmet ? 'text-site-red' : 'opacity-60'}`}>
-                              {hint}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* FEAT-145 v2: declare intent gates — pick targets per action. Each
-                selected target adds to the required post length. */}
-            {!npcMode && GATE_ORDER.some((t) => (gateOptions[t]?.length ?? 0) > 0) && (
-              <div className="flex flex-col gap-2.5 p-3.5 rounded-card bg-white/[0.02] border border-white/[0.06]">
-                <span className="text-xs font-medium text-white/70">
-                  Заявить действие в посту{' '}
-                  <span className="text-white/40 font-normal">— по желанию, увеличивает минимум символов</span>
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {GATE_ORDER.map((at) => {
-                    const opts = gateOptions[at] ?? [];
-                    if (opts.length === 0) return null;
-                    const sel = selectedGates[at] ?? [];
-                    return (
-                      <div key={at} className="flex flex-col gap-2 p-2.5 rounded-[10px] bg-white/[0.02] border border-white/[0.05]">
-                        <span className="text-[11.5px] text-white/80 flex items-center gap-1.5 flex-wrap">
-                          {GATE_STYLE[at].icon} {GATE_LABEL[at]}{' '}
-                          <span className="text-white/35">
-                            · {GATE_COST[at]} {TARGETLESS_GATES.has(at) ? 'симв.' : 'симв./цель'}
-                          </span>
-                        </span>
-                        <div className="flex flex-wrap gap-1.5">
-                          {opts.map((o) => {
-                            const on = sel.includes(o.id);
-                            return (
-                              <button
-                                key={o.id}
-                                type="button"
-                                onClick={() => toggleGateTarget(at, o.id)}
-                                className={`text-[11.5px] px-3 py-1 rounded-full border transition-all duration-200 ease-site ${
-                                  on
-                                    ? GATE_STYLE[at].activeCls
-                                    : 'border-white/[0.16] text-white/60 hover:bg-white/5 hover:text-white/80'
-                                }`}
-                              >
-                                {o.name}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+            {/* FEAT-237 (stage 2): compact «Действия в посту» — collapsed to one
+                line with removable chips and the total minimum; quest chips and
+                one accordion row per gate type inside. */}
+            {!npcMode && (
+              <PostActionsPicker
+                gateOptions={gateOptions}
+                selectedGates={selectedGates}
+                onToggleGate={toggleGateTarget}
+                questOptions={questOptions}
+                selectedQuestIds={selectedQuestIds}
+                onToggleQuest={toggleQuest}
+                questOptionsError={questOptionsError}
+                onRetryQuestOptions={onRetryQuestOptions}
+                requiredSymbols={requiredSymbols}
+                disabled={submitting}
+              />
             )}
 
             {/* FEAT-156: «Пост» / «Черновики» switch (section 3.6) */}
