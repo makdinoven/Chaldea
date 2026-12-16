@@ -154,6 +154,9 @@ user-service ──> character-service (профиль персонажа)
 
 party-service (FEAT-212, без HTTP: `/party/by-location` читает `characters.escort_caravan_id`
                       SQL-ом и прячет охранников каравана; без колонки — запрос без фильтра)
+party-service ──> locations-service (FEAT-237: `GET /locations/internal/action-gate` — гейт
+                      `party_invite` лидера при приглашении в отряд; env `LOCATIONS_SERVICE_URL`)
+inventory-service ──> locations-service (FEAT-237: тот же маршрут, гейт `trade` при предложении обмена)
 
 character-service ──> inventory-service (создание инвентаря)
                   ──> skills-service (назначение навыков)

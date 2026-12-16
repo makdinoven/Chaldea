@@ -137,6 +137,8 @@ class _Chars:
             return _res((c.get("is_npc", 0), c.get("status", "alive"), c.get("unconscious")))
         if "SELECT is_npc, current_location_id FROM characters" in q:  # FEAT-212 _escort_available
             return _res((c.get("is_npc", 0), c.get("location")) if c else None)
+        if "SELECT current_location_id, is_npc, npc_role FROM characters" in q:  # FEAT-237 mob-only
+            return _res((c.get("location"), c.get("is_npc", 0), c.get("npc_role", "mob")) if c else None)
         if "SELECT current_location_id, is_npc FROM characters" in q:
             return _res((c.get("location"), c.get("is_npc", 0)) if c else None)
         if "SELECT current_location_id FROM characters" in q:

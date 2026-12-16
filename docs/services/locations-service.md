@@ -428,7 +428,7 @@ inventory-service и character-attributes-service ходят исключите�
 | POST | `/locations/quests/internal/auto-progress` | FEAT-170. Продвигает подходящие цели квестов по игровому событию; завершение цели выплачивает награду. Вызывающие: battle-service (на каждого побеждённого врага) и inventory-service (событие `collect`). Оба глотают ошибку на WARNING **FEAT-218:** одиночный маршрут оставлен для совместимости; battle-service и character-service ходят в пачечный `…/auto-progress/batch` (см. «Ремонт квестов — движок, админка, сдача»), события `collect` / `deliver` / `custom` игнорируются |
 | POST | `/locations/quests/internal/auto-progress/batch` | FEAT-218. `{source_key?: ≤128, events: [1..500]}` → `{duplicate, updated, skipped}`; одна транзакция, `source_key` пишется в `quest_event_receipts` первым — повтор = `duplicate: true`, ничего не меняется. FEAT-219: у события свой `source_key?` — повтор пропускается (`skipped`); новые события `rp_post`, `craft_item`, `gather_resource`, `complete_dungeon`, `escort_caravan`, `deliver_cargo`; уведомления — фоном после коммита |
 | POST | `/locations/internal/gathering-status` | FEAT-170. Кто из переданных персонажей сейчас собирает ресурсы. Вызывающий — battle-service (три места: два старта группового боя и `_drop_busy`). Ошибку глотает в пустое множество, то есть без заголовка сборщиков затягивало бы в бой |
-| GET | `/locations/internal/action-gate` | FEAT-170. Открыт ли у персонажа гейт на действие. Вызывающих нет — игровой двойник `GET /locations/action-gate/status` закрыт гейтом владельца (FEAT-171, фикс по ревью). **Закрыт, но не удалён** (§3.9) |
+| GET | `/locations/internal/action-gate` | FEAT-170. Открыт ли у персонажа гейт на действие (проверка без расхода). **FEAT-237:** вызывают inventory-service (`trade`, предложение обмена) и party-service (`party_invite`, приглашение в отряд), fail-closed. Игровой двойник `GET /locations/action-gate/status` закрыт гейтом владельца (FEAT-171, фикс по ревью). **Закрыт, но не удалён** (§3.9) |
 | POST | `/locations/internal/action-gate/consume` | FEAT-170. Сжигает один подходящий открытый гейт перед действием. **Вызывающие падают ЗАКРЫТО:** боевой и PvP-гейт battle-service (`main.py:905`, `:1245`) и вход в подземелье dungeon-service (`http_clients.py:84`) при любой ошибке возвращают `False`, то есть отказывают игроку в атаке, PvP и входе в подземелье. Все три шлют заголовок (волна 1 FEAT-170) — проверено перед закрытием маршрута |
 
 ### Регистрация персонажа: стартовые точки и происхождение (FEAT-154)
@@ -2705,3 +2705,21 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
 - **Строки** `post_quest_objectives` пишутся как для `rp_post` → значок 📜 и запрет менять отметки при правке
   работают без изменений.
 - **Посты домов** (`houses.create_post`) больше не шлют `write_posts` / `write_chars` (у них нет плашек).
+
+
+## FEAT-237 этап 3 — взаимодействия с игроками и НПС через гейты
+
+- Новые типы гейтов (`crud.GATED_POST_TYPES`): `trade` «Обмен», `duel` «Вызов на бой», `party_invite`
+  «Пригласить в отряд», `npc_attack` «Нападение на НПС»; `pvp` теперь выбирается в редакторе («Нападение на игрока»).
+- Стоимость за цель (`GATE_SYMBOL_COST`, решение владельца): `trade` 400, `duel` 500, `pvp` **1000** (было 500),
+  `party_invite` 400, `npc_attack` 1000. Подписи — `GATE_LABELS` / `GATE_LABELS_NOMINATIVE`, цели в модерации —
+  `_GATE_TARGET_KIND` (`character`). Миграция не нужна: `action_gates.action_type` — `String(20)`.
+- `crud.validate_character_gate_targets(session, gates, location_id, author_character_id)` — один запрос к `characters`:
+  цели `trade/duel/pvp/party_invite` (`PLAYER_TARGET_GATE_TYPES`) — игроки (`is_npc = 0`) на локации поста, не автор
+  (400 «Игрок не находится на этой локации» / «Нельзя выбрать себя»); цели `npc_attack` — НПС не-моб на локации
+  (400 «НПС нет на этой локации»). Вызывается в `POST /locations/posts/`, `move_and_post` (локация назначения) и в
+  ветке новых гейтов `edit_post` (заявка на модерацию).
+- Расход: `pvp`, `duel`, `npc_attack` тратит battle-service; `trade` и `party_invite` только проверяются
+  (inventory-service / party-service) и живут, пока персонаж на локации (`expire_action_gates` при уходе).
+- `schemas.QUEST_RP_POST_INTENTS` += четыре новых намерения (Q7) — авторы заданий могут их требовать.
+- Тесты: `tests/test_gates_player_types.py`; `test_caravan_gate_fence.py` — стоимость `pvp` больше не 500.

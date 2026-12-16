@@ -2562,3 +2562,73 @@ class TestQuestMonitorPermission:
         assert _quest_monitor_rows(rbac_db) == ([], [])
         perms, role_ids = _quest_assign_rows(rbac_db)
         assert len(perms) == 1 and role_ids == [3]
+
+
+# ---------------------------------------------------------------------------
+# FEAT-237 stage 3: battles:manage (migration 0008) now also guards direct battle
+# creation `POST /battles/` in battle-service. Seeded explicitly — the synthetic
+# base seed above does not contain it (see CLAUDE.md §10.13).
+# ---------------------------------------------------------------------------
+
+BATTLES_MANAGE = "battles:manage"
+
+
+def _seed_battles_manage_permission(db):
+    """Seed battles:manage exactly as migration 0008 does: Admin + Moderator."""
+    perm = models.Permission(id=28, module="battles", action="manage",
+                             description="Управление автобоем (режим, регистрация участников)")
+    db.add(perm)
+    db.commit()
+    db.add(models.RolePermission(role_id=4, permission_id=28))
+    db.add(models.RolePermission(role_id=3, permission_id=28))
+    db.commit()
+    return perm
+
+
+@pytest.fixture()
+def rbac_db_with_battles_manage(rbac_db):
+    _seed_battles_manage_permission(rbac_db)
+    return rbac_db
+
+
+class TestBattlesManagePermission:
+    """FEAT-237: only roles holding battles:manage may create battles directly."""
+
+    def test_admin_has_battles_manage(self, rbac_db_with_battles_manage):
+        db = rbac_db_with_battles_manage
+        admin = _make_user(db, id=900, username="bmadmin", email="bmadmin@test.com",
+                           role_id=4, role_str="admin")
+        perms = get_effective_permissions(db, admin)
+        assert BATTLES_MANAGE in perms
+        assert len(perms) == 9  # 8 base + battles:manage
+        require_permission(db, admin, BATTLES_MANAGE)
+
+    def test_moderator_has_battles_manage(self, rbac_db_with_battles_manage):
+        db = rbac_db_with_battles_manage
+        mod = _make_user(db, id=901, username="bmmod", email="bmmod@test.com",
+                         role_id=3, role_str="moderator")
+        perms = get_effective_permissions(db, mod)
+        assert BATTLES_MANAGE in perms
+        assert len(perms) == 5  # items:* + battles:manage
+        require_permission(db, mod, BATTLES_MANAGE)
+
+    def test_editor_and_player_are_refused(self, rbac_db_with_battles_manage):
+        db = rbac_db_with_battles_manage
+        for uid, name, role_id, role_str in (
+            (902, "bmeditor", 2, "editor"),
+            (903, "bmuser", 1, "user"),
+        ):
+            user = _make_user(db, id=uid, username=name, email=f"{name}@test.com",
+                              role_id=role_id, role_str=role_str)
+            assert BATTLES_MANAGE not in get_effective_permissions(db, user)
+            with pytest.raises(HTTPException) as exc_info:
+                require_permission(db, user, BATTLES_MANAGE)
+            assert exc_info.value.status_code == 403
+
+    def test_revoked_override_removes_it_from_moderator(self, rbac_db_with_battles_manage):
+        db = rbac_db_with_battles_manage
+        mod = _make_user(db, id=904, username="bmmod2", email="bmmod2@test.com",
+                         role_id=3, role_str="moderator")
+        db.add(models.UserPermission(user_id=mod.id, permission_id=28, granted=False))
+        db.commit()
+        assert BATTLES_MANAGE not in get_effective_permissions(db, mod)

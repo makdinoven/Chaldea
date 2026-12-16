@@ -673,3 +673,14 @@ FEAT-198: sync-копия `app/activity_lock.py` знает причины `jail
 law_encounter > unconscious > dungeon > asleep > reading); SELECT читает `jailed_until, law_encounter_id` и при
 ошибке «unknown column» (миграция character-service `039_law` ещё не применена) повторяет старый запрос. Операции
 `law_fine` / `law_bail` добавлены в копию `econ_core.py` (байтовая копия, сервис их не проводит).
+
+
+## FEAT-237 этап 3 — обмен через гейт поста
+
+`POST /inventory/trade/propose` после всех прежних проверок (владение, не сам с собой, одна локация, блокировки, бой,
+нет активного обмена) спрашивает locations-service `GET /locations/internal/action-gate` (`X-Internal-Token`,
+таймаут 5 с): есть ли у инициатора открытый гейт `trade` на цель на этой локации. Гейт **проверяется, не тратится** —
+повторные предложения работают, пока персонаж на локации. Нет гейта или любая ошибка (fail-closed) → 403
+«Нужен пост с действием «Обмен» с этим персонажем». Принимающая сторона гейт не требует. Хелпер `_has_action_gate`
+(`main.py`); в тестах по умолчанию заглушен в `conftest.py` (`_trade_gate_default_open`), реальная проверка —
+`tests/test_trade_gate.py` (маркер `real_trade_gate`).

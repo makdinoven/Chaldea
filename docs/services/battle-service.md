@@ -34,7 +34,8 @@ battle-service/app/
 
 | Метод | Путь | Описание |
 |-------|------|----------|
-| POST | `/battles/` | Создать бой (список участников с командами). FEAT-198: NPC-участник, который мёртв (`npc_status='dead'`) или оглушён (`unconscious_until > now`, например стражник после поражения) или без здоровья (`current_health <= 0`, FEAT-200), → 409 «Этот персонаж сейчас недоступен для боя» |
+| POST | `/battles/` | **FEAT-237: только `battles:manage` (админ/модератор), игрокам 403 «Недостаточно прав».** Создать бой (список участников с командами). FEAT-198: NPC-участник, который мёртв (`npc_status='dead'`) или оглушён (`unconscious_until > now`, например стражник после поражения) или без здоровья (`current_health <= 0`, FEAT-200), → 409 «Этот персонаж сейчас недоступен для боя» |
+| POST | `/battles/npc-attack` | FEAT-237: нападение на НПС (не моба) на своей локации. `{character_id, npc_id}` → `BattleCreated` (201). Требует гейт поста `npc_attack` на этого НПС — **расходуется**; 403 «Нужен пост с действием «Нападение на НПС» с этим персонажем». Моб → 400 «На мобов нападают через раздел «Противники»», игрок → 400 «Это не НПС», другая локация → 400, мёртв/оглушён/без HP → 409. Тип боя `pvp_attack` (как раньше у `POST /battles/`) . Обратная сторона: `/battles/mob-attack` и `/battles/party/mob-attack` принимают только `npc_role = 'mob'` — обычный НПС там → 400 «Это не моб — на НПС нападают через пост с действием «Нападение на НПС»» (иначе дешёвый боевой пост обходил бы гейт на 1000 симв. и закон) |
 | GET | `/battles/{battle_id}/state` | Текущее состояние боя + снапшот |
 | POST | `/battles/{battle_id}/action` | Выполнить ход (атака/защита/поддержка + предмет) |
 | GET | `/battles/battles/{battle_id}/logs` | Логи всех ходов. **FEAT-171 (фикс по ревью #2):** требует JWT + `battle_visibility.require_battle_log_access` |
@@ -318,7 +319,7 @@ battle-service/app/
 | character-attributes:8002 | POST `/attributes/cumulative_stats/increment` | Кумулятивная статистика по итогам боя (`_track_cumulative_stats`). **FEAT-167 задача #17: роут стал internal-only** — обязателен `X-Internal-Token` (`main._internal_token_headers()`, читает env в момент вызова). Вызов fire-and-forget: ошибка логируется и глотается, поэтому потеря заголовка молча остановила бы учёт побед, убийств и разблокировку перков — покрыто тестами в `tests/test_cumulative_stats.py` |
 | autobattle:8011 | POST `/autobattle/internal/register` | Постановка моба/НПС под управление ИИ при создании PvE-боя (`main.py:801`). **FEAT-170 (волна 1):** вызов отправляет `X-Internal-Token` (`main._internal_token_headers()`). Ошибка глотается в WARNING — без заголовка мобы просто перестали бы ходить, поэтому заголовок проверяется тестом на самом вызове |
 | locations:8006 | POST `/locations/quests/internal/auto-progress/batch` | Продвижение целей заданий за побеждённых врагов (`_send_quest_events`). **FEAT-218:** один запрос на бой `{source_key: "battle:{id}", events:[...]}` (повтор конца боя — no-op), по одному событию на врага; обязателен `X-Internal-Token`; не-200 и сетевые ошибки — WARNING со статусом, бой не ломается. Старый одиночный роут battle-service больше не вызывает |
-| locations:8006 | POST `/locations/internal/action-gate/consume` | Трата лимита действия: PvE-атака (`_consume_combat_gate` → общий `_consume_action_gate(character_id, location_id, action_type, target_ref)`, тип `combat`), налёт на караван (тот же хелпер, тип `caravan`, FEAT-211) и PvP (`_consume_pvp_gate`). **FEAT-170 (волна 1):** обязателен `X-Internal-Token`. Обработка ошибки fail-closed — при сбое возвращается `False` и атака/PvP запрещаются, то есть потеря заголовка видна игроку сразу |
+| locations:8006 | POST `/locations/internal/action-gate/consume` | Трата лимита действия: PvE-атака (`_consume_combat_gate` → общий `_consume_action_gate(character_id, location_id, action_type, target_ref)`, тип `combat`), налёт на караван (тот же хелпер, тип `caravan`, FEAT-211), PvP-заявка (`pvp`), вызов на бой и лобби (`duel`), нападение на НПС (`npc_attack`) — FEAT-237. **FEAT-170 (волна 1):** обязателен `X-Internal-Token`. Обработка ошибки fail-closed — при сбое возвращается `False` и атака/PvP запрещаются, то есть потеря заголовка видна игроку сразу |
 | locations:8006 | POST `/locations/internal/gathering-status` | Кто из соотрядцев занят сбором — 3 вызова (`main.py:1029`, `:1197`, `_filter_available`). **FEAT-170 (волна 1):** обязателен `X-Internal-Token`; ошибка глотается, и без заголовка сборщиков молча затягивало бы в бой |
 
 ### FEAT-170: internal-токен
@@ -1066,3 +1067,24 @@ HP, максимум +36%. `max_hp` нет/0 → 0; HP зажимается в `
 - Тесты: `tests/test_quest_battle_events.py` (события, кредит павшим, batch/source_key, WARNING, порядок в
   `_finalize_battle`, dialogue-battle, FEAT-219 `TestBattleLocationMeta`);
   `tests/test_internal_headers.py::TestQuestAutoProgress` обновлён под batch.
+
+
+## FEAT-237 этап 3 — взаимодействия через гейты постов
+
+Все гейты — в locations-service, battle-service только тратит их через общий `_consume_action_gate`
+(`POST /locations/internal/action-gate/consume`, `X-Internal-Token`, fail-closed):
+
+| Маршрут | Гейт (расход) | Ответ без гейта |
+|---|---|---|
+| `POST /battles/pvp/invite` (тренировочный и смертельный вызов) | `duel` на цель, тратится после всех проверок | 403 «Нужен пост с действием «Вызов на бой» с этим персонажем» |
+| `POST /battles/pvp/party/{id}/invite` (лобби группового боя, Q4) | `duel` лидера на приглашаемого, локация лобби | то же |
+| `POST /battles/pvp/forced-request` («Напасть») | `pvp` | 403 «Нужен пост с действием «Нападение на игрока» с этим персонажем» |
+| `POST /battles/npc-attack` (новый) | `npc_attack` | 403 «Нужен пост с действием «Нападение на НПС» с этим персонажем» |
+
+- **`POST /battles/pvp/attack` удалён** (мгновенный PvP без гейта, вызывающих не было), вместе со схемой `PvpAttackResponse`.
+- **`POST /battles/`** — только `require_permission("battles:manage")` (разрешение из миграции user-service `0008`,
+  есть у Admin и Moderator). Внутренние сервисы создают бои через свои `/battles/internal/*` и не затронуты.
+- Константы: `PVP_GATE_TYPE`, `DUEL_GATE_TYPE`, `NPC_ATTACK_GATE_TYPE`, тексты `*_GATE_MESSAGE`, `NPC_ATTACK_MOB_MESSAGE`.
+- Тесты: `tests/test_gated_interactions.py`; обновлены `test_pvp_attack.py` (маршрут удалён), `test_activity_lock.py`,
+  `test_law_guard_battle.py`, `test_pve_rewards.py` (админ на `POST /battles/`), `test_pvp_invitations.py`,
+  `test_pvp_death_duel.py`, `test_battle_fixes.py`, `test_internal_headers.py`, `test_subclass_passives.py`.

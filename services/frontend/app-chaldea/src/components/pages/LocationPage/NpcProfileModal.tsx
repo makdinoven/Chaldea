@@ -70,7 +70,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
   const [teleportOpen, setTeleportOpen] = useState(false);
   const characterId = useAppSelector((state) => state.user.character?.id) as number | null;
   const [npcNameForAttack, setNpcNameForAttack] = useState('');
-  const { attacking, handleAttack } = useNpcAttack({
+  const { attacking, handleAttack, lockedHint: attackLockedHint } = useNpcAttack({
     npcId,
     npcName: npcNameForAttack,
     currentCharacterId: characterId,
@@ -657,10 +657,14 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Attack button */}
+          {characterId && isCharacterHere && attackLockedHint && (
+            /* FEAT-237 stage 3 (Q6): the attack is locked until an «Нападение на НПС» post */
+            <p className="mt-2 text-center text-xs text-gold/80 leading-snug">{attackLockedHint}</p>
+          )}
           {characterId && isCharacterHere && (
             <button
               onClick={handleAttack}
-              disabled={attacking}
+              disabled={attacking || attackLockedHint !== null}
               className="
                 mt-2 w-full px-6 py-3 rounded-card
                 border border-site-red/50 bg-site-red/10

@@ -54,6 +54,9 @@ def _setup(monkeypatch):
     # DB — stub the batched read; FEAT-151 enrichment fields resolve to null.
     monkeypatch.setattr(crud, "get_attributes_map", lambda db, ids: {})
     monkeypatch.setattr(main, "_award_passive_xp", lambda cid, amt: AWARDS.append((cid, amt)))
+    # FEAT-237 stage 3: the squad invite checks the leader's `party_invite` post gate in
+    # locations-service — open by default here; test_invite_gate.py drives the real check.
+    monkeypatch.setattr(main, "_has_action_gate", lambda *args, **kwargs: True)
     monkeypatch.setattr(
         crud, "get_character_ids_at_location",
         lambda db, loc: [cid for cid, c in CHARS.items() if c["current_location_id"] == loc],

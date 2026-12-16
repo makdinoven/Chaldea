@@ -1891,7 +1891,11 @@ QUEST_OBJECTIVE_PARAM_KEYS = {
 QUEST_RP_POST_MIN_CHARS = 300        # the general post minimum
 QUEST_RP_POST_MAX_CHARS = 20000
 # mirrors crud.GATED_POST_TYPES (post intents); kept here so the schema has no crud import
-QUEST_RP_POST_INTENTS = ("combat", "pvp", "gathering", "dungeon", "npc_dialogue", "caravan", "board")
+QUEST_RP_POST_INTENTS = (
+    "combat", "pvp", "gathering", "dungeon", "npc_dialogue", "caravan", "board",
+    # FEAT-237 stage 3 (Q7): quest authors may require the new interaction intents.
+    "trade", "duel", "party_invite", "npc_attack",
+)
 # mirrors crud.TARGETLESS_GATE_TYPES (FEAT-222 D7): such an intent has no target to filter by
 QUEST_RP_POST_TARGETLESS_INTENTS = ("board",)
 # mirrors the values of crud._CATEGORY_TO_SKILL_SLUG (gathering professions)

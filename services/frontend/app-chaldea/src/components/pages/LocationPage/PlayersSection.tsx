@@ -161,25 +161,31 @@ interface NpcCardProps {
 }
 
 const NpcAttackButton = ({ npcId, npcName, currentCharacterId }: { npcId: number; npcName: string; currentCharacterId: number }) => {
-  const { attacking, handleAttack } = useNpcAttack({
+  const { attacking, handleAttack, lockedHint } = useNpcAttack({
     npcId,
     npcName,
     currentCharacterId,
   });
 
+  // FEAT-237 stage 3 (Q6): without an «Нападение на НПС» post the button stays visible but muted;
+  // a tap explains which post is needed (a tooltip alone is invisible on touch screens).
   return (
     <button
+      type="button"
       onClick={(e) => {
         e.stopPropagation();
         handleAttack();
       }}
       disabled={attacking}
-      className="
-        text-site-red text-[10px] sm:text-xs font-medium uppercase tracking-wide
-        hover:text-white transition-colors duration-200
+      aria-disabled={lockedHint !== null}
+      title={lockedHint ?? undefined}
+      className={`
+        text-[10px] sm:text-xs font-medium uppercase tracking-wide
+        transition-colors duration-200
         disabled:opacity-50 disabled:cursor-not-allowed
-        flex items-center gap-1
-      "
+        flex items-center gap-1 min-h-[28px]
+        ${lockedHint ? 'text-white/40 cursor-help' : 'text-site-red hover:text-white'}
+      `}
     >
       {attacking ? (
         <div className="w-3 h-3 border-2 border-site-red/30 border-t-site-red rounded-full animate-spin" />

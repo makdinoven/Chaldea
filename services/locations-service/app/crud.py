@@ -48,7 +48,15 @@ def _internal_token_headers() -> dict:
 logger = logging.getLogger(__name__)
 
 MIN_POST_LENGTH = 300  # characters after stripping HTML (general minimum)
-GATED_POST_TYPES = {"combat", "pvp", "gathering", "dungeon", "npc_dialogue", "caravan", "board"}
+GATED_POST_TYPES = {
+    "combat", "pvp", "gathering", "dungeon", "npc_dialogue", "caravan", "board",
+    # FEAT-237 stage 3: interactions with players / NPCs go through a post too.
+    "trade", "duel", "party_invite", "npc_attack",
+}
+# FEAT-237 stage 3: gate types whose target is another PLAYER character on the post's location.
+PLAYER_TARGET_GATE_TYPES = {"trade", "duel", "pvp", "party_invite"}
+# FEAT-237 stage 3: gate types whose target is a non-mob NPC on the post's location.
+NPC_TARGET_GATE_TYPES = {"npc_attack"}
 # FEAT-222 D7: intents without a target — one gate (`target_ref` NULL) covers the whole location
 # («Изучить доску» opens every quest board there). Targets sent for them are dropped.
 TARGETLESS_GATE_TYPES = {"board"}
@@ -56,7 +64,9 @@ TARGETLESS_GATE_TYPES = {"board"}
 # other intents cost 500 per target. A post's required length is the sum across
 # all its gate targets, floored at the general 300-char minimum.
 GATE_SYMBOL_COST = {
-    "combat": 200, "pvp": 500, "gathering": 500, "dungeon": 500, "npc_dialogue": 500,
+    "combat": 200, "gathering": 500, "dungeon": 500, "npc_dialogue": 500,
+    # FEAT-237 stage 3 (owner values): attacking a player is the heaviest action.
+    "pvp": 1000, "trade": 400, "duel": 500, "party_invite": 400, "npc_attack": 1000,
     # FEAT-211: a raid on a physical caravan is a heavy action, priced like PvP.
     "caravan": 500,
     # FEAT-222: «Изучить доску» — targetless, priced like a dialogue with one NPC.
@@ -167,16 +177,20 @@ def required_symbols_for_post(gate_list, quest_min_chars: int = 0) -> int:
 # (`edit_post`) share one wording instead of drifting apart.
 GATE_LABELS = {
     "combat": "нападения на мобов", "npc_dialogue": "диалога с НПС",
-    "gathering": "сбора", "dungeon": "входа в подземелье", "pvp": "PvP",
+    "gathering": "сбора", "dungeon": "входа в подземелье", "pvp": "нападения на игрока",
     "caravan": "налёта на караван",
     "board": "изучения доски",
+    "trade": "обмена", "duel": "вызова на бой", "party_invite": "приглашения в отряд",
+    "npc_attack": "нападения на НПС",
 }
 # FEAT-237: nominative names (as in the composer), for «отметьте в посте действие «…»».
 GATE_LABELS_NOMINATIVE = {
     "combat": "Нападение на мобов", "npc_dialogue": "Диалог с НПС",
-    "gathering": "Сбор ресурсов", "dungeon": "Вход в подземелье", "pvp": "PvP",
+    "gathering": "Сбор ресурсов", "dungeon": "Вход в подземелье", "pvp": "Нападение на игрока",
     "caravan": "Налёт на караван",
     "board": "Изучить доску",
+    "trade": "Обмен", "duel": "Вызов на бой", "party_invite": "Пригласить в отряд",
+    "npc_attack": "Нападение на НПС",
 }
 
 
@@ -202,6 +216,54 @@ def validate_gate_shape(gate_list) -> None:
 
 
 CARAVAN_NOT_HERE_MESSAGE = "Каравана нет в этой локации"
+PLAYER_NOT_HERE_MESSAGE = "Игрок не находится на этой локации"
+GATE_SELF_TARGET_MESSAGE = "Нельзя выбрать себя"
+NPC_NOT_HERE_MESSAGE = "НПС нет на этой локации"
+
+
+async def validate_character_gate_targets(
+    session: AsyncSession, gate_list, location_id, author_character_id,
+) -> None:
+    """FEAT-237 3.3.1: targets of player-interaction gates (trade / duel / pvp / party_invite) must be
+    PLAYER characters standing on the post's location, not the author; targets of ``npc_attack`` must be
+    non-mob NPCs on that location. One query for all targets; no query when the list has none."""
+    player_ids, npc_ids = set(), set()
+    for g in (gate_list or []):
+        at = g.get("action_type")
+        for t in (g.get("targets") or []):
+            if t is None:
+                continue
+            if at in PLAYER_TARGET_GATE_TYPES:
+                player_ids.add(int(t))
+            elif at in NPC_TARGET_GATE_TYPES:
+                npc_ids.add(int(t))
+    if not player_ids and not npc_ids:
+        return
+    if author_character_id is not None and int(author_character_id) in player_ids:
+        raise HTTPException(status_code=400, detail=GATE_SELF_TARGET_MESSAGE)
+    if location_id is None:
+        raise HTTPException(
+            status_code=400, detail=PLAYER_NOT_HERE_MESSAGE if player_ids else NPC_NOT_HERE_MESSAGE,
+        )
+    from sqlalchemy import bindparam
+    ids = sorted(player_ids | npc_ids)
+    rows = (await session.execute(
+        text(
+            "SELECT id, is_npc, npc_role, current_location_id FROM characters WHERE id IN :ids"
+        ).bindparams(bindparam("ids", expanding=True)),
+        {"ids": ids},
+    )).fetchall()
+    info = {int(r[0]): r for r in rows}
+    loc = int(location_id)
+    for cid in player_ids:
+        r = info.get(cid)
+        if (r is None or bool(r[1]) or r[3] is None or int(r[3]) != loc):
+            raise HTTPException(status_code=400, detail=PLAYER_NOT_HERE_MESSAGE)
+    for cid in npc_ids:
+        r = info.get(cid)
+        if (r is None or not bool(r[1]) or (r[2] or "") == "mob"
+                or r[3] is None or int(r[3]) != loc):
+            raise HTTPException(status_code=400, detail=NPC_NOT_HERE_MESSAGE)
 
 
 async def validate_caravan_targets(session: AsyncSession, gate_list, location_id) -> None:
@@ -1491,9 +1553,14 @@ async def check_action_gate(session, character_id, location_id, action_type, tar
 
 
 async def consume_action_gate(session, character_id, location_id, action_type, target_ref=None) -> bool:
-    """Consume one matching open gate. Returns True if one was consumed."""
+    """Consume one matching open gate. Returns True if one was consumed.
+
+    FEAT-237 stage 3 review: the row is read with ``FOR UPDATE`` so two concurrent consumes
+    (two quick «Напасть» clicks, two tabs) cannot both spend the same gate — the second one
+    waits for the first commit and then sees the gate as consumed. (No-op on SQLite tests.)"""
     res = await session.execute(
-        _gate_match_clause(character_id, location_id, action_type, target_ref).limit(1)
+        _gate_match_clause(character_id, location_id, action_type, target_ref)
+        .limit(1).with_for_update()
     )
     gate = res.scalars().first()
     if not gate:
@@ -1915,6 +1982,10 @@ async def edit_post(
                     )
         # FEAT-211 3.12: a caravan target must be standing in the post's location now.
         await validate_caravan_targets(session, requested_gates, post_row.location_id)
+        # FEAT-237 3.3.1: player / NPC interaction targets must stand on the post's location.
+        await validate_character_gate_targets(
+            session, requested_gates, post_row.location_id, post_row.character_id,
+        )
 
     # The symbol budget (FEAT-159, section 3.6). Gates are bought with text
     # length, so an edit may neither strip the text that paid for the gates the
@@ -4121,6 +4192,11 @@ _GATE_TARGET_KIND = {
     "gathering": "gathering_node",
     "dungeon": "dungeon",
     "caravan": "caravan",   # FEAT-211: an econ_caravans row (character-service table)
+    # FEAT-237 stage 3: player / NPC interactions — all name a `characters` row.
+    "trade": "character",
+    "duel": "character",
+    "party_invite": "character",
+    "npc_attack": "character",
     "board": None,          # FEAT-222 D7: targetless — the whole location's quest boards
 }
 GATE_TARGETLESS_NAME = "Все доски объявлений локации"

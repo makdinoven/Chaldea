@@ -199,7 +199,11 @@ const RpPostEditor = ({ params, onChange }: Omit<ObjectiveParamsEditorProps, 'ob
   }, [params.min_chars]);
 
   const intentPicker =
-    params.intent === 'npc_dialogue' ? 'npc' : params.intent === 'dungeon' ? 'dungeon' : null;
+    params.intent === 'npc_dialogue' || params.intent === 'npc_attack'
+      ? 'npc'
+      : params.intent === 'dungeon'
+        ? 'dungeon'
+        : null;
 
   return (
     <>

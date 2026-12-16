@@ -146,9 +146,10 @@ async def post_db():
 
 class TestCaravanGateConstants:
 
-    def test_caravan_is_a_gated_post_type_priced_like_pvp(self):
+    def test_caravan_is_a_gated_post_type_priced_500(self):
         assert "caravan" in crud.GATED_POST_TYPES
-        assert crud.GATE_SYMBOL_COST["caravan"] == 500 == crud.GATE_SYMBOL_COST["pvp"]
+        # FEAT-237 stage 3: pvp went up to 1000 (owner value); the caravan raid stays 500.
+        assert crud.GATE_SYMBOL_COST["caravan"] == 500
         assert crud.GATE_LABELS["caravan"] == "налёта на караван"
 
     def test_action_type_fits_the_varchar_20_column(self):

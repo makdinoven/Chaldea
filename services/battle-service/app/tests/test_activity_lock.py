@@ -191,15 +191,17 @@ def _chars(q, p):
 # ---------------------------------------------------------------------------
 
 class TestRefusals:
-    def test_pvp_attack_victim_in_dungeon(self):
+    # FEAT-237 stage 3: POST /battles/pvp/attack was removed (it bypassed the pvp post gate);
+    # the forced request keeps the same lock checks.
+    def test_forced_request_victim_in_dungeon(self):
         c = _client(_db(locks={2: (55, None)}, extra=_chars), USER)
-        r = c.post("/battles/pvp/attack", json={"attacker_character_id": 1, "victim_character_id": 2})
+        r = c.post("/battles/pvp/forced-request", json={"attacker_character_id": 1, "victim_character_id": 2})
         assert r.status_code == 409, r.text
         assert r.json()["detail"] == "Цель находится в подземелье"
 
-    def test_pvp_attack_attacker_unconscious(self):
+    def test_forced_request_attacker_unconscious(self):
         c = _client(_db(locks={1: (None, SOON)}, extra=_chars), USER)
-        r = c.post("/battles/pvp/attack", json={"attacker_character_id": 1, "victim_character_id": 2})
+        r = c.post("/battles/pvp/forced-request", json={"attacker_character_id": 1, "victim_character_id": 2})
         assert r.status_code == 409
         assert r.json()["detail"].startswith("Персонаж без сознания — осталось")
 
@@ -217,7 +219,9 @@ class TestRefusals:
                 return _res(_row(10))
             return None
 
-        c = _client(_db(locks={1: (8, None)}, extra=extra), USER)
+        # FEAT-237: POST /battles/ is admin-only; the lock check still applies to it.
+        admin = UserRead(id=10, username="a", role="admin", permissions=["battles:manage"])
+        c = _client(_db(locks={1: (8, None)}, extra=extra), admin)
         r = c.post("/battles/", json={"players": [{"character_id": 1, "team": 1}, {"character_id": 900, "team": 2}]})
         assert r.status_code == 409
         assemble.assert_not_called()

@@ -34,6 +34,32 @@ router = APIRouter(prefix="/party")
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+PARTY_INVITE_GATE_TYPE = "party_invite"
+PARTY_INVITE_GATE_MESSAGE = "Нужен пост с действием «Пригласить в отряд» с этим персонажем"
+GATE_CHECK_TIMEOUT_SECONDS = 5.0
+
+
+def _has_action_gate(character_id: int, location_id: int, action_type: str, target_ref: int) -> bool:
+    """FEAT-237 stage 3: does the character hold an OPEN post gate of ``action_type`` naming ``target_ref`` on
+    this location (locations-service internal check, not consumed)? Fails CLOSED on any error."""
+    try:
+        resp = httpx.get(
+            f"{settings.LOCATIONS_SERVICE_URL}/locations/internal/action-gate",
+            params={
+                "character_id": character_id, "location_id": location_id,
+                "action_type": action_type, "target_ref": target_ref,
+            },
+            headers=internal_token_headers(),
+            timeout=GATE_CHECK_TIMEOUT_SECONDS,
+        )
+        if resp.status_code == 200:
+            return bool(resp.json().get("open"))
+        logger.warning("action-gate check returned HTTP %s", resp.status_code)
+    except Exception as e:
+        logger.warning(f"action-gate check failed: {e}")
+    return False
+
+
 def _require_owned(db: Session, character_id: int, current_user: UserRead) -> dict:
     """Fetch character info and assert the JWT user owns it."""
     info = crud.get_character_info(db, character_id)
@@ -338,6 +364,12 @@ def invite_member(
         raise HTTPException(409, "Игрок уже приглашён или состоит в отряде")
     if crud.get_accepted_membership(db, req.character_id):
         raise HTTPException(409, "Игрок уже состоит в другом отряде")
+
+    # FEAT-237 stage 3: the leader needs a «Пригласить в отряд» post naming the target (checked, not consumed).
+    if not _has_action_gate(
+        party.leader_character_id, leader["current_location_id"], PARTY_INVITE_GATE_TYPE, req.character_id,
+    ):
+        raise HTTPException(403, PARTY_INVITE_GATE_MESSAGE)
 
     db.add(models.PartyMember(
         party_id=party_id,

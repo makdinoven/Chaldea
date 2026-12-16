@@ -493,7 +493,8 @@ class TestMobAIAutoRegistration:
         mock_auth_get.return_value = MagicMock(
             status_code=200,
             json=MagicMock(return_value={
-                "id": 1, "username": "player", "role": "user", "permissions": [],
+                # FEAT-237: POST /battles/ is admin-only (battles:manage)
+                "id": 1, "username": "player", "role": "admin", "permissions": ["battles:manage"],
             }),
         )
 

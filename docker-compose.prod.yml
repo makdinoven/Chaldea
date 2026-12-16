@@ -284,6 +284,7 @@ services:
       CHARACTER_SERVICE_URL: http://character-service:8005
       ATTRIBUTES_SERVICE_URL: http://character-attributes-service:8002/attributes/
       USER_SERVICE_URL: http://user-service:8000
+      LOCATIONS_SERVICE_URL: http://locations-service:8006
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN is required in production}
 
   # --- Celery: no watchfiles wrapper ---

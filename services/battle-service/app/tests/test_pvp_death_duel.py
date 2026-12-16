@@ -272,8 +272,10 @@ class TestDeathDuelInvitation:
         assert response.status_code == 400
         assert "безопасной локации" in response.json()["detail"]
 
+    # FEAT-237 stage 3: the challenge spends the initiator's «Вызов на бой» post gate
+    @patch("main._consume_action_gate", new_callable=AsyncMock, return_value=True)
     @patch("main.publish_notification", new_callable=AsyncMock)
-    def test_death_duel_success_when_valid(self, mock_publish):
+    def test_death_duel_success_when_valid(self, mock_publish, mock_gate):
         """pvp_death with both 30+ and non-safe location -> 201."""
         user = _make_user(user_id=10)
         side_effect = _build_death_duel_execute_side_effects(

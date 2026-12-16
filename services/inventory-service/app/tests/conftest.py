@@ -300,3 +300,33 @@ import quest_events as _quest_events  # noqa: E402
 @pytest.fixture(autouse=True)
 def _quest_events_no_network(monkeypatch):
     monkeypatch.setattr(_quest_events, "send_quest_events", lambda events: None)
+
+
+# ---------------------------------------------------------------------------
+# FEAT-237 stage 3: `POST /inventory/trade/propose` checks the initiator's `trade`
+# post gate in locations-service over HTTP. Tests must never reach the network:
+# by default the gate is open. test_trade_gate.py opts out with
+# @pytest.mark.real_trade_gate and drives the real helper / a closed gate.
+# ---------------------------------------------------------------------------
+import main as _inventory_main  # noqa: E402
+
+
+def _register_trade_gate_marker(config):
+    config.addinivalue_line(
+        "markers", "real_trade_gate: keep the real FEAT-237 trade-gate check (no default stub)",
+    )
+
+
+_previous_pytest_configure = pytest_configure
+
+
+def pytest_configure(config):  # noqa: F811 — extends the hook defined above
+    _previous_pytest_configure(config)
+    _register_trade_gate_marker(config)
+
+
+@pytest.fixture(autouse=True)
+def _trade_gate_default_open(request, monkeypatch):
+    if request.node.get_closest_marker("real_trade_gate"):
+        return
+    monkeypatch.setattr(_inventory_main, "_has_action_gate", lambda *args, **kwargs: True)

@@ -29,7 +29,8 @@ export const DEFAULT_GATE_COST = 500;
 /** FEAT-145 v2: symbol cost per gate target. Mirrors `crud.GATE_SYMBOL_COST`. */
 export const GATE_COST: Record<string, number> = {
   combat: 200,
-  pvp: 500,
+  /** FEAT-237 stage 3: attacking a player is the heaviest action. */
+  pvp: 1000,
   npc_dialogue: 500,
   gathering: 500,
   dungeon: 500,
@@ -37,16 +38,25 @@ export const GATE_COST: Record<string, number> = {
   caravan: 500,
   /** FEAT-222: «Изучить доску» — targetless, one post opens every board of the location. */
   board: 500,
+  /** FEAT-237 stage 3: interactions with players / NPCs (owner values). */
+  trade: 400,
+  duel: 500,
+  party_invite: 400,
+  npc_attack: 1000,
 };
 
 export const GATE_LABEL: Record<string, string> = {
   combat: 'Нападение на мобов',
-  pvp: 'PvP',
+  pvp: 'Нападение на игрока',
   npc_dialogue: 'Диалог с НПС',
   gathering: 'Сбор ресурсов',
   dungeon: 'Вход в подземелье',
   caravan: 'Налёт на караван',
   board: 'Изучить доску',
+  trade: 'Обмен',
+  duel: 'Вызов на бой',
+  party_invite: 'Пригласить в отряд',
+  npc_attack: 'Нападение на НПС',
 };
 
 /** FEAT-152: per-action visual accents for the gate grid (mock language). */
@@ -58,6 +68,11 @@ export const GATE_STYLE: Record<string, { icon: string; activeCls: string }> = {
   pvp: { icon: '⚔', activeCls: 'border-gold/20 bg-gold/10 text-gold/90' },
   caravan: { icon: '🐫', activeCls: 'border-site-red/40 bg-site-red/10 text-site-red' },
   board: { icon: '📜', activeCls: 'border-gold/40 bg-gold/10 text-gold' },
+  // FEAT-237 stage 3
+  trade: { icon: '🤝', activeCls: 'border-stat-energy/40 bg-stat-energy/10 text-stat-energy' },
+  duel: { icon: '🤺', activeCls: 'border-gold/40 bg-gold/10 text-gold' },
+  party_invite: { icon: '🛡', activeCls: 'border-site-blue/40 bg-site-blue/10 text-site-blue' },
+  npc_attack: { icon: '🗡', activeCls: 'border-site-red/40 bg-site-red/10 text-site-red' },
 };
 
 /** Style for a gate type this table does not know — never a missing lookup. */
@@ -72,7 +87,32 @@ export const FALLBACK_GATE_STYLE = {
  */
 export const GATE_SEARCH_THRESHOLD = 8;
 
-export const GATE_ORDER = ['combat', 'npc_dialogue', 'gathering', 'dungeon', 'caravan', 'board'] as const;
+export const GATE_ORDER = [
+  'combat', 'npc_dialogue', 'gathering', 'dungeon', 'caravan', 'board',
+  // FEAT-237 stage 3: player / NPC interactions (`pvp` gets targets only on a non-safe location)
+  'npc_attack', 'pvp', 'trade', 'duel', 'party_invite',
+] as const;
+
+/** FEAT-237 stage 3: gate types whose targets are the OTHER players standing on the location. */
+export const PLAYER_GATE_TYPES = ['pvp', 'trade', 'duel', 'party_invite'] as const;
+
+/**
+ * FEAT-237 stage 3: does the open-gate map (`GET /locations/action-gate/status`) hold a gate of
+ * `actionType` naming `targetId`? A `null` target is a wildcard (mirrors `crud._gate_match_clause`).
+ */
+export const hasOpenGate = (
+  gateStatus: Record<string, (number | null)[] | undefined>,
+  actionType: string,
+  targetId: number,
+): boolean => {
+  const targets = gateStatus[actionType] ?? [];
+  return targets.some((t) => t === null || Number(t) === targetId);
+};
+
+/** FEAT-237 stage 3 (Q6): the hint on an interaction that is locked until the post. */
+export const gateNeededHint = (actionType: string): string =>
+  `Нужен пост с действием «${GATE_LABEL[actionType] ?? actionType}» с этим персонажем ` +
+  `(${GATE_COST[actionType] ?? DEFAULT_GATE_COST} симв.)`;
 
 /**
  * FEAT-222: intents without a target (`crud.TARGETLESS_GATE_TYPES`). The form shows ONE toggle chip for them

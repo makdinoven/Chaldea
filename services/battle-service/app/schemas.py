@@ -263,11 +263,10 @@ class PvpAttackRequest(BaseModel):
     victim_character_id: int
 
 
-class PvpAttackResponse(BaseModel):
-    battle_id: int
-    battle_url: str
-    attacker_character_id: int
-    victim_character_id: int
+class NpcAttackRequest(BaseModel):
+    """FEAT-237 stage 3: attack a non-mob NPC on the location, gated by an `npc_attack` post."""
+    character_id: int
+    npc_id: int
 
 
 # --- Battle History schemas ---

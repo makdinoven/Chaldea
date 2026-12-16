@@ -936,7 +936,7 @@ class TestGatheringStatus:
 
         async def _loc_row(query, params=None):
             result = MagicMock()
-            result.fetchone = MagicMock(return_value=(7, True))
+            result.fetchone = MagicMock(return_value=(7, True, "mob"))  # FEAT-237: npc_role
             return result
 
         db.execute = AsyncMock(side_effect=_loc_row)
@@ -1256,7 +1256,9 @@ class TestEveryInternalCallSiteSendsHeaders:
         ):
             assert needle in source, f"{needle} исчез из battle-service"
         assert source.count("/locations/internal/gathering-status") >= 3
-        assert source.count("/locations/internal/action-gate/consume") >= 2
+        # FEAT-237: every post-gate consume (combat, caravan, pvp, duel, npc_attack) now goes
+        # through the single `_consume_action_gate` helper.
+        assert source.count("/locations/internal/action-gate/consume") >= 1
 
     def test_the_sweep_really_catches_a_headerless_call(self):
         """Negative control for the sweep itself.

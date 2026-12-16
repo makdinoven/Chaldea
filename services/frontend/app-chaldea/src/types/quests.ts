@@ -239,11 +239,16 @@ export const QUEST_RP_POST_MAX_CHARS = 20_000;
 export const QUEST_POST_INTENTS: { value: string; label: string }[] = [
   { value: 'npc_dialogue', label: 'Диалог с НПС' },
   { value: 'combat', label: 'Нападение на мобов' },
-  { value: 'pvp', label: 'PvP' },
+  { value: 'pvp', label: 'Нападение на игрока' },
   { value: 'gathering', label: 'Сбор ресурсов' },
   { value: 'dungeon', label: 'Вход в подземелье' },
   { value: 'caravan', label: 'Налёт на караван' },
   { value: 'board', label: 'Изучить доску' },
+  // FEAT-237 stage 3 (Q7): interactions with players / NPCs
+  { value: 'trade', label: 'Обмен' },
+  { value: 'duel', label: 'Вызов на бой' },
+  { value: 'party_invite', label: 'Пригласить в отряд' },
+  { value: 'npc_attack', label: 'Нападение на НПС' },
 ];
 
 /** FEAT-222: intents without a target (one post opens every board of the location) */

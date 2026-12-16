@@ -280,8 +280,10 @@ class TestCreateInvitation:
             )
         assert response.status_code == 401
 
+    # FEAT-237 stage 3: the challenge spends the initiator's «Вызов на бой» post gate
+    @patch("main._consume_action_gate", new_callable=AsyncMock, return_value=True)
     @patch("main.publish_notification", new_callable=AsyncMock)
-    def test_create_invitation_happy_path(self, mock_publish):
+    def test_create_invitation_happy_path(self, mock_publish, mock_gate):
         user = _make_user(user_id=10)
         side_effect = _build_invite_execute_side_effects()
         mock_db = _make_mock_db()

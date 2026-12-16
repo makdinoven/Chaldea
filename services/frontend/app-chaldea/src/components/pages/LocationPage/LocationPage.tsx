@@ -30,7 +30,8 @@ import CaravanSection from './CaravanSection';
 import type { CaravanHere } from '../../../types/caravans';
 import { fetchMobsByLocation } from '../../../api/mobs';
 import { fetchMobPacksByLocation } from '../../../api/mobPacks';
-import { getPartiesOnLocation, type PartyOnLocation } from '../../../api/squads';
+import { getMyParty, getPartiesOnLocation, type Party, type PartyOnLocation } from '../../../api/squads';
+import { LocationInteractionContext, type LocationInteractionValue } from './LocationInteractionContext';
 import { selectDungeonsAtLocation } from '../../../redux/slices/dungeonSlice';
 import BattlesSection from './BattlesSection';
 import useBattleLock from '../../../hooks/useBattleLock';
@@ -68,6 +69,9 @@ const PASSAGE_MOVE_LABELS: Record<string, string> = {
   disembark: 'Сойти на берег постом',
 };
 const HTTP_NOT_FOUND = 404;
+
+/** Mirrors party-service `PARTY_MAX_SIZE` (leader + 3); the server re-checks on invite. */
+const PARTY_MAX_SIZE = 4;
 
 const LocationPage = () => {
   const navigate = useNavigate();
@@ -303,6 +307,27 @@ const LocationPage = () => {
   useEffect(() => {
     loadParties();
   }, [loadParties]);
+
+  // FEAT-237 stage 3 (Q5): the current character's own squad — «Пригласить в отряд» is offered
+  // only to a leader with a free slot. A failed load is shown, never swallowed.
+  const [myParty, setMyParty] = useState<Party | null>(null);
+  const loadMyParty = useCallback(() => {
+    if (!character?.id) {
+      setMyParty(null);
+      return;
+    }
+    getMyParty(character.id)
+      .then((data) => setMyParty(data))
+      .catch((err: unknown) => {
+        setMyParty(null);
+        toast.error(
+          `Не удалось загрузить ваш отряд: ${err instanceof Error ? err.message : 'ошибка запроса'}`,
+        );
+      });
+  }, [character?.id]);
+  useEffect(() => {
+    loadMyParty();
+  }, [loadMyParty]);
 
   // --- Favorite handler (optimistic) ---
 
@@ -631,6 +656,15 @@ const LocationPage = () => {
   // FEAT-211: physical caravans standing here (reported by CaravanSection) — «Налёт на караван» post targets.
   const [caravansHere, setCaravansHere] = useState<CaravanHere[]>([]);
 
+  // FEAT-237 stage 3: player-interaction gate targets — everyone here except the own character.
+  const otherPlayers = useMemo(
+    () =>
+      (location?.players ?? [])
+        .filter((p) => p.id !== character?.id)
+        .map((p) => ({ id: p.id, name: p.name })),
+    [location?.players, character?.id],
+  );
+
   // Gate targets available on this location for the post editor (FEAT-145 v2).
   const dungeonsAtLocation = useAppSelector(selectDungeonsAtLocation);
   const gateOptions = useMemo(
@@ -647,8 +681,15 @@ const LocationPage = () => {
         (location?.boards?.length ?? 0) > 0
           ? [{ id: TARGETLESS_CHIP_ID, name: TARGETLESS_CHIP_LABEL.board }]
           : [],
+      // FEAT-237 stage 3: interactions — other players here, non-mob NPCs here.
+      // «Нападение на игрока» is never offered on a safe location (the server refuses the attack there).
+      npc_attack: (location?.npcs ?? []).map((n) => ({ id: n.id, name: n.name })),
+      pvp: location?.marker_type === 'safe' ? [] : otherPlayers,
+      trade: otherPlayers,
+      duel: otherPlayers,
+      party_invite: otherPlayers,
     }),
-    [combatTargets, location, dungeonsAtLocation, caravansHere],
+    [combatTargets, location, dungeonsAtLocation, caravansHere, otherPlayers],
   );
 
   const handleSubmitPost = useCallback(
@@ -864,6 +905,33 @@ const LocationPage = () => {
 
   const isNeighborLocation = neighborEntry !== null;
 
+  // FEAT-237 stage 3: gate / squad state for the deep action buttons (PlayerActionsMenu, NPC «Напасть»).
+  const squadInvitePartyId =
+    myParty &&
+    character?.id != null &&
+    myParty.leader_character_id === character.id &&
+    myParty.members.length < PARTY_MAX_SIZE
+      ? myParty.id
+      : null;
+  const squadMemberIds = useMemo(
+    () => new Set(parties.flatMap((p) => p.members.map((m) => m.character_id))),
+    [parties],
+  );
+  const onSquadChanged = useCallback(() => {
+    loadParties();
+    loadMyParty();
+  }, [loadParties, loadMyParty]);
+  const interaction = useMemo<LocationInteractionValue>(
+    () => ({
+      gateStatus: gateStatus as Record<string, (number | null)[]>,
+      refetchGates,
+      squadInvitePartyId,
+      squadMemberIds,
+      onSquadChanged,
+    }),
+    [gateStatus, refetchGates, squadInvitePartyId, squadMemberIds, onSquadChanged],
+  );
+
   // --- Loading state ---
   if (loading) {
     return (
@@ -908,6 +976,7 @@ const LocationPage = () => {
   if (artOnly) return <LocationArtView onClose={() => setArtOnly(false)} />;
 
   return (
+    <LocationInteractionContext.Provider value={interaction}>
     <div className="flex flex-col gap-4 sm:gap-6 pb-10">
       {/* Top bar: back, breadcrumb, labeled favorite (FEAT-152 A1/A8) */}
       <LocationTopBar
@@ -1368,6 +1437,7 @@ const LocationPage = () => {
         <CaravanEscortModal characterId={character.id} onClose={() => setEscortOpen(false)} />
       )}
     </div>
+    </LocationInteractionContext.Provider>
   );
 };
 

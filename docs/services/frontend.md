@@ -163,3 +163,19 @@ src/
 8. **Неимплементированные роуты** - auction, guide, learning, shop - упоминаются в меню
 9. **Захардкоженные данные** - HomePage stats, class previews
 10. **Нет accessibility** - ARIA labels, keyboard navigation
+
+## FEAT-237 этап 3 — взаимодействия через гейты (LocationPage)
+
+- `gateConstants.ts`: новые типы `trade` 400, `duel` 500, `party_invite` 400, `npc_attack` 1000, `pvp` 1000 («Нападение
+  на игрока», выбирается в `PostActionsPicker`, цели только на небезопасной локации); `hasOpenGate`,
+  `gateNeededHint`. `LocationPage.gateOptions`: игроки локации кроме своего персонажа, `npc_attack` — НПС локации.
+- `LocationInteractionContext.ts` — `gateStatus`, `refetchGates`, `squadInvitePartyId` (свой отряд, если персонаж
+  лидер со свободным местом), `squadMemberIds`, `onSquadChanged`. Провайдер — `LocationPage`; читают
+  `PlayerActionsMenu` и `hooks/useNpcAttack.ts`, без проброса пропсов через карточки.
+- `PlayerActionsMenu`: пункты без гейта видны, но неактивны с подсказкой «Нужен пост с действием «…» с этим персонажем
+  (N симв.)» (Q6); «Пригласить в отряд» (Q5) — `api/squads.invitePlayer`. Меню рендерится порталом в `<body>`:
+  на ≥ sm привязано к кнопке, на < sm — нижний лист на всю ширину (карточка «Кто здесь» обрезает overflow).
+  После действий, тратящих гейт, и после ошибок — `refetchGates()`.
+- `useNpcAttack` → `POST /battles/npc-attack {character_id, npc_id}`; возвращает `gateOpen` / `lockedHint`; кнопки
+  «Напасть» на НПС (карточка, пост НПС, профиль НПС) без гейта приглушены и по нажатию объясняют, какой пост нужен.
+- `types/quests.ts QUEST_POST_INTENTS` и `ObjectiveParamsEditor` — новые намерения для целей «написать пост» (Q7).

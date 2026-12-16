@@ -94,33 +94,44 @@ const GATE_BADGE_META: Record<string, { icon: string; label: string; cls: string
   npc_dialogue: { icon: '💬', label: 'Диалог с НПС', cls: 'border-site-blue/40 bg-site-blue/10 text-site-blue' },
   gathering: { icon: '⛏', label: 'Сбор', cls: 'border-stat-energy/40 bg-stat-energy/10 text-stat-energy' },
   dungeon: { icon: '🏰', label: 'Вход в подземелье', cls: 'border-rarity-epic/40 bg-rarity-epic/10 text-rarity-epic' },
-  pvp: { icon: '⚔', label: 'PvP', cls: 'border-gold/20 bg-gold/10 text-gold/90' },
+  pvp: { icon: '⚔', label: 'Нападение на игрока', cls: 'border-gold/20 bg-gold/10 text-gold/90' },
   // FEAT-211: raid on a physical caravan
   caravan: { icon: '🐫', label: 'Налёт на караван', cls: 'border-site-red/40 bg-site-red/10 text-site-red' },
   // FEAT-222: studying the notice boards of the location (targetless)
   board: { icon: '📜', label: 'Изучить доску', cls: 'border-gold/40 bg-gold/10 text-gold' },
+  // FEAT-237 stage 3: interactions with players / NPCs
+  trade: { icon: '🤝', label: 'Обмен', cls: 'border-stat-energy/40 bg-stat-energy/10 text-stat-energy' },
+  duel: { icon: '🤺', label: 'Вызов на бой', cls: 'border-gold/40 bg-gold/10 text-gold' },
+  party_invite: { icon: '🛡', label: 'Пригласить в отряд', cls: 'border-site-blue/40 bg-site-blue/10 text-site-blue' },
+  npc_attack: { icon: '🗡', label: 'Нападение на НПС', cls: 'border-site-red/40 bg-site-red/10 text-site-red' },
 };
 
 const NpcPostAttackButton = ({ npcId, npcName, currentCharacterId }: { npcId: number; npcName: string; currentCharacterId: number }) => {
-  const { attacking, handleAttack } = useNpcAttack({
+  const { attacking, handleAttack, lockedHint } = useNpcAttack({
     npcId,
     npcName,
     currentCharacterId,
   });
 
+  // FEAT-237 stage 3 (Q6): without an «Нападение на НПС» post the button stays visible but muted;
+  // a tap explains which post is needed (a tooltip alone is invisible on touch screens).
   return (
     <button
+      type="button"
       onClick={(e) => {
         e.stopPropagation();
         handleAttack();
       }}
       disabled={attacking}
-      className="
-        text-site-red text-[10px] sm:text-xs font-medium uppercase tracking-wide
-        hover:text-white transition-colors duration-200
+      aria-disabled={lockedHint !== null}
+      title={lockedHint ?? undefined}
+      className={`
+        text-[10px] sm:text-xs font-medium uppercase tracking-wide
+        transition-colors duration-200
         disabled:opacity-50 disabled:cursor-not-allowed
-        flex items-center gap-1
-      "
+        flex items-center gap-1 min-h-[28px]
+        ${lockedHint ? 'text-white/40 cursor-help' : 'text-site-red hover:text-white'}
+      `}
     >
       {attacking ? (
         <div className="w-3 h-3 border-2 border-site-red/30 border-t-site-red rounded-full animate-spin" />

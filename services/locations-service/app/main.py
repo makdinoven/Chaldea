@@ -1328,6 +1328,9 @@ async def create_new_post(
     _validate_intent_post(char_count, gate_list, _quest_min_chars(quest_selected))
     # FEAT-211 3.12: caravan targets must stand in this location right now.
     await crud.validate_caravan_targets(session, gate_list, post_data.location_id)
+    # FEAT-237 3.3.1: player / NPC interaction targets must stand on this location.
+    await crud.validate_character_gate_targets(
+        session, gate_list, post_data.location_id, post_data.character_id)
 
     result = await crud.create_post(session, post_data)
 
@@ -1798,6 +1801,9 @@ async def move_and_post(
     _validate_intent_post(plain_char_count, mp_gates, _quest_min_chars(mp_quests))
     # FEAT-211 3.12: a caravan target must stand in the destination location.
     await crud.validate_caravan_targets(session, mp_gates, destination_location_id)
+    # FEAT-237 3.3.1: player / NPC interaction targets must stand in the destination location.
+    await crud.validate_character_gate_targets(
+        session, mp_gates, destination_location_id, movement.character_id)
 
     # 5. Создаём пост для новой локации (destination_location_id)
     payload = {
@@ -6631,8 +6637,9 @@ async def check_action_gate_internal(
     session: AsyncSession = Depends(get_db),
 ):
     """Internal (FEAT-145; FEAT-170: `X-Internal-Token`): does the character hold
-    an open gate for this action? No caller today — the player-facing twin is
-    `GET /locations/action-gate/status`. Gated, not deleted (FEAT-170 §3.9)."""
+    an open gate for this action? Callers (FEAT-237 stage 3): inventory-service
+    trade propose (`trade`), party-service squad invite (`party_invite`) — checked,
+    not consumed. The player-facing twin is `GET /locations/action-gate/status`. Gated, not deleted (FEAT-170 §3.9)."""
     ok = await crud.check_action_gate(session, character_id, location_id, action_type, target_ref)
     return {"open": ok}
 

@@ -20,7 +20,7 @@ from schemas import (
     PvpInviteRequest, PvpInviteResponse, PvpRespondRequest, PvpRespondAcceptResponse,
     PendingInvitationsResponse, IncomingInvitation, OutgoingInvitation,
     CancelInvitationResponse, InBattleResponse,
-    PvpAttackRequest, PvpAttackResponse,
+    PvpAttackRequest, NpcAttackRequest,
     BattleHistoryItem, BattleStats, BattleHistoryResponse,
     AdminBattleParticipant, AdminBattleListItem, AdminBattleListResponse,
     AdminBattleStateResponse, AdminForceFinishResponse,
@@ -1170,9 +1170,11 @@ async def _assemble_battle(db, player_ids, teams, battle_type, location_id, dung
 async def create_battle_endpoint(
     battle_in: BattleCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: UserRead = Depends(get_current_user_via_http),
+    current_user: UserRead = Depends(require_permission("battles:manage")),
 ):
     """
+    FEAT-237 stage 3 (Q8): direct battle creation is admin-only (`battles:manage`).
+    Players attack through gated routes (`/mob-attack`, `/npc-attack`, `/pvp/*`).
     Создаём бой и инициализируем состояние в Redis.
     `battle_in.players` — список объектов
     `{ character_id: int, team: int }`
@@ -1256,6 +1258,15 @@ async def create_battle_endpoint(
 
 COMBAT_GATE_TYPE = "combat"
 CARAVAN_GATE_TYPE = "caravan"  # FEAT-211: post gate naming a caravan (target_ref = caravan id)
+# FEAT-237 stage 3: player / NPC interactions through post gates (all consumed on use).
+PVP_GATE_TYPE = "pvp"
+DUEL_GATE_TYPE = "duel"
+NPC_ATTACK_GATE_TYPE = "npc_attack"
+PVP_GATE_MESSAGE = "Нужен пост с действием «Нападение на игрока» с этим персонажем"
+DUEL_GATE_MESSAGE = "Нужен пост с действием «Вызов на бой» с этим персонажем"
+NPC_ATTACK_GATE_MESSAGE = "Нужен пост с действием «Нападение на НПС» с этим персонажем"
+NPC_ATTACK_MOB_MESSAGE = "На мобов нападают через раздел «Противники»"
+NPC_NOT_A_MOB_MESSAGE = "Это не моб — на НПС нападают через пост с действием «Нападение на НПС»"
 
 
 async def _consume_action_gate(character_id: int, location_id: int, action_type: str, target_ref: int) -> bool:
@@ -1287,16 +1298,24 @@ async def _consume_combat_gate(character_id: int, location_id: int, mob_characte
     return await _consume_action_gate(character_id, location_id, COMBAT_GATE_TYPE, mob_character_id)
 
 
-async def _validate_location_mob(db, mob_character_id: int, location_id: int):
-    """Assert a character id is an NPC/mob on the given location."""
+async def _validate_location_mob(db, mob_character_id: int, location_id: int, require_mob: bool = False):
+    """Assert a character id is an NPC/mob on the given location.
+
+    FEAT-237 stage 3 review: ``require_mob`` (the player-facing `/mob-attack`) also demands
+    ``npc_role = 'mob'`` — a regular NPC is attacked through `/npc-attack` (its own 1000-char
+    «Нападение на НПС» gate and a `pvp_attack` battle with law hooks); otherwise a cheap combat
+    post naming an NPC would bypass that gate. The dialogue-battle route leaves it off: a
+    dialogue may start a fight with the NPC itself."""
     row = (await db.execute(
-        text("SELECT current_location_id, is_npc FROM characters WHERE id = :cid"),
+        text("SELECT current_location_id, is_npc, npc_role FROM characters WHERE id = :cid"),
         {"cid": mob_character_id},
     )).fetchone()
     if not row:
         raise HTTPException(404, "Моб не найден")
     if not row[1]:
         raise HTTPException(400, "Это не моб")
+    if require_mob and (row[2] or "") != "mob":
+        raise HTTPException(400, NPC_NOT_A_MOB_MESSAGE)
     if row[0] != location_id:
         raise HTTPException(400, "Моб находится в другой локации")
     # FEAT-198: a dead or knocked-out NPC (e.g. a defeated guard) is not a target.
@@ -1319,7 +1338,7 @@ async def mob_attack(
     loc = attacker["current_location_id"]
     if loc is None:
         raise HTTPException(400, "Персонаж не находится в локации")
-    await _validate_location_mob(db, req.mob_character_id, loc)
+    await _validate_location_mob(db, req.mob_character_id, loc, require_mob=True)
     if await get_active_battle_for_character(db, req.character_id):
         raise HTTPException(400, "Персонаж уже в бою")
     await _ensure_not_activity_locked(db, req.character_id)
@@ -1331,6 +1350,56 @@ async def mob_attack(
 
     battle_obj, participant_objs, first_actor_pid, deadline = await _assemble_battle(
         db, [req.character_id, req.mob_character_id], [0, 1], "pve", loc
+    )
+    return BattleCreated(
+        battle_id=battle_obj.id,
+        participants=[p.id for p in participant_objs],
+        next_actor=first_actor_pid,
+        deadline_at=deadline,
+    )
+
+
+@router.post("/npc-attack", response_model=BattleCreated, status_code=201)
+async def npc_attack(
+    req: NpcAttackRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-237 stage 3: attack a non-mob NPC on the location. Requires an «Нападение на НПС» post
+    naming this NPC; the gate is consumed on engage. Battle type stays `pvp_attack` (as the old
+    `POST /battles/` route the UI used), so law / reputation hooks on battle end are unchanged."""
+    attacker = await _get_character_info(db, req.character_id)
+    if not attacker:
+        raise HTTPException(404, "Персонаж не найден")
+    if attacker["user_id"] != current_user.id:
+        raise HTTPException(403, "Используйте своего персонажа")
+    loc = attacker["current_location_id"]
+    if loc is None:
+        raise HTTPException(400, "Персонаж не находится в локации")
+    npc_row = (await db.execute(
+        text("SELECT is_npc, npc_role, current_location_id FROM characters WHERE id = :cid"),
+        {"cid": req.npc_id},
+    )).fetchone()
+    if not npc_row:
+        raise HTTPException(404, "НПС не найден")
+    if not npc_row[0]:
+        raise HTTPException(400, "Это не НПС")
+    if (npc_row[1] or "") == "mob":
+        raise HTTPException(400, NPC_ATTACK_MOB_MESSAGE)
+    if npc_row[2] != loc:
+        raise HTTPException(400, "НПС находится в другой локации")
+    await _ensure_npc_available(db, req.npc_id)
+    if await get_active_battle_for_character(db, req.character_id):
+        raise HTTPException(400, "Персонаж уже в бою")
+    if await get_active_battle_for_character(db, req.npc_id):
+        raise HTTPException(400, "Этот НПС уже в бою")
+    await _ensure_not_activity_locked(db, req.character_id)
+
+    if not await _consume_action_gate(req.character_id, loc, NPC_ATTACK_GATE_TYPE, req.npc_id):
+        raise HTTPException(403, NPC_ATTACK_GATE_MESSAGE)
+
+    battle_obj, participant_objs, first_actor_pid, deadline = await _assemble_battle(
+        db, [req.character_id, req.npc_id], [0, 1], "pvp_attack", loc
     )
     return BattleCreated(
         battle_id=battle_obj.id,
@@ -1430,13 +1499,16 @@ async def party_mob_attack(
 
     # Validate the mob: it must be an NPC on the leader's location.
     mob_row = (await db.execute(
-        text("SELECT current_location_id, is_npc FROM characters WHERE id = :cid"),
+        text("SELECT current_location_id, is_npc, npc_role FROM characters WHERE id = :cid"),
         {"cid": req.mob_character_id},
     )).fetchone()
     if not mob_row:
         raise HTTPException(404, "Моб не найден")
     if not mob_row[1]:
         raise HTTPException(400, "Групповая атака доступна только по мобам")
+    # FEAT-237 stage 3 review: regular NPCs only through `/npc-attack` (see `_validate_location_mob`).
+    if (mob_row[2] or "") != "mob":
+        raise HTTPException(400, NPC_NOT_A_MOB_MESSAGE)
     if mob_row[0] != loc:
         raise HTTPException(400, "Моб находится в другой локации")
     await _ensure_npc_available(db, req.mob_character_id)  # FEAT-198: no dead / knocked-out targets
@@ -1638,21 +1710,7 @@ async def party_pack_attack(
 # the victim; the request waits in Redis until an admin approves it into a battle.
 # ---------------------------------------------------------------------------
 async def _consume_pvp_gate(character_id: int, location_id: int, victim_character_id: int) -> bool:
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(
-                f"{settings.LOCATIONS_SERVICE_URL}/locations/internal/action-gate/consume",
-                json={
-                    "character_id": character_id, "location_id": location_id,
-                    "action_type": "pvp", "target_ref": victim_character_id,
-                },
-                headers=_internal_token_headers(),
-            )
-            if resp.status_code == 200:
-                return bool(resp.json().get("consumed"))
-    except Exception as e:
-        logger.warning(f"pvp gate consume failed: {e}")
-    return False
+    return await _consume_action_gate(character_id, location_id, PVP_GATE_TYPE, victim_character_id)
 
 
 def _rd(v):
@@ -1724,7 +1782,7 @@ async def pvp_forced_request(
     await _ensure_not_activity_locked(db, req.attacker_character_id)
     await _ensure_not_activity_locked(db, req.victim_character_id, subject="Цель")
     if not await _consume_pvp_gate(req.attacker_character_id, loc, req.victim_character_id):
-        raise HTTPException(403, "Нужен PvP-пост с этой целью, чтобы подать заявку на нападение")
+        raise HTTPException(403, PVP_GATE_MESSAGE)
 
     rid = await _pvp_req_create({
         "attacker_character_id": req.attacker_character_id,
@@ -5715,6 +5773,13 @@ async def send_pvp_invitation(
         if loc_row and loc_row[0] == "safe":
             raise HTTPException(400, "Смертельный бой невозможен на безопасной локации")
 
+    # FEAT-237 stage 3: a challenge needs a «Вызов на бой» post naming the target (consumed).
+    if not await _consume_action_gate(
+        req.initiator_character_id, initiator["current_location_id"],
+        DUEL_GATE_TYPE, req.target_character_id,
+    ):
+        raise HTTPException(403, DUEL_GATE_MESSAGE)
+
     # Create invitation
     from datetime import timedelta
     expires_at = datetime.utcnow() + timedelta(hours=PVP_INVITE_EXPIRY_HOURS)
@@ -6095,156 +6160,9 @@ async def cancel_pvp_invitation(
 
 
 # ---------------------------------------------------------------------------
-# PvP: Attack (forced PvP, Task 1.5)
+# PvP: instant attack (`POST /battles/pvp/attack`) was REMOVED in FEAT-237 stage 3 —
+# it bypassed the `pvp` post gate. «Напасть» goes through `POST /battles/pvp/forced-request`.
 # ---------------------------------------------------------------------------
-@router.post("/pvp/attack", response_model=PvpAttackResponse, status_code=201)
-async def pvp_attack(
-    req: PvpAttackRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: UserRead = Depends(get_current_user_via_http),
-):
-    """Force a PvP attack without consent. Not available on safe locations."""
-    # Cannot attack yourself
-    if req.attacker_character_id == req.victim_character_id:
-        raise HTTPException(400, "Нельзя напасть на самого себя")
-
-    # Ownership check
-    attacker = await _get_character_info(db, req.attacker_character_id)
-    if not attacker:
-        raise HTTPException(404, "Персонаж не найден")
-    if attacker["user_id"] != current_user.id:
-        raise HTTPException(403, "Вы должны использовать своего персонажа")
-
-    # Target exists
-    victim = await _get_character_info(db, req.victim_character_id)
-    if not victim:
-        raise HTTPException(404, "Целевой персонаж не найден")
-
-    # Same location
-    if attacker["current_location_id"] != victim["current_location_id"]:
-        raise HTTPException(400, "Персонажи должны находиться в одной локации")
-
-    # Location must not be safe
-    loc_result = await db.execute(
-        text("SELECT marker_type FROM Locations WHERE id = :lid"),
-        {"lid": attacker["current_location_id"]},
-    )
-    loc_row = loc_result.fetchone()
-    if loc_row and loc_row[0] == "safe":
-        raise HTTPException(400, "Нападение невозможно на безопасной локации")
-
-    # Not in battle
-    if await get_active_battle_for_character(db, req.attacker_character_id):
-        raise HTTPException(400, "Персонаж уже в бою")
-    if await get_active_battle_for_character(db, req.victim_character_id):
-        raise HTTPException(400, "Целевой персонаж уже в бою")
-    await _ensure_not_activity_locked(db, req.attacker_character_id)
-    await _ensure_not_activity_locked(db, req.victim_character_id, subject="Цель")
-
-    # FEAT-128 task #17 — best-effort cancel of victim's active gathering session
-    # before creating the battle row. Per spec §3.5.3 "attacker wins the race":
-    # if locations-service is down or slow, log a warning and proceed with battle
-    # creation anyway — the stamina refund miss is recoverable, blocking the
-    # attack is not.
-    _internal_token = os.environ.get("INTERNAL_SERVICE_TOKEN", "")
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            cancel_resp = await client.post(
-                f"{settings.LOCATIONS_SERVICE_URL.rstrip('/')}/locations/internal/cancel-gathering",
-                json={"character_id": req.victim_character_id},
-                headers={"X-Internal-Token": _internal_token} if _internal_token else {},
-            )
-        if cancel_resp.status_code == 200:
-            try:
-                _cancel_data = cancel_resp.json()
-            except Exception:
-                _cancel_data = {}
-            if _cancel_data.get("cancelled"):
-                logger.info(
-                    "Cancelled victim's gathering session before battle "
-                    "(victim=%s, session_id=%s, stamina_refunded=%s)",
-                    req.victim_character_id,
-                    _cancel_data.get("session_id"),
-                    _cancel_data.get("stamina_refunded"),
-                )
-            else:
-                logger.debug(
-                    "No active gathering session to cancel for victim %s (reason=%s)",
-                    req.victim_character_id,
-                    _cancel_data.get("reason"),
-                )
-        else:
-            logger.warning(
-                "cancel-gathering returned HTTP %s for victim %s; proceeding with battle",
-                cancel_resp.status_code,
-                req.victim_character_id,
-            )
-    except Exception as e:
-        logger.warning(
-            "cancel-gathering call to locations-service failed for victim %s: %s; "
-            "proceeding with battle (attacker wins per spec)",
-            req.victim_character_id,
-            e,
-        )
-
-    # Create battle immediately (derive location_id from attacker)
-    attack_location_id = attacker["current_location_id"] if attacker else None
-    battle_obj, participant_objs = await create_battle(
-        db,
-        player_ids=[req.attacker_character_id, req.victim_character_id],
-        teams=[0, 1],
-        battle_type=BattleType.pvp_attack,
-        location_id=attack_location_id,
-    )
-
-    # Initialize Redis state (same pattern as create_battle_endpoint)
-    from datetime import timedelta
-    first_actor_pid = participant_objs[0].id
-    deadline = utc_now() + timedelta(hours=settings.TURN_TIMEOUT_HOURS)
-
-    participants_info = []
-    for p in participant_objs:
-        participants_info.append(
-            await build_participant_info(p.character_id, p.id)
-        )
-
-    participants_payload = [
-        _participant_payload(snap, participant_objs) for snap in participants_info
-    ]
-
-    await save_snapshot(battle_obj.id, participants_info)
-    rds = await get_redis_client()
-    await cache_snapshot(rds, battle_obj.id, participants_info)
-
-    await init_battle_state(
-        battle_id=battle_obj.id,
-        participants_payload=participants_payload,
-        first_actor_participant_id=first_actor_pid,
-        deadline_at=deadline,
-        location_id=attack_location_id,
-    )
-    await rds.zadd(KEY_BATTLE_TURNS.format(id=battle_obj.id), {"0": 1})
-
-    # Notify victim
-    attacker_name = await _get_character_name(db, req.attacker_character_id)
-    await publish_notification(
-        target_user_id=victim["user_id"],
-        message=f"{attacker_name} напал на вас! Бой начинается.",
-        ws_type="pvp_battle_start",
-        ws_data={
-            "battle_id": battle_obj.id,
-            "location_id": attack_location_id,
-            "attacker_name": attacker_name,
-            "battle_type": "pvp_attack",
-        },
-    )
-
-    return PvpAttackResponse(
-        battle_id=battle_obj.id,
-        battle_url=f"/battle/{battle_obj.id}",
-        attacker_character_id=req.attacker_character_id,
-        victim_character_id=req.victim_character_id,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -8188,6 +8106,13 @@ async def invite_to_party(
     )
     if team_count >= settings.BATTLE_MAX_TEAM_SIZE:
         raise HTTPException(400, f"В команде максимум {settings.BATTLE_MAX_TEAM_SIZE} участников")
+
+    # FEAT-237 stage 3 (Q4): inviting into a group-battle lobby is a challenge — the leader needs a
+    # «Вызов на бой» post naming this player (consumed).
+    if not await _consume_action_gate(
+        party.leader_character_id, party.location_id, DUEL_GATE_TYPE, req.character_id,
+    ):
+        raise HTTPException(403, DUEL_GATE_MESSAGE)
 
     db.add(BattlePartyMember(
         party_id=party.id,

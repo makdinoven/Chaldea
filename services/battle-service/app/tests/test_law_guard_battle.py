@@ -456,6 +456,10 @@ class TestAssembleBattlePassesTheTag:
 # ===========================================================================
 
 USER = UserRead(id=10, username="u", role="user", permissions=[])
+# FEAT-237 stage 3: POST /battles/ is admin-only (`battles:manage`); players attack NPCs through
+# the gated POST /battles/npc-attack (covered in test_gated_interactions.py). The NPC availability
+# checks below still guard the admin route.
+ADMIN = UserRead(id=10, username="a", role="admin", permissions=["battles:manage"])
 
 
 def _attack(npc):
@@ -463,7 +467,7 @@ def _attack(npc):
     db = _Chars(chars).db
     with patch("main.get_active_battle_for_character", new_callable=AsyncMock, return_value=None), \
             patch("main._assemble_battle", new_callable=AsyncMock, return_value=_assembled()) as assemble:
-        r = _client(db, USER).post("/battles/", json={
+        r = _client(db, ADMIN).post("/battles/", json={
             "players": [{"character_id": PLAYER, "team": 0}, {"character_id": GUARD, "team": 1}],
             "battle_type": "pvp_attack",
         })

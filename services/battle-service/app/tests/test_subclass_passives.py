@@ -726,11 +726,12 @@ class TestAssembleBattleReachesRedis:
             assert main._participant_payload(old, objs)["passive_key"] is None
 
     def test_every_inline_builder_uses_the_helper(self):
-        """Source guard: the three battle-start sites share one payload helper,
-        so a new state key cannot be forgotten in one of them again."""
+        """Source guard: the battle-start sites share one payload helper,
+        so a new state key cannot be forgotten in one of them again.
+        FEAT-237: the third site (`POST /battles/pvp/attack`) was removed — two remain."""
         with open(os.path.join(APP_DIR, "main.py"), encoding="utf-8") as fh:
             src = fh.read()
-        assert len(re.findall(r"_participant_payload\(snap, participant_objs\)", src)) == 3
+        assert len(re.findall(r"_participant_payload\(snap, participant_objs\)", src)) == 2
         assert src.count('"passive_key": _passive_key_of(participant_info)') == 1
 
 

@@ -1105,7 +1105,8 @@ class TestForcedPvpGate:
         }
         r = self._run(patches, {"attacker_character_id": 5, "victim_character_id": 99})
         assert r.status_code == 403
-        assert "pvp-пост" in r.json()["detail"].lower()
+        # FEAT-237 stage 3: the message names the composer action
+        assert r.json()["detail"] == "Нужен пост с действием «Нападение на игрока» с этим персонажем"
 
 
 # ══════════════════════════════════════════════════════════════════════════════

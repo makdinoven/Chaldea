@@ -131,7 +131,9 @@ class TestEveryAttributesCallCarriesTheHeader:
     needle is the un-prefixed name — it matches both spellings."""
 
     GATED_PATHS = ("active_experience", "passive_experience",
-                   "internal/settle-regen")
+                   "internal/settle-regen",
+                   # FEAT-237 stage 3: the squad-invite gate check
+                   "locations/internal/action-gate")
 
     def test_source_sweep(self):
         app_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

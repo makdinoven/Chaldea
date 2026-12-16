@@ -1913,6 +1913,33 @@ def delete_all_inventory(
 from rabbitmq_publisher import publish_notification_sync
 
 
+TRADE_GATE_TYPE = "trade"
+TRADE_GATE_MESSAGE = "Нужен пост с действием «Обмен» с этим персонажем"
+GATE_CHECK_TIMEOUT_SECONDS = 5.0
+
+
+def _has_action_gate(character_id: int, location_id: int, action_type: str, target_ref: int) -> bool:
+    """FEAT-237 stage 3: does the character hold an OPEN post gate of ``action_type`` naming ``target_ref`` on
+    this location? Checked, not consumed (a trade gate stays valid while the character is on the location).
+    Fails CLOSED: any error / non-200 from locations-service = no gate."""
+    try:
+        resp = httpx.get(
+            f"{settings.LOCATIONS_SERVICE_URL}/locations/internal/action-gate",
+            params={
+                "character_id": character_id, "location_id": location_id,
+                "action_type": action_type, "target_ref": target_ref,
+            },
+            headers=_internal_token_headers(),
+            timeout=GATE_CHECK_TIMEOUT_SECONDS,
+        )
+        if resp.status_code == 200:
+            return bool(resp.json().get("open"))
+        logger.warning("action-gate check returned HTTP %s", resp.status_code)
+    except Exception as e:
+        logger.warning(f"action-gate check failed: {e}")
+    return False
+
+
 @router.post("/trade/propose", response_model=schemas.TradeProposeResponse, status_code=201)
 def trade_propose(
     req: schemas.TradeProposeRequest,
@@ -1952,6 +1979,10 @@ def trade_propose(
     existing = crud.get_active_trade_between(db, req.initiator_character_id, req.target_character_id)
     if existing:
         raise HTTPException(status_code=400, detail="Между этими персонажами уже есть активное предложение обмена")
+
+    # FEAT-237 stage 3: the initiator needs a «Обмен» post naming the target (checked, not consumed).
+    if not _has_action_gate(req.initiator_character_id, init_loc, TRADE_GATE_TYPE, req.target_character_id):
+        raise HTTPException(status_code=403, detail=TRADE_GATE_MESSAGE)
 
     trade = crud.create_trade_offer(db, req.initiator_character_id, req.target_character_id, init_loc)
 

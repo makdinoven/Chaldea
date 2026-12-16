@@ -101,10 +101,9 @@ interface GateRequest extends ModerationItem {
 type TabType = 'deletions' | 'reports' | 'gates';
 
 /**
- * `pvp` exists server-side (`crud.GATED_POST_TYPES`) but is not offered in the
- * post editor, so `GATE_LABEL` has no entry for it. The moderation queue can
- * receive any gate type, so it needs the full table plus a loud fallback for
- * anything added later on the backend alone.
+ * The moderation queue can receive any gate type (`crud.GATED_POST_TYPES`), so
+ * it needs the full table plus a loud fallback for anything added later on the
+ * backend alone. (FEAT-237: `pvp` is now in `GATE_LABEL` too; the override stays harmless.)
  */
 const GATE_REQUEST_LABEL: Record<string, string> = {
   ...GATE_LABEL,
