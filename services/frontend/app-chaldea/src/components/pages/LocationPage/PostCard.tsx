@@ -1,5 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { Post, Player } from './types';
+import type { SkillMark } from './types';
+import { resourceLabel } from './PostActionsPicker/skillChips';
 import PlayerActionsMenu from './PlayerActionsMenu';
 import useNpcAttack from '../../../hooks/useNpcAttack';
 import ArchiveLinkPreview from '../../CommonComponents/ArchiveLinkPreview/ArchiveLinkPreview';
@@ -143,6 +145,28 @@ const NpcPostAttackButton = ({ npcId, npcName, currentCharacterId }: { npcId: nu
       {attacking ? 'Атака...' : 'Напасть'}
     </button>
   );
+};
+
+
+/** FEAT-238: «+20 HP, маны уже на максимуме» — the REAL applied amounts of one character. */
+const appliedText = (rows: SkillMark['applied']): string =>
+  rows
+    .map((r) =>
+      r.amount > 0 ? `+${r.amount} ${resourceLabel(r.resource)}` : `${resourceLabel(r.resource)} уже на максимуме`,
+    )
+    .join(', ');
+
+/** FEAT-238: the effect line of a targeted skill mark (null for a pure RP mark). */
+const skillEffectLine = (mark: SkillMark, authorId: number): string | null => {
+  if (mark.target_character_id === null) return null;
+  const onTarget = mark.applied.filter((a) => a.character_id === mark.target_character_id);
+  const onSelf =
+    mark.target_character_id === authorId ? [] : mark.applied.filter((a) => a.character_id === authorId);
+  const parts: string[] = [];
+  const who = mark.target_name ?? 'цель';
+  parts.push(onTarget.length > 0 ? `→ ${who}: ${appliedText(onTarget)}` : `→ ${who}`);
+  if (onSelf.length > 0) parts.push(`себе: ${appliedText(onSelf)}`);
+  return parts.join('; ');
 };
 
 const PostCard = ({
@@ -498,6 +522,41 @@ const PostCard = ({
                 {(count as number) > 1 ? ` ×${count}` : ''}
                 <span className="text-white/45">· на рассмотрении</span>
               </span>
+            );
+          })}
+        </div>
+      )}
+
+      {/* FEAT-238: skills used in this post — a small card each. */}
+      {(post.skill_marks?.length ?? 0) > 0 && (
+        <div className="flex flex-col sm:flex-row sm:flex-wrap gap-1.5 min-w-0">
+          {(post.skill_marks ?? []).map((m) => {
+            const effect = skillEffectLine(m, post.character_id);
+            return (
+              <div
+                key={`skill-${m.skill_id}`}
+                title="Навык применён в посте"
+                className="flex items-start gap-2 min-w-0 sm:max-w-[360px] px-2.5 py-1.5 rounded-[10px] border border-site-blue/30 bg-site-blue/[0.06]"
+              >
+                {m.image ? (
+                  <img src={m.image} alt="" className="w-7 h-7 rounded-[6px] object-cover shrink-0" />
+                ) : (
+                  <span aria-hidden="true" className="w-7 h-7 shrink-0 inline-flex items-center justify-center">
+                    ✨
+                  </span>
+                )}
+                <div className="flex flex-col min-w-0 text-[11px] leading-snug">
+                  <span className="text-white/90 font-medium break-words">
+                    {m.name} <span className="text-white/45 font-normal">· ур. {m.level}</span>
+                  </span>
+                  {m.perk_names.length > 0 && (
+                    <span className="text-white/40 truncate" title={m.perk_names.join(', ')}>
+                      {m.perk_names.join(', ')}
+                    </span>
+                  )}
+                  {effect && <span className="text-site-blue break-words">{effect}</span>}
+                </div>
+              </div>
             );
           })}
         </div>

@@ -71,7 +71,8 @@ _MODELS = (models.Location, models.LocationNeighbor, models.Post, models.ActionG
            models.Quest, models.QuestSourcePool, models.QuestObjective, models.CharacterQuest,
            models.CharacterQuestProgress, models.QuestEventReceipt, models.QuestPrerequisite,
            models.QuestRewardOption, models.QuestStage, models.CharacterQuestStage, models.DialogueTree,
-           models.DialogueNode, models.DialogueOption)
+           models.DialogueNode, models.DialogueOption,
+           models.CharacterPostCounter, models.PostSkillUse)  # FEAT-238: written posts bump the counter
 
 TEXT_1000 = "ж" * 1000
 

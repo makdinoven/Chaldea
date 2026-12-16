@@ -9,7 +9,12 @@ import { setCharacterLocation, getMe } from '../../../redux/slices/userSlice';
 import { isStaff } from '../../../utils/permissions';
 import { parseServerDate } from '../../../utils/serverDate';
 import { LocationData, NeighborLocation, NpcInLocation, Post } from './types';
-import type { PostQuestOption, PostQuestOptionsResponse } from './types';
+import type {
+  PostQuestOption,
+  PostQuestOptionsResponse,
+  PostSkillOptionsResponse,
+  PostSkillUse,
+} from './types';
 import type { PostGate } from './gateConstants';
 import { TARGETLESS_CHIP_ID, TARGETLESS_CHIP_LABEL } from './gateConstants';
 import LocationHeader from './LocationHeader';
@@ -594,6 +599,34 @@ const LocationPage = () => {
     refetchQuestOptions();
   }, [refetchQuestOptions]);
 
+  // FEAT-238: the character's skills for the «Навыки» section of the composer.
+  const [skillOptions, setSkillOptions] = useState<PostSkillOptionsResponse | null>(null);
+  const [skillOptionsError, setSkillOptionsError] = useState<string | null>(null);
+  const refetchSkillOptions = useCallback(() => {
+    if (!character?.id || !locationId) {
+      setSkillOptions(null);
+      setSkillOptionsError(null);
+      return;
+    }
+    axios
+      .get<PostSkillOptionsResponse>(`${BASE_URL}/locations/${locationId}/post-skill-options`, {
+        params: { character_id: character.id },
+      })
+      .then((r) => {
+        setSkillOptions(r.data ?? null);
+        setSkillOptionsError(null);
+      })
+      .catch((err) => {
+        setSkillOptions(null);
+        const message = apiErrorMessage(err, 'Не удалось загрузить навыки');
+        setSkillOptionsError(message);
+        toast.error(`Не удалось загрузить навыки для поста: ${message}`);
+      });
+  }, [character?.id, locationId]);
+  useEffect(() => {
+    refetchSkillOptions();
+  }, [refetchSkillOptions]);
+
   // --- Post edit (FEAT-159) ---
 
   /**
@@ -697,6 +730,7 @@ const LocationPage = () => {
       content: string,
       gates: { action_type: string; targets: number[] }[] = [],
       questObjectiveIds: number[] = [],
+      skillUses: PostSkillUse[] = [],
     ) => {
       try {
         const { data } = await axios.post<LawArrivalResponse>(
@@ -707,6 +741,7 @@ const LocationPage = () => {
             content,
             gates,
             quest_objective_ids: questObjectiveIds,
+            skill_uses: skillUses,
           },
         );
         // FEAT-198: the guards met the character on arrival — the refreshed
@@ -731,6 +766,7 @@ const LocationPage = () => {
         await fetchLocationData();
         refetchGates();
         refetchQuestOptions();
+        refetchSkillOptions();
       } catch (err) {
         const message =
           axios.isAxiosError(err) && err.response?.data?.detail
@@ -740,11 +776,13 @@ const LocationPage = () => {
         // A quest may have changed stage / expired while the post was written —
         // refresh the chips so the next attempt offers only what is still valid.
         if (questObjectiveIds.length > 0) refetchQuestOptions();
+        // FEAT-238: mana / cooldown / targets may have changed — refresh the skill chips.
+        if (skillUses.length > 0) refetchSkillOptions();
         // Rethrow so PostCreateForm can tell failure from success and keep the text.
         throw err;
       }
     },
-    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions]
+    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions, refetchSkillOptions]
   );
 
   // --- NPC post submit (admin only) ---
@@ -1345,6 +1383,12 @@ const LocationPage = () => {
                   questOptions={questOptions}
                   questOptionsError={questOptionsError}
                   onRetryQuestOptions={refetchQuestOptions}
+                  skillOptions={skillOptions?.skills ?? []}
+                  skillTargets={skillOptions?.targets ?? []}
+                  currentMana={skillOptions?.current_mana ?? null}
+                  currentEnergy={skillOptions?.current_energy ?? null}
+                  skillOptionsError={skillOptionsError}
+                  onRetrySkillOptions={refetchSkillOptions}
                   disabled={
                     (actionsLocked && !jailPostingAllowed) ||
                     (!isCharacterHere && !isNeighborLocation && !userIsStaff)

@@ -686,6 +686,12 @@ async def resolve_character_skill(
     if not cs:
         raise HTTPException(status_code=409, detail="У персонажа нет этого навыка")
     cs_full = await _load_character_skill_full(db, cs.id)
+    return _resolve_from(skill_dict, cs_full, character_id)
+
+
+def _resolve_from(skill_dict: dict, cs_full: models.CharacterSkill, character_id: int) -> dict:
+    """Pure part of the resolver: base + Σ delta of the selected perks."""
+    skill_id = skill_dict["id"]
     selected_ids = [csp.skill_perk_id for csp in (cs_full.selected_perks or [])]
 
     perks_by_id = {p["id"]: p for p in skill_dict["perks"]}
@@ -732,6 +738,29 @@ async def resolve_character_skill(
         "damage_entries": damage_entries,
         "effects": effects,
     }
+
+
+async def resolve_owned_skills(db: AsyncSession, character_id: int) -> list[dict]:
+    """FEAT-238: every owned skill of a character, resolved exactly like
+    ``resolve_character_skill`` (same numbers battle uses), plus the card data
+    (name, image, selected perk names). Ordered by skill name. Empty list for a
+    character without skills / an unknown character."""
+    owned = await list_character_skills_for_character(db, character_id)
+    out: list[dict] = []
+    for cs in owned:
+        skill_dict = await get_skill_with_perks(db, cs.skill_id)
+        if not skill_dict:
+            continue
+        resolved = _resolve_from(skill_dict, cs, character_id)
+        perk_names = {p["id"]: p["name"] for p in skill_dict["perks"]}
+        resolved["name"] = skill_dict["name"]
+        resolved["skill_image"] = skill_dict["skill_image"]
+        resolved["perk_names"] = [
+            perk_names[pid] for pid in resolved["selected_perk_ids"] if pid in perk_names
+        ]
+        out.append(resolved)
+    out.sort(key=lambda r: ((r["name"] or "").lower(), r["skill_id"]))
+    return out
 
 
 # ====================================================================

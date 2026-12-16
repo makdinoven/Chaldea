@@ -67,6 +67,8 @@ export interface Post {
    * publication). Read-only — the selection cannot change after publishing.
    */
   quest_marks?: QuestMark[];
+  /** FEAT-238: skills used in this post (snapshot at publication; read-only). */
+  skill_marks?: SkillMark[];
   /**
    * FEAT-159: set when the post's text was edited after publication.
    * `null` / absent for an untouched post. ISO timestamp from the server.
@@ -239,4 +241,68 @@ export interface QuestMark {
 
 export interface PostQuestOptionsResponse {
   options: PostQuestOption[];
+}
+
+/** FEAT-238: a peaceful amount of a skill (`resource`: hp | mana | energy | stamina). */
+export interface SkillResourceAmount {
+  resource: string;
+  amount: number;
+}
+
+/** FEAT-238: how a skill may be aimed in a post. */
+export type SkillTargeting = 'none' | 'self' | 'any';
+
+/** FEAT-238: one skill of the «Навыки» section — `GET /locations/{id}/post-skill-options`. */
+export interface PostSkillOption {
+  skill_id: number;
+  name: string;
+  skill_image: string | null;
+  skill_type: string | null;
+  level: number;
+  perk_names: string[];
+  cost_mana: number;
+  cost_energy: number;
+  cooldown: number;
+  /** Posts of the character left before the skill is usable again. */
+  cooldown_remaining: number;
+  /** «ещё 2 поста» | «не хватает маны» | «не хватает энергии» | null. */
+  unavailable_reason: string | null;
+  targeting: SkillTargeting;
+  peaceful: { self: SkillResourceAmount[]; target: SkillResourceAmount[] };
+}
+
+/** FEAT-238: a possible target of a peaceful skill (self first). */
+export interface PostSkillTarget {
+  character_id: number;
+  name: string;
+  avatar: string | null;
+  is_self: boolean;
+  /** «Нельзя со своим персонажем» | «В бою» | «Без сознания» | null. */
+  disabled_reason: string | null;
+}
+
+export interface PostSkillOptionsResponse {
+  current_mana: number;
+  current_energy: number;
+  skills: PostSkillOption[];
+  targets: PostSkillTarget[];
+}
+
+/** FEAT-238: a skill chosen in the composer (wire shape of `skill_uses`). */
+export interface PostSkillUse {
+  skill_id: number;
+  target_character_id: number | null;
+}
+
+/** FEAT-238: a skill used in a post (`PostResponse.skill_marks`). */
+export interface SkillMark {
+  skill_id: number;
+  name: string;
+  image: string | null;
+  level: number;
+  perk_names: string[];
+  target_character_id: number | null;
+  target_name: string | null;
+  /** REAL applied amounts (0 = already at max). */
+  applied: { character_id: number; resource: string; amount: number }[];
 }

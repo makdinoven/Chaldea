@@ -169,7 +169,7 @@ def movement_stubs(monkeypatch):
     post.character_id = CHARACTER_ID
     post.location_id = DESTINATION
 
-    async def _create_post(session, post_in):
+    async def _create_post(session, post_in, **_kwargs):
         return post
 
     async def _favorites(session, location_id):

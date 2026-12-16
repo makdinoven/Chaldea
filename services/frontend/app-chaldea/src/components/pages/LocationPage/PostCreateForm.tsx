@@ -10,11 +10,12 @@ import { usePostDraft } from '../../../hooks/usePostDraft';
 import { htmlToSpellText, replaceWordInHtml } from '../../../api/spellcheck';
 import { useAppSelector } from '../../../redux/store';
 import { NpcInLocation } from './types';
-import type { PostQuestOption } from './types';
+import type { PostQuestOption, PostSkillOption, PostSkillTarget, PostSkillUse } from './types';
 import ConfirmDialog from './ConfirmDialog';
 import DraftsPanel from './DraftsPanel';
 import PostActionsPicker from './PostActionsPicker/PostActionsPicker';
 import { questIntentBlocker, questIntentUnmet } from './PostActionsPicker/questChips';
+import { skillSumBlocker } from './PostActionsPicker/skillChips';
 import {
   MIN_POST_LENGTH,
   GATE_ORDER,
@@ -24,6 +25,8 @@ import {
   TARGETLESS_GATES,
   TARGETLESS_CHIP_ID,
   toWireGate,
+  POST_SKILLS_MAX,
+  SKILL_GATE_COST,
 } from './gateConstants';
 // FEAT-159 (T5a): the gate cost table, labels, styles and `stripHtmlTags` moved
 // to `gateConstants.ts` so `PostEditModal` shares one counter with this form.
@@ -32,7 +35,12 @@ export type { GateOption, GateOptions, PostGate } from './gateConstants';
 import type { GateOptions, PostGate } from './gateConstants';
 
 interface PostCreateFormProps {
-  onSubmit: (content: string, gates?: PostGate[], questObjectiveIds?: number[]) => Promise<void>;
+  onSubmit: (
+    content: string,
+    gates?: PostGate[],
+    questObjectiveIds?: number[],
+    skillUses?: PostSkillUse[],
+  ) => Promise<void>;
   onSubmitAsNpc?: (npcId: number, content: string) => Promise<void>;
   disabled?: boolean;
   isStaff?: boolean;
@@ -46,6 +54,15 @@ interface PostCreateFormProps {
   /** FEAT-237: the options failed to load — shown inline in the «Задания» section. */
   questOptionsError?: string | null;
   onRetryQuestOptions?: () => void;
+  /** FEAT-238: the character's skills for the «Навыки» section (with why unavailable). */
+  skillOptions?: PostSkillOption[];
+  /** FEAT-238: possible targets of peaceful skills on this location. */
+  skillTargets?: PostSkillTarget[];
+  /** FEAT-238: current mana / energy (null = unknown — no client-side sum check). */
+  currentMana?: number | null;
+  currentEnergy?: number | null;
+  skillOptionsError?: string | null;
+  onRetrySkillOptions?: () => void;
 }
 
 /** «Черновик сохранён · 14:30» — time only, the draft is always recent. */
@@ -66,6 +83,12 @@ const PostCreateForm = ({
   questOptions = [],
   questOptionsError = null,
   onRetryQuestOptions,
+  skillOptions = [],
+  skillTargets = [],
+  currentMana = null,
+  currentEnergy = null,
+  skillOptionsError = null,
+  onRetrySkillOptions,
 }: PostCreateFormProps) => {
   const [content, setContent] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -77,6 +100,8 @@ const PostCreateForm = ({
   const [selectedGates, setSelectedGates] = useState<Record<string, number[]>>({});
   // FEAT-237: quest objectives this post claims (strict — unselected ones do not advance).
   const [selectedQuestIds, setSelectedQuestIds] = useState<number[]>([]);
+  // FEAT-238: skills used in this post (each once), with an optional peaceful target.
+  const [selectedSkills, setSelectedSkills] = useState<PostSkillUse[]>([]);
   // FEAT-156: «Отмена» must not silently destroy a written post.
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   // FEAT-156 (T13): «Пост» / «Черновики» switch and the draft-related dialogs.
@@ -173,10 +198,13 @@ const PostCreateForm = ({
     .map((t) => toWireGate(t, selectedGates[t]));
   // Only chips still offered count — a refetch may have dropped an objective.
   const selectedQuests = questOptions.filter((o) => selectedQuestIds.includes(o.objective_id));
-  const requiredSymbols = requiredSymbolsForPost(
-    activeGates,
-    selectedQuests.map((o) => o.min_chars),
-  );
+  // Only skills still offered count — a refetch may have dropped one.
+  const activeSkills = selectedSkills.filter((u) => skillOptions.some((o) => o.skill_id === u.skill_id));
+  const requiredSymbols = requiredSymbolsForPost(activeGates, [
+    ...selectedQuests.map((o) => o.min_chars),
+    ...activeSkills.map(() => SKILL_GATE_COST),
+  ]);
+  const skillSumHint = skillSumBlocker(activeSkills, skillOptions, currentMana, currentEnergy);
   const meetsMinLength = charCount >= requiredSymbols;
   const xpPreview = charCount >= MIN_POST_LENGTH ? Math.round(charCount / 100) : 0;
   const progressPct = Math.min(100, Math.round((charCount / requiredSymbols) * 100));
@@ -196,6 +224,38 @@ const PostCreateForm = ({
       return next.length === prev.length ? prev : next;
     });
   }, [questOptions]);
+
+  // FEAT-238: drop skills no longer offered; a target that left the location falls back to «Без цели».
+  useEffect(() => {
+    setSelectedSkills((prev) => {
+      const next = prev
+        .filter((u) => skillOptions.some((o) => o.skill_id === u.skill_id))
+        .map((u) =>
+          u.target_character_id !== null &&
+          !skillTargets.some((t) => t.character_id === u.target_character_id && t.disabled_reason === null)
+            ? { ...u, target_character_id: null }
+            : u,
+        );
+      const same =
+        next.length === prev.length &&
+        next.every((u, i) => u.target_character_id === prev[i].target_character_id);
+      return same ? prev : next;
+    });
+  }, [skillOptions, skillTargets]);
+
+  const toggleSkill = (opt: PostSkillOption) => {
+    setSelectedSkills((prev) => {
+      if (prev.some((u) => u.skill_id === opt.skill_id)) return prev.filter((u) => u.skill_id !== opt.skill_id);
+      if (opt.unavailable_reason !== null || prev.length >= POST_SKILLS_MAX) return prev;
+      return [...prev, { skill_id: opt.skill_id, target_character_id: null }];
+    });
+  };
+
+  const setSkillTarget = (skillId: number, targetId: number | null) => {
+    setSelectedSkills((prev) =>
+      prev.map((u) => (u.skill_id === skillId ? { ...u, target_character_id: targetId } : u)),
+    );
+  };
 
   /**
    * FEAT-237: toggle a quest chip. Selecting a chip whose objective requires an
@@ -277,9 +337,14 @@ const PostCreateForm = ({
       return;
     }
 
+    if (skillSumHint) {
+      toast.error(skillSumHint);
+      return;
+    }
+
     setSubmitting(true);
     try {
-      await onSubmit(content, activeGates, selectedQuests.map((o) => o.objective_id));
+      await onSubmit(content, activeGates, selectedQuests.map((o) => o.objective_id), activeSkills);
       // Reset only after a genuine success — see the catch below.
       // The server archives the live draft inside `move_and_post`; `markSent`
       // only drops the local mirror and the pending autosave.
@@ -289,6 +354,7 @@ const PostCreateForm = ({
       setIsEditorOpen(false);
       setSelectedGates({});
       setSelectedQuestIds([]);
+      setSelectedSkills([]);
       setActiveTab('post');
     } catch {
       // The parent already showed the error toast. Keep the text and keep the
@@ -338,6 +404,7 @@ const PostCreateForm = ({
     setSelectedNpcId(null);
     setSelectedGates({});
     setSelectedQuestIds([]);
+    setSelectedSkills([]);
     setActiveTab('post');
     spellCheck.reset();
     // «Очистить поле» retires the text instead of destroying it (3.13): the
@@ -450,7 +517,7 @@ const PostCreateForm = ({
 
   const isSubmitDisabled = npcMode
     ? submitting || isContentEmpty(content) || !selectedNpcId
-    : submitting || isContentEmpty(content) || !meetsMinLength;
+    : submitting || isContentEmpty(content) || !meetsMinLength || skillSumHint !== null;
 
   // Author shown in the expanded header — the NPC in staff NPC-mode,
   // otherwise the player's character.
@@ -583,6 +650,14 @@ const PostCreateForm = ({
                 onToggleQuest={toggleQuest}
                 questOptionsError={questOptionsError}
                 onRetryQuestOptions={onRetryQuestOptions}
+                skillOptions={skillOptions}
+                skillTargets={skillTargets}
+                selectedSkills={activeSkills}
+                onToggleSkill={toggleSkill}
+                onSetSkillTarget={setSkillTarget}
+                skillOptionsError={skillOptionsError}
+                onRetrySkillOptions={onRetrySkillOptions}
+                skillSumHint={skillSumHint}
                 requiredSymbols={requiredSymbols}
                 disabled={submitting}
               />

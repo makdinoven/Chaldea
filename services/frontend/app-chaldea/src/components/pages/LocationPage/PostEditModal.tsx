@@ -276,6 +276,7 @@ const PostEditModal = ({
           onToggleGate={toggleGateTarget}
           lockedGates={lockedGates}
           lockedQuestMarks={post.quest_marks ?? []}
+          lockedSkillMarks={post.skill_marks ?? []}
           requiredSymbols={requiredSymbols}
           disabled={saving}
           selectedGateNote="Появится после одобрения администратором"
@@ -288,9 +289,12 @@ const PostEditModal = ({
           }
           footerNote={
             <>
-              {(lockedEntries.length > 0 || pendingEntries.length > 0 || (post.quest_marks?.length ?? 0) > 0) && (
+              {(lockedEntries.length > 0 ||
+                pendingEntries.length > 0 ||
+                (post.quest_marks?.length ?? 0) > 0 ||
+                (post.skill_marks?.length ?? 0) > 0) && (
                 <span className="text-white/35 text-[11px] break-words">
-                  Объявленные намерения и задания нельзя изменить или снять при редактировании;
+                  Объявленные намерения, задания и навыки нельзя изменить или снять при редактировании;
                   намерения по-прежнему оплачиваются длиной текста.
                 </span>
               )}

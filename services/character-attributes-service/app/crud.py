@@ -890,3 +890,93 @@ def revoke_perk(db: Session, character_id: int, perk_id: int):
     db.delete(cp)
     db.commit()
     return True, perk
+
+# ---------------------------------------------------------------------------
+# FEAT-238: skill cast from a post — spend mana/energy + peaceful restores
+# ---------------------------------------------------------------------------
+# resource key in the request -> column suffix on character_attributes
+SKILL_CAST_COLUMN = {"hp": "health", "mana": "mana", "energy": "energy", "stamina": "stamina"}
+
+
+class SkillCastError(Exception):
+    """Business refusal of a skill cast (status + Russian detail)."""
+
+    def __init__(self, status_code: int, detail: str, expired=None):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+        self.expired = list(expired or [])
+
+
+def apply_skill_cast(db: Session, payload: "schemas.SkillCastRequest"):
+    """One transaction: lock every involved row in ascending character_id order
+    (deadlock-safe), settle regen, check the caster's mana/energy and the
+    targets' consciousness, then spend and apply the restores clamped at max.
+
+    On a refusal the settle results are still committed (like consume_stamina)
+    and SkillCastError is raised. Returns (response dict, ids whose satiety
+    expired) — the caller reconciles perks for those after the commit.
+    """
+    ids = sorted({payload.caster_id} | {r.character_id for r in payload.restores})
+    rows = {}
+    expired = []
+    try:
+        for cid in ids:
+            attr = regen.lock_attributes(db, cid)
+            if attr is not None:
+                rows[cid] = attr
+                if regen.settle_regen(db, attr):
+                    expired.append(cid)
+    except Exception:
+        db.rollback()
+        raise
+
+    def _refuse(status_code: int, detail: str):
+        db.commit()  # keep the settle results
+        raise SkillCastError(status_code, detail, expired)
+
+    caster = rows.get(payload.caster_id)
+    if caster is None:
+        _refuse(404, "Атрибуты персонажа не найдены")
+    mana_before = int(caster.current_mana or 0)
+    energy_before = int(caster.current_energy or 0)
+    if mana_before < payload.cost_mana:
+        _refuse(400, f"Не хватает маны: нужно {payload.cost_mana}, есть {mana_before}")
+    if energy_before < payload.cost_energy:
+        _refuse(400, f"Не хватает энергии: нужно {payload.cost_energy}, есть {energy_before}")
+    for r in payload.restores:
+        target = rows.get(r.character_id)
+        if target is None:
+            _refuse(404, "Атрибуты персонажа не найдены")
+        if int(target.current_health or 0) <= 0:
+            _refuse(409, "Цель без сознания — навык на неё не подействует")
+
+    caster.current_mana = mana_before - payload.cost_mana
+    caster.current_energy = energy_before - payload.cost_energy
+    # "after" = right after the spend (the caster's own restores come next).
+    mana_after, energy_after = int(caster.current_mana), int(caster.current_energy)
+
+    applied = []
+    for r in payload.restores:
+        target = rows[r.character_id]
+        col = SKILL_CAST_COLUMN[r.resource]
+        current = int(getattr(target, f"current_{col}") or 0)
+        maximum = int(getattr(target, f"max_{col}") or 0)
+        new_value = max(current, min(maximum, current + r.amount))
+        setattr(target, f"current_{col}", new_value)
+        applied.append({
+            "character_id": r.character_id,
+            "resource": r.resource,
+            "requested": r.amount,
+            "applied": new_value - current,
+        })
+    db.commit()
+    return {
+        "caster": {
+            "mana_before": mana_before,
+            "mana_after": mana_after,
+            "energy_before": energy_before,
+            "energy_after": energy_after,
+        },
+        "applied": applied,
+    }, expired

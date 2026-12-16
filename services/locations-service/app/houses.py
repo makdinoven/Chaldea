@@ -86,6 +86,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import crud
 import models
+import post_skills  # FEAT-238
 import reputation_read
 import schemas
 from auth_http import UserRead, get_current_user_via_http, require_permission
@@ -1831,6 +1832,8 @@ async def create_post(
 
     post = models.HousePost(room_id=room_id, character_id=body.character_id, content=content)
     db.add(post)
+    # FEAT-238 (D3): a house post is a written post — it advances the skill cooldown clock (same commit).
+    await post_skills.bump_post_counter(db, body.character_id)
     await db.commit()
     await db.refresh(post)
 

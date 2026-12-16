@@ -441,3 +441,48 @@ class StormDamageApplied(BaseModel):
 class StormDamageResponse(BaseModel):
     applied: List[StormDamageApplied]
     missing: List[int]
+
+
+# ---------------------------------------------------------------------------
+# FEAT-238: skill cast from a post (internal, caller = locations-service)
+# ---------------------------------------------------------------------------
+SKILL_CAST_RESOURCES = ("hp", "mana", "energy", "stamina")
+SKILL_CAST_MAX_RESTORES = 40
+
+
+class SkillCastRestore(BaseModel):
+    character_id: int = Field(..., ge=1)
+    resource: str
+    amount: int = Field(..., gt=0, le=1000000)
+
+    @validator("resource")
+    def _known_resource(cls, value):
+        if value not in SKILL_CAST_RESOURCES:
+            raise ValueError("Недопустимый ресурс")
+        return value
+
+
+class SkillCastRequest(BaseModel):
+    caster_id: int = Field(..., ge=1)
+    cost_mana: int = Field(0, ge=0, le=100000)
+    cost_energy: int = Field(0, ge=0, le=100000)
+    restores: conlist(SkillCastRestore, max_items=SKILL_CAST_MAX_RESTORES) = []
+
+
+class SkillCastCaster(BaseModel):
+    mana_before: int
+    mana_after: int
+    energy_before: int
+    energy_after: int
+
+
+class SkillCastApplied(BaseModel):
+    character_id: int
+    resource: str
+    requested: int
+    applied: int
+
+
+class SkillCastResponse(BaseModel):
+    caster: SkillCastCaster
+    applied: List[SkillCastApplied]

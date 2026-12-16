@@ -247,6 +247,44 @@ class ActionGate(Base):
     )
 
 
+class CharacterPostCounter(Base):
+    """FEAT-238: how many WRITTEN posts a character has published (location + house posts; auto-posts do not
+    count). Monotonic — the clock of the skill cooldown («N постов персонажа»)."""
+    __tablename__ = "character_post_counters"
+
+    character_id = Column(Integer, primary_key=True, autoincrement=False)
+    post_seq = Column(Integer, nullable=False, server_default=text("0"), default=0)
+    updated_at = Column(TIMESTAMP, nullable=False, server_default=func.now())
+
+
+class PostSkillUse(Base):
+    """FEAT-238: a skill used in a post (the «Навык» gate) — cooldown anchor + snapshot of the card + the
+    peaceful effect really applied. No FKs (posts are hard-deleted; rows stay for cooldown / audit)."""
+    __tablename__ = "post_skill_uses"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    post_id = Column(Integer, nullable=False)
+    character_id = Column(Integer, nullable=False)
+    skill_id = Column(Integer, nullable=False)
+    post_seq = Column(Integer, nullable=False)            # the author's counter value OF THIS post
+    cooldown = Column(Integer, nullable=False, default=0)  # resolved cooldown at use time
+    skill_name = Column(String(100), nullable=False)
+    skill_image = Column(Text, nullable=True)
+    skill_level = Column(Integer, nullable=False, default=0)
+    perk_names = Column(JSON, nullable=True)
+    cost_mana = Column(Integer, nullable=False, default=0)
+    cost_energy = Column(Integer, nullable=False, default=0)
+    target_character_id = Column(Integer, nullable=True)
+    target_name = Column(String(255), nullable=True)
+    applied = Column(JSON, nullable=True)                  # [{character_id, resource, amount}]
+    created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint('post_id', 'skill_id', name='uq_psu_post_skill'),
+        Index('ix_psu_char_skill_seq', 'character_id', 'skill_id', 'post_seq'),
+    )
+
+
 class PostQuestObjective(Base):
     """FEAT-237: a quest objective (``rp_post``) a post was written for — chosen by the author at publication,
     immutable afterwards. Audit + the feed's ``quest_marks``; ``UNIQUE(post_id, objective_id)`` = one post counts

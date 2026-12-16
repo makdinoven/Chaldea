@@ -461,6 +461,24 @@ async def get_character_subclass_internal(
 
 
 # -----------------------------------------------------------
+# 6a-quater) (FEAT-238) Internal: every owned skill of a character, resolved.
+# Registered BEFORE "/{skill_id}". Caller: locations-service (skill gate in posts).
+# -----------------------------------------------------------
+@router.get(
+    "/internal/characters/{character_id}/resolved-skills",
+    response_model=List[schemas.OwnedResolvedSkill],
+)
+async def get_character_resolved_skills_internal(
+    character_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+):
+    if character_id <= 0:
+        return []
+    return await crud.resolve_owned_skills(db, character_id)
+
+
+# -----------------------------------------------------------
 # 6a-bis) (FEAT-154) Public: bulk skill resolve
 # Registered BEFORE "/{skill_id}" so "bulk" is not parsed as a skill id.
 # -----------------------------------------------------------

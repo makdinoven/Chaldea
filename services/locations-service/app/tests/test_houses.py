@@ -63,7 +63,8 @@ TABLES = [models.Region, models.District, models.Location, models.HousePlot, mod
           models.HouseBuildCost, models.HouseBuildCostItem, models.HouseFurniture, models.HouseSettings,
           models.GameTimeConfig, models.HousePlotLayer, models.HousePlotCell, models.HouseLayerUnlock,
           models.HouseCellUnlock, models.HouseGardenBed, models.HouseBathUse, models.HouseBuff,
-          models.HouseShrineUse, models.HouseGuest, models.HouseVoucher]
+          models.HouseShrineUse, models.HouseGuest, models.HouseVoucher,
+          models.CharacterPostCounter]  # FEAT-238: a house post advances the skill cooldown clock
 
 
 @pytest.fixture()
@@ -344,6 +345,8 @@ def test_owner_posts_in_the_house_location_and_gets_experience(api):
     room = api.get(f"/rooms/{rooms['hall']}").json()
     assert [p["id"] for p in room["posts"]] == [r.json()["id"]] and [w["id"] for w in room["writers"]] == [10]
     assert room["writers"][0]["in_room"] is True and [c["id"] for c in room["present"]] == [10]
+    # FEAT-238 (D3): a house post is a written post — the author's post counter advanced (the short one did not)
+    assert api.sql("SELECT post_seq FROM character_post_counters WHERE character_id = 10") == [(1,)]
 
 
 def test_writing_needs_access_and_presence(api):

@@ -397,6 +397,78 @@ class GateSpec(BaseModel):
     targets: List[int] = []
 
 
+# FEAT-238: the «Навык» gate — max skills per post (each skill once)
+POST_SKILLS_MAX = 10
+
+
+class PostSkillUseIn(BaseModel):
+    """FEAT-238: one skill used in a post; ``target_character_id`` only for peaceful effects (None = RP mark)."""
+    skill_id: conint(gt=0)
+    target_character_id: Optional[conint(gt=0)] = None
+
+
+class SkillMarkApplied(BaseModel):
+    character_id: int
+    resource: str
+    amount: int
+
+
+class SkillMark(BaseModel):
+    """FEAT-238: a skill used in a post (card on the post; snapshot at publication)."""
+    skill_id: int
+    name: str
+    image: Optional[str] = None
+    level: int = 0
+    perk_names: List[str] = []
+    target_character_id: Optional[int] = None
+    target_name: Optional[str] = None
+    applied: List[SkillMarkApplied] = []
+
+
+class PostSkillPeacefulAmount(BaseModel):
+    resource: str
+    amount: int
+
+
+class PostSkillPeaceful(BaseModel):
+    self_: List[PostSkillPeacefulAmount] = Field([], alias="self")
+    target: List[PostSkillPeacefulAmount] = []
+
+    class Config:
+        allow_population_by_field_name = True
+
+
+class PostSkillOption(BaseModel):
+    skill_id: int
+    name: str
+    skill_image: Optional[str] = None
+    skill_type: Optional[str] = None
+    level: int = 0
+    perk_names: List[str] = []
+    cost_mana: int = 0
+    cost_energy: int = 0
+    cooldown: int = 0
+    cooldown_remaining: int = 0
+    unavailable_reason: Optional[str] = None
+    targeting: str = "none"
+    peaceful: PostSkillPeaceful = PostSkillPeaceful()
+
+
+class PostSkillTarget(BaseModel):
+    character_id: int
+    name: str
+    avatar: Optional[str] = None
+    is_self: bool = False
+    disabled_reason: Optional[str] = None
+
+
+class PostSkillOptionsResponse(BaseModel):
+    current_mana: int = 0
+    current_energy: int = 0
+    skills: List[PostSkillOption] = []
+    targets: List[PostSkillTarget] = []
+
+
 class PostCreate(BaseModel):
     character_id: int
     location_id: int
@@ -408,6 +480,8 @@ class PostCreate(BaseModel):
     targets: List[int] = []
     # FEAT-237: the author's `rp_post` quest objectives this post is written for (strict: only these advance).
     quest_objective_ids: conlist(conint(gt=0), max_items=POST_QUEST_OBJECTIVES_MAX) = []
+    # FEAT-238: skills used in this post (each once; resolved / priced server-side)
+    skill_uses: conlist(PostSkillUseIn, max_items=POST_SKILLS_MAX) = []
 
 
 class QuestMark(BaseModel):
@@ -451,8 +525,10 @@ class PostResponse(BaseModel):
     law_slipped: Optional[bool] = None
     # FEAT-237: quest objectives this post was written for
     quest_marks: List[QuestMark] = []
+    # FEAT-238: skills used in this post
+    skill_marks: List[SkillMark] = []
 
-    @validator("quest_marks", pre=True)
+    @validator("quest_marks", "skill_marks", pre=True)
     def _quest_marks_list(cls, value):
         # an ORM `Post` has no such attribute — whatever orm_mode reads that is not a list means «none»
         return value if isinstance(value, list) else []
@@ -790,6 +866,8 @@ class ClientPost(BaseModel):
     pending_gates: dict = {}
     # FEAT-237: quest objectives this post was written for ([{quest_title, objective_id}])
     quest_marks: List[QuestMark] = []
+    # FEAT-238: skills used in this post ([SkillMark])
+    skill_marks: List[SkillMark] = []
     # FEAT-159: the «изменено» marker. None on posts that were never edited.
     edited_at: Optional[datetime] = None
     # Derived in crud.get_post_details by comparing posts.edited_by_user_id with
@@ -888,6 +966,8 @@ class MovementPostRequest(BaseModel):
     targets: List[int] = []
     # FEAT-237: same as PostCreate (objectives of the DESTINATION location)
     quest_objective_ids: conlist(conint(gt=0), max_items=POST_QUEST_OBJECTIVES_MAX) = []
+    # FEAT-238: same as PostCreate (targets on the DESTINATION location)
+    skill_uses: conlist(PostSkillUseIn, max_items=POST_SKILLS_MAX) = []
 
 class QuickMoveRequest(BaseModel):
     character_id: int

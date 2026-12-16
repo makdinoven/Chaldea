@@ -196,6 +196,21 @@ class ResolvedSkillRead(BaseModel):
     effects: List[EffectEntryRead] = []
 
 
+class OwnedResolvedSkill(BaseModel):
+    """FEAT-238: one owned skill of a character, resolved (internal bulk)."""
+    skill_id: int
+    name: str
+    skill_image: Optional[str] = None
+    skill_type: str
+    level: int = 0
+    selected_perk_ids: List[int] = []
+    perk_names: List[str] = []
+    cost_mana: int = 0
+    cost_energy: int = 0
+    cooldown: int = 0
+    effects: List[EffectEntryRead] = []
+
+
 # ----------------------------------------------------
 # CharacterSkill schemas (new flat shape)
 # ----------------------------------------------------

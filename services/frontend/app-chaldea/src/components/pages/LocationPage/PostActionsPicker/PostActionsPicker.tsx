@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, X } from 'react-feather';
-import type { PostQuestOption, QuestMark } from '../types';
+import type {
+  PostQuestOption,
+  PostSkillOption,
+  PostSkillTarget,
+  PostSkillUse,
+  QuestMark,
+  SkillMark,
+} from '../types';
 import {
   DEFAULT_GATE_COST,
   FALLBACK_GATE_STYLE,
@@ -9,6 +16,8 @@ import {
   GATE_ORDER,
   GATE_SEARCH_THRESHOLD,
   GATE_STYLE,
+  POST_SKILLS_MAX,
+  SKILL_GATE_COST,
   TARGETLESS_CHIP_LABEL,
   TARGETLESS_GATES,
   type GateOptions,
@@ -20,6 +29,7 @@ import {
   questIntentHint,
   questIntentUnmet,
 } from './questChips';
+import { skillChipLabel, skillCostText, skillEffectHint, targetsForSkill } from './skillChips';
 
 /** A gate the edited post already owns (or has requested) — shown, never removable. */
 export interface LockedGate {
@@ -47,6 +57,19 @@ export interface PostActionsPickerProps {
   lockedGates?: LockedGate[];
   /** Edit mode: quest objectives chosen at publication — read-only chips (decision В1). */
   lockedQuestMarks?: QuestMark[];
+  /** FEAT-238, create mode only. Omitted (edit mode) → no «Навыки» section. */
+  skillOptions?: PostSkillOption[];
+  /** FEAT-238: possible targets of peaceful skills on this location (self first). */
+  skillTargets?: PostSkillTarget[];
+  selectedSkills?: PostSkillUse[];
+  onToggleSkill?: (opt: PostSkillOption) => void;
+  onSetSkillTarget?: (skillId: number, targetId: number | null) => void;
+  skillOptionsError?: string | null;
+  onRetrySkillOptions?: () => void;
+  /** FEAT-238: why the selected skills together cannot be paid (shown in red). */
+  skillSumHint?: string | null;
+  /** FEAT-238, edit mode: skills used at publication — read-only chips. */
+  lockedSkillMarks?: SkillMark[];
   /** Total minimum the server will demand — shown in the summary line. */
   requiredSymbols: number;
   /** Blocks every toggle (e.g. while saving). */
@@ -93,6 +116,15 @@ const PostActionsPicker = ({
   onRetryQuestOptions,
   lockedGates = [],
   lockedQuestMarks = [],
+  skillOptions,
+  skillTargets = [],
+  selectedSkills = [],
+  onToggleSkill,
+  onSetSkillTarget,
+  skillOptionsError = null,
+  onRetrySkillOptions,
+  skillSumHint = null,
+  lockedSkillMarks = [],
   requiredSymbols,
   disabled = false,
   panelNote,
@@ -113,7 +145,10 @@ const PostActionsPicker = ({
   const questMode = onToggleQuest !== undefined;
   const quests = questOptions ?? [];
   const hasQuestSection = questMode && (quests.length > 0 || questOptionsError !== null);
-  const canPick = types.length > 0 || hasQuestSection;
+  const skillMode = onToggleSkill !== undefined;
+  const skills = skillOptions ?? [];
+  const hasSkillSection = skillMode && skills.length > 0;
+  const canPick = types.length > 0 || hasQuestSection || hasSkillSection;
 
   // A lone gate type needs no extra click to reach its targets.
   useEffect(() => {
@@ -145,11 +180,16 @@ const PostActionsPicker = ({
     (selectedGates[at] ?? []).map((id) => ({ at, id })),
   );
   const selectedQuests = quests.filter((o) => selectedQuestIds.includes(o.objective_id));
+  const selectedSkillChips = selectedSkills
+    .map((u) => ({ use: u, opt: skills.find((o) => o.skill_id === u.skill_id) }))
+    .filter((x): x is { use: PostSkillUse; opt: PostSkillOption } => x.opt !== undefined);
   const nothingChosen =
     selectedGateChips.length === 0 &&
     selectedQuests.length === 0 &&
+    selectedSkillChips.length === 0 &&
     lockedGates.length === 0 &&
-    lockedQuestMarks.length === 0;
+    lockedQuestMarks.length === 0 &&
+    lockedSkillMarks.length === 0;
 
   const toggleType = (at: string) =>
     setOpenTypes((prev) => (prev.includes(at) ? prev.filter((t) => t !== at) : [...prev, at]));
@@ -211,12 +251,32 @@ const PostActionsPicker = ({
           ),
         )}
 
+        {lockedSkillMarks.map((m) => (
+          <span
+            key={`ls-${m.skill_id}`}
+            title="Навык применён при публикации — изменить нельзя"
+            className={`${CHIP_BASE} pr-2.5 chip-outline chip-outline-active cursor-default`}
+          >
+            <span aria-hidden="true">🔒</span>✨ {m.name}
+            {m.target_name ? ` → ${m.target_name}` : ''}
+          </span>
+        ))}
+
         {selectedQuests.map((o) => (
           <span key={`q-${o.objective_id}`} className={`${CHIP_BASE} pr-0.5 chip-outline chip-outline-active`}>
             📜 {o.quest_title}
             {onToggleQuest && removeBtn(o.quest_title, () => onToggleQuest(o))}
           </span>
         ))}
+        {selectedSkillChips.map(({ use, opt }) => {
+          const label = skillChipLabel(opt, use.target_character_id, skillTargets);
+          return (
+            <span key={`s-${use.skill_id}`} className={`${CHIP_BASE} pr-0.5 chip-outline chip-outline-active`}>
+              ✨ {label}
+              {onToggleSkill && removeBtn(label, () => onToggleSkill(opt))}
+            </span>
+          );
+        })}
         {selectedGateChips.map(({ at, id }) => {
           const name = targetName(at, id);
           return (
@@ -256,6 +316,23 @@ const PostActionsPicker = ({
           )}
         </div>
       )}
+
+      {skillOptionsError && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-site-red break-words">
+          <span>Не удалось загрузить навыки: {skillOptionsError}</span>
+          {onRetrySkillOptions && (
+            <button
+              type="button"
+              onClick={onRetrySkillOptions}
+              className="text-site-blue hover:text-white transition-colors duration-200 ease-site underline underline-offset-2"
+            >
+              Повторить
+            </button>
+          )}
+        </div>
+      )}
+
+      {skillSumHint && <span className="text-xs text-site-red break-words">{skillSumHint}</span>}
 
       {footerNote}
 
@@ -310,10 +387,92 @@ const PostActionsPicker = ({
             </div>
           )}
 
+          {/* FEAT-238: «Навыки» — RP marks; a target only for heal / restore effects. */}
+          {hasSkillSection && (
+            <div className="flex flex-col gap-2 min-w-0">
+              <span className="text-[11.5px] font-medium text-white/70 break-words">
+                Навыки{' '}
+                <span className="text-white/40 font-normal">
+                  — {SKILL_GATE_COST} симв. за навык; мана и энергия тратятся при публикации
+                </span>
+              </span>
+              <div className="flex flex-wrap gap-2 min-w-0">
+                {skills.map((opt) => {
+                  const use = selectedSkills.find((u) => u.skill_id === opt.skill_id);
+                  const on = use !== undefined;
+                  const full = !on && selectedSkills.length >= POST_SKILLS_MAX;
+                  const blocked = !on && (opt.unavailable_reason !== null || full);
+                  const hint = !on && full ? `не больше ${POST_SKILLS_MAX} навыков в посте` : opt.unavailable_reason;
+                  const effect = skillEffectHint(opt);
+                  const targets = targetsForSkill(opt, skillTargets);
+                  const selectId = `post-skill-target-${opt.skill_id}`;
+                  return (
+                    <div key={opt.skill_id} className="flex flex-col gap-1.5 w-full sm:w-auto sm:max-w-[320px] min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onToggleSkill?.(opt)}
+                        disabled={disabled || blocked}
+                        aria-pressed={on}
+                        title={opt.perk_names.length > 0 ? `Перки: ${opt.perk_names.join(', ')}` : undefined}
+                        className={`chip-outline rounded-card px-3 py-1.5 min-h-[32px] w-full text-left flex items-start gap-2 disabled:opacity-40 disabled:cursor-not-allowed ${
+                          on ? 'chip-outline-active' : ''
+                        }`}
+                      >
+                        {opt.skill_image ? (
+                          <img
+                            src={opt.skill_image}
+                            alt=""
+                            className="w-6 h-6 rounded-[6px] object-cover shrink-0 mt-0.5"
+                          />
+                        ) : (
+                          <span aria-hidden="true" className="w-6 h-6 shrink-0 inline-flex items-center justify-center">
+                            ✨
+                          </span>
+                        )}
+                        <span className="flex flex-col gap-0.5 min-w-0">
+                          <span className="text-[11.5px] font-medium break-words">
+                            {on ? '✓ ' : ''}
+                            {opt.name} · ур. {opt.level} — {SKILL_GATE_COST} симв.
+                          </span>
+                          <span className="text-[10.5px] opacity-60 break-words">
+                            {skillCostText(opt)}
+                            {opt.cooldown > 0 ? ` · перезарядка ${opt.cooldown}` : ''}
+                          </span>
+                          {hint && <span className="text-[10.5px] text-site-red break-words">{hint}</span>}
+                          {!hint && effect && <span className="text-[10.5px] opacity-60 break-words">{effect}</span>}
+                        </span>
+                      </button>
+                      {on && targets.length > 0 && onSetSkillTarget && (
+                        <select
+                          id={selectId}
+                          aria-label={`Цель навыка «${opt.name}»`}
+                          value={use?.target_character_id ?? ''}
+                          disabled={disabled}
+                          onChange={(e) =>
+                            onSetSkillTarget(opt.skill_id, e.target.value ? Number(e.target.value) : null)
+                          }
+                          className="w-full bg-black/60 border border-white/20 text-white text-xs rounded-[10px] px-3 min-h-[32px] focus:border-gold focus:outline-none transition-colors duration-200 ease-site disabled:opacity-40"
+                        >
+                          <option value="">Без цели — только отыгрыш</option>
+                          {targets.map((t) => (
+                            <option key={t.character_id} value={t.character_id} disabled={t.disabled_reason !== null}>
+                              {t.is_self ? 'На себя' : t.name}
+                              {t.disabled_reason ? ` — ${t.disabled_reason}` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* One collapsed accordion row per gate type; targets inside. */}
           {types.length > 0 && (
             <div className="flex flex-col gap-1.5 min-w-0">
-              {questMode && quests.length > 0 && (
+              {((questMode && quests.length > 0) || hasSkillSection) && (
                 <span className="text-[11.5px] font-medium text-white/70">
                   Действия{' '}
                   <span className="text-white/40 font-normal">— по желанию, увеличивают минимум символов</span>

@@ -33,6 +33,7 @@ import quest_party
 import quest_world
 import quest_pools  # FEAT-230
 import party_read
+import post_skills  # FEAT-238
 from econ_ledger import AccountRef, InsufficientFunds, Leg
 
 
@@ -1477,7 +1478,12 @@ async def get_location_details(session: AsyncSession, location_id: int) -> Optio
 # -------------------------------
 #   POSTS
 # -------------------------------
-async def create_post(session: AsyncSession, post_data: PostCreate) -> Post:
+async def create_post(session: AsyncSession, post_data: PostCreate, *, count_as_written: bool = False,
+                      skill_plan=None) -> Post:
+    """Insert a post (one commit). FEAT-238: ``count_as_written`` — a post WRITTEN by the player (location
+    composer), bumps the author's ``character_post_counters.post_seq`` in the same commit and adds the
+    ``post_skill_uses`` rows of ``skill_plan`` (``post_skills.SkillPlan``). Auto-posts (gathering start,
+    quick move, NPC posts) keep the defaults and do not count."""
     new_post = Post(
         character_id=post_data.character_id,
         location_id=post_data.location_id,
@@ -1485,6 +1491,11 @@ async def create_post(session: AsyncSession, post_data: PostCreate) -> Post:
         post_type=getattr(post_data, "post_type", "regular") or "regular",
     )
     session.add(new_post)
+    if count_as_written:
+        await session.flush()
+        post_seq = await post_skills.bump_post_counter(session, post_data.character_id)
+        if skill_plan is not None and not skill_plan.empty:
+            session.add_all(post_skills.use_models(skill_plan, new_post.id, post_seq))
     await session.commit()
     await session.refresh(new_post)
     return new_post
@@ -2273,6 +2284,7 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
     likes_map = await get_likes_for_posts(session, post_ids)
     pending_gates_map = await pending_gates_for_posts(session, post_ids)
     quest_marks_map = await quest_marks_for_posts(session, post_ids)  # FEAT-237
+    skill_marks_map = await post_skills.skill_marks_for_posts(session, post_ids)  # FEAT-238
 
     for detailed, post in zip(detailed_posts, posts):
         detailed["location_id"] = post.location_id
@@ -2281,6 +2293,7 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
         detailed["liked_by"] = likes_map.get(post.id, {}).get("liked_by", [])
         detailed["pending_gates"] = pending_gates_map.get(post.id, {})
         detailed["quest_marks"] = quest_marks_map.get(post.id, [])
+        detailed["skill_marks"] = skill_marks_map.get(post.id, [])
 
     return detailed_posts
 
@@ -2910,6 +2923,7 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
     # on every location page.
     pending_gates_map = await pending_gates_for_posts(session, post_ids)
     quest_marks_map = await quest_marks_for_posts(session, post_ids)  # FEAT-237: one batch too
+    skill_marks_map = await post_skills.skill_marks_for_posts(session, post_ids)  # FEAT-238: one batch too
     for post_dict in detailed_posts:
         pid = post_dict["post_id"]
         post_dict["likes_count"] = likes_map.get(pid, {}).get("likes_count", 0)
@@ -2917,6 +2931,7 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
         post_dict["gates"] = gates_map.get(pid, {})
         post_dict["pending_gates"] = pending_gates_map.get(pid, {})
         post_dict["quest_marks"] = quest_marks_map.get(pid, [])
+        post_dict["skill_marks"] = skill_marks_map.get(pid, [])
 
     # 6. Получаем лут в локации
     loot_items = await get_location_loot(session, location_id)
@@ -11141,7 +11156,7 @@ def _selected_post_objectives(selected) -> List[dict]:
     return out
 
 
-def post_char_counter_share(char_count: int, gates, selected) -> int:
+def post_char_counter_share(char_count: int, gates, selected, reserved_chars: int = 0) -> int:
     """FEAT-237 stage 1b: the characters ONE selected `write_chars*` chip gets — the post's length minus the
     gates' summed cost, the selected rp_post minimums and POST_COUNTER_RESERVE_CHARS per selected
     `write_posts*` chip, split evenly between the selected `write_chars*` chips (floor). The budget
@@ -11153,12 +11168,13 @@ def post_char_counter_share(char_count: int, gates, selected) -> int:
     gate_cost = gate_symbol_total(gates)
     rp_min = sum(o["min_chars"] for o in rows if o["objective_type"] == "rp_post")
     n_posts = sum(1 for o in rows if o["objective_type"] in POST_COUNT_OBJECTIVE_TYPES)
-    free = int(char_count) - gate_cost - rp_min - POST_COUNTER_RESERVE_CHARS * n_posts
+    # FEAT-238: `reserved_chars` = the «Навык» gates of the post (300 per skill) — not free characters either
+    free = int(char_count) - gate_cost - rp_min - POST_COUNTER_RESERVE_CHARS * n_posts - max(0, int(reserved_chars))
     return max(0, free // n_chars)
 
 
 def post_quest_events(location_id: int, char_count: int, gates: list, post_id: Optional[int] = None,
-                      selected_objective_ids=None) -> List[dict]:
+                      selected_objective_ids=None, reserved_chars: int = 0) -> List[dict]:
     """FEAT-218/219/237: quest events of one created RP post — ONLY for the objectives selected in it.
     `rp_post`: one event per selected objective (receipt `rpq:{post}:{objective}`). Stage 1b counters, one event
     per selected objective (receipt `rpc:{post}:{objective}`): `write_posts*` +1, `write_chars*` their share of
@@ -11167,7 +11183,7 @@ def post_quest_events(location_id: int, char_count: int, gates: list, post_id: O
     events = []
     rows = _selected_post_objectives(selected_objective_ids)
     intents = [{"action_type": g["action_type"], "targets": list(g.get("targets") or [])} for g in (gates or [])]
-    share = post_char_counter_share(char_count, gates, rows)
+    share = post_char_counter_share(char_count, gates, rows, reserved_chars)
     for o in rows:
         objective_id, otype = o["objective_id"], o["objective_type"]
         if otype == "rp_post":

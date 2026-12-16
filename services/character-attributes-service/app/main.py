@@ -620,6 +620,39 @@ def apply_storm_damage(
     return schemas.StormDamageResponse(applied=applied, missing=missing)
 
 
+@router.post("/internal/skill-cast", response_model=schemas.SkillCastResponse)
+def skill_cast(
+    payload: schemas.SkillCastRequest,
+    db: Session = Depends(get_db),
+    _internal=Depends(verify_internal_token),
+):
+    """Internal (FEAT-238 §3.6): a skill used in an RP post.
+
+    One transaction: lock caster + targets (ascending id), settle regen, check
+    mana/energy («Не хватает маны: нужно X, есть Y») and that every target is
+    conscious, spend the costs, apply peaceful restores clamped at max (the
+    caster's own restore applies after the spend). On a refusal nothing is
+    spent (settle results are kept). Caller: locations-service only.
+    """
+    try:
+        result, expired = crud.apply_skill_cast(db, payload)
+    except crud.SkillCastError as e:
+        for character_id in e.expired:
+            regen.reconcile_perks_after_expiry(db, character_id)
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error(f"skill-cast: ошибка БД: {e}")
+        raise HTTPException(status_code=500, detail="Не удалось применить навык")
+    for character_id in expired:
+        regen.reconcile_perks_after_expiry(db, character_id)
+    logger.info(
+        "skill-cast: caster=%s mana=%s energy=%s restores=%s",
+        payload.caster_id, payload.cost_mana, payload.cost_energy, len(payload.restores),
+    )
+    return result
+
+
 @router.post(
     "/internal/{character_id}/satiety",
     response_model=schemas.SatietyApplyResponse,

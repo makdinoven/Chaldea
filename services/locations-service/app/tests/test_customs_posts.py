@@ -36,7 +36,7 @@ VERSIONS_DIR = Path(__file__).resolve().parent.parent / "alembic" / "versions"
 CUSTOMS_REVISION = "061_customs_posts"
 # FEAT-217: the pirate-haven migration revises 061; FEAT-219 quest mechanics (065) is the head now.
 HAVEN_REVISION = "062_pirate_havens"
-HEAD_REVISION = "079_post_quest_objectives"  # FEAT-237 (079 post quest objectives)
+HEAD_REVISION = "080_post_skill_uses"  # FEAT-238 (080 post skill uses)
 PREV_REVISION = "060_sea_zones"
 MAX_REVISION_LEN = 32  # MySQL alembic_version.version_num is VARCHAR(32)
 

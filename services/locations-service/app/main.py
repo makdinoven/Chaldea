@@ -37,6 +37,7 @@ import quest_world
 import quest_pools  # FEAT-230
 import quest_attention  # FEAT-231
 import region_quests  # FEAT-231
+import post_skills  # FEAT-238
 import world_alerts  # FEAT-231
 from database import get_db, async_session
 from fastapi.middleware.cors import CORSMiddleware
@@ -175,11 +176,13 @@ async def _emit_quest_events(character_id: int, events: list, source_key: Option
 
 
 def _post_quest_events(location_id: int, char_count: int, gates: list, post_id: Optional[int] = None,
-                       selected_objective_ids=None) -> list:
+                       selected_objective_ids=None, reserved_chars: int = 0) -> list:
     """FEAT-218/219: quest events of one created RP post (`rp_post` with its intents, post counters).
     FEAT-237: only for the objectives selected in the post — `rp_post` (`rpq:{post}:{objective}`) and, stage 1b,
-    the counters (`rpc:{post}:{objective}`); none without a selection."""
-    return crud.post_quest_events(location_id, char_count, gates, post_id, selected_objective_ids)
+    the counters (`rpc:{post}:{objective}`); none without a selection. FEAT-238: `reserved_chars` = 300 per
+    skill used in the post (not free characters for `write_chars*`)."""
+    return crud.post_quest_events(location_id, char_count, gates, post_id, selected_objective_ids,
+                                  reserved_chars)
 
 
 async def _count_unique_locations(session: AsyncSession, character_id: int) -> int:
@@ -1122,7 +1125,7 @@ async def update_location_neighbors(
 # --------------------------------------------------------------------
 # POSTS
 # --------------------------------------------------------------------
-def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int = 0) -> None:
+def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int = 0, skill_count: int = 0) -> None:
     """FEAT-145 v2: every gate needs at least one target, and the post must be
     long enough for the summed per-target cost (floored at the 300 minimum).
 
@@ -1130,9 +1133,11 @@ def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int
     (FEAT-159) rejects a malformed gate with exactly the same wording.
 
     FEAT-237: the selected quest objectives' ``min_chars`` add to the budget
-    (``crud.required_symbols_for_post``)."""
+    (``crud.required_symbols_for_post``). FEAT-238: every skill used adds ``SKILL_GATE_SYMBOL_COST`` (an
+    «action», same wording)."""
     crud.validate_gate_shape(gate_list)
-    required = crud.required_symbols_for_post(gate_list, quest_min_chars)
+    required = crud.required_symbols_for_post(
+        gate_list, quest_min_chars + post_skills.SKILL_GATE_SYMBOL_COST * max(0, int(skill_count or 0)))
     if char_count < required:
         if quest_min_chars:
             detail = f"Для выбранных действий и заданий нужно минимум {required} символов (сейчас: {char_count})"
@@ -1169,6 +1174,43 @@ def _with_quest_marks(response, selected: list, recorded: list):
         return response
     data = response if isinstance(response, dict) else schemas.PostResponse.from_orm(response).dict()
     data["quest_marks"] = marks
+    return data
+
+
+def _check_skill_uses_shape(skill_uses) -> None:
+    """FEAT-238 §3.4 step 1: each skill at most once per post."""
+    ids = [int(u.skill_id) for u in skill_uses or []]
+    if len(set(ids)) != len(ids):
+        raise HTTPException(status_code=400, detail=post_skills.MSG_DUPLICATE)
+
+
+async def _create_written_post(session: AsyncSession, post_in, plan) -> "models.Post":
+    """FEAT-238 §3.4 step 5: post + post counter + skill uses in ONE commit. If that commit fails after a cast,
+    the spent mana / energy are refunded (heals on targets are not reverted — logged) and 500 is raised."""
+    try:
+        return await crud.create_post(session, post_in, count_as_written=True, skill_plan=plan)
+    except Exception as exc:
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        if plan is None or plan.empty or plan.cast_result is None:
+            raise
+        logger.error("post commit failed after a skill cast of %s: %s", plan.character_id, type(exc).__name__)
+        await post_skills.refund(plan.character_id, plan.cost_mana, plan.cost_energy)
+        if plan.restores:
+            logger.error("skill restores of %s were applied but the post was not created: %s",
+                         plan.character_id, plan.restores)
+        raise HTTPException(status_code=500, detail=post_skills.MSG_POST_FAILED)
+
+
+def _with_skill_marks(response, plan):
+    """FEAT-238: `skill_marks` of a just-created post."""
+    marks = post_skills.marks_of_plan(plan)
+    if not marks:
+        return response
+    data = response if isinstance(response, dict) else schemas.PostResponse.from_orm(response).dict()
+    data["skill_marks"] = marks
     return data
 
 
@@ -1325,14 +1367,20 @@ async def create_new_post(
     quest_selected = await _select_post_quests(
         session, post_data.character_id, post_data.location_id,
         getattr(post_data, "quest_objective_ids", None) or [], gate_list)
-    _validate_intent_post(char_count, gate_list, _quest_min_chars(quest_selected))
+    skill_uses = getattr(post_data, "skill_uses", None) or []
+    _check_skill_uses_shape(skill_uses)  # FEAT-238
+    _validate_intent_post(char_count, gate_list, _quest_min_chars(quest_selected), len(skill_uses))
     # FEAT-211 3.12: caravan targets must stand in this location right now.
     await crud.validate_caravan_targets(session, gate_list, post_data.location_id)
     # FEAT-237 3.3.1: player / NPC interaction targets must stand on this location.
     await crud.validate_character_gate_targets(
         session, gate_list, post_data.location_id, post_data.character_id)
+    # FEAT-238: plan the skills (ownership, cooldown, targets), then lock the post counter and cast.
+    skill_plan = await post_skills.plan_skill_uses(
+        session, post_data.character_id, post_data.location_id, skill_uses)
+    await post_skills.execute_plan(session, skill_plan)
 
-    result = await crud.create_post(session, post_data)
+    result = await _create_written_post(session, post_data, skill_plan)
 
     # Grant the action gates this intent post unlocks (FEAT-145).
     if gate_list:
@@ -1383,10 +1431,11 @@ async def create_new_post(
     background_tasks.add_task(
         _emit_quest_events, post_data.character_id,
         _post_quest_events(post_data.location_id, char_count, gate_list, post_id,
-                           _recorded_quests(quest_selected, quest_recorded)),
+                           _recorded_quests(quest_selected, quest_recorded),
+                           post_skills.SKILL_GATE_SYMBOL_COST * len(skill_uses)),
     )
 
-    return _with_quest_marks(result, quest_selected, quest_recorded)
+    return _with_skill_marks(_with_quest_marks(result, quest_selected, quest_recorded), skill_plan)
 
 @router.get("/posts/latest", response_model=List[schemas.LatestPostResponse])
 async def get_latest_posts(
@@ -1798,12 +1847,18 @@ async def move_and_post(
     mp_quests = await _select_post_quests(
         session, movement.character_id, destination_location_id,
         getattr(movement, "quest_objective_ids", None) or [], mp_gates)
-    _validate_intent_post(plain_char_count, mp_gates, _quest_min_chars(mp_quests))
+    mp_skill_uses = getattr(movement, "skill_uses", None) or []
+    _check_skill_uses_shape(mp_skill_uses)  # FEAT-238
+    _validate_intent_post(plain_char_count, mp_gates, _quest_min_chars(mp_quests), len(mp_skill_uses))
     # FEAT-211 3.12: a caravan target must stand in the destination location.
     await crud.validate_caravan_targets(session, mp_gates, destination_location_id)
     # FEAT-237 3.3.1: player / NPC interaction targets must stand in the destination location.
     await crud.validate_character_gate_targets(
         session, mp_gates, destination_location_id, movement.character_id)
+    # FEAT-238: skills — targets must stand in the DESTINATION; cast right before the post insert.
+    mp_skill_plan = await post_skills.plan_skill_uses(
+        session, movement.character_id, destination_location_id, mp_skill_uses)
+    await post_skills.execute_plan(session, mp_skill_plan)
 
     # 5. Создаём пост для новой локации (destination_location_id)
     payload = {
@@ -1813,7 +1868,7 @@ async def move_and_post(
         "post_type": "gated" if mp_gates else "regular",
     }
     post_in = schemas.PostCreate(**payload)
-    new_post = await crud.create_post(session, post_in)
+    new_post = await _create_written_post(session, post_in, mp_skill_plan)
 
     # 5.1. Пост отправлен — живой черновик локации уходит в архив «дописанным»
     # (FEAT-156). `create_post` уже закоммитил строку, поэтому бухгалтерия
@@ -1967,10 +2022,12 @@ async def move_and_post(
     background_tasks.add_task(
         _emit_quest_events, movement.character_id,
         _post_quest_events(destination_location_id, move_char_count, mp_gates, new_post_id,
-                           _recorded_quests(mp_quests, mp_quests_recorded)),
+                           _recorded_quests(mp_quests, mp_quests_recorded),
+                           post_skills.SKILL_GATE_SYMBOL_COST * len(mp_skill_uses)),
     )
 
-    return _with_quest_marks(_post_response(new_post, law_arrival), mp_quests, mp_quests_recorded)
+    return _with_skill_marks(
+        _with_quest_marks(_post_response(new_post, law_arrival), mp_quests, mp_quests_recorded), mp_skill_plan)
 
 
 @router.post("/{destination_location_id}/quick_move", response_model=schemas.PostResponse)
@@ -6695,6 +6752,19 @@ async def post_quest_options(
     only, like the gate status (it describes one character's quests)."""
     await visibility.require_private_access(session, character_id, current_user)
     return {"options": await crud.post_quest_options(session, character_id, location_id)}
+
+
+@router.get("/{location_id}/post-skill-options", response_model=schemas.PostSkillOptionsResponse)
+async def post_skill_options(
+    location_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: Optional[UserRead] = Depends(get_optional_user),
+):
+    """FEAT-238 §3.8: the composer's «Навыки» section — the character's skills (costs, cooldown in posts,
+    why unavailable, targeting) and the possible targets on this location. Owner / admin only."""
+    await visibility.require_private_access(session, character_id, current_user)
+    return await post_skills.post_skill_options(session, character_id, location_id)
 
 
 # --------------------------------------------------------------------

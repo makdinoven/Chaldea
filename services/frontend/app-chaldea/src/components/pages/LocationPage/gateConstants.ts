@@ -189,12 +189,19 @@ export const requiredSymbolsForGates = (gates: PostGate[]): number =>
     ),
   );
 
+/** FEAT-238: characters every skill used in a post adds to its minimum (server `SKILL_GATE_SYMBOL_COST`). */
+export const SKILL_GATE_COST = 300;
+
+/** FEAT-238: at most this many skills per post (server `POST_SKILLS_MAX`). */
+export const POST_SKILLS_MAX = 10;
+
 /**
  * FEAT-237: symbols the server demands for a post with gates AND selected quest
  * chips. Mirror of `crud.required_symbols_for_post`:
  * `max(MIN_POST_LENGTH, Σ gate costs + Σ min_chars of the selected objectives)`.
  * Two 1000-chip objectives → 2000; a 1000 chip + one mob (200) → 1200.
  * Stage 1b: a counter chip (write_posts / write_chars …) comes with `min_chars` 300.
+ * FEAT-238: each selected skill is passed in `questMinChars` as SKILL_GATE_COST.
  */
 export const requiredSymbolsForPost = (gates: PostGate[], questMinChars: number[] = []): number =>
   Math.max(

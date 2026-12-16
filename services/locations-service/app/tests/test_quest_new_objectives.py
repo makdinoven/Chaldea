@@ -933,4 +933,4 @@ class TestMigration065:
     def test_test_fixtures_pin_the_new_head(self):
         for name in ("test_customs_posts.py", "test_pirate_havens.py"):
             src = open(os.path.join(os.path.dirname(__file__), name), encoding="utf-8").read()
-            assert 'HEAD_REVISION = "079_post_quest_objectives"' in src, name  # FEAT-237 (079 post quest objectives) moved the head
+            assert 'HEAD_REVISION = "080_post_skill_uses"' in src, name  # FEAT-238 (080 post skill uses) moved the head
