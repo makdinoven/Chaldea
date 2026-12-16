@@ -62,6 +62,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import crud  # noqa: E402
 from models import ActionGate, Location, Post, PostGateRequest, PostVersion  # noqa: E402
+from models import PostQuestObjective, PostSkillUse  # noqa: E402 - FEAT-243
 from main import app  # noqa: E402
 from database import get_db  # noqa: E402
 
@@ -170,6 +171,8 @@ async def session():
         for table in (
             Location.__table__, Post.__table__, ActionGate.__table__,
             PostGateRequest.__table__, PostVersion.__table__,
+            # FEAT-243: `edit_post` reads the post's quest chips and skill uses for the budget
+            PostQuestObjective.__table__, PostSkillUse.__table__,
         ):
             await conn.run_sync(table.create)
 

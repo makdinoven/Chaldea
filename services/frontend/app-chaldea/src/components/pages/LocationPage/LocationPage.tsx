@@ -640,12 +640,15 @@ const LocationPage = () => {
    * which a generic client message could not.
    */
   const handleEditPost = useCallback(
-    async (postId: number, content: string, gates: PostGate[] = []) => {
+    async (postId: number, content: string, gates: PostGate[] = [], questObjectiveIds?: number[]) => {
       try {
         const { data } = await axios.put(`${BASE_URL}/locations/posts/${postId}`, {
           content,
           gates,
+          // FEAT-243: the full chip set, sent only when the edit adds a quest chip
+          ...(questObjectiveIds ? { quest_objective_ids: questObjectiveIds } : {}),
         });
+        const questsAdded: number[] = data?.quest_objectives_added ?? [];
         // FEAT-159 Phase B: a retro-added gate does NOT fire. The server answers
         // with the id of the moderation request it filed, and the player is told
         // plainly that the mechanic stays locked until an admin approves it —
@@ -656,9 +659,12 @@ const LocationPage = () => {
               'действие станет доступно только после одобрения.',
             { duration: 7000 },
           );
+        } else if (questsAdded.length > 0) {
+          toast.success(questsAdded.length > 1 ? 'Пост изменён, задания засчитаны' : 'Пост изменён, задание засчитано');
         } else {
           toast.success('Пост изменён');
         }
+        if (questsAdded.length > 0) refetchQuestOptions();
         await fetchLocationData();
         // A gate may have been requested; the location's gate status is what
         // unlocks the action buttons, and it must not go stale after an edit.
@@ -684,8 +690,28 @@ const LocationPage = () => {
         throw new Error(message);
       }
     },
-    [fetchLocationData, refetchGates]
+    [fetchLocationData, refetchGates, refetchQuestOptions]
   );
+
+  // FEAT-243: quest chips the edited post may still add — only for the own character's post.
+  const editQuestOwn = editingPost !== null && editingPost.character_id === (character?.id ?? -1);
+  const editPostId = editingPost?.post_id ?? null;
+  const [editQuestOptions, setEditQuestOptions] = useState<PostQuestOption[]>([]);
+  const [editQuestOptionsError, setEditQuestOptionsError] = useState<string | null>(null);
+  const refetchEditQuestOptions = useCallback(() => {
+    setEditQuestOptions([]);
+    setEditQuestOptionsError(null);
+    if (!editQuestOwn || editPostId === null || !character?.id || !locationId) return;
+    axios
+      .get<PostQuestOptionsResponse>(`${BASE_URL}/locations/${locationId}/post-quest-options`, {
+        params: { character_id: character.id, post_id: editPostId },
+      })
+      .then((r) => setEditQuestOptions(r.data?.options ?? []))
+      .catch((err) => setEditQuestOptionsError(apiErrorMessage(err, 'Не удалось загрузить задания')));
+  }, [editQuestOwn, editPostId, character?.id, locationId]);
+  useEffect(() => {
+    refetchEditQuestOptions();
+  }, [refetchEditQuestOptions]);
 
   // FEAT-211: physical caravans standing here (reported by CaravanSection) — «Налёт на караван» post targets.
   const [caravansHere, setCaravansHere] = useState<CaravanHere[]>([]);
@@ -1469,6 +1495,9 @@ const LocationPage = () => {
           canAddGates={isCharacterHere && editingPost.character_id === (character?.id ?? -1)}
           onSave={handleEditPost}
           onClose={() => setEditingPost(null)}
+          questOptions={editQuestOwn ? editQuestOptions : undefined}
+          questOptionsError={editQuestOptionsError}
+          onRetryQuestOptions={refetchEditQuestOptions}
         />
       )}
 

@@ -47,12 +47,20 @@ export interface PostActionsPickerProps {
   pickableTypes?: readonly string[];
   selectedGates: Record<string, number[]>;
   onToggleGate: (actionType: string, targetId: number) => void;
-  /** Create mode only. Omitted (edit mode) → no «Задания» section. */
+  /** Omitted → no «Задания» section (FEAT-243: the edit modal passes them within the add window). */
   questOptions?: PostQuestOption[];
   selectedQuestIds?: number[];
   onToggleQuest?: (opt: PostQuestOption) => void;
   questOptionsError?: string | null;
   onRetryQuestOptions?: () => void;
+  /**
+   * FEAT-243, edit mode: why an unselected quest chip cannot be added (`null` = it can). Replaces the
+   * composer's check against the location's targets / the newly ticked gates — an edited post's chips
+   * are checked against the intents the post already holds.
+   */
+  questBlocker?: (opt: PostQuestOption) => string | null;
+  /** FEAT-243, edit mode: heading hint of the «Задания» section (default: the composer's). */
+  questSectionNote?: string;
   /** Edit mode: gates the post already owns / has requested — read-only chips. */
   lockedGates?: LockedGate[];
   /** Edit mode: quest objectives chosen at publication — read-only chips (decision В1). */
@@ -114,6 +122,8 @@ const PostActionsPicker = ({
   onToggleQuest,
   questOptionsError = null,
   onRetryQuestOptions,
+  questBlocker,
+  questSectionNote,
   lockedGates = [],
   lockedQuestMarks = [],
   skillOptions,
@@ -346,14 +356,18 @@ const PostActionsPicker = ({
               <span className="text-[11.5px] font-medium text-white/70 break-words">
                 Задания{' '}
                 <span className="text-white/40 font-normal">
-                  — пост засчитается только в отмеченные, их минимумы складываются
+                  — {questSectionNote ?? 'пост засчитается только в отмеченные, их минимумы складываются'}
                 </span>
               </span>
               <div className="flex flex-wrap gap-2">
                 {quests.map((opt) => {
                   const on = selectedQuestIds.includes(opt.objective_id);
-                  const blocker = on ? null : questIntentBlocker(opt, gateOptions);
-                  const unmet = on ? questIntentUnmet(opt, selectedGates) : null;
+                  const blocker = on
+                    ? null
+                    : questBlocker
+                      ? questBlocker(opt)
+                      : questIntentBlocker(opt, gateOptions);
+                  const unmet = on && !questBlocker ? questIntentUnmet(opt, selectedGates) : null;
                   const hint = blocker ?? questIntentHint(opt) ?? questCounterHint(opt);
                   const progress = questChipProgress(opt);
                   return (

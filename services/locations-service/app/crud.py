@@ -1789,6 +1789,20 @@ async def expire_action_gates_for_post(session, post_id: int) -> None:
 
 # FEAT-159: how long after PUBLICATION a post stays editable by its author.
 POST_EDIT_WINDOW_HOURS = 1
+# FEAT-243: how long after PUBLICATION a forgotten quest chip may still be added by an edit. A rule of the
+# quests, not of editing: it binds admins too (they bypass the edit window, not this one).
+POST_QUEST_CHIP_ADD_WINDOW_HOURS = 1
+MSG_POST_QUEST_ADD_WINDOW = "Добавить задание в пост можно только в течение часа после публикации"
+MSG_POST_QUEST_REMOVE = "Задания, уже выбранные в посте, нельзя снять или заменить"
+MSG_POST_QUEST_NOT_OWNER = "Добавить задание в пост может только его автор"
+MSG_POST_QUEST_TAKEN_AFTER = "Задание «{title}» взято после публикации поста — в этот пост его не засчитать"
+MSG_POST_QUEST_ALREADY = "Это задание уже засчитано в этот пост"
+# FEAT-243 review (PM decision 2): the free characters of a post are credited to `write_chars*` chips ONCE —
+# at publication, or by the first edit that adds such chips (several added together split evenly). A post that
+# already holds a `write_chars*` chip takes no more of them: its characters are counted already, a later chip
+# would credit them twice (receipts do not store the amounts, so «the remainder» is not known — refuse).
+MSG_POST_QUEST_CHARS_TWICE = ("Символы этого поста уже засчитаны в задание на символы — задание «{title}» "
+                              "в этот пост не добавить")
 
 
 async def edit_post(
@@ -1798,8 +1812,23 @@ async def edit_post(
     user_id: int,
     is_admin: bool,
     gates: Optional[list] = None,
+    quest_objective_ids: Optional[list] = None,
+    transitions_out: Optional[list] = None,
 ) -> dict:
     """Edit a post's text (FEAT-159). Returns the PostEditResponse dict.
+
+    **FEAT-243 — quest chips added by an edit.** ``quest_objective_ids`` is the
+    post's FULL chip set as the client wants it (``None`` = untouched, old
+    clients): it must contain every chip already recorded (400 otherwise —
+    add-only), the rest are new. New chips: the author only, within
+    ``POST_QUEST_CHIP_ADD_WINDOW_HOURS`` of publication (admins too), eligible
+    exactly as at publication (``select_post_quest_objectives`` over the post's
+    location and its granted gates) and taken no later than the post. They are
+    recorded and credited (the same events as at publication, the same
+    ``rpq:`` / ``rpc:`` receipts) in the SAME commit as the edit; quest
+    transitions go to ``transitions_out`` for the caller to notify after it.
+    The symbol budget of every edit is the publication one
+    (``required_symbols_for_post``): all gates + all chips + 300 per skill.
 
     Authorisation and the two limits (see FEAT-159 sections 3.3 / 3.4):
 
@@ -1876,10 +1905,11 @@ async def edit_post(
             # extra lock.
             "SELECT id, character_id, location_id, created_at, content, "
             "       edited_at, edited_by_user_id, "
-            "       (created_at > NOW() - INTERVAL :hours HOUR) AS within_window "
+            "       (created_at > NOW() - INTERVAL :hours HOUR) AS within_window, "
+            "       (created_at > NOW() - INTERVAL :qhours HOUR) AS quest_window "
             "FROM posts WHERE id = :pid FOR UPDATE"
         ),
-        {"pid": post_id, "hours": POST_EDIT_WINDOW_HOURS},
+        {"pid": post_id, "hours": POST_EDIT_WINDOW_HOURS, "qhours": POST_QUEST_CHIP_ADD_WINDOW_HOURS},
     )).fetchone()
     if not post_row:
         raise HTTPException(status_code=404, detail="Пост не найден")
@@ -2027,13 +2057,27 @@ async def edit_post(
     # after" limits, not content validation — exactly like the minimum-length
     # check just above.
     merged_gates = merge_gate_lists(existing_gates, pending_gates, requested_gates)
-    if merged_gates:
-        required = required_symbols_for_gates(merged_gates)
+
+    # FEAT-243: quest chips — the recorded ones stay, new ones are validated as at publication.
+    recorded_quests = await post_recorded_quest_objectives(session, post_id)
+    new_quests = await select_added_post_quest_objectives(
+        session, post_row, recorded_quests, quest_objective_ids, existing_gates,
+        is_owner=is_owner)
+    all_quests = recorded_quests + new_quests
+    skill_count = await post_skill_use_count(session, post_id)
+    skill_reserve = post_skills.SKILL_GATE_SYMBOL_COST * skill_count
+
+    # FEAT-243: the publication budget (`required_symbols_for_post`) over the whole post — every gate above,
+    # every quest chip (recorded + new) and 300 per skill used; gates only = the old FEAT-159 figure.
+    if merged_gates or all_quests or skill_count:
+        required = required_symbols_for_post(
+            merged_gates, sum(int(o["min_chars"]) for o in all_quests) + skill_reserve)
         if char_count < required:
+            what = "действий и заданий" if all_quests else "действий"
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    f"Для всех действий этого поста нужно минимум {required} "
+                    f"Для всех {what} этого поста нужно минимум {required} "
                     f"символов (сейчас: {char_count})"
                 ),
             )
@@ -2115,7 +2159,27 @@ async def edit_post(
         # would need a lazy refresh afterwards, which async SQLAlchemy forbids.
         gate_request_id = int(gate_request.id)
 
-    await session.commit()
+    # FEAT-243: the new chips are recorded and credited in THIS transaction — the edit, the
+    # `post_quest_objectives` rows and the quest progress commit together (or not at all).
+    if new_quests:
+        for o in new_quests:
+            session.add(models.PostQuestObjective(
+                post_id=int(post_id), character_id=int(post_row.character_id),
+                character_quest_id=int(o["character_quest_id"]), objective_id=int(o["objective_id"]),
+            ))
+        try:
+            await session.flush()
+        except IntegrityError:
+            await session.rollback()
+            raise HTTPException(status_code=409, detail=MSG_POST_QUEST_ALREADY)
+        events = edit_added_quest_events(
+            post_row.location_id, char_count, existing_gates, merged_gates, post_id, all_quests,
+            new_quests, skill_reserve)
+        await process_quest_event_batch(
+            session, None, [{"character_id": int(post_row.character_id), **e} for e in events],
+            transitions_out)  # commits
+    else:
+        await session.commit()
 
     saved = (await session.execute(
         text("SELECT content, created_at, edited_at FROM posts WHERE id = :pid"),
@@ -2139,6 +2203,7 @@ async def edit_post(
         # creation — approval happens on the moderation side.
         "gate_request_id": gate_request_id,
         "gate_request_status": "pending" if gate_request_id is not None else None,
+        "quest_objectives_added": [int(o["objective_id"]) for o in new_quests],
     }
 
 
@@ -11158,6 +11223,128 @@ async def record_post_quest_objectives(session: AsyncSession, post_id: int, char
     return [int(o["objective_id"]) for o in selected]
 
 
+def _objective_chip_min_chars(objective_type: str, raw_params) -> int:
+    """The characters ONE chip of this objective adds to a post's budget — the `min_chars` of
+    `eligible_post_quest_objectives` (rp_post: its params / the default; counters: the 300 reserve)."""
+    if objective_type in POST_COUNTER_OBJECTIVE_TYPES:
+        return POST_COUNTER_RESERVE_CHARS
+    return int(_objective_params(raw_params).get("min_chars") or QUEST_RP_POST_DEFAULT_MIN_CHARS)
+
+
+async def post_recorded_quest_objectives(session: AsyncSession, post_id: int) -> List[dict]:
+    """FEAT-243: the chips a post already holds (`post_quest_objectives`), whatever their state now (a completed
+    objective still costs its characters) — rows shaped like the eligible ones for the budget / char share."""
+    rows = (await session.execute(
+        text("SELECT objective_id, character_quest_id FROM post_quest_objectives WHERE post_id = :pid ORDER BY id"),
+        {"pid": int(post_id)},
+    )).fetchall()
+    if not rows:
+        return []
+    placeholders, params = _in_params("rqo", [int(r[0]) for r in rows])
+    objectives = {int(r[0]): (r[1], r[2]) for r in (await session.execute(
+        text(f"SELECT id, objective_type, params FROM quest_objectives WHERE id IN ({placeholders})"), params,
+    )).fetchall()}
+    out = []
+    for objective_id, cq_id in rows:
+        objective_type, raw_params = objectives.get(int(objective_id), (None, None))
+        otype = objective_type or "rp_post"
+        out.append({"objective_id": int(objective_id), "character_quest_id": int(cq_id),
+                    "objective_type": otype, "min_chars": _objective_chip_min_chars(otype, raw_params)})
+    return out
+
+
+async def post_skill_use_count(session: AsyncSession, post_id: int) -> int:
+    """FEAT-243: skills used in a post (each one is a 300-character «Навык» gate of its budget)."""
+    return int((await session.execute(
+        text("SELECT COUNT(*) FROM post_skill_uses WHERE post_id = :pid"), {"pid": int(post_id)},
+    )).scalar() or 0)
+
+
+def _quest_id_list(objective_ids) -> List[int]:
+    ids: List[int] = []
+    for raw in objective_ids or []:
+        value = int(raw)
+        if value not in ids:
+            ids.append(value)
+    return ids
+
+
+async def _quests_taken_after(session: AsyncSession, rows: List[dict], post_created_at) -> List[dict]:
+    """FEAT-243: the rows whose character quest was accepted AFTER the post was published (compared in SQL —
+    both are naive DB timestamps)."""
+    if not rows:
+        return []
+    placeholders, params = _in_params("tcq", [int(o["character_quest_id"]) for o in rows])
+    late = {int(r[0]) for r in (await session.execute(
+        text(f"SELECT id FROM character_quests WHERE id IN ({placeholders}) AND accepted_at > :created"),
+        {**params, "created": post_created_at},
+    )).fetchall()}
+    return [o for o in rows if int(o["character_quest_id"]) in late]
+
+
+async def select_added_post_quest_objectives(session: AsyncSession, post_row, recorded: List[dict],
+                                             objective_ids, gate_list, is_owner: bool) -> List[dict]:
+    """FEAT-243: the quest chips an edit ADDS to a post. `objective_ids` = the full chip set wanted (None = no
+    change). Every recorded chip must be in it (400, add-only); the new ones need the author (403), the add
+    window (403, `quest_window` of the locked post row — evaluated by the DB), the publication eligibility
+    (`select_post_quest_objectives` on the post's location with its granted gates — 400) and a quest accepted
+    no later than the post (400). Returns the eligible rows of the new chips."""
+    if objective_ids is None:
+        return []
+    wanted = _quest_id_list(objective_ids)
+    recorded_ids = {int(o["objective_id"]) for o in recorded}
+    if not recorded_ids.issubset(set(wanted)):
+        raise HTTPException(status_code=400, detail=MSG_POST_QUEST_REMOVE)
+    new_ids = [i for i in wanted if i not in recorded_ids]
+    if not new_ids:
+        return []
+    if not is_owner:
+        raise HTTPException(status_code=403, detail=MSG_POST_QUEST_NOT_OWNER)
+    if not post_row.quest_window:
+        raise HTTPException(status_code=403, detail=MSG_POST_QUEST_ADD_WINDOW)
+    selected = await select_post_quest_objectives(
+        session, int(post_row.character_id), int(post_row.location_id), new_ids, gate_list)
+    if any(o["objective_type"] in CHAR_COUNT_OBJECTIVE_TYPES for o in recorded):
+        twice = [o for o in selected if o.get("objective_type") in CHAR_COUNT_OBJECTIVE_TYPES]
+        if twice:
+            raise HTTPException(status_code=400,
+                                detail=MSG_POST_QUEST_CHARS_TWICE.format(title=twice[0]["quest_title"]))
+    late = await _quests_taken_after(session, selected, post_row.created_at)
+    if late:
+        raise HTTPException(status_code=400, detail=MSG_POST_QUEST_TAKEN_AFTER.format(title=late[0]["quest_title"]))
+    return selected
+
+
+def edit_added_quest_events(location_id: int, char_count: int, granted_gates, budget_gates, post_id: int,
+                            all_rows: List[dict], new_rows: List[dict], skill_reserve: int = 0) -> List[dict]:
+    """FEAT-243: the quest events of chips added by an edit — `post_quest_events` over the post's WHOLE chip set
+    (so new `write_chars*` chips get the share they would have had with all chips at publication), kept only for
+    the new chips. The post never holds old `write_chars*` chips here (`select_added_post_quest_objectives`
+    refuses a second batch), so the split is over the new ones only — no character is credited twice. `granted_gates` (the post's `action_gates`) are the intents an rp_post event carries; the
+    extra cost of pending / requested gates (`budget_gates` minus them) is reserved like the skills."""
+    reserved = max(0, int(skill_reserve)) + max(
+        0, gate_symbol_total(budget_gates) - gate_symbol_total(granted_gates))
+    new_ids = {int(o["objective_id"]) for o in new_rows}
+    events = post_quest_events(location_id, char_count, granted_gates, post_id, all_rows, reserved)
+    return [e for e in events if int((e.get("meta") or {}).get("quest_objective_ids", [0])[0]) in new_ids]
+
+
+async def post_quest_options_for_edit(session: AsyncSession, character_id: int, location_id: int,
+                                      post_id: int) -> List[dict]:
+    """FEAT-243: the chips an edit of `post_id` may add — the composer chips minus the ones the post already
+    holds and the quests taken after it. 404 for a post of another character / location."""
+    post = (await session.execute(
+        text("SELECT character_id, location_id, created_at FROM posts WHERE id = :pid"), {"pid": int(post_id)},
+    )).fetchone()
+    if not post or int(post.character_id) != int(character_id) or int(post.location_id) != int(location_id):
+        raise HTTPException(status_code=404, detail="Пост не найден")
+    recorded = {int(o["objective_id"]) for o in await post_recorded_quest_objectives(session, post_id)}
+    options = [o for o in await post_quest_options(session, character_id, location_id)
+               if o["objective_id"] not in recorded]
+    late = {id(o) for o in await _quests_taken_after(session, options, post.created_at)}
+    return [o for o in options if id(o) not in late]
+
+
 def _selected_post_objectives(selected) -> List[dict]:
     """`selected` items: eligible rows (dicts with objective_type / min_chars) or bare ids (= rp_post)."""
     out = []
@@ -11233,7 +11420,7 @@ async def quest_marks_for_posts(session: AsyncSession, post_ids: list) -> Dict[i
         placeholders, params = _in_params("pid", [int(p) for p in post_ids])
         rows = (await session.execute(
             text(f"""
-                SELECT pqo.post_id, pqo.objective_id, q.title
+                SELECT pqo.post_id, pqo.objective_id, q.title, qo.objective_type, qo.params
                 FROM post_quest_objectives pqo
                 JOIN quest_objectives qo ON qo.id = pqo.objective_id
                 JOIN quests q ON q.id = qo.quest_id
@@ -11246,8 +11433,12 @@ async def quest_marks_for_posts(session: AsyncSession, post_ids: list) -> Dict[i
         logger.warning(f"quest_marks_for_posts failed: {e}")
         return {}
     out: Dict[int, List[dict]] = {}
-    for pid, objective_id, title in rows or []:
-        out.setdefault(int(pid), []).append({"quest_title": title, "objective_id": int(objective_id)})
+    for pid, objective_id, title, objective_type, raw_params in rows or []:
+        # FEAT-243: + the chip's type and characters — the edit modal charges recorded chips in its budget
+        otype = objective_type or "rp_post"
+        out.setdefault(int(pid), []).append({"quest_title": title, "objective_id": int(objective_id),
+                                             "objective_type": otype,
+                                             "min_chars": _objective_chip_min_chars(otype, raw_params)})
     return out
 
 

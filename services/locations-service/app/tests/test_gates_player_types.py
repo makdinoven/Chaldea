@@ -36,6 +36,7 @@ from auth_http import UserRead, get_current_user_via_http  # noqa: E402
 from models import (  # noqa: E402
     ActionGate, Location, Post, PostDeletionRequest, PostGateRequest, PostReport, PostVersion,
 )
+from models import PostQuestObjective, PostSkillUse  # noqa: E402 - FEAT-243
 from test_post_gate_requests import _sqlite_translate  # noqa: E402
 
 HERE, ELSEWHERE = 70, 71
@@ -72,7 +73,9 @@ async def db():
         ):
             await conn.execute(text(ddl))
         for table in (Location.__table__, Post.__table__, ActionGate.__table__, PostDeletionRequest.__table__,
-                      PostReport.__table__, PostGateRequest.__table__, PostVersion.__table__):
+                      PostReport.__table__, PostGateRequest.__table__, PostVersion.__table__,
+                      # FEAT-243: `edit_post` reads the post's quest chips and skill uses for the budget
+                      PostQuestObjective.__table__, PostSkillUse.__table__):
             await conn.run_sync(table.create)
 
     Session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)

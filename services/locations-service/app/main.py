@@ -1518,6 +1518,7 @@ async def unlike_post(
 async def edit_post_route(
     post_id: int,
     body: schemas.PostEditRequest,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_db),
     current_user=Depends(get_current_user_via_http),
 ):
@@ -1549,15 +1550,27 @@ async def edit_post_route(
     existing ``action_gates`` rows of every status, the gates of any pending
     request, and the newly requested ones — so a post cannot buy a second set of
     gates with text it has already spent.
+
+    **Quest chips (FEAT-243).** ``body.quest_objective_ids`` (optional) is the
+    post's full chip set: recorded chips cannot be dropped; new ones are added
+    by the author within an hour of publication, validated as at publication
+    and credited in the same commit as the edit. The «задание выполнено» /
+    stage notifications go out after the commit.
     """
-    return await crud.edit_post(
+    transitions: list = []
+    result = await crud.edit_post(
         session,
         post_id=post_id,
         content=body.content,
         user_id=current_user.id,
         is_admin=getattr(current_user, "role", None) == "admin",
         gates=body.gates,
+        quest_objective_ids=body.quest_objective_ids,
+        transitions_out=transitions,
     )
+    if transitions:
+        background_tasks.add_task(quest_notify.notify_transitions, transitions)
+    return result
 
 
 @router.get("/posts/{post_id}/versions", response_model=schemas.PostVersionHistory)
@@ -6755,13 +6768,18 @@ async def action_gate_status(
 async def post_quest_options(
     location_id: int,
     character_id: int,
+    post_id: Optional[int] = None,
     session: AsyncSession = Depends(get_db),
     current_user: Optional[UserRead] = Depends(get_optional_user),
 ):
     """FEAT-237 3.1.3: the composer's «Задания» chips — the character's `rp_post` objectives a post in this
     location can count for (active quest, current stage, not overdue, this location or none). Owner / admin
-    only, like the gate status (it describes one character's quests)."""
+    only, like the gate status (it describes one character's quests).
+    FEAT-243: with `post_id` (the edit modal) — the chips that post may still add: without the ones it holds and
+    without quests taken after it (404 for a post of another character / location)."""
     await visibility.require_private_access(session, character_id, current_user)
+    if post_id is not None:
+        return {"options": await crud.post_quest_options_for_edit(session, character_id, location_id, post_id)}
     return {"options": await crud.post_quest_options(session, character_id, location_id)}
 
 

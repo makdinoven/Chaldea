@@ -372,7 +372,9 @@ class TestCreatePost:
         assert await _count(db, PATROL) == 1 and await _count(db, SCOUT) == 0
         # the feed batch-fill sees the same mark
         assert await crud.quest_marks_for_posts(db, [post_id]) == {
-            post_id: [{"quest_title": "Патруль на реке", "objective_id": PATROL}]}
+            post_id: [{"quest_title": "Патруль на реке", "objective_id": PATROL,
+                       # FEAT-243: + type and characters (the edit modal's budget)
+                       "objective_type": "rp_post", "min_chars": 1000}]}
 
     @pytest.mark.asyncio
     async def test_two_chips_sum_their_minimums(self, db):

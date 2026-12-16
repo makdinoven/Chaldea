@@ -69,6 +69,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import crud  # noqa: E402
 from models import ActionGate, Location, Post, PostGateRequest, PostVersion  # noqa: E402
+from models import PostQuestObjective, PostSkillUse  # noqa: E402 - FEAT-243
 from main import app  # noqa: E402
 from database import get_db  # noqa: E402
 
@@ -171,6 +172,8 @@ async def session():
             # same transaction. Real table, not a mock — the snapshot is the
             # whole point of the history and must be observable.
             PostVersion.__table__,
+            # FEAT-243: `edit_post` reads the post's quest chips and skill uses for the budget
+            PostQuestObjective.__table__, PostSkillUse.__table__,
         ):
             await conn.run_sync(table.create)
 
@@ -1189,10 +1192,12 @@ class TestEditRouteContract:
         # The exact key set is the point of this test — an extra field is a
         # contract change, not a detail. Phase B added exactly two, both
         # additive and both `None` when the edit asked for no gates (3.2).
+        # FEAT-243 added one more, `quest_objectives_added` ([] without new quest chips).
         assert set(body) == {
             "id", "content", "length", "created_at", "edited_at", "edited_by_admin",
-            "gate_request_id", "gate_request_status",
+            "gate_request_id", "gate_request_status", "quest_objectives_added",
         }
+        assert body["quest_objectives_added"] == []
         assert body["id"] == 77
         assert body["edited_by_admin"] is False
         assert body["gate_request_id"] is None

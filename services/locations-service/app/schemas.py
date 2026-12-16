@@ -488,6 +488,9 @@ class QuestMark(BaseModel):
     """FEAT-237: a quest objective a post was written for (badge on the post card)."""
     quest_title: str
     objective_id: int
+    # FEAT-243: the chip's type and the characters it costs (the edit modal's budget)
+    objective_type: str = "rp_post"
+    min_chars: int = 0
 
 
 class PostQuestOption(BaseModel):
@@ -555,6 +558,9 @@ class PostEditRequest(BaseModel):
     """
     content: str
     gates: List[GateSpec] = []
+    # FEAT-243: the post's FULL quest chip set (recorded + new). None = unchanged (old clients). Recorded chips
+    # cannot be dropped (400); new ones are added and credited within an hour of publication.
+    quest_objective_ids: Optional[List[int]] = None
 
 
 class PostEditResponse(BaseModel):
@@ -572,6 +578,8 @@ class PostEditResponse(BaseModel):
     # FEAT-159 Phase B — present only when the edit asked for new gates.
     gate_request_id: Optional[int] = None
     gate_request_status: Optional[str] = None   # always "pending" on creation
+    # FEAT-243: quest objectives this edit added to the post (and credited)
+    quest_objectives_added: List[int] = []
 
     class Config:
         orm_mode = True

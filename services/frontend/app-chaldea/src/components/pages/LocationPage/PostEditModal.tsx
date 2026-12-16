@@ -1,14 +1,19 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import WysiwygEditor from '../../CommonComponents/WysiwygEditor/WysiwygEditor';
 import ConfirmDialog from './ConfirmDialog';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import { Post } from './types';
+import type { PostQuestOption } from './types';
+import { serverDateMs } from '../../../utils/serverDate';
 import PostActionsPicker, { type LockedGate } from './PostActionsPicker/PostActionsPicker';
+import { CHAR_COUNT_QUEST_TYPES } from './PostActionsPicker/questChips';
 import {
   GATE_ORDER,
+  GATE_LABEL,
   MIN_POST_LENGTH,
+  SKILL_GATE_COST,
   stripHtmlTags,
-  requiredSymbolsForGates,
+  requiredSymbolsForPost,
   TARGETLESS_GATES,
   toWireGate,
   type GateOptions,
@@ -37,10 +42,32 @@ export interface PostEditModalProps {
    * is rendered inline and the editor keeps the player's text. Resolving means
    * the server returned 200.
    */
-  onSave: (postId: number, content: string, gates: PostGate[]) => Promise<void>;
+  onSave: (
+    postId: number,
+    content: string,
+    gates: PostGate[],
+    questObjectiveIds?: number[],
+  ) => Promise<void>;
+  /**
+   * FEAT-243: quest chips this post may still add (`post-quest-options?post_id=`) — loaded by the page
+   * only for the author's own post. `undefined` = adding chips is not offered at all.
+   */
+  questOptions?: PostQuestOption[];
+  questOptionsError?: string | null;
+  onRetryQuestOptions?: () => void;
   /** Closes the modal. Called only on an explicit user action or after a 200. */
   onClose: () => void;
 }
+
+/** FEAT-243: a forgotten quest chip can be added this long after PUBLICATION (server: POST_QUEST_CHIP_ADD_WINDOW_HOURS). */
+const QUEST_CHIP_ADD_WINDOW_MS = 60 * 60 * 1000;
+/** How often the open modal re-checks that window (so the chips lock without a reload). */
+const QUEST_WINDOW_TICK_MS = 15 * 1000;
+
+const questWindowOpen = (createdAt: string): boolean => {
+  const ts = serverDateMs(createdAt);
+  return ts > 0 && Date.now() - ts < QUEST_CHIP_ADD_WINDOW_MS;
+};
 
 /**
  * Post editor for FEAT-159 (Phase A text editing + Phase B gate requests).
@@ -80,6 +107,9 @@ const PostEditModal = ({
   canAddGates = false,
   onSave,
   onClose,
+  questOptions,
+  questOptionsError = null,
+  onRetryQuestOptions,
 }: PostEditModalProps) => {
   const [content, setContent] = useState(post.content);
   const [saving, setSaving] = useState(false);
@@ -88,6 +118,19 @@ const PostEditModal = ({
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   /** Newly requested intents: action_type → chosen target ids. */
   const [selectedGates, setSelectedGates] = useState<Record<string, number[]>>({});
+  /** FEAT-243: quest chips added in this edit (objective ids). */
+  const [selectedQuestIds, setSelectedQuestIds] = useState<number[]>([]);
+  const [questWindow, setQuestWindow] = useState(() => questWindowOpen(post.created_at));
+  useEffect(() => {
+    if (!questWindow) return undefined;
+    const timer = window.setInterval(() => setQuestWindow(questWindowOpen(post.created_at)), QUEST_WINDOW_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [questWindow, post.created_at]);
+  const questMode = questOptions !== undefined && questWindow;
+  // The window closed while chips were ticked — they can no longer be sent.
+  useEffect(() => {
+    if (!questMode) setSelectedQuestIds([]);
+  }, [questMode]);
 
   const charCount = useMemo(() => stripHtmlTags(content).length, [content]);
 
@@ -144,11 +187,27 @@ const PostEditModal = ({
     }));
   }, [lockedEntries, pendingEntries, newGates]);
 
-  const requiredSymbols = requiredSymbolsForGates(mergedGates);
+  const hasCharsChip = (post.quest_marks ?? []).some((m) => CHAR_COUNT_QUEST_TYPES.has(m.objective_type ?? ''));
+  const recordedQuestIds = useMemo(() => (post.quest_marks ?? []).map((m) => m.objective_id), [post.quest_marks]);
+  const newQuests = useMemo(
+    () => (questOptions ?? []).filter((o) => selectedQuestIds.includes(o.objective_id)),
+    [questOptions, selectedQuestIds],
+  );
+  const hasNewQuests = newQuests.length > 0;
+
+  /**
+   * FEAT-243: the publication budget over the whole post (server: `required_symbols_for_post` in
+   * `crud.edit_post`) — every gate, every quest chip (recorded + new) and 300 per skill used.
+   */
+  const requiredSymbols = requiredSymbolsForPost(mergedGates, [
+    ...(post.quest_marks ?? []).map((m) => m.min_chars ?? 0),
+    ...newQuests.map((o) => o.min_chars),
+    ...(post.skill_marks ?? []).map(() => SKILL_GATE_COST),
+  ]);
   const meetsMinLength = charCount >= requiredSymbols;
   const progressPct = Math.min(100, Math.round((charCount / requiredSymbols) * 100));
   const isDirty = content !== post.content;
-  const canSubmit = isDirty || hasNewGates;
+  const canSubmit = isDirty || hasNewGates || hasNewQuests;
 
   /** Which action types still have something to pick on this location. */
   const pickableTypes = useMemo(
@@ -172,6 +231,29 @@ const PostEditModal = ({
     [lockedEntries, pendingEntries],
   );
 
+  /**
+   * FEAT-243: an added chip counts only with the intents the post already HOLDS (a newly requested gate
+   * grants nothing until approved). Targets of held gates are not on the wire — the server checks them.
+   */
+  const questBlocker = (opt: PostQuestOption): string | null => {
+    // The post's characters already went to a «символы» chip — the server refuses a second one (no double count).
+    if (CHAR_COUNT_QUEST_TYPES.has(opt.objective_type) && hasCharsChip) {
+      return 'Символы этого поста уже засчитаны в задание на символы';
+    }
+    if (!opt.intent || (post.gates?.[opt.intent] ?? 0) > 0) return null;
+    return `Нужно действие «${GATE_LABEL[opt.intent] ?? opt.intent}», объявленное в этом посте`;
+  };
+
+  const toggleQuest = (opt: PostQuestOption) => {
+    setSelectedQuestIds((prev) =>
+      prev.includes(opt.objective_id)
+        ? prev.filter((id) => id !== opt.objective_id)
+        : questBlocker(opt)
+          ? prev
+          : [...prev, opt.objective_id],
+    );
+  };
+
   const toggleGateTarget = (actionType: string, id: number) => {
     setSelectedGates((prev) => {
       const cur = prev[actionType] ?? [];
@@ -184,14 +266,20 @@ const PostEditModal = ({
     if (saving) return;
     if (!meetsMinLength) {
       setError(
-        `Для всех действий этого поста нужно минимум ${requiredSymbols} символов (сейчас: ${charCount}).`,
+        `Для всех действий${(post.quest_marks?.length ?? 0) > 0 || hasNewQuests ? ' и заданий' : ''} этого поста нужно минимум ${requiredSymbols} символов (сейчас: ${charCount}).`,
       );
       return;
     }
     setSaving(true);
     setError(null);
     try {
-      await onSave(post.post_id, content, newGates);
+      // FEAT-243: the FULL chip set (recorded + new) — only when something is added; old behaviour otherwise.
+      await onSave(
+        post.post_id,
+        content,
+        newGates,
+        hasNewQuests ? [...recordedQuestIds, ...selectedQuestIds] : undefined,
+      );
       // The ONLY path that closes the editor: a confirmed 200.
       onClose();
     } catch (err) {
@@ -206,7 +294,7 @@ const PostEditModal = ({
 
   const requestClose = () => {
     if (saving) return;
-    if (isDirty || hasNewGates) {
+    if (isDirty || hasNewGates || hasNewQuests) {
       setConfirmCancelOpen(true);
       return;
     }
@@ -267,8 +355,10 @@ const PostEditModal = ({
 
         {/* FEAT-237 (stage 2): the shared compact picker in edit mode. Declared
             gates, pending requests and the quest chips chosen at publication are
-            read-only chips (decision В1); only NEW gates can be ticked, and they
-            go to moderation — the player is told so before saving. */}
+            read-only chips; NEW gates can be ticked, and they go to moderation —
+            the player is told so before saving. FEAT-243: within an hour of
+            publication the author may also tick forgotten quest chips — they
+            count at once, on save. */}
         <PostActionsPicker
           gateOptions={gateOptions}
           pickableTypes={showGatePicker ? pickableTypes : []}
@@ -276,19 +366,38 @@ const PostEditModal = ({
           onToggleGate={toggleGateTarget}
           lockedGates={lockedGates}
           lockedQuestMarks={post.quest_marks ?? []}
+          questOptions={questMode ? questOptions : undefined}
+          selectedQuestIds={selectedQuestIds}
+          onToggleQuest={questMode ? toggleQuest : undefined}
+          questOptionsError={questMode ? questOptionsError : null}
+          onRetryQuestOptions={onRetryQuestOptions}
+          questBlocker={questBlocker}
+          questSectionNote="засчитается сразу при сохранении; выбранные ранее снять нельзя"
           lockedSkillMarks={post.skill_marks ?? []}
           requiredSymbols={requiredSymbols}
           disabled={saving}
           selectedGateNote="Появится после одобрения администратором"
           panelNote={
+            showGatePicker && (
             <p className="text-gold/80 text-[11px] leading-relaxed break-words">
               Новое намерение <b>не сработает сразу</b>: оно уходит заявкой в модерацию и
               появится после одобрения администратором. До решения механика остаётся
               недоступной.
             </p>
+            )
           }
           footerNote={
             <>
+              {/* FEAT-243: the add window, said before the player looks for the chips. */}
+              {questOptions !== undefined && (
+                <span
+                  className={`text-[11px] leading-relaxed break-words ${questWindow ? 'text-gold/80' : 'text-white/45'}`}
+                >
+                  {questWindow
+                    ? 'Добавить задание можно в течение часа после публикации.'
+                    : 'Час после публикации прошёл — добавить задание к этому посту уже нельзя.'}
+                </span>
+              )}
               {(lockedEntries.length > 0 ||
                 pendingEntries.length > 0 ||
                 (post.quest_marks?.length ?? 0) > 0 ||

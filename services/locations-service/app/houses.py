@@ -392,6 +392,11 @@ class PostIn(CharacterIn):
 
 class PostEditIn(BaseModel):
     content: str
+    # FEAT-243: accepted only to be refused — house posts never count for quests
+    quest_objective_ids: Optional[List[int]] = None
+
+
+MSG_HOUSE_POST_NO_QUESTS = "Посты в домах не засчитываются в задания"
 
 
 class HeirIn(CharacterIn):
@@ -1858,6 +1863,8 @@ async def edit_post(
     db: AsyncSession = Depends(get_db),
     user: UserRead = Depends(get_current_user_via_http),
 ):
+    if body.quest_objective_ids:
+        raise HTTPException(400, MSG_HOUSE_POST_NO_QUESTS)  # FEAT-243: no quest chips in houses
     post = await db.get(models.HousePost, post_id)
     if not post:
         raise HTTPException(404, "Пост не найден")

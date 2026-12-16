@@ -237,6 +237,10 @@ export interface PostQuestOption {
 export interface QuestMark {
   quest_title: string;
   objective_id: number;
+  /** FEAT-243: the chip's objective type (absent on marks of a just-created post). */
+  objective_type?: string;
+  /** FEAT-243: characters the chip costs in the post's budget (the edit modal charges it). */
+  min_chars?: number;
 }
 
 export interface PostQuestOptionsResponse {
