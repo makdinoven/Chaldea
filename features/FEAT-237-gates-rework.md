@@ -255,6 +255,14 @@ Backward compatibility: old clients omit the field → `[]` → post accepted, r
 
 ---
 
+#### 3.1.10 Stage 1b — counters through chips (owner decision: strict mode)
+- `write_posts`, `write_post_in_location`, `write_chars`, `write_chars_in_location` are offered in `post-quest-options` next to `rp_post` (same scope SQL; the two `_in_location` types only when `target_id` = the post's location or NULL; move_and_post — destination). New response field `objective_type`; counters carry `min_chars = 300` (`crud.POST_COUNTER_RESERVE_CHARS`) and no intent.
+- Budget: `max(300, Σgates + Σrp_min_chars + 300 × counter chips)` — implemented by the counters' `min_chars`, so `required_symbols_for_post` / frontend `requiredSymbolsForPost` are unchanged.
+- Credit: `write_posts*` +1; `write_chars*` share `floor((chars − Σgates − Σrp_min_chars − 300 × write_posts* chips) / n_char_chips)` (`crud.post_char_counter_share`).
+- Events: one per selected objective, `meta.quest_objective_ids = [id]`, `source_key = rpc:{post}:{objective}`; no selection → no events. `_objective_matches` requires the selection for rp_post AND the four counters before the party branch (`_post_objective_selected`, old name `_rp_post_selected` kept as alias).
+- Rows in `post_quest_objectives` as for rp_post (📜 badge, edit lock unchanged).
+- House posts (`houses.create_post`) no longer emit `write_posts` / `write_chars` (no chips there; under strict mode they would be no-ops). No other emitters of these types exist (grep: battle-pass-service counts posts from its own SQL, not quest events).
+
 ### STAGE 2 — Compact gates UI (frontend only)
 
 #### 3.2.1 Component structure (new, Tailwind, TypeScript, no `React.FC`)
@@ -469,6 +477,41 @@ Frontend only: new `PostActionsPicker/PostActionsPicker.tsx`, `PostActionsPicker
 - Console errors: NONE (only React Router future-flag warnings).
 - Cleanup: posts 990225/990226, quest rows, gates, gate request, receipt, drafts, character logs removed; location restored to 197, XP (−15) and stamina (+1) reverted.
 
+### Review stage 1b (post counters through chips) — 2026-12-16
+**Result:** PASS
+
+#### Scope reviewed
+Backend: `crud.py` (`gate_symbol_total`, counter type constants, `_post_objective_selected` + alias, eligibility SQL, `_selected_post_objectives`, `post_char_counter_share`, `post_quest_events`), `main.py` (`_recorded_quests`, both post paths), `schemas.py` (`PostQuestOption.objective_type`), `houses.py` (counter events removed). Tests: new `test_post_quest_counters.py`, adapted `test_post_quest_objectives.py`, `test_quest_new_objectives.py`, `test_quest_party.py`, `test_quest_rework_core.py`, `test_quest_rework_qa.py`. Frontend: `questChips.ts`, `PostActionsPicker.tsx`, `types.ts`, `gateConstants.ts` (comment), `QuestEditor.tsx` (hints).
+
+#### Findings
+- **Budget:** counters carry `min_chars = 300` from `eligible_post_quest_objectives`, so the unchanged `required_symbols_for_post` / `requiredSymbolsForPost` give `max(300, Σgates + Σrp_min + 300 × counter chips)`. Correct.
+- **Credit:** `write_posts*` +1; `write_chars*` share = `floor((chars − Σgates − Σrp_min − 300 × post-counter chips) / n_char_chips)`. Under an enforced budget the share is always ≥ 300; `max(0, …)` + `increment < 1 → skip` guard the zero/negative case (no event). `char_count` used for credit (`calculate_post_xp`) = the same plain-text length the budget is checked against. The SQL clamp caps overflow at target.
+- **Strict mode / party:** `_objective_matches` rejects all five post-selected types without the objective's id in `meta.quest_objective_ids` BEFORE the party branch → no mirroring of unselected objectives; one event per objective, each with its own `meta` list, so a chip never advances a sibling objective of the same type.
+- **Location:** `_in_location` counters are offered only when `target_id` = this location or NULL; the event carries `target_id = location` (destination for `move_and_post`), and the engine re-checks the target.
+- **Replay:** per-event receipt `rpc:{post}:{objective}` (distinct from `rpq:`), verified live in `quest_event_receipts`.
+- **Security:** ids are validated through the same `select_post_quest_objectives` path as rp_post — a foreign / ineligible id → 400 «Задание недоступно для этого поста» (no title leak), own quest not eligible here → «нельзя засчитать в этом посте». Events are built only from the recorded eligible rows (`_recorded_quests`), so a failed `post_quest_objectives` insert emits nothing.
+- **Tests:** existing counter tests were adapted by adding the selection meta, not weakened; negative cases were added (no chip → nothing, chip of another objective → nothing, other location → nothing). Matrix / counting / clamp / batch semantics still asserted.
+- **Frontend:** TS, Tailwind only, no `React.FC`; chip labels «Написать постов: x/y» / «Символов: x/y», hints for counters; server errors shown as before.
+- **Product note (not a defect):** house posts (`houses.create_post`) no longer emit `write_posts` / `write_chars` — owner decision pending.
+- **Notes (non-blocking):** several counter chips of one quest show the same quest title; they are distinguishable only by the progress label (objective description is not shown). Battle-pass `write_posts` missions are unaffected (own SQL).
+- **Reviewer fix:** stale comment in `main.py` `move_and_post` («write_posts, write_chars, etc.») updated to the strict-mode wording.
+
+#### Automated Check Results
+- [x] `py_compile` (crud, main, schemas, houses, 6 test files, in container) — PASS
+- [x] `pytest --asyncio-mode=auto` — `test_post_quest_counters.py`, `test_post_quest_objectives.py`, `test_quest_new_objectives.py`, `test_quest_party.py`, `test_quest_rework_core.py`, `test_quest_rework_qa.py`: **385 passed, 3 skipped**; extra `-k 'house or quest_progress_session or post'` over the whole suite: **765 passed**
+- [x] `npx tsc --noEmit` — PASS (0 errors)
+- [x] `npm run build` — PASS
+- [x] Live verification — PASS
+
+#### Live Verification Results
+- `http://localhost/location/197`, character 761 (Аэлис); temporary quest with `write_posts`(3), `write_chars`(5000), `write_post_in_location`@197(2), `write_chars_in_location`@1183(5000).
+- `post-quest-options`: 3 counters offered with `objective_type`, `min_chars 300`, no intent; the @1183 one not offered.
+- UI: chips «— 300 симв. · Написать постов: 0/3», «Символов: 0/5000», «Написать постов: 0/2» with hints; two chips → «минимум 600 симв.», 401/600 counter.
+- API: 500 chars with two chips → 400 «…нужно минимум 600 символов (сейчас: 500)»; @1183 objective → 400 «нельзя засчитать в этом посте»; foreign objective id → 400 «Задание недоступно для этого поста».
+- Published via UI (925 chars, write_posts + write_chars chips): progress 1/3, 625/5000 (= 925 − 300), `write_post_in_location` 0; two `post_quest_objectives` rows; receipts `rpc:990229:999953/999954`; 📜 badges on the card. Post without chips (372 chars) → progress unchanged.
+- 360px iframe: chips wrap, `scrollWidth 341`, no horizontal scroll; progress labels updated (1/3, 625/5000). Console errors: none.
+- Cleanup: posts 990229/990230, their versions/gates/quest rows/receipts, the temp quest, character logs removed; passive XP (−13) and `total_posts` (−2) reverted.
+
 ---
 
 ## 6. Logging (filled by all agents — in Russian)
@@ -498,6 +541,14 @@ Frontend only: new `PostActionsPicker/PostActionsPicker.tsx`, `PostActionsPicker
 [LOG] 2026-12-16 06:50 — Reviewer: найдена ошибка — закрытие панели по mousedown сдвигало вёрстку и «Опубликовать»/«Сохранить» при открытой панели не срабатывали; исправлено (закрытие по click, удалённые плашки не считаются кликом снаружи), перепроверено вживую
 [LOG] 2026-12-16 07:10 — Reviewer: tsc, build, docker compose config — OK (до и после правки); живая проверка: свёрнуто по умолчанию, сумма 1800/1200, автовыбор Пети, пост с заданием и гейтом продвинул только выбранное, значки 📜, окно правки с замками и заявкой, пост с перемещением, режим НПС, поиск (порог временно 3, возвращён 8), 360px, консоль чистая; тестовые данные удалены
 [LOG] 2026-12-16 07:10 — Reviewer: проверка этапа 2 завершена, результат PASS
+[LOG] 2026-12-16 09:00 — Full-stack Dev: этап 1b — счётчики заданий (write_posts / write_post_in_location / write_chars / write_chars_in_location) теперь тоже только через плашки: без плашки пост их не двигает; плашка счётчика +300 к минимуму; символы делятся поровну между отмеченными «символьными» заданиями; ключ повтора rpc:{пост}:{цель}
+[LOG] 2026-12-16 09:00 — Full-stack Dev: посты в домах больше не двигают write_posts/write_chars (плашек там нет); подсказки редактора квестов в админке обновлены
+[LOG] 2026-12-16 09:00 — Full-stack Dev: тесты — новый test_post_quest_counters.py, старые тесты счётчиков переведены на выбранные цели; tsc и build прошли; живая проверка на localhost (Аэлис 761, лок. 197): плашки «Написать постов: 0/5», «Символов: 0/5000», минимум 600 за две плашки; пост 1000 симв. дал +1 и 700 символов только отмеченным, пост без плашек — ничего, 499 симв. с двумя плашками — 400; тестовые данные удалены
+[LOG] 2026-12-16 09:20 — Reviewer: начал проверку этапа 1b (счётчики через плашки)
+[LOG] 2026-12-16 10:10 — Reviewer: py_compile, tsc, build — OK; тесты заданий 385 passed / 3 skipped, дополнительно посты/дома/сессия прогресса 765 passed
+[LOG] 2026-12-16 10:10 — Reviewer: живая проверка (Аэлис 761, лок. 197, временное задание): плашки с прогрессом, минимум 600 за две плашки, 500 симв. → 400; пост 925 симв. дал +1 посту и 625 символов только отмеченным, пост без плашек — ничего; чужая цель и цель другой локации — 400; 360px без прокрутки, консоль чистая; тестовые данные, логи и опыт откачены
+[LOG] 2026-12-16 10:10 — Reviewer: мелкая правка — устаревший комментарий в move_and_post; посты в домах без счётчиков — решение владельца, не дефект
+[LOG] 2026-12-16 10:10 — Reviewer: проверка этапа 1b завершена, результат PASS
 ```
 
 ---

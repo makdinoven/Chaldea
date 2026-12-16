@@ -13,7 +13,13 @@ import {
   TARGETLESS_GATES,
   type GateOptions,
 } from '../gateConstants';
-import { questIntentBlocker, questIntentHint, questIntentUnmet } from './questChips';
+import {
+  questChipProgress,
+  questCounterHint,
+  questIntentBlocker,
+  questIntentHint,
+  questIntentUnmet,
+} from './questChips';
 
 /** A gate the edited post already owns (or has requested) — shown, never removable. */
 export interface LockedGate {
@@ -271,7 +277,8 @@ const PostActionsPicker = ({
                   const on = selectedQuestIds.includes(opt.objective_id);
                   const blocker = on ? null : questIntentBlocker(opt, gateOptions);
                   const unmet = on ? questIntentUnmet(opt, selectedGates) : null;
-                  const hint = blocker ?? questIntentHint(opt);
+                  const hint = blocker ?? questIntentHint(opt) ?? questCounterHint(opt);
+                  const progress = questChipProgress(opt);
                   return (
                     <button
                       key={opt.objective_id}
@@ -286,9 +293,7 @@ const PostActionsPicker = ({
                     >
                       <span className="text-[11.5px] font-medium break-words">
                         {on ? '✓ ' : ''}📜 {opt.quest_title} — {opt.min_chars} симв.
-                        {opt.target_count > 1 && (
-                          <span className="opacity-70"> · {opt.current_count}/{opt.target_count}</span>
-                        )}
+                        {progress && <span className="opacity-70"> · {progress}</span>}
                         {opt.party && <span className="opacity-70"> · отряд</span>}
                       </span>
                       {hint && (

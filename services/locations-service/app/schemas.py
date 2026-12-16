@@ -417,8 +417,11 @@ class QuestMark(BaseModel):
 
 
 class PostQuestOption(BaseModel):
-    """FEAT-237: one «Задания» chip of the post composer — an eligible `rp_post` objective."""
+    """FEAT-237: one «Задания» chip of the post composer — an eligible `rp_post` objective or (stage 1b) a post
+    counter (`write_posts` / `write_post_in_location` / `write_chars` / `write_chars_in_location`, min_chars =
+    the 300 characters such a chip reserves)."""
     objective_id: int
+    objective_type: str = "rp_post"
     character_quest_id: int
     quest_id: int
     quest_title: str

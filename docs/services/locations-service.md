@@ -83,7 +83,7 @@ locations-service/app/
 | Метод | Путь | Описание |
 |-------|------|----------|
 | POST | `/locations/posts/` | Создать пост в локации. FEAT-237: необязательное `quest_objective_ids` (≤20, см. «Задания через гейты») |
-| GET | `/locations/{location_id}/post-quest-options?character_id=` | FEAT-237. Плашки «Задания» редактора: цели `rp_post`, в которые может пойти пост на этой локации. Гейт владельца / админа (403 иначе) |
+| GET | `/locations/{location_id}/post-quest-options?character_id=` | FEAT-237. Плашки «Задания» редактора: цели `rp_post` и (этап 1b) счётчики `write_posts`/`write_post_in_location`/`write_chars`/`write_chars_in_location`, в которые может пойти пост на этой локации. Гейт владельца / админа (403 иначе) |
 | GET | `/locations/{id}/posts/` | Посты в локации (newest first) |
 | PUT | `/locations/posts/{post_id}` | Редактировать текст своего поста (FEAT-159, см. ниже) |
 | GET | `/locations/posts/{post_id}/versions` | История правок поста — `posts:history`, фактически только админ (FEAT-160, см. ниже) |
@@ -957,8 +957,9 @@ unique); участок с купленным домом не удаляется
 Комнаты: `hall` гостиная, `bedroom` спальня, `storage` кладовая, `workshop` мастерская (эффекты спальни и
 мастерской — следующий этап). Посты комнат — `house_posts`: писать может хозяин и жильцы, впущенные в комнату
 (`house_resident_rooms`), только находясь в локации дома и не в бою/подземелье/добыче; минимум 300 символов;
-опыт — как за обычный пост (`award_post_xp_and_log`, лог «в доме «…»»), считаются `total_posts` и квесты
-`write_posts`/`write_chars`. В ленту активности (`posts`) посты домов не попадают. Открытую комнату (`is_open`)
+опыт — как за обычный пост (`award_post_xp_and_log`, лог «в доме «…»»), считается `total_posts`; квесты
+`write_posts`/`write_chars` с FEAT-237 этапа 1b посты домов **не** двигают (счётчики идут только через плашки
+редактора локации). В ленту активности (`posts`) посты домов не попадают. Открытую комнату (`is_open`)
 читают все, закрытую — хозяин, впущенные жильцы и роль `admin` (с этапа 7 — иначе, см. «Дома, этап 7»). Править пост — автор в течение
 `POST_EDIT_WINDOW_HOURS` или admin; удалять — автор, хозяин дома, admin/moderator.
 
@@ -1782,9 +1783,10 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
   `escort:{id}:{joined_at}`, груз `cargo:{id}:{created_at}`, добыча `gather:{сессия}:{started_at}` (не только id —
   правило FEAT-218). Посты и крафт ключей не несут.
 - **Посты**: четыре фоновые задачи `_auto_progress_quest` в `create_new_post` / `move_and_post` заменены одной —
-  `main._emit_quest_events(character_id, events)` (своя сессия, ошибки глотаются, одна пачка): `write_posts`,
-  `write_post_in_location`, `write_chars`, `write_chars_in_location` и `rp_post` с
-  `meta = {chars, intents: [{action_type, targets}]}` (`main._post_quest_events`). `quick_move` по-прежнему ничего не шлёт.
+  `main._emit_quest_events(character_id, events)` (своя сессия, ошибки глотаются, одна пачка): `rp_post` с
+  `meta = {chars, intents: [{action_type, targets}]}` и счётчики `write_posts` / `write_post_in_location` /
+  `write_chars` / `write_chars_in_location` (`main._post_quest_events`). С FEAT-237 — только по выбранным в посте
+  плашкам, см. «Задания через гейты». `quick_move` по-прежнему ничего не шлёт.
 - **Добыча**: `finalize_due_sessions` после своего коммита вызывает `crud.emit_gather_quest_events` — событие на
   каждую завершённую сессию с `result_quantity > 0` (`completed` / `inventory_full`), `meta = {skill_slug, location_id}`;
   та же сессия, ошибки → WARNING + rollback, ответ добычи не ломается.
@@ -2652,8 +2654,8 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
 ## Задания через гейты (FEAT-237, этап 1, миграция 079)
 
 Пост засчитывается **только** в те цели «написать пост» (`rp_post`), которые автор выбрал в нём (строгий режим).
-Пост без выбора (в т.ч. от старого клиента) принимается, но цели `rp_post` не продвигает. Счётчики
-(`write_posts` / `write_chars` / `..._in_location`) работают как раньше, без выбора.
+Пост без выбора (в т.ч. от старого клиента) принимается, но цели `rp_post` не продвигает. С этапа 1b то же для
+счётчиков (`write_posts` / `write_chars` / `..._in_location`) — см. подраздел «Этап 1b» ниже.
 
 - **Подходящие цели** (`crud.eligible_post_quest_objectives`, единый источник истины): `rp_post`, не выполнена,
   задание `active` у этого персонажа, текущий этап (`STAGE_SCOPE_SQL`), не просрочено (`NOT_OVERDUE_SQL`), локация
@@ -2679,4 +2681,27 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
 - **Правка поста** выбор заданий не меняет, одобрение ретро-гейтов модерацией события заданий не шлёт.
 - **Лента**: `ClientPost.quest_marks` и `PostResponse.quest_marks` = `[{quest_title, objective_id}]` — один пакетный
   запрос `crud.quest_marks_for_posts` (страница локации и «последние посты»).
-- **Тесты**: `app/tests/test_post_quest_objectives.py`.
+- **Тесты**: `app/tests/test_post_quest_objectives.py`, `app/tests/test_post_quest_counters.py` (этап 1b).
+
+### Этап 1b — счётчики через плашки
+
+Счётчики заданий тоже идут только через плашки (строгий режим): пост без плашки счётчика ничего не продвигает.
+- **Подходящие цели**: в `eligible_post_quest_objectives` (и в `post-quest-options`) рядом с `rp_post` —
+  `write_posts`, `write_chars` (в любой локации), `write_post_in_location`, `write_chars_in_location` (только если
+  локация цели = локация поста или не задана; у `move_and_post` — локация назначения). Область та же (активное
+  задание, текущий этап, не просрочено, не выполнено). Поле ответа `objective_type`; у счётчиков `min_chars = 300`
+  (`crud.POST_COUNTER_RESERVE_CHARS`), `intent = null`.
+- **Бюджет**: каждая плашка счётчика резервирует 300 символов →
+  `max(300, Σ гейтов + Σ min_chars rp_post + 300 × плашек счётчиков)` (тот же 400 «Для выбранных действий и заданий
+  нужно минимум N символов»; фронт `requiredSymbolsForPost` складывает те же `min_chars`).
+- **Зачёт**: `write_posts*` → +1. `write_chars*` делят свободные символы поровну:
+  `floor((символы − Σ гейтов − Σ min_chars rp_post − 300 × плашек write_posts*) / число плашек write_chars*)`
+  (`crud.post_char_counter_share`, бюджет гарантирует ≥ 300 каждой). Пост в 1000 символов на два задания
+  `write_chars` даёт по 500 каждому.
+- **События**: по одному на выбранную цель, `meta.quest_objective_ids = [id]`, `source_key = rpc:{post}:{objective}`
+  (повтор пропускается); `_location` — с `target_id` = локация поста. Движок: `_objective_matches` требует выбора
+  (`_post_objective_selected`) для `rp_post` и всех четырёх счётчиков **до** групповой ветки — отряд зеркалит только
+  выбранную цель. Событие счётчика без `quest_objective_ids` (любой источник) ничего не двигает.
+- **Строки** `post_quest_objectives` пишутся как для `rp_post` → значок 📜 и запрет менять отметки при правке
+  работают без изменений.
+- **Посты домов** (`houses.create_post`) больше не шлют `write_posts` / `write_chars` (у них нет плашек).

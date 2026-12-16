@@ -77,6 +77,10 @@ _ALL_OBJECTIVES = [
     (115, "custom", None, 2),
 ]
 _OID = {otype: oid for oid, otype, _t, _c in _ALL_OBJECTIVES}
+# FEAT-237 stage 1b: the meta of a post-counter event whose chip selected that objective
+_SEL = {otype: {"quest_objective_ids": [_OID[otype]]}
+        for otype in ("write_posts", "write_post_in_location", "write_chars", "write_chars_in_location")}
+SEL_11 = {"quest_objective_ids": [11]}
 
 KILL_SET = {"kill_mob", "kill_mob_any", "defeat_any"}
 
@@ -92,12 +96,15 @@ _MATRIX = [
     ("kill_mob_any", None, None, {"kill_mob_any"}),               # legacy event, kept compatible
     ("visit_location", 1, None, {"visit_location"}),
     ("visit_location", 2, None, set()),
-    ("write_posts", None, None, {"write_posts"}),
-    ("write_post_in_location", 1, None, {"write_post_in_location"}),
-    ("write_post_in_location", 2, None, set()),
-    ("write_chars", None, None, {"write_chars"}),
-    ("write_chars_in_location", 1, None, {"write_chars_in_location"}),
-    ("write_chars_in_location", 2, None, set()),
+    # FEAT-237 stage 1b: a post counter advances only the objective selected in the post (`quest_objective_ids`)
+    ("write_posts", None, _SEL["write_posts"], {"write_posts"}),
+    ("write_posts", None, None, set()),                            # no chip -> nothing
+    ("write_post_in_location", 1, _SEL["write_post_in_location"], {"write_post_in_location"}),
+    ("write_post_in_location", 2, _SEL["write_post_in_location"], set()),
+    ("write_chars", None, _SEL["write_chars"], {"write_chars"}),
+    ("write_chars", None, _SEL["write_posts"], set()),             # a chip of another objective
+    ("write_chars_in_location", 1, _SEL["write_chars_in_location"], {"write_chars_in_location"}),
+    ("write_chars_in_location", 2, _SEL["write_chars_in_location"], set()),
     ("talk_to", NPC, None, {"talk_to"}),
     ("talk_to", OTHER_NPC, None, set()),
     ("complete_quest", CHAIN_QUEST, None, {"complete_quest"}),
@@ -152,10 +159,11 @@ _COUNTING = [
     ("defeat_npc", NPC, ("defeat_npc", NPC, None)),
     ("defeat_any", None, ("defeat_any", None, None)),
     ("visit_location", 1, ("visit_location", 1, None)),
-    ("write_posts", None, ("write_posts", None, None)),
-    ("write_post_in_location", 1, ("write_post_in_location", 1, None)),
-    ("write_chars", None, ("write_chars", None, None)),
-    ("write_chars_in_location", 1, ("write_chars_in_location", 1, None)),
+    # FEAT-237 stage 1b: counters only with the objective selected in the post
+    ("write_posts", None, ("write_posts", None, {"quest_objective_ids": [11]})),
+    ("write_post_in_location", 1, ("write_post_in_location", 1, {"quest_objective_ids": [11]})),
+    ("write_chars", None, ("write_chars", None, {"quest_objective_ids": [11]})),
+    ("write_chars_in_location", 1, ("write_chars_in_location", 1, {"quest_objective_ids": [11]})),
     ("talk_to", NPC, ("talk_to", NPC, None)),
     ("complete_quest", CHAIN_QUEST, ("complete_quest", CHAIN_QUEST, None)),
 ]
@@ -174,11 +182,11 @@ class TestExactlyNofN:
     async def test_write_chars_window_below_target_is_not_flagged(self, db):
         """The old bug: a post ending in [target-inc, target-1] flagged the objective done below target."""
         await _quest(db, 1, [(11, "write_chars", None, 100, 40, False)])
-        await crud.auto_progress_quests(db, CHAR, "write_chars", 50)
+        await crud.auto_progress_quests(db, CHAR, "write_chars", 50, meta=SEL_11)
         assert await _progress(db, 11) == (90, False)
-        await crud.auto_progress_quests(db, CHAR, "write_chars", 9)
+        await crud.auto_progress_quests(db, CHAR, "write_chars", 9, meta=SEL_11)
         assert await _progress(db, 11) == (99, False)
-        await crud.auto_progress_quests(db, CHAR, "write_chars", 1)
+        await crud.auto_progress_quests(db, CHAR, "write_chars", 1, meta=SEL_11)
         assert await _progress(db, 11) == (100, True)
 
     async def test_returned_updates_match_the_stored_rows(self, db):
@@ -202,7 +210,7 @@ class TestExactlyNofN:
         await db.execute(text("INSERT INTO character_quest_progress (character_quest_id, objective_id, "
                               "current_count, is_completed) VALUES (9, 11, 0, 0)"))
         await db.commit()
-        await crud.auto_progress_quests(db, CHAR, "write_posts", 1)
+        await crud.auto_progress_quests(db, CHAR, "write_posts", 1, meta={"quest_objective_ids": [11, 21, 31]})
         assert await _progress(db, 11, cq=1) == (1, False)
         assert await _progress(db, 21) == (0, False)
         assert await _progress(db, 31) == (0, False)
@@ -210,8 +218,8 @@ class TestExactlyNofN:
 
     async def test_zero_or_negative_increment_does_nothing(self, db):
         await _quest(db, 1, [(11, "write_chars", None, 10)])
-        assert await crud.auto_progress_quests(db, CHAR, "write_chars", 0) == []
-        assert await crud.auto_progress_quests(db, CHAR, "write_chars", -5) == []
+        assert await crud.auto_progress_quests(db, CHAR, "write_chars", 0, meta=SEL_11) == []
+        assert await crud.auto_progress_quests(db, CHAR, "write_chars", -5, meta=SEL_11) == []
         assert await _progress(db, 11) == (0, False)
 
 
@@ -317,10 +325,10 @@ class TestBatch:
                               "current_count, is_completed) VALUES (9, 11, 0, 0)"))
         await db.commit()
         result = await crud.process_quest_event_batch(db, "battle:1", [
-            {"character_id": CHAR, "event_type": "write_posts"},
-            {"character_id": 555, "event_type": "write_posts"},
-            {"character_id": 555, "event_type": "write_posts"},
-            {"character_id": 777, "event_type": "write_posts"},   # no quests at all
+            {"character_id": CHAR, "event_type": "write_posts", "meta": SEL_11},
+            {"character_id": 555, "event_type": "write_posts", "meta": SEL_11},
+            {"character_id": 555, "event_type": "write_posts", "meta": SEL_11},
+            {"character_id": 777, "event_type": "write_posts", "meta": SEL_11},   # no quests at all
         ])
         assert result == {"duplicate": False, "updated": 3, "skipped": 0}
         assert await _progress(db, 11, cq=1) == (1, False)
@@ -339,29 +347,29 @@ class TestBatch:
 
         with patch.object(crud, "_advance_matching_objectives", _flaky), pytest.raises(RuntimeError):
             await crud.process_quest_event_batch(db, "battle:5", [
-                {"character_id": CHAR, "event_type": "write_posts"},
-                {"character_id": CHAR, "event_type": "write_posts"}])
+                {"character_id": CHAR, "event_type": "write_posts", "meta": SEL_11},
+                {"character_id": CHAR, "event_type": "write_posts", "meta": SEL_11}])
         await db.rollback()   # what the request session does on the way out
         assert await _progress(db, 11) == (0, False)
         assert (await db.execute(text("SELECT COUNT(*) FROM quest_event_receipts"))).scalar() == 0
         retry = await crud.process_quest_event_batch(db, "battle:5", [
-            {"character_id": CHAR, "event_type": "write_posts"},
-            {"character_id": CHAR, "event_type": "write_posts"}])
+            {"character_id": CHAR, "event_type": "write_posts", "meta": SEL_11},
+            {"character_id": CHAR, "event_type": "write_posts", "meta": SEL_11}])
         assert retry == {"duplicate": False, "updated": 2, "skipped": 0}
         assert await _progress(db, 11) == (2, False)
 
     async def test_without_a_source_key_nothing_is_deduplicated(self, db):
         await _quest(db, 1, [(11, "write_posts", None, 5)])
         for _ in range(2):
-            await crud.process_quest_event_batch(db, None, [{"character_id": CHAR, "event_type": "write_posts"}])
+            await crud.process_quest_event_batch(db, None, [{"character_id": CHAR, "event_type": "write_posts", "meta": SEL_11}])
         assert await _progress(db, 11) == (2, False)
         assert (await db.execute(text("SELECT COUNT(*) FROM quest_event_receipts"))).scalar() == 0
 
     async def test_injection_like_source_key_is_stored_verbatim(self, db):
         await _quest(db, 1, [(11, "write_posts", None, 5)])
         key = "battle:1'); DELETE FROM quest_event_receipts; --"
-        await crud.process_quest_event_batch(db, key, [{"character_id": CHAR, "event_type": "write_posts"}])
-        again = await crud.process_quest_event_batch(db, key, [{"character_id": CHAR, "event_type": "write_posts"}])
+        await crud.process_quest_event_batch(db, key, [{"character_id": CHAR, "event_type": "write_posts", "meta": SEL_11}])
+        again = await crud.process_quest_event_batch(db, key, [{"character_id": CHAR, "event_type": "write_posts", "meta": SEL_11}])
         assert again["duplicate"] is True
         assert (await db.execute(text("SELECT source_key FROM quest_event_receipts"))).scalar() == key
 
@@ -606,7 +614,7 @@ class TestLifecycle:
             cq = await crud.accept_quest(db, 1, CHAR)
         assert await _progress(db, 11, cq=1) == (2, True)
         assert await _progress(db, 11, cq=cq.id) == (0, False)
-        await crud.auto_progress_quests(db, CHAR, "write_posts", 1)
+        await crud.auto_progress_quests(db, CHAR, "write_posts", 1, meta=SEL_11)
         assert await _progress(db, 11, cq=1) == (2, True), "history never advances"
         assert await _progress(db, 11, cq=cq.id) == (1, False)
 

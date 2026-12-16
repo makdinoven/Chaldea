@@ -282,10 +282,14 @@ class TestPerEventKeys:
 class TestEmitters:
 
     def test_post_events_carry_counters_and_rp_post(self):
-        # FEAT-237: one rp_post per objective selected in the post, keyed per post + objective
+        # FEAT-237: one rp_post per objective selected in the post, keyed per post + objective;
+        # stage 1b: the counters only for selected chips too — none here
         events = main._post_quest_events(LOC_A, 640, [{"action_type": "npc_dialogue", "targets": [NPC]}], 7, [11])
-        assert [e["event_type"] for e in events] == [
-            "write_posts", "write_post_in_location", "write_chars", "write_chars_in_location", "rp_post"]
+        assert [e["event_type"] for e in events] == ["rp_post"]
+        sel = [{"objective_id": 11, "objective_type": "rp_post", "min_chars": 300},
+               {"objective_id": 12, "objective_type": "write_posts", "min_chars": 300}]
+        assert [e["event_type"] for e in main._post_quest_events(LOC_A, 640, [], 7, sel)] == [
+            "rp_post", "write_posts"]
         assert events[-1] == {"event_type": "rp_post", "target_id": LOC_A, "source_key": "rpq:7:11",
                               "meta": {"chars": 640, "intents": [{"action_type": "npc_dialogue",
                                                                   "targets": [NPC]}],
@@ -307,7 +311,9 @@ class TestEmitters:
         with patch.object(main, "async_session", lambda: _Own()), \
                 patch.object(main.quest_notify, "notify_transitions", notify):
             await main._emit_quest_events(CHAR, main._post_quest_events(
-                LOC_A, 700, [{"action_type": "npc_dialogue", "targets": [NPC]}], 1, [11]))
+                LOC_A, 700, [{"action_type": "npc_dialogue", "targets": [NPC]}], 1,
+                [{"objective_id": 11, "objective_type": "rp_post", "min_chars": 300},
+                 {"objective_id": 12, "objective_type": "write_posts", "min_chars": 300}]))
         assert await _count(db, 11) == (1, True)
         assert await _count(db, 12) == (1, True)
         assert sorted(t["objective_id"] for t in notify.await_args.args[0]) == [11, 12]

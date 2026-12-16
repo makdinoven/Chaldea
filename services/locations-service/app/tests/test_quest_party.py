@@ -267,6 +267,14 @@ class TestMirror:
     async def test_posts_by_two_members_sum(self, db):
         qid = await _party_quest(db, objectives=[obj("write_posts", count=4, description="Посты")])
         await _taken(db, qid)
+        # FEAT-237 stage 1b: a post counts only with the objective selected as a chip
+        oid = int((await db.execute(text("SELECT id FROM quest_objectives WHERE quest_id = :q"),
+                                    {"q": qid})).scalar())
+        sel = {"quest_objective_ids": [oid]}
+        await batch(db, [{"character_id": CHAR, "event_type": "write_posts", "meta": sel},
+                         {"character_id": OTHER_CHAR, "event_type": "write_posts", "meta": sel}])
+        assert await _counts(db, qid) == {CHAR: 2, OTHER_CHAR: 2}
+        # posts without the chip count for nobody
         await batch(db, [{"character_id": CHAR, "event_type": "write_posts"},
                          {"character_id": OTHER_CHAR, "event_type": "write_posts"}])
         assert await _counts(db, qid) == {CHAR: 2, OTHER_CHAR: 2}

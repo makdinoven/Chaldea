@@ -144,15 +144,22 @@ def required_symbols_for_gates(gate_list) -> int:
     return max(MIN_POST_LENGTH, total)
 
 
-def required_symbols_for_post(gate_list, quest_min_chars: int = 0) -> int:
-    """FEAT-237 3.1.4: required length of a NEW post = its gates' summed per-target cost plus the summed
-    ``min_chars`` of the quest objectives selected in it, floored at the general minimum. Pure (mirrored by the
-    frontend ``requiredSymbolsForPost``); ``required_symbols_for_gates`` keeps its own contract (edit path)."""
+def gate_symbol_total(gate_list) -> int:
+    """Summed per-target cost of a post's gates, NOT floored (FEAT-237 stage 1b: the char-counter share)."""
     total = 0
     for g in gate_list or []:
         cost = GATE_SYMBOL_COST.get(g["action_type"], 500)
-        total += cost * max(1, len(g["targets"]))
-    return max(MIN_POST_LENGTH, total + max(0, int(quest_min_chars or 0)))
+        total += cost * max(1, len(g.get("targets") or []))
+    return total
+
+
+def required_symbols_for_post(gate_list, quest_min_chars: int = 0) -> int:
+    """FEAT-237 3.1.4: required length of a NEW post = its gates' summed per-target cost plus the summed
+    ``min_chars`` of the quest objectives selected in it, floored at the general minimum. Pure (mirrored by the
+    frontend ``requiredSymbolsForPost``); ``required_symbols_for_gates`` keeps its own contract (edit path).
+    Stage 1b: a selected post-counter chip carries ``min_chars`` = POST_COUNTER_RESERVE_CHARS (300), so
+    ``max(300, Σgates + Σrp_min_chars + 300 × counter chips)``."""
+    return max(MIN_POST_LENGTH, gate_symbol_total(gate_list) + max(0, int(quest_min_chars or 0)))
 
 
 # Russian names of the intent types, used in the "choose a target" error. Lives
@@ -6370,6 +6377,14 @@ QUEST_TARGETED_TYPES = frozenset({
 # FEAT-219: kill-type objectives that may carry a `location_id` / `region_id` place filter
 QUEST_PLACE_FILTERED_TYPES = frozenset({"kill_mob", "kill_mob_any", "kill_mob_tier", "defeat_npc", "defeat_any"})
 QUEST_RP_POST_DEFAULT_MIN_CHARS = 300
+# FEAT-237 stage 1b: the post counters go through the composer chips too (strict mode — a post advances only
+# the objectives selected in it). A counter chip reserves POST_COUNTER_RESERVE_CHARS of the post's length.
+POST_COUNT_OBJECTIVE_TYPES = ("write_posts", "write_post_in_location")        # +1 per post
+CHAR_COUNT_OBJECTIVE_TYPES = ("write_chars", "write_chars_in_location")       # share of the free characters
+POST_COUNTER_OBJECTIVE_TYPES = POST_COUNT_OBJECTIVE_TYPES + CHAR_COUNT_OBJECTIVE_TYPES
+LOCATIONLESS_COUNTER_TYPES = ("write_posts", "write_chars")                   # no target location at all
+POST_SELECTED_OBJECTIVE_TYPES = frozenset(("rp_post",) + POST_COUNTER_OBJECTIVE_TYPES)
+POST_COUNTER_RESERVE_CHARS = 300
 MOB_TIER_CODES = {"normal": 1, "elite": 2, "boss": 3}
 
 # FEAT-218 R1: THE progress write — every path that advances an objective uses it.
@@ -10602,9 +10617,9 @@ def _params_match(objective_type: str, params: dict, meta: dict, region_of_event
     return True
 
 
-def _rp_post_selected(objective_id, meta: dict) -> bool:
-    """FEAT-237 strict mode: an `rp_post` event advances only the objectives its post was written for
-    (`meta.quest_objective_ids`, chosen by the author). No list (old clients, other emitters) = nothing."""
+def _post_objective_selected(objective_id, meta: dict) -> bool:
+    """FEAT-237 strict mode: an `rp_post` / post-counter event advances only the objectives its post was written
+    for (`meta.quest_objective_ids`, chosen by the author). No list (old clients, other emitters) = nothing."""
     if objective_id is None:
         return False
     selected = set()
@@ -10621,12 +10636,15 @@ def _rp_post_selected(objective_id, meta: dict) -> bool:
         return False
 
 
+_rp_post_selected = _post_objective_selected  # stage-1 name
+
+
 def _objective_matches(objective_type: str, obj_target_id, target_id, meta: dict,
                        params: Optional[dict] = None, region_of_event: Optional[int] = None,
                        objective_id=None) -> bool:
     # FEAT-237: checked here — BEFORE the party branch of `_advance_matching_objectives` — so an unselected
     # objective never advances nor mirrors to the party; the length / intent checks below stay (defence in depth).
-    if objective_type == "rp_post" and not _rp_post_selected(objective_id, meta):
+    if objective_type in POST_SELECTED_OBJECTIVE_TYPES and not _post_objective_selected(objective_id, meta):
         return False
     if objective_type == "kill_mob_tier":
         target_ok = obj_target_id is None or MOB_TIER_CODES.get(meta.get("tier")) == obj_target_id
@@ -10854,6 +10872,7 @@ MSG_POST_QUEST_UNAVAILABLE = "Задание недоступно для это�
 MSG_POST_QUEST_NOT_HERE = "Задание «{title}» нельзя засчитать в этом посте"
 MSG_POST_QUEST_NEEDS_INTENT = "Для задания «{title}» отметьте в посте действие «{label}»{target}"
 RP_POST_EVENT_KEY = "rpq:{post_id}:{objective_id}"
+POST_COUNTER_EVENT_KEY = "rpc:{post_id}:{objective_id}"  # stage 1b: a selected counter objective
 
 
 async def eligible_post_quest_objectives(session: AsyncSession, character_id: int, location_id: int,
@@ -10861,12 +10880,19 @@ async def eligible_post_quest_objectives(session: AsyncSession, character_id: in
     """FEAT-237 3.1.2 — the single source of truth for «which quest objectives can this post count for»:
     the character's unfinished `rp_post` objectives of active quests on the current stage, not overdue, whose
     location is this one (or none). Sorted by quest title, then objective order. Party membership is NOT
-    synced here (the engine still drops a participant who left)."""
+    synced here (the engine still drops a participant who left).
+
+    Stage 1b: + the post counters (`write_posts` / `write_chars` anywhere, `write_post_in_location` /
+    `write_chars_in_location` only in their location or with none) — same scope; their `min_chars` is the
+    POST_COUNTER_RESERVE_CHARS a selected counter chip adds to the post's budget, no intent."""
     now = now or _utcnow()
+    types = ("rp_post",) + POST_COUNTER_OBJECTIVE_TYPES
+    type_ph, type_params = _in_params("pqt", list(types))
+    free_ph, free_params = _in_params("pqf", list(LOCATIONLESS_COUNTER_TYPES))
     rows = (await session.execute(
         text(f"""
             SELECT qo.id, cq.id, cq.quest_id, q.title, qo.description, qo.params,
-                   cqp.current_count, qo.target_count, cq.party_run_id
+                   cqp.current_count, qo.target_count, cq.party_run_id, qo.objective_type
             FROM character_quest_progress cqp
             JOIN character_quests cq ON cq.id = cqp.character_quest_id
             JOIN quest_objectives qo ON qo.id = cqp.objective_id
@@ -10874,26 +10900,31 @@ async def eligible_post_quest_objectives(session: AsyncSession, character_id: in
             WHERE cq.character_id = :cid
               AND cq.status = 'active'
               AND cqp.is_completed = 0
-              AND qo.objective_type = 'rp_post'
-              AND (qo.target_id IS NULL OR qo.target_id = :loc)
+              AND qo.objective_type IN ({type_ph})
+              AND (qo.objective_type IN ({free_ph}) OR qo.target_id IS NULL OR qo.target_id = :loc)
               AND {quest_stages.STAGE_SCOPE_SQL}
               AND {quest_stages.NOT_OVERDUE_SQL}
             ORDER BY q.title, qo.sort_order, qo.id
         """),
-        {"cid": int(character_id), "loc": int(location_id), quest_stages.DEADLINE_NOW_PARAM: now},
+        {**type_params, **free_params, "cid": int(character_id), "loc": int(location_id),
+         quest_stages.DEADLINE_NOW_PARAM: now},
     )).fetchall()
     out = []
-    for (objective_id, cq_id, quest_id, title, description, raw_params, current, target, run_id) in rows:
+    for (objective_id, cq_id, quest_id, title, description, raw_params, current, target, run_id,
+         objective_type) in rows:
         params = _objective_params(raw_params)
-        intent_target = params.get("intent_target_id")
+        counter = objective_type in POST_COUNTER_OBJECTIVE_TYPES
+        intent_target = None if counter else params.get("intent_target_id")
         out.append({
             "objective_id": int(objective_id),
+            "objective_type": objective_type,
             "character_quest_id": int(cq_id),
             "quest_id": int(quest_id),
             "quest_title": title,
             "description": description,
-            "min_chars": int(params.get("min_chars") or QUEST_RP_POST_DEFAULT_MIN_CHARS),
-            "intent": params.get("intent") or None,
+            "min_chars": (POST_COUNTER_RESERVE_CHARS if counter
+                          else int(params.get("min_chars") or QUEST_RP_POST_DEFAULT_MIN_CHARS)),
+            "intent": None if counter else (params.get("intent") or None),
             "intent_target_id": int(intent_target) if intent_target is not None else None,
             "current_count": int(current or 0),
             "target_count": int(target or 1),
@@ -11021,23 +11052,67 @@ async def record_post_quest_objectives(session: AsyncSession, post_id: int, char
     return [int(o["objective_id"]) for o in selected]
 
 
+def _selected_post_objectives(selected) -> List[dict]:
+    """`selected` items: eligible rows (dicts with objective_type / min_chars) or bare ids (= rp_post)."""
+    out = []
+    for item in selected or []:
+        if isinstance(item, dict):
+            out.append({"objective_id": int(item["objective_id"]),
+                        "objective_type": item.get("objective_type") or "rp_post",
+                        "min_chars": int(item.get("min_chars") or 0)})
+        else:
+            out.append({"objective_id": int(item), "objective_type": "rp_post", "min_chars": 0})
+    return out
+
+
+def post_char_counter_share(char_count: int, gates, selected) -> int:
+    """FEAT-237 stage 1b: the characters ONE selected `write_chars*` chip gets — the post's length minus the
+    gates' summed cost, the selected rp_post minimums and POST_COUNTER_RESERVE_CHARS per selected
+    `write_posts*` chip, split evenly between the selected `write_chars*` chips (floor). The budget
+    (`required_symbols_for_post`) guarantees >= POST_COUNTER_RESERVE_CHARS each; 0 without such chips."""
+    rows = _selected_post_objectives(selected)
+    n_chars = sum(1 for o in rows if o["objective_type"] in CHAR_COUNT_OBJECTIVE_TYPES)
+    if not n_chars:
+        return 0
+    gate_cost = gate_symbol_total(gates)
+    rp_min = sum(o["min_chars"] for o in rows if o["objective_type"] == "rp_post")
+    n_posts = sum(1 for o in rows if o["objective_type"] in POST_COUNT_OBJECTIVE_TYPES)
+    free = int(char_count) - gate_cost - rp_min - POST_COUNTER_RESERVE_CHARS * n_posts
+    return max(0, free // n_chars)
+
+
 def post_quest_events(location_id: int, char_count: int, gates: list, post_id: Optional[int] = None,
                       selected_objective_ids=None) -> List[dict]:
-    """FEAT-218/219/237: quest events of one created RP post — the four counters, then ONE `rp_post` per
-    selected objective (receipt `rpq:{post}:{objective}`: a replay is skipped). No selection — no `rp_post`."""
-    events = [
-        {"event_type": "write_posts"},
-        {"event_type": "write_post_in_location", "target_id": location_id},
-        {"event_type": "write_chars", "increment": char_count},
-        {"event_type": "write_chars_in_location", "increment": char_count, "target_id": location_id},
-    ]
+    """FEAT-218/219/237: quest events of one created RP post — ONLY for the objectives selected in it.
+    `rp_post`: one event per selected objective (receipt `rpq:{post}:{objective}`). Stage 1b counters, one event
+    per selected objective (receipt `rpc:{post}:{objective}`): `write_posts*` +1, `write_chars*` their share of
+    the free characters (`post_char_counter_share`). No selection — no events at all (strict mode).
+    `selected_objective_ids`: the eligible rows recorded for the post (bare ids are taken as rp_post)."""
+    events = []
+    rows = _selected_post_objectives(selected_objective_ids)
     intents = [{"action_type": g["action_type"], "targets": list(g.get("targets") or [])} for g in (gates or [])]
-    for objective_id in selected_objective_ids or []:
-        event = {"event_type": "rp_post", "target_id": location_id,
-                 "meta": {"chars": char_count, "intents": [dict(i, targets=list(i["targets"])) for i in intents],
-                          "quest_objective_ids": [int(objective_id)]}}
+    share = post_char_counter_share(char_count, gates, rows)
+    for o in rows:
+        objective_id, otype = o["objective_id"], o["objective_type"]
+        if otype == "rp_post":
+            event = {"event_type": "rp_post", "target_id": location_id,
+                     "meta": {"chars": char_count,
+                              "intents": [dict(i, targets=list(i["targets"])) for i in intents],
+                              "quest_objective_ids": [objective_id]}}
+            key = RP_POST_EVENT_KEY
+        elif otype in POST_COUNTER_OBJECTIVE_TYPES:
+            increment = 1 if otype in POST_COUNT_OBJECTIVE_TYPES else share
+            if increment < 1:
+                continue
+            event = {"event_type": otype, "increment": increment,
+                     "meta": {"quest_objective_ids": [objective_id]}}
+            if otype not in LOCATIONLESS_COUNTER_TYPES:
+                event["target_id"] = location_id
+            key = POST_COUNTER_EVENT_KEY
+        else:
+            continue
         if post_id is not None:
-            event["source_key"] = RP_POST_EVENT_KEY.format(post_id=int(post_id), objective_id=int(objective_id))
+            event["source_key"] = key.format(post_id=int(post_id), objective_id=objective_id)
         events.append(event)
     return events
 

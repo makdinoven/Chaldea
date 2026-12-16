@@ -52,3 +52,28 @@ export const questIntentHint = (opt: PostQuestOption): string | null => {
       : '';
   return `нужно действие: ${label}${target}`;
 };
+
+/** FEAT-237 stage 1b: counter objectives — a selected chip gives +1 post … */
+export const POST_COUNT_QUEST_TYPES: ReadonlySet<string> = new Set(['write_posts', 'write_post_in_location']);
+/** … or its share of the characters above the other minimums. */
+export const CHAR_COUNT_QUEST_TYPES: ReadonlySet<string> = new Set(['write_chars', 'write_chars_in_location']);
+
+/** Progress of a chip: «Написать постов: 2/5», «Символов: 1200/5000», «1/3» (rp_post), or nothing. */
+export const questChipProgress = (opt: PostQuestOption): string | null => {
+  if (POST_COUNT_QUEST_TYPES.has(opt.objective_type)) {
+    return `Написать постов: ${opt.current_count}/${opt.target_count}`;
+  }
+  if (CHAR_COUNT_QUEST_TYPES.has(opt.objective_type)) {
+    return `Символов: ${opt.current_count}/${opt.target_count}`;
+  }
+  return opt.target_count > 1 ? `${opt.current_count}/${opt.target_count}` : null;
+};
+
+/** What a counter chip credits (the 300 it reserves is already in «— N симв.»). */
+export const questCounterHint = (opt: PostQuestOption): string | null => {
+  if (POST_COUNT_QUEST_TYPES.has(opt.objective_type)) return 'пост засчитается как +1';
+  if (CHAR_COUNT_QUEST_TYPES.has(opt.objective_type)) {
+    return 'засчитаются символы сверх минимумов действий и заданий (поровну между такими заданиями)';
+  }
+  return null;
+};

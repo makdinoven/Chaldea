@@ -169,7 +169,7 @@ class TestProgressEngine:
 
     async def test_big_increment_is_clamped_to_the_target(self, db):
         await _quest(db, 1, [(11, "write_chars", None, 1000)])
-        await crud.auto_progress_quests(db, CHAR, "write_chars", 5000)
+        await crud.auto_progress_quests(db, CHAR, "write_chars", 5000, meta={"quest_objective_ids": [11]})
         assert await _progress(db, 11) == (1000, True)
 
     async def test_duplicate_source_key_is_a_noop(self, db):

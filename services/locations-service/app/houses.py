@@ -1807,7 +1807,7 @@ async def create_post(
     db: AsyncSession = Depends(get_db),
     user: UserRead = Depends(get_current_user_via_http),
 ):
-    from main import (_auto_progress_quest, _track_cumulative_stats, check_not_activity_locked,
+    from main import (_track_cumulative_stats, check_not_activity_locked,
                       check_not_gathering, check_not_in_battle)
 
     character = await _own_character(db, body.character_id, user)
@@ -1834,14 +1834,14 @@ async def create_post(
     await db.commit()
     await db.refresh(post)
 
-    # Experience as for an ordinary post; quests and stats that are not tied to
-    # a world location count it too. The activity feed never sees house posts.
+    # Experience as for an ordinary post; stats that are not tied to a world
+    # location count it too. The activity feed never sees house posts.
+    # FEAT-237 stage 1b: quest counters (write_posts / write_chars) advance only through the chips of the
+    # location composer (strict mode) — a house post has no chips, so it emits no quest events.
     char_count, xp = crud.calculate_post_xp(content)
     background_tasks.add_task(crud.award_post_xp_and_log, body.character_id, post.id, plot.location_id,
                               f"доме «{house.name}»", char_count, xp)
     background_tasks.add_task(_track_cumulative_stats, body.character_id, {"total_posts": 1})
-    background_tasks.add_task(_auto_progress_quest, db, body.character_id, "write_posts")
-    background_tasks.add_task(_auto_progress_quest, db, body.character_id, "write_chars", char_count)
     return (await _posts_out(db, [post], user, house))[0]
 
 

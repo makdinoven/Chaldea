@@ -189,9 +189,9 @@ class TestPureHelpers:
         assert crud.required_symbols_for_gates(gates) == crud.required_symbols_for_post(gates) == 400
 
     def test_events_without_selection_have_no_rp_post(self):
+        # stage 1b: and no post counters either (they go through chips too)
         events = main._post_quest_events(LOC_A, 900, [{"action_type": "combat", "targets": [MOB]}], 55, [])
-        assert [e["event_type"] for e in events] == [
-            "write_posts", "write_post_in_location", "write_chars", "write_chars_in_location"]
+        assert events == []
 
     def test_one_rp_post_per_selected_objective(self):
         events = main._post_quest_events(LOC_A, 900, [{"action_type": "combat", "targets": [MOB]}], 55,

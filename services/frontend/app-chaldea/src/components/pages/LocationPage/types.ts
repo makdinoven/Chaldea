@@ -207,9 +207,13 @@ export interface PostVersionHistory {
  * FEAT-237 (stage 1): one eligible `rp_post` quest objective the author can
  * claim with the post being written — `GET /locations/{id}/post-quest-options`.
  * A post advances ONLY the objectives whose chips were selected.
+ * Stage 1b: also the post counters (`write_posts`, `write_post_in_location`,
+ * `write_chars`, `write_chars_in_location`) — `min_chars` = the 300 they reserve.
  */
 export interface PostQuestOption {
   objective_id: number;
+  /** `rp_post` or a post counter type. */
+  objective_type: string;
   character_quest_id: number;
   quest_id: number;
   quest_title: string;

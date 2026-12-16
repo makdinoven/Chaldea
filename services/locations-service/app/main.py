@@ -176,8 +176,9 @@ async def _emit_quest_events(character_id: int, events: list, source_key: Option
 
 def _post_quest_events(location_id: int, char_count: int, gates: list, post_id: Optional[int] = None,
                        selected_objective_ids=None) -> list:
-    """FEAT-218/219: quest events of one created RP post (counters + `rp_post` with its intents).
-    FEAT-237: one `rp_post` per objective selected in the post (`rpq:{post}:{objective}`), none without."""
+    """FEAT-218/219: quest events of one created RP post (`rp_post` with its intents, post counters).
+    FEAT-237: only for the objectives selected in the post — `rp_post` (`rpq:{post}:{objective}`) and, stage 1b,
+    the counters (`rpc:{post}:{objective}`); none without a selection."""
     return crud.post_quest_events(location_id, char_count, gates, post_id, selected_objective_ids)
 
 
@@ -1153,6 +1154,13 @@ def _quest_min_chars(selected: list) -> int:
     return sum(int(o["min_chars"]) for o in selected or [])
 
 
+def _recorded_quests(selected: list, recorded: list) -> list:
+    """FEAT-237: the eligible rows of the objectives really recorded for the post (their types and minimums
+    drive the quest events — stage 1b counters split the free characters)."""
+    ids = set(recorded or [])
+    return [o for o in selected or [] if o["objective_id"] in ids]
+
+
 def _with_quest_marks(response, selected: list, recorded: list):
     """FEAT-237: `quest_marks` of a just-created post (only the objectives really recorded)."""
     marks = [{"quest_title": o["quest_title"], "objective_id": o["objective_id"]}
@@ -1367,11 +1375,12 @@ async def create_new_post(
         _track_cumulative_stats, post_data.character_id, {"total_posts": 1}
     )
 
-    # Quest auto-progress (FEAT-219: one in-process batch — post counters + `rp_post` with the intents).
+    # Quest auto-progress (FEAT-219 one in-process batch; FEAT-237: only the selected chips — rp_post + counters).
     # `char_count` here is the XP count of calculate_post_xp — the same plain-text length as above.
     background_tasks.add_task(
         _emit_quest_events, post_data.character_id,
-        _post_quest_events(post_data.location_id, char_count, gate_list, post_id, quest_recorded),
+        _post_quest_events(post_data.location_id, char_count, gate_list, post_id,
+                           _recorded_quests(quest_selected, quest_recorded)),
     )
 
     return _with_quest_marks(result, quest_selected, quest_recorded)
@@ -1943,15 +1952,16 @@ async def move_and_post(
         move_set_max if move_set_max else None,
     )
 
-    # Quest auto-progress: write_posts, write_chars, etc. FEAT-218 R10: `visit_location` is no longer
+    # Quest auto-progress: only the objectives selected as chips (FEAT-237). FEAT-218 R10: `visit_location` is no longer
     # emitted here — character-service reports every location change once, after its commit.
     # Post-related quest progress
     plain_text = crud.strip_html_tags(movement.content)
     move_char_count = len(plain_text)
-    # FEAT-219: one in-process batch — post counters + `rp_post` with the post's intents
+    # FEAT-219: one in-process batch; FEAT-237: only the quest chips selected in the post (rp_post + counters)
     background_tasks.add_task(
         _emit_quest_events, movement.character_id,
-        _post_quest_events(destination_location_id, move_char_count, mp_gates, new_post_id, mp_quests_recorded),
+        _post_quest_events(destination_location_id, move_char_count, mp_gates, new_post_id,
+                           _recorded_quests(mp_quests, mp_quests_recorded)),
     )
 
     return _with_quest_marks(_post_response(new_post, law_arrival), mp_quests, mp_quests_recorded)

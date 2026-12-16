@@ -154,6 +154,7 @@ export const requiredSymbolsForGates = (gates: PostGate[]): number =>
  * chips. Mirror of `crud.required_symbols_for_post`:
  * `max(MIN_POST_LENGTH, Σ gate costs + Σ min_chars of the selected objectives)`.
  * Two 1000-chip objectives → 2000; a 1000 chip + one mob (200) → 1200.
+ * Stage 1b: a counter chip (write_posts / write_chars …) comes with `min_chars` 300.
  */
 export const requiredSymbolsForPost = (gates: PostGate[], questMinChars: number[] = []): number =>
   Math.max(
