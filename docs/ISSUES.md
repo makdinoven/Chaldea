@@ -405,13 +405,6 @@ admin-эндпоинтов соседей. Это строго лучше «вы
 
 ## MEDIUM
 
-### Баг: улучшение навыка на максимальном уровне списывает активный опыт, а потом отвечает 409
-- **Сервис:** skills-service
-- **Файлы:** `services/skills-service/app/main.py` (`POST /skills/characters/{id}/skills/{skill_id}/upgrade`), `crud.upgrade_character_skill_level`
-- **Описание:** эндпоинт сначала списывает `purchase_cost // 2` активного опыта (`deduct_active_experience`, отдельный HTTP-вызов в character-attributes), и только потом `upgrade_character_skill_level` проверяет «Навык уже на максимальном уровне» → 409. Опыт пропадает без улучшения; повторные клики на кнопку улучшения (или кривой фронтенд) сливают активный опыт. Воспроизведено вживую на локалке при ревью FEAT-241: 409 и −100 активного опыта. Раньше было почти незаметно (активный опыт почти ни у кого не копился), с FEAT-241 опыт есть у всех.
-- **Возможное решение:** проверить максимальный уровень (и прочие условия `upgrade_character_skill_level`) до списания; либо при ошибке после списания вернуть опыт (`PUT /active_experience` с `+cost`).
-- **Обнаружено:** ревью FEAT-241 (2026-12-16).
-
 ### Баг: `/autobattle/register` с `battle_id = 0` пропускает проверку владельца — можно включить автобой чужому участнику
 - **Сервис:** autobattle-service
 - **Файлы:** `services/autobattle-service/app/main.py` (`POST /register`), `RegisterPayload.battle_id = 0`

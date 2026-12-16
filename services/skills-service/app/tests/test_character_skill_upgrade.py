@@ -154,6 +154,43 @@ class TestUpgradeFlow:
         assert "очко" in resp.json()["detail"].lower()
 
     @pytest.mark.asyncio
+    async def test_unspent_perk_point_refusal_charges_no_xp(self, mock_get_exp, mock_deduct, owner_client, db_session):
+        mock_get_exp.return_value = 1000
+        await _seed_skill_with_perks(db_session)
+        await _seed_character_skill(db_session, level=1)  # 1 free point unspent
+
+        resp = await owner_client.post("/skills/characters/100/skills/1/upgrade")
+        assert resp.status_code == 409
+        mock_deduct.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_max_level_refusal_charges_no_xp(self, mock_get_exp, mock_deduct, owner_client, db_session):
+        mock_get_exp.return_value = 1000
+        await _seed_skill_with_perks(db_session)
+        await _seed_character_skill(db_session, level=4)
+
+        resp = await owner_client.post("/skills/characters/100/skills/1/upgrade")
+        assert resp.status_code == 409
+        assert "максимальн" in resp.json()["detail"].lower()
+        mock_deduct.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_refusal_after_charge_refunds_xp(self, mock_get_exp, mock_deduct, owner_client, db_session):
+        """A refusal raised inside the upgrade (a parallel request won) gives the XP back."""
+        from fastapi import HTTPException
+        mock_get_exp.return_value = 1000
+        await _seed_skill_with_perks(db_session)
+        await _seed_character_skill(db_session, level=0)
+
+        with patch.object(main_module.crud, "upgrade_character_skill_level",
+                          new=AsyncMock(side_effect=HTTPException(409, "Навык уже на максимальном уровне"))), \
+             patch.object(main_module, "refund_active_experience", new_callable=AsyncMock) as mock_refund:
+            resp = await owner_client.post("/skills/characters/100/skills/1/upgrade")
+        assert resp.status_code == 409
+        mock_deduct.assert_called_once_with(100, 50)
+        mock_refund.assert_awaited_once_with(100, 50)
+
+    @pytest.mark.asyncio
     async def test_cannot_upgrade_without_enough_xp(self, mock_get_exp, mock_deduct, owner_client, db_session):
         mock_get_exp.return_value = 10  # cost=50
         await _seed_skill_with_perks(db_session)

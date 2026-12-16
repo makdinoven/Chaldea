@@ -499,10 +499,11 @@ async def delete_character_skills_by_skill_ids(
 
 # ---- player progression: upgrade / pick perk / reset ----
 
-async def upgrade_character_skill_level(db: AsyncSession, cs_id: int) -> models.CharacterSkill:
-    cs = await _load_character_skill_full(db, cs_id)
-    if not cs:
-        raise HTTPException(status_code=404, detail="Навык персонажа не найден")
+def ensure_skill_can_upgrade(cs: models.CharacterSkill) -> None:
+    """Raise 409 when the skill cannot gain a level (max level or an unspent perk point).
+
+    Called before any experience is charged, and again inside the upgrade itself.
+    """
     if (cs.level or 0) >= MAX_LEVEL:
         raise HTTPException(status_code=409, detail="Навык уже на максимальном уровне")
     selected_count = len(cs.selected_perks or [])
@@ -511,6 +512,13 @@ async def upgrade_character_skill_level(db: AsyncSession, cs_id: int) -> models.
             status_code=409,
             detail="Сначала потратьте имеющееся очко перка",
         )
+
+
+async def upgrade_character_skill_level(db: AsyncSession, cs_id: int) -> models.CharacterSkill:
+    cs = await _load_character_skill_full(db, cs_id)
+    if not cs:
+        raise HTTPException(status_code=404, detail="Навык персонажа не найден")
+    ensure_skill_can_upgrade(cs)
     cs.level = (cs.level or 0) + 1
     await db.commit()
     db.expire(cs)

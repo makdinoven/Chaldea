@@ -602,6 +602,10 @@ async def upgrade_character_skill(
     if not skill:
         raise HTTPException(status_code=404, detail="Навык не найден")
 
+    # Refuse before charging: a max-level skill or an unspent perk point must not cost XP.
+    full_cs = await crud._load_character_skill_full(db, cs.id)
+    crud.ensure_skill_can_upgrade(full_cs)
+
     cost = (skill.purchase_cost or 0) // 2
     if cost > 0:
         active_exp = await get_active_experience(character_id)
@@ -612,7 +616,13 @@ async def upgrade_character_skill(
             )
         await deduct_active_experience(character_id, cost)
 
-    updated = await crud.upgrade_character_skill_level(db, cs.id)
+    try:
+        updated = await crud.upgrade_character_skill_level(db, cs.id)
+    except HTTPException:
+        # A parallel request got there first: give the charged experience back.
+        if cost > 0:
+            await refund_active_experience(character_id, cost)
+        raise
 
     # Track cumulative stat (non-fatal)
     try:
@@ -848,6 +858,24 @@ async def deduct_active_experience(character_id: int, amount: int) -> int:
         if resp.status_code != 200:
             raise HTTPException(500, detail="Ошибка при списании опыта")
         return resp.json().get("active_experience", 0)
+
+
+async def refund_active_experience(character_id: int, amount: int) -> None:
+    """Return active_experience charged for an upgrade that did not happen (logged on failure)."""
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.put(
+                f"{ATTRIBUTES_SERVICE_URL}/{character_id}/active_experience",
+                json={"amount": amount},
+                headers=_internal_token_headers(),
+            )
+            if resp.status_code != 200:
+                logger.error(
+                    "Active XP refund of %s for character %s failed: %s %s",
+                    amount, character_id, resp.status_code, resp.text[:200],
+                )
+    except httpx.HTTPError as e:
+        logger.error("Active XP refund of %s for character %s failed: %s", amount, character_id, e)
 
 
 async def revalidate_character_equipment(character_id: int) -> None:
