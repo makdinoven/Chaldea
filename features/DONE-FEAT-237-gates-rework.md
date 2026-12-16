@@ -4,7 +4,7 @@
 
 | Field | Value |
 |-------|-------|
-| **Status** | IN_PROGRESS |
+| **Status** | DONE |
 | **Created** | 2026-12-16 |
 | **Author** | PM (Orchestrator) |
 | **Priority** | HIGH |
@@ -45,7 +45,7 @@ On completion the file is renamed: `FEAT-237-gates-rework.md` → `DONE-FEAT-237
 - Всё работает на экране 360px.
 
 **Этап 3 — взаимодействия с игроками через гейты**
-- Новые действия с целью-игроком: «Обмен» — 200 симв., «Вызов на бой» (тренировочный и смертельный) — 300, «Нападение на игрока» (существующий `pvp`) — 500, «Пригласить в отряд» — 200.
+- Новые действия с целью-игроком (значения владельца, обновлено 2026-12-16): «Обмен» — 400 симв., «Вызов на бой» (тренировочный и смертельный) — 500, «Нападение на игрока» (существующий `pvp`) — 1000, «Пригласить в отряд» — 400.
 - «Нападение на НПС» — гейт стоимостью 1000.
 - Гейт нужен только инициатору; принимающая сторона просто соглашается.
 - Нападение на игрока, вызов на бой, нападение на НПС — **гейт расходуется** при использовании. Обмен и приглашение в отряд — **гейт действует, пока персонаж на локации** (проверяется, не расходуется).
@@ -58,7 +58,7 @@ On completion the file is renamed: `FEAT-237-gates-rework.md` → `DONE-FEAT-237
 2. В строке «Действия в посту» нажимает «+ Добавить действие», видит раздел «Задания» с двумя плашками.
 3. Выбирает «Патруль на реке» — минимум становится 1000. Пишет 1000+ символов, публикует. Продвигается только патруль.
 4. Чтобы закрыть и разведку одним постом — выбирает обе плашки, минимум 2000.
-5. Этап 3: игрок хочет предложить обмен — пишет пост, выбирает «Обмен → Ариэль» (200 симв.), публикует. В меню «Действие» у Ариэль пункт «Предложить обмен» становится активным, пока игрок на локации.
+5. Этап 3: игрок хочет предложить обмен — пишет пост, выбирает «Обмен → Ариэль» (400 симв.), публикует. В меню «Действие» у Ариэль пункт «Предложить обмен» становится активным, пока игрок на локации.
 
 ### Edge Cases
 - Задание сменило этап / стало просроченным, пока игрок писал → сервер отклоняет пост с понятной ошибкой, текст остаётся в редакторе.
@@ -73,11 +73,11 @@ On completion the file is renamed: `FEAT-237-gates-rework.md` → `DONE-FEAT-237
 - [ ] **В1. Правка поста и задания.** Можно ли добавить/убрать плашку задания при редактировании поста? → **Рекомендация: нет.** Задания выбираются только при публикации; в окне правки выбранные задания показываются только для чтения. Иначе правка становится обходом «одного поста».
 - [ ] **В2. Ретро-гейты через модерацию.** Если модератор одобрит действие, добавленное правкой, засчитывается ли оно в цели заданий, требующие это действие? → **Рекомендация: нет** — одобрение открывает только механику.
 - [ ] **В3. Пост с переходом (move_and_post).** Плашки — для локации назначения (пост пишется в ней)? → **Рекомендация: да**, редактор и так открыт на странице локации назначения.
-- [ ] **В4. Групповой бой (лобби «Собрать группу» в бою, `PartyLobbyModal`).** Приглашение в лобби группового PvP-боя — тоже вызов. → **Рекомендация: требовать гейт «Вызов на бой» с этим игроком (расходуется)**; лобби отрядов (профиль → «Отряд») — гейт «Пригласить в отряд».
-- [ ] **В5. «Пригласить в отряд» в меню игрока.** → **Рекомендация:** пункт виден, только если ваш персонаж — лидер отряда со свободным местом, а цель не состоит в отряде. Создание отряда остаётся в профиле.
-- [ ] **В6. Недоступные пункты меню «Действие».** Скрывать или показывать неактивными? → **Рекомендация: показывать неактивными** с подписью «Нужен пост с действием «Обмен» с этим персонажем» — так игрок узнаёт о механике.
-- [ ] **В7. Требование действий в заданиях.** Разрешить авторам заданий требовать новые действия (обмен, вызов, отряд, нападение на НПС) в целях «написать пост»? → **Рекомендация: да** (одна строка в списке, ничего не стоит).
-- [ ] **В8. `POST /battles/` после закрытия.** Оставить ли прямое создание боя администраторам? → **Рекомендация: да, только для роли с `battles:manage`**; игрокам — новый маршрут нападения на НПС с гейтом.
+- [x] **В4. Групповой бой (лобби «Собрать группу» в бою, `PartyLobbyModal`).** Приглашение в лобби группового PvP-боя — тоже вызов. → **Рекомендация: требовать гейт «Вызов на бой» с этим игроком (расходуется)**; лобби отрядов (профиль → «Отряд») — гейт «Пригласить в отряд».
+- [x] **В5. «Пригласить в отряд» в меню игрока.** → **Рекомендация:** пункт виден, только если ваш персонаж — лидер отряда со свободным местом, а цель не состоит в отряде. Создание отряда остаётся в профиле.
+- [x] **В6. Недоступные пункты меню «Действие».** Скрывать или показывать неактивными? → **Рекомендация: показывать неактивными** с подписью «Нужен пост с действием «Обмен» с этим персонажем» — так игрок узнаёт о механике.
+- [x] **В7. Требование действий в заданиях.** Разрешить авторам заданий требовать новые действия (обмен, вызов, отряд, нападение на НПС) в целях «написать пост»? → **Рекомендация: да** (одна строка в списке, ничего не стоит).
+- [x] **В8. `POST /battles/` после закрытия.** Оставить ли прямое создание боя администраторам? → **Рекомендация: да, только для роли с `battles:manage`**; игрокам — новый маршрут нападения на НПС с гейтом.
 
 ---
 
@@ -298,14 +298,14 @@ Backward compatibility: old clients omit the field → `[]` → post accepted, r
 #### 3.3.1 New / changed gate types (locations-service `crud.py` + mirrors)
 | action_type | Label (composer) | Cost/target | Target | Consumption | Checked/consumed by |
 |---|---|---|---|---|---|
-| `trade` | Обмен | 200 | player character on this location | checked (open while on location) | inventory-service `POST /inventory/trade/propose` |
-| `duel` | Вызов на бой | 300 | player character | consumed | battle-service `POST /battles/pvp/invite` (training & death) and `POST /battles/pvp/party/{id}/invite` (Q4) |
-| `pvp` (existing) | Нападение на игрока | 500 | player character | consumed (unchanged) | battle-service `POST /battles/pvp/forced-request` |
-| `party_invite` | Пригласить в отряд | 200 | player character | checked | party-service `POST /party/{party_id}/invite` |
+| `trade` | Обмен | 400 | player character on this location | checked (open while on location) | inventory-service `POST /inventory/trade/propose` |
+| `duel` | Вызов на бой | 500 | player character | consumed | battle-service `POST /battles/pvp/invite` (training & death) and `POST /battles/pvp/party/{id}/invite` (Q4) |
+| `pvp` (existing) | Нападение на игрока | 1000 | player character | consumed (unchanged) | battle-service `POST /battles/pvp/forced-request` |
+| `party_invite` | Пригласить в отряд | 400 | player character | checked | party-service `POST /party/{party_id}/invite` |
 | `npc_attack` | Нападение на НПС | 1000 | non-mob NPC on this location | consumed | battle-service `POST /battles/npc-attack` (NEW) |
 
 Changes:
-- `GATED_POST_TYPES` += `trade, duel, party_invite, npc_attack`; `GATE_SYMBOL_COST` += `trade 200, duel 300, party_invite 200, npc_attack 1000` (pvp stays 500); `GATE_LABELS` (genitive, «Для … выберите цель»): `trade: "обмена"`, `duel: "вызова на бой"`, `pvp: "нападения на игрока"`, `party_invite: "приглашения в отряд"`, `npc_attack: "нападения на НПС"`; `_GATE_TARGET_KIND` += all four → `"character"`.
+- `GATED_POST_TYPES` += `trade, duel, party_invite, npc_attack`; `GATE_SYMBOL_COST` += `trade 400, duel 500, party_invite 400, npc_attack 1000`, pvp 500 → 1000 (owner values, 2026-12-16); `GATE_LABELS` (genitive, «Для … выберите цель»): `trade: "обмена"`, `duel: "вызова на бой"`, `pvp: "нападения на игрока"`, `party_invite: "приглашения в отряд"`, `npc_attack: "нападения на НПС"`; `_GATE_TARGET_KIND` += all four → `"character"`.
 - `schemas.QUEST_RP_POST_INTENTS` += the four (Q7); frontend `types/quests.ts QUEST_POST_INTENTS` + `ObjectiveParamsEditor` labels.
 - **Target validation** (new `crud.validate_character_gate_targets(session, gate_list, location_id, author_character_id)`, called next to `validate_caravan_targets` in both post paths and in `edit_post`'s new-gates branch): for `trade/duel/pvp/party_invite` every target must be a player character (`is_npc = 0`), ≠ author, `current_location_id = location_id` → else 400 `«Игрок не находится на этой локации»` / `«Нельзя выбрать себя»`; for `npc_attack` every target must be `is_npc = 1 AND npc_role <> 'mob'` (or NULL role) on this location → else 400 `«НПС нет на этой локации»`. One query for all targets.
 - Gate status endpoint unchanged — the new types just appear in `{action_type: [ids]}`.
@@ -330,13 +330,21 @@ Changes:
 - **Close `POST /battles/pvp/attack`**: verified no frontend/service caller → remove the route (or return 410 `«Мгновенное нападение отключено — используйте «Напасть» через пост»`). Recommendation: **delete route + response model if unused elsewhere**; update `test_pvp_attack.py`/`test_activity_lock.py` accordingly.
 
 #### 3.3.5 Frontend (stage 3)
-- `gateConstants.ts`: `GATE_COST` += trade 200, duel 300, party_invite 200, npc_attack 1000; `GATE_LABEL`: pvp → «Нападение на игрока», trade «Обмен», duel «Вызов на бой», party_invite «Пригласить в отряд», npc_attack «Нападение на НПС»; `GATE_STYLE` icons (🤝, 🤺, ⚔, 🛡, 🗡); `GATE_ORDER` += `pvp, trade, duel, party_invite, npc_attack` (pvp only when location is not safe).
+- `gateConstants.ts`: `GATE_COST` += trade 400, duel 500, party_invite 400, npc_attack 1000, pvp → 1000; `GATE_LABEL`: pvp → «Нападение на игрока», trade «Обмен», duel «Вызов на бой», party_invite «Пригласить в отряд», npc_attack «Нападение на НПС»; `GATE_STYLE` icons (🤝, 🤺, ⚔, 🛡, 🗡); `GATE_ORDER` += `pvp, trade, duel, party_invite, npc_attack` (pvp only when location is not safe).
 - `LocationPage.tsx gateOptions`: player types ← `location.players` minus own character (`{id: character_id, name}`); `pvp` omitted on `marker_type === 'safe'`; `npc_attack` ← `location.npcs` (non-mob).
 - `PlayersSection.tsx` → `PlayerActionsMenu.tsx`: new prop `gateStatus: Record<string, number[]>`; each item enabled only if `gateStatus[type]` contains the target id (or `null` wildcard): Обмен ↔ `trade`, тренировочный/смертельный вызов ↔ `duel`, Напасть ↔ `pvp`, Пригласить в отряд ↔ `party_invite`. Disabled items show the hint (Q6 default). After a consuming action → `onBoardGatesStale`-style `refetchGates()` callback.
 - «Пригласить в отряд» item (Q5 default): visible when `GET /party/mine` (already used by PartyTab) says current character is leader with free slot; calls `api/squads.invitePlayer(partyId, target)`; errors → toast with server detail.
 - `hooks/useNpcAttack.ts` → `POST /battles/npc-attack {character_id, npc_id}`; callers (`PlayersSection`, `PostCard`, `NpcProfileModal`) disable the attack button without an `npc_attack` gate for that NPC and show the hint «Нужен пост «Нападение на НПС» (1000 симв.)».
 - `PartyTab.tsx` and `PartyLobbyModal.tsx`: no new gating UI needed beyond showing the server 403 detail (already toasted) — verify the message is surfaced.
 - `useNpcAttack.ts` is already `.ts`; `PlayerActionsMenu.tsx` already `.tsx`; any touched `.jsx` → migrate.
+
+#### 3.3.6 Implementation notes (stage 3, 2026-12-16)
+- Owner values applied: trade 400, duel 500, pvp 1000, npc_attack 1000, party_invite 400 (backend `GATE_SYMBOL_COST` + frontend `GATE_COST`).
+- `battles:manage` already existed (user-service migration `0008`, Admin + Moderator) — no new migration; RBAC test section `TestBattlesManagePermission` added.
+- `POST /battles/` keeps its old ownership check (the admin must own one participant) on top of `battles:manage`. Only caller was `useNpcAttack.ts`; internal services use `/battles/internal/*`; autobattle-service does not call it.
+- All battle-side gate consumes go through `_consume_action_gate` (`_consume_pvp_gate` is a thin wrapper).
+- Frontend: gate / squad state is shared through `LocationInteractionContext` (provided by `LocationPage`) instead of props; `PlayerActionsMenu` renders through a portal (anchored on ≥ sm, bottom sheet on < sm) because the «Кто здесь» card clips overflow. NPC «Напасть» buttons without the gate stay visible but muted; a tap toasts the hint (tooltips are invisible on touch); the NPC profile modal shows the hint as text and disables the button.
+- Gate check order: cheap validations (ownership, location, membership, duplicates, levels) answer first; the gate is the last check, so an invalid request never spends a consumable gate.
 
 ### Security Considerations (all stages)
 - Authentication: all new player endpoints use the service's existing `get_current_user_via_http`; chips endpoint uses owner/admin private access. Internal gate calls use `X-Internal-Token`, fail closed.
@@ -395,12 +403,12 @@ Stages are sequential: stage N+1 starts after stage N is reviewed (and, per owne
 
 | # | Description | Agent | Status | Files | Depends On | Acceptance Criteria |
 |---|-------------|-------|--------|-------|------------|---------------------|
-| 10 | locations-service: new gate types/costs/labels/target kinds (3.3.1), `validate_character_gate_targets` in both post paths + edit new-gates branch, `QUEST_RP_POST_INTENTS` extended. | Backend Developer | TODO | `locations-service/app/crud.py`, `app/main.py`, `app/schemas.py` | Stage 2 done | Post with `trade→X` (X here) creates gate; X elsewhere / self / NPC for player types → 400; `npc_attack` on a mob → 400. |
-| 11 ∥ | battle-service: `duel` consume in `/pvp/invite` and `/pvp/party/{id}/invite`; new `POST /battles/npc-attack`; `POST /battles/` → `battles:manage`; remove `/pvp/attack`; forced-request message. | Backend Developer | TODO | `battle-service/app/main.py`, `app/schemas.py` | #10 (types exist) | Without gate → 403 texts; with gate → works and gate consumed once; NPC attack creates `pvp_attack` battle; players get 403 on `POST /battles/`. |
-| 12 ∥ | inventory-service trade check; party-service invite check + `LOCATIONS_SERVICE_URL` setting & compose env (both compose files if overridden). | Backend Developer | TODO | `inventory-service/app/main.py`, `party-service/app/main.py`, `party-service/app/config.py`, `docker-compose.yml`, `docker-compose.prod.yml` (prod overrides party-service `environment:` — verified) | #10 | Gate checked not consumed (two proposals after cancel work while on location); fail closed on locations error → 403. |
-| 13 | Frontend: new types in `gateConstants`/`gateOptions` (pvp selectable on non-safe), `PlayerActionsMenu` gated by `gateStatus` with hints + «Пригласить в отряд» (Q5), `useNpcAttack` → `/battles/npc-attack` with gate-aware buttons, refetch gates after consuming actions, `types/quests.ts` + `ObjectiveParamsEditor` intents. | Frontend Developer | TODO | `gateConstants.ts`, `LocationPage.tsx`, `PlayersSection.tsx`, `PlayerActionsMenu.tsx`, `hooks/useNpcAttack.ts`, `PostCard.tsx`, `NpcProfileModal.tsx`, `api/pvp.ts`, `types/quests.ts`, `Admin…/ObjectiveParamsEditor.tsx` | #10, #11, #12 (contracts; can start ∥ from spec) | tsc + build pass; every API error toasted in Russian; 360px menu fits. |
-| 14 | Tests: locations (new types shape/cost/target validation, quest intent validation); battle (duel consume on invite & lobby invite, npc-attack happy/403/mob/other-location/KO, `POST /battles/` 403 for players, `/pvp/attack` gone — update `test_pvp_attack.py`, `test_activity_lock.py`, `test_endpoint_auth.py`, `test_law_guard_battle.py`); inventory (trade 403 without gate, OK with, fail-closed); party (invite 403 without gate, OK with, fail-closed). Security cases: target = self, foreign character id, other location. | QA Test | TODO | `locations-service/app/tests/test_gates_player_types.py`, `battle-service/app/tests/test_gated_interactions.py`, `inventory-service/app/tests/test_trade_gate.py`, `party-service/tests/test_invite_gate.py` (+ updates) | #10–#12 | pytest green in all four services. |
-| 15 | Review stage 3 + live: two test characters on one location; each interaction blocked without post, works with the post; NPC attack 1000 gate; trade gate survives use, vanishes after leaving. | Reviewer | TODO | all | #10–#14 | PASS. |
+| 10 | locations-service: new gate types/costs/labels/target kinds (3.3.1), `validate_character_gate_targets` in both post paths + edit new-gates branch, `QUEST_RP_POST_INTENTS` extended. | Backend Developer | DONE | `locations-service/app/crud.py`, `app/main.py`, `app/schemas.py` | Stage 2 done | Post with `trade→X` (X here) creates gate; X elsewhere / self / NPC for player types → 400; `npc_attack` on a mob → 400. |
+| 11 ∥ | battle-service: `duel` consume in `/pvp/invite` and `/pvp/party/{id}/invite`; new `POST /battles/npc-attack`; `POST /battles/` → `battles:manage`; remove `/pvp/attack`; forced-request message. | Backend Developer | DONE | `battle-service/app/main.py`, `app/schemas.py` | #10 (types exist) | Without gate → 403 texts; with gate → works and gate consumed once; NPC attack creates `pvp_attack` battle; players get 403 on `POST /battles/`. |
+| 12 ∥ | inventory-service trade check; party-service invite check + `LOCATIONS_SERVICE_URL` setting & compose env (both compose files if overridden). | Backend Developer | DONE | `inventory-service/app/main.py`, `party-service/app/main.py`, `party-service/app/config.py`, `docker-compose.yml`, `docker-compose.prod.yml` (prod overrides party-service `environment:` — verified) | #10 | Gate checked not consumed (two proposals after cancel work while on location); fail closed on locations error → 403. |
+| 13 | Frontend: new types in `gateConstants`/`gateOptions` (pvp selectable on non-safe), `PlayerActionsMenu` gated by `gateStatus` with hints + «Пригласить в отряд» (Q5), `useNpcAttack` → `/battles/npc-attack` with gate-aware buttons, refetch gates after consuming actions, `types/quests.ts` + `ObjectiveParamsEditor` intents. | Frontend Developer | DONE | `gateConstants.ts`, `LocationPage.tsx`, `PlayersSection.tsx`, `PlayerActionsMenu.tsx`, `hooks/useNpcAttack.ts`, `PostCard.tsx`, `NpcProfileModal.tsx`, `api/pvp.ts`, `types/quests.ts`, `Admin…/ObjectiveParamsEditor.tsx` | #10, #11, #12 (contracts; can start ∥ from spec) | tsc + build pass; every API error toasted in Russian; 360px menu fits. |
+| 14 | Tests: locations (new types shape/cost/target validation, quest intent validation); battle (duel consume on invite & lobby invite, npc-attack happy/403/mob/other-location/KO, `POST /battles/` 403 for players, `/pvp/attack` gone — update `test_pvp_attack.py`, `test_activity_lock.py`, `test_endpoint_auth.py`, `test_law_guard_battle.py`); inventory (trade 403 without gate, OK with, fail-closed); party (invite 403 without gate, OK with, fail-closed). Security cases: target = self, foreign character id, other location. | QA Test | DONE | `locations-service/app/tests/test_gates_player_types.py`, `battle-service/app/tests/test_gated_interactions.py`, `inventory-service/app/tests/test_trade_gate.py`, `party-service/tests/test_invite_gate.py` (+ updates) | #10–#12 | pytest green in all four services. |
+| 15 | Review stage 3 + live: two test characters on one location; each interaction blocked without post, works with the post; NPC attack 1000 gate; trade gate survives use, vanishes after leaving. | Reviewer | DONE | all | #10–#14 | PASS. |
 
 Technobook article update — handled by PM after deploy (not a task here).
 
@@ -512,6 +520,44 @@ Backend: `crud.py` (`gate_symbol_total`, counter type constants, `_post_objectiv
 - 360px iframe: chips wrap, `scrollWidth 341`, no horizontal scroll; progress labels updated (1/3, 625/5000). Console errors: none.
 - Cleanup: posts 990229/990230, their versions/gates/quest rows/receipts, the temp quest, character logs removed; passive XP (−13) and `total_posts` (−2) reverted.
 
+### Review stage 3 (player / NPC interactions through gates, task #15) — 2026-12-16
+**Result:** PASS (after two reviewer fixes)
+
+#### Scope reviewed
+locations-service `crud.py` (new gate types / costs / labels, `validate_character_gate_targets`, `_GATE_TARGET_KIND`), `main.py` (both post paths + edit), `schemas.py` (`QUEST_RP_POST_INTENTS`); battle-service `main.py` (`/npc-attack`, duel consume in `/pvp/invite` and lobby invite, forced-request message, `POST /battles/` → `battles:manage`, `/pvp/attack` removed), `schemas.py`; inventory-service trade check; party-service invite check + `LOCATIONS_SERVICE_URL` (config + both compose files); user-service RBAC test; frontend `gateConstants.ts`, `LocationInteractionContext.ts`, `LocationPage.tsx`, `PlayerActionsMenu.tsx`, `PlayersSection.tsx`, `PostCard.tsx`, `NpcProfileModal.tsx`, `useNpcAttack.ts`, `types/quests.ts`, `ObjectiveParamsEditor.tsx`, `AdminModerationPage.tsx`; all new/updated tests.
+
+#### Findings
+- **Order of checks:** every gated route consumes / checks the gate as the LAST step (ownership → location → target → busy/locks → duplicates/levels → gate). Validation errors never spend a gate (unit-tested and confirmed live: duplicate duel → 409, gate kept).
+- **Auth:** ownership is checked before the gate on every route (foreign character → 403); the gate is looked up for the *initiator's* character, so a player cannot spend someone else's gate. Self / other-location / NPC-as-player / mob-as-NPC targets are refused at post time (400) and again by the routes (same-location, `is_npc`, `npc_role`).
+- **Fail closed:** inventory / party `_has_action_gate` and battle `_consume_action_gate` return False on any error/non-200 → 403. Verified live with locations-service stopped (trade and forced PvP → 403).
+- **Removed routes / callers:** no service (autobattle, dungeon, character/caravans, sea, party) or frontend code calls `POST /battles/` or `/battles/pvp/attack` any more; `useNpcAttack` → `/battles/npc-attack`, «Напасть» on players → `/pvp/forced-request`. Admin pages do not create battles directly.
+- **Compose:** `LOCATIONS_SERVICE_URL` added to party-service in both `docker-compose.yml` and `docker-compose.prod.yml` (prod overrides the block); config default matches. inventory-service already had the setting. No migrations, no new env secrets.
+- **RBAC:** `battles:manage` (migration 0008, Admin + Moderator) — `TestBattlesManagePermission` seeds it explicitly as §10.13 requires.
+- **Frontend:** TS only, Tailwind only, no `React.FC`; locked items stay visible with a Russian hint (also as text, not only a tooltip); every API error toasted with the server detail / network / status fallback; menu is a portal (anchored ≥ sm, bottom sheet < sm).
+- **BUG (fixed by reviewer) — cheap bypass of the NPC gate:** `/battles/mob-attack` and `/battles/party/mob-attack` accepted ANY NPC, and `combat` gate targets are not validated against mobs at post time. A 200-char «Нападение на мобов» post naming a merchant/guard opened a `pve` battle with that NPC — skipping the 1000-char `npc_attack` gate AND the `pvp_attack` law/reputation hooks (stage 3 made this the cheapest path, since the old ungated `POST /battles/` is closed). Fix: `_validate_location_mob(..., require_mob=True)` on `/mob-attack` and an `npc_role` check in `/party/mob-attack` → 400 «Это не моб — на НПС нападают через пост с действием «Нападение на НПС»». The internal dialogue-battle route keeps the old behaviour (a dialogue may start a fight with the NPC itself). Local data: all 96 active mobs have `npc_role='mob'`, the spawner always sets it. Tests: `TestMobRoutesRefuseRegularNpcs` (4 cases) + fakes in `test_caravan_raid_battle.py` / `test_internal_headers.py` return the new column.
+- **BUG (fixed by reviewer) — double spend under concurrency:** `crud.consume_action_gate` did SELECT then ORM UPDATE without a lock, so two simultaneous consumes (double click, two tabs) could both read the same open gate and both return `consumed: true` (two NPC battles / two forced requests from one post). Fix: the SELECT now uses `FOR UPDATE` — the second request waits for the first commit and then no longer sees the gate. (SQLite tests ignore the clause; verified by the full suite.)
+- **Notes (non-blocking):** (1) the lobby invite spends a `duel` gate for allies (team 0) as well — Q4 default, owner may want allies free; (2) two duel gates on the same target + two parallel invites can still create two pending invitations (pre-existing duplicate-check race, harmless); (3) `combat` gate targets are still not checked to be mobs at post time — harmless now, the battle side refuses; (4) the trade / party gate expiry on leaving the location is the existing type-agnostic `expire_action_gates` (code-checked, not re-run live to avoid moving characters).
+
+#### Automated Check Results
+- [x] `py_compile` — battle main/schemas, locations crud/main/schemas, inventory main, party main/config — PASS
+- [x] battle-service `pytest --asyncio-mode=auto` — **2472 passed, 10 skipped** (after fixes)
+- [x] inventory-service `pytest` — **2750 passed, 1 skipped**
+- [x] party-service `pytest` — **87 passed**
+- [x] user-service `pytest` — **838 passed, 5 skipped**
+- [x] locations-service full `pytest --asyncio-mode=auto` — **5589 passed, 9 skipped** (24 min, includes the `FOR UPDATE` change)
+- [x] `npx tsc --noEmit` — PASS (0 errors); `npm run build` — PASS
+- [x] Live verification — PASS
+
+#### Live Verification Results
+- localhost, user 4, character 763 (Ашари, лок. 197, лидер отряда 9402), targets: player 27 (Эргез), merchant NPC 33 (Петя), character 762 temporarily moved to 197 as a squad-free invitee; NPC 33 HP temporarily restored; plain-role user 6 token for the permission check.
+- Without gates: trade 403, duel 403, lobby invite 403, squad invite 403, NPC attack 403, forced PvP 403 — all with the new Russian texts; `/battles/pvp/attack` → 404; `POST /battles/` as role `user` → 403 «Недостаточно прав»; `/npc-attack` on a mob → 400, with a foreign character → 403.
+- Post validation: self → 400 «Нельзя выбрать себя», player elsewhere → 400, `npc_attack` on a mob → 400, `trade` on an NPC → 400; 1500 chars for npc_attack 1000 + duel 500 accepted; 900 chars for 400+400+500 → 400 «…минимум 1300…».
+- UI (1568px): menu on Эргез — trade/attack greyed with hints («…(400 симв.)», «…(1000 симв.)»), duel enabled; duel sent from the modal → toast, reopened menu shows duel locked (gate consumed). NPC «Напасть» red with the gate → battle 426 `pvp_attack` created, `npc_attack` gate consumed; after that the button is muted, `aria-disabled`, tap → toast «Нужен пост «Нападение на НПС»…», no request.
+- With trade/party gates: trade proposed → cancelled → proposed again (gate stays open), trade to another player → 403; squad invite → 200; lobby invite → 200 and its duel gate consumed; trade / party_invite gates still open afterwards.
+- Fail-closed: locations-service stopped → trade with an open gate 403, forced PvP 403; service restarted, gateway reloaded.
+- 360px iframe: bottom sheet `left 8, width 327` within 343px viewport, `scrollWidth 343` (no horizontal scroll), hints wrap. Console errors: none.
+- Cleanup: posts 990234/990235 with gates 240–244, character logs, passive XP (−32) and `total_posts` (−2); trades 51/52, invitation 9, lobby 5, squad invite row 17, battle 426 (+ Mongo snapshot), notifications 1382–1388 removed; 762 back to 1183, NPC 33 HP back to 0, current character back to 761.
+
 ---
 
 ## 6. Logging (filled by all agents — in Russian)
@@ -549,6 +595,17 @@ Backend: `crud.py` (`gate_symbol_total`, counter type constants, `_post_objectiv
 [LOG] 2026-12-16 10:10 — Reviewer: живая проверка (Аэлис 761, лок. 197, временное задание): плашки с прогрессом, минимум 600 за две плашки, 500 симв. → 400; пост 925 симв. дал +1 посту и 625 символов только отмеченным, пост без плашек — ничего; чужая цель и цель другой локации — 400; 360px без прокрутки, консоль чистая; тестовые данные, логи и опыт откачены
 [LOG] 2026-12-16 10:10 — Reviewer: мелкая правка — устаревший комментарий в move_and_post; посты в домах без счётчиков — решение владельца, не дефект
 [LOG] 2026-12-16 10:10 — Reviewer: проверка этапа 1b завершена, результат PASS
+[LOG] 2026-12-16 11:00 — Full-stack Dev: начал этап 3 (задачи #10–#14); цены от владельца: обмен 400, вызов 500, нападение 1000, нападение на НПС 1000, приглашение в отряд 400
+[LOG] 2026-12-16 13:30 — Full-stack Dev: бэкенд — новые гейты trade/duel/party_invite/npc_attack (цели — игроки/НПС на локации поста, себя нельзя); обмен (inventory), вызов и приглашение в лобби (battle), приглашение в отряд (party-service) требуют гейт; вызов, нападение и нападение на НПС сжигают гейт; POST /battles/ только с правом battles:manage; /battles/pvp/attack удалён, вместо него POST /battles/npc-attack
+[LOG] 2026-12-16 15:00 — Full-stack Dev: фронтенд — меню игрока учитывает гейты (недоступные пункты с подсказкой на русском), «Пригласить в отряд» для лидера со свободным местом, меню рендерится поверх страницы (на телефоне — шторка снизу); кнопки нападения на НПС неактивны без гейта; новые типы в редакторе поста и в редакторе заданий
+[LOG] 2026-12-16 16:30 — Full-stack Dev: тесты — новые test_gated_interactions (battle), test_trade_gate (inventory), test_invite_gate (party), test_gates_player_types (locations), тест права battles:manage (user); старые тесты обновлены; battle 2468 passed, inventory 2750 passed, party 87 passed, user 838 passed, полный прогон locations 5589 passed / 9 skipped; py_compile, tsc, build — OK
+[LOG] 2026-12-16 17:00 — Full-stack Dev: живая проверка на localhost (Аэлис 761, лок. 197): без гейта пункты меню неактивны; пост с гейтом обмена → обмен открыт и остаётся; вызов прошёл, второй — 403; нападение на НПС с гейтом создало бой, гейт сгорел; приглашение в отряд 403 без гейта и успешно с гейтом; 360px, консоль чистая; тестовые данные удалены
+[LOG] 2026-12-16 08:40 — Reviewer: начал проверку этапа 3 (задача #15)
+[LOG] 2026-12-16 08:50 — Reviewer: найдена дыра — /battles/mob-attack и групповая атака принимали любого НПС, а цели «Нападения на мобов» при посте не проверяются: пост на 200 символов открывал бой с торговцем/стражником в обход гейта на 1000 и без закона; исправлено (эти маршруты — только мобы), добавлены тесты
+[LOG] 2026-12-16 08:50 — Reviewer: найдена гонка — гейт мог списаться дважды при двух одновременных запросах; исправлено (строка гейта блокируется на время списания)
+[LOG] 2026-12-16 09:05 — Reviewer: py_compile, tsc, build — OK; battle 2472 passed, inventory 2750 passed, party 87 passed, user 838 passed, полный прогон locations 5589 passed / 9 skipped
+[LOG] 2026-12-16 09:05 — Reviewer: живая проверка (Ашари 763, лок. 197): без гейтов всё 403 с русскими текстами; цели себя/чужой локации/моба — 400; вызов сжёг гейт, повтор заблокирован; нападение на НПС создало бой pvp_attack; обмен дважды по одному гейту; приглашения в отряд и в лобби проходят с гейтом; при выключенном locations-service — 403; 360px и консоль чистые; тестовые данные, опыт, логи, бой и уведомления удалены
+[LOG] 2026-12-16 09:40 — Reviewer: проверка этапа 3 завершена, результат PASS (после двух правок ревьюера)
 ```
 
 ---

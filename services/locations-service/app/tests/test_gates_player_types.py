@@ -374,7 +374,10 @@ class TestInternalCheck:
         assert await crud.consume_action_gate(db, AUTHOR, HERE, "npc_attack", MERCHANT) is True
         assert await crud.consume_action_gate(db, AUTHOR, HERE, "npc_attack", MERCHANT) is False
 
-    def test_endpoint_requires_internal_token(self, client):
+    def test_endpoint_requires_internal_token(self, client, monkeypatch):
+        # A configured token (CI has none in env: an unset token answers 503, not 401).
+        import main as main_module
+        monkeypatch.setattr(main_module, "INTERNAL_SERVICE_TOKEN", "test-internal-token")
         r = client.get("/locations/internal/action-gate", params={
             "character_id": AUTHOR, "location_id": HERE, "action_type": "trade", "target_ref": FRIEND})
         assert r.status_code == 401
