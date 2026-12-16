@@ -285,6 +285,12 @@ class TestXpOnlyQuest:
 
         assert result["success"] is True
         assert await _read_xp(session) == START_XP + 100
+        # FEAT-241: quest XP brings the same active XP (seeded at 0)
+        active = (await session.execute(
+            text("SELECT active_experience FROM character_attributes WHERE character_id = :cid"),
+            {"cid": CHARACTER_ID},
+        )).scalar()
+        assert int(active) == 100
         assert await _read_quest_status(session) == "completed", \
             "the quest must not stay active — that made it re-completable forever"
 

@@ -11801,13 +11801,15 @@ async def add_experience(
     book» and awards the base amount.
     """
     amount = multiply_xp(amount, xp_multiplier)
+    # FEAT-241: every passive XP gain brings the same active XP (1:1); a deduction does not.
     await session.execute(
         text("""
             UPDATE character_attributes
-            SET passive_experience = passive_experience + :amount
+            SET passive_experience = passive_experience + :amount,
+                active_experience = COALESCE(active_experience, 0) + :active_amount
             WHERE character_id = :cid
         """),
-        {"cid": character_id, "amount": amount},
+        {"cid": character_id, "amount": amount, "active_amount": max(int(amount), 0)},
     )
     if commit:
         await session.commit()

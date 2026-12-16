@@ -674,6 +674,8 @@ def test_same_request_id_twice_is_one_operation_and_xp_once(client, world):
     assert again.status_code == 409 and again.json()["detail"] == guild_crud.MSG_DUPLICATE
     assert len(_ops(world)) == 1 and _inv(world)[0][1] == 5 and _wallet(world) == 60
     assert _xp(world) == 6 and _xp_day(world) == 6 and _order(world)["hand_ins"] == 1
+    # FEAT-241: the guild XP brings the same active XP, once
+    assert _q(world, "SELECT active_experience FROM character_attributes WHERE character_id = :c", c=ALPHA) == 6
     # another character with the same request_id is a different key
     give(world, GAMMA, WOOD, 1)
     _as_user(9)

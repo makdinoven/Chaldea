@@ -423,6 +423,8 @@ class TestGifts:
             await _act(db, node_id)
         assert exc.value.status_code == 409
         assert (await db.execute(text("SELECT passive_experience FROM character_attributes"))).scalar() == 25
+        # FEAT-241: the dialogue gift brings the same active XP, once
+        assert (await db.execute(text("SELECT active_experience FROM character_attributes"))).scalar() == 25
 
     async def test_item_failure_stays_pending_and_the_retry_reuses_the_key(self, db):
         _t, node_id = await _tree(db, "give_item", {"item_id": SWORD, "quantity": 2})

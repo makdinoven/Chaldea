@@ -35,7 +35,7 @@ character-attributes-service/app/
 | POST | `/attributes/admin/recalculate_all` | Админ (`characters:update`): то же для всех персонажей батчами по 100 → `{"detail", "count", "skipped": [id...]}` (FEAT-195) |
 | POST | `/attributes/{character_id}/recover` | **internal** (FEAT-167): восстановить ресурсы (health/mana/energy/stamina) |
 | PUT | `/attributes/{character_id}/active_experience` | **internal** (FEAT-167): изменить активный опыт |
-| PUT | `/attributes/{character_id}/passive_experience` | **internal** (FEAT-167): изменить пассивный опыт |
+| PUT | `/attributes/{character_id}/passive_experience` | **internal** (FEAT-167): изменить пассивный опыт. **FEAT-241:** `amount > 0` добавляет столько же к `active_experience`; списание (`amount < 0`) активный не трогает. Ответ: `{detail, passive_experience, active_experience}` |
 | POST | `/attributes/{character_id}/consume_stamina` | **internal** (FEAT-167): потратить стамину (с блокировкой строки) |
 | POST | `/attributes/{character_id}/refund_stamina` | **internal** (FEAT-167): вернуть стамину (FEAT-128) |
 | GET | `/attributes/{character_id}/rest-status` | FEAT-164: состояние восстановления в покое и активная сытость. **FEAT-171 (A5): приватно** |
@@ -252,6 +252,26 @@ character-service, inventory-service и (в async-варианте) skills-servi
 
 ### Опыт
 - `passive_experience`, `active_experience`
+
+**FEAT-241 — активный опыт идёт вместе с пассивным (1 к 1).** Любое начисление пассивного опыта
+даёт столько же активного (уже с книгой опыта — зеркалится фактически начисленная сумма).
+Списания пассивного активный не трогают. Точки начисления:
+
+| Путь | Где | Источники |
+|------|-----|-----------|
+| `PUT /attributes/{id}/passive_experience` | этот сервис | посты (в т.ч. посты в домах, бонус святилища), бонус отряда (party-service: себе и «капля» соседям) |
+| `add_rewards_to_character` (`POST /characters/{id}/add_rewards`) | character-service, прямой SQL | бои с мобами (PvE, данжи, отряд), боевой пропуск |
+| `add_passive_xp` | character-service, прямой SQL | награды рангов фракций |
+| сдача в гильдию (`economy_guild_crud`, шаг 10a) | character-service, прямой SQL | опыт гильдии |
+| `add_experience` | locations-service, прямой SQL | квесты (завершение, концовки, доски, пулы, курьеры, сдача отрядом), подарок опыта в диалоге НПС |
+
+**Не зеркалятся:** титулы (у титула своё поле `reward_active_exp`, `_grant_title_xp` начисляет его
+отдельно), админские правки (`PUT /attributes/admin/{id}`, выравнивание опыта под уровень при ручной
+смене уровня — `raise_xp_to_level_thresholds` и синхронизация в `PUT /characters/admin/{id}`).
+
+**Миграция `010_active_xp_backfill`** (задним числом, решение владельца 2026-12-16): один раз
+`active_experience += passive_experience` для всех строк. `downgrade` — no-op: начисленную долю
+уже не отличить от заработанной/потраченной.
 
 ## Убывающая отдача статов (FEAT-195)
 

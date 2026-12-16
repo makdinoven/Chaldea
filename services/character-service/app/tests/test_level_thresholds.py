@@ -139,7 +139,7 @@ def _attrs(db):
     from sqlalchemy import text
     db.execute(text("DROP TABLE IF EXISTS character_attributes"))
     db.execute(text("CREATE TABLE character_attributes (id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                    "character_id INTEGER, passive_experience INTEGER DEFAULT 0)"))
+                    "character_id INTEGER, passive_experience INTEGER DEFAULT 0, active_experience INTEGER DEFAULT 0)"))
     db.commit()
 
 

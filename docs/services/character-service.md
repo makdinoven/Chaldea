@@ -351,6 +351,8 @@ PUT заменяет таблицу целиком (уровни подряд с
 
 Функции начисления (`add_rewards_to_character`, `grant_title`, `evaluate_titles`, `_grant_title_xp`) в сеть не ходят никогда — это зафиксировано тестом по AST в `tests/test_xp_multiplier_call_shape.py`. `_grant_title_xp` принимает `xp_multiplier` обязательным keyword-аргументом, чтобы его нельзя было молча забыть. Вставка титула вдобавок защищена от гонки: `flush()` обёрнут в `try/except IntegrityError` (первичный ключ `character_titles`), при проигранной гонке идёт откат и ответ `(True, "already_has")` — то же, что при обычном повторе, а не 500. Опыт за титул в этом случае не начисляется: `flush` падает до награды.
 
+**FEAT-241 — активный опыт = пассивный (1 к 1).** `add_rewards_to_character`, `add_passive_xp` (награды рангов фракций) и сдача в гильдию пишут `active_experience += <фактически начисленный пассивный опыт>` тем же UPDATE (с книгой; отрицательный `xp` активный не трогает). `_grant_title_xp` не зеркалит: титул платит своим `reward_active_exp`. Админские выравнивания опыта под уровень (`raise_xp_to_level_thresholds`, синхронизация в `PUT /characters/admin/{id}`) тоже не зеркалятся.
+
 ## Коммуникация
 
 ### HTTP (исходящие)
@@ -1506,7 +1508,7 @@ econ_caravans (asc id) → econ_mint_seasons → npc_shop_items (asc id) → eco
 может перекрыть), не больше денег и не больше остатка дневного лимита; 0 → 409 «У жителей сейчас нет денег…» → списание
 из `character_inventory` (проверка «не хватает» — по запрошенному числу) → `stock += штуки × units_per_item`, заказ
 уменьшается (0 → `filled`), бюджеты уменьшаются → проводка `guild_order` (последний денежный шаг; `InsufficientFunds`
-→ 409 «Деньги жителей изменились…») → `character_attributes.passive_experience += опыт` → COMMIT → проверка уровня.
+→ 409 «Деньги жителей изменились…») → `character_attributes.passive_experience += опыт` (FEAT-241: и `active_experience += опыт`) → COMMIT → проверка уровня.
 Частичный приём — 200 с `partial=true` и причиной. Опыт: `floor(марки × 0,1)` (0,05 — если предмет продаёт торговец
 региона), дневной лимит `guild_xp_daily_cap` базового опыта на персонажа за UTC-сутки (`econ_guild_xp_days`), книга
 опыта квестов (`XP_SOURCE_QUEST`) умножает после лимита; множитель берётся по HTTP **до** транзакции (fail-open 1.0).

@@ -197,7 +197,8 @@ class TestAddRewardsOnARealSession:
         assert resp.status_code == 200, resp.text
         passive, active = _read_attributes(db_session)
         assert passive == START_XP + 135
-        assert active == START_ACTIVE_XP, "skill points are not accelerated by books"
+        # FEAT-241: active XP mirrors the passive gain 1:1 (the gain as awarded, book included)
+        assert active == START_ACTIVE_XP + 135
         assert _read_gold(db_session) == START_GOLD + 50
         assert resp.json()["new_xp"] == START_XP + 135
         assert resp.json()["new_balance"] == START_GOLD + 50
@@ -256,8 +257,16 @@ class TestAddRewardsOnARealSession:
         client_with_db.post(f"/characters/{CHARACTER_ID}/add_rewards",
                             json={"xp": 0, "gold": 50}, headers=INTERNAL_HEADERS)
         mock_get.assert_not_called()
-        assert _read_attributes(db_session)[0] == START_XP
+        assert _read_attributes(db_session) == (START_XP, START_ACTIVE_XP)
         assert _read_gold(db_session) == START_GOLD + 50
+
+    @patch("crud.httpx.get")
+    def test_negative_xp_does_not_touch_active(self, mock_get, client_with_db, db_session):
+        """FEAT-241: only a gain is mirrored into active XP; a deduction leaves it alone.
+        The endpoint refuses negative XP (422), so the helper is called directly."""
+        result = crud.add_rewards_to_character(db_session, CHARACTER_ID, -30, 0)
+        assert result.new_xp == START_XP - 30
+        assert _read_attributes(db_session) == (START_XP - 30, START_ACTIVE_XP)
 
     @patch("crud.httpx.get")
     def test_unknown_character_changes_nothing(self, mock_get, client_with_db, db_session):
@@ -302,6 +311,7 @@ class TestGrantTitleOnARealSession:
         assert len(rows) == 1, "the title record must exist — half a grant is a bug"
         passive, active = _read_attributes(db_session)
         assert passive == START_XP + 135
+        # FEAT-241: the title pays its own reward_active_exp — no second, mirrored grant
         assert active == START_ACTIVE_XP + 10, "skill points are never multiplied"
 
     @patch("crud.httpx.get")

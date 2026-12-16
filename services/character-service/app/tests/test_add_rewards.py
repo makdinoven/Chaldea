@@ -173,7 +173,8 @@ def db_session(test_engine, test_session_factory):
         "CREATE TABLE character_attributes ("
         "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "  character_id INTEGER NOT NULL,"
-        "  passive_experience INTEGER DEFAULT 0"
+        "  passive_experience INTEGER DEFAULT 0,"
+        "  active_experience INTEGER DEFAULT 0"
         ")"
     ))
     session.commit()
@@ -229,6 +230,12 @@ class TestAddRewards:
         data = response.json()
         assert data["ok"] is True
         assert data["new_xp"] == 150  # 100 + 50
+        # Read back from the table — the response alone cannot catch a swallowed UPDATE error.
+        # FEAT-241: the same active XP comes with it.
+        row = session.execute(text(
+            "SELECT passive_experience, active_experience FROM character_attributes WHERE character_id = 1"
+        )).fetchone()
+        assert tuple(row) == (150, 50)
 
     def test_adds_both_xp_and_gold(self, client_with_db):
         """Both XP and gold are added in a single call."""

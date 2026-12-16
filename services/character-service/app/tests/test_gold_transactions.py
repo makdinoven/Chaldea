@@ -181,7 +181,8 @@ def db_session(test_engine, test_session_factory):
         "CREATE TABLE character_attributes ("
         "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "  character_id INTEGER NOT NULL,"
-        "  passive_experience INTEGER DEFAULT 0"
+        "  passive_experience INTEGER DEFAULT 0,"
+        "  active_experience INTEGER DEFAULT 0"
         ")"
     ))
     session.commit()

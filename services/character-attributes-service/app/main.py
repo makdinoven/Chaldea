@@ -1023,6 +1023,9 @@ def update_passive_experience(
 
     Только для межсервисных вызовов (FEAT-167): требуется заголовок
     `X-Internal-Token`.
+
+    FEAT-241: положительное начисление приходит вместе с таким же активным
+    опытом (1 к 1). Списание (amount < 0) активный опыт не трогает.
     """
     attr = db.query(models.CharacterAttributes).filter(
         models.CharacterAttributes.character_id == character_id
@@ -1031,18 +1034,21 @@ def update_passive_experience(
     if not attr:
         raise HTTPException(status_code=404, detail="Character attributes not found")
 
-    new_value = attr.passive_experience + request.amount
+    new_value = (attr.passive_experience or 0) + request.amount
     if new_value < 0:
         raise HTTPException(status_code=400, detail="passive_experience cannot be negative")
 
     attr.passive_experience = new_value
+    if request.amount > 0:
+        attr.active_experience = (attr.active_experience or 0) + request.amount
 
     db.commit()
     db.refresh(attr)
 
     return {
         "detail": "Passive experience updated",
-        "passive_experience": attr.passive_experience
+        "passive_experience": attr.passive_experience,
+        "active_experience": attr.active_experience,
     }
 
 

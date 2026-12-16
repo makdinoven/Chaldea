@@ -54,7 +54,7 @@ def db(test_engine, test_session_factory, seed_fk_data):
     for sql in [
         "DROP TABLE IF EXISTS character_attributes",
         "CREATE TABLE character_attributes (id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
-        " passive_experience INTEGER DEFAULT 0)",
+        " passive_experience INTEGER DEFAULT 0, active_experience INTEGER DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, current_character INTEGER NULL,"
         " username VARCHAR(80) NULL)",
         f"INSERT INTO Countries (id, name) VALUES ({COUNTRY_ID}, 'Мидденгерд')",
@@ -207,6 +207,8 @@ class TestAddRewards:
         assert replay.status_code == 200
         assert replay.json() == {"ok": True, "new_balance": 40, "new_xp": None, "duplicate": True}
         assert _balance(db, 1) == 40 and _xp(db, 1) == 20
+        # FEAT-241: the active XP came with the first grant only
+        assert db.execute(text("SELECT active_experience FROM character_attributes WHERE character_id = 1")).scalar() == 20
         assert len(_ops(db, "dungeon_reward")) == 1
         _assert_invariant(db)
 

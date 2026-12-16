@@ -597,7 +597,9 @@ class TestMigration009:
                 m = _load(name)
                 revisions.add(m.revision)
                 downs.add(m.down_revision)
-        assert revisions - downs == {"009_add_stealth"}
+        # A single head; 009 is no longer it once a later revision (FEAT-241 010) sits on top.
+        assert len(revisions - downs) == 1
+        assert "009_add_stealth" in revisions and "009_add_stealth" in downs
 
     def test_upgrade_downgrade_upgrade(self, migration_db):
         conn, mod = migration_db

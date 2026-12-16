@@ -323,7 +323,7 @@ class TestAddExperienceQuestBook:
 
         assert awarded == 150
         params = session.execute.call_args.args[1]
-        assert params == {"cid": 3, "amount": 150}
+        assert params == {"cid": 3, "amount": 150, "active_amount": 150}  # FEAT-241
         session.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -339,7 +339,7 @@ class TestAddExperienceQuestBook:
         awarded = await crud.add_experience(session, 3, 80)
 
         assert awarded == 80
-        assert session.execute.call_args.args[1] == {"cid": 3, "amount": 80}
+        assert session.execute.call_args.args[1] == {"cid": 3, "amount": 80, "active_amount": 80}  # FEAT-241
 
     @pytest.mark.asyncio
     async def test_never_rolls_the_session_back(self):
@@ -500,10 +500,12 @@ async def real_session():
         await conn.run_sync(_Quest.__table__.create)
         await conn.exec_driver_sql(
             "CREATE TABLE character_attributes ("
-            " character_id INTEGER PRIMARY KEY, passive_experience INTEGER DEFAULT 0)"
+            " character_id INTEGER PRIMARY KEY, passive_experience INTEGER DEFAULT 0,"
+            " active_experience INTEGER DEFAULT 0)"
         )
         await conn.exec_driver_sql(
-            "INSERT INTO character_attributes (character_id, passive_experience) VALUES (3, 10)"
+            "INSERT INTO character_attributes (character_id, passive_experience, active_experience)"
+            " VALUES (3, 10, 4)"
         )
 
     # `expire_on_commit=False` mirrors `database.async_session` exactly. It is
@@ -544,6 +546,23 @@ class TestAddExperienceKeepsCallerObjectsUsable:
             text("SELECT passive_experience FROM character_attributes WHERE character_id = 3")
         )
         assert row.scalar() == 50  # 10 + int(20 * 2.0)
+
+    @pytest.mark.asyncio
+    async def test_active_xp_mirrors_the_awarded_passive(self, real_session):
+        """FEAT-241: the same amount of active XP comes with every passive gain."""
+        await crud.add_experience(real_session, 3, 20, xp_multiplier=2.0)
+        row = (await real_session.execute(
+            text("SELECT passive_experience, active_experience FROM character_attributes WHERE character_id = 3")
+        )).fetchone()
+        assert tuple(row) == (50, 44)  # 4 + the awarded 40
+
+    @pytest.mark.asyncio
+    async def test_negative_amount_does_not_touch_active(self, real_session):
+        await crud.add_experience(real_session, 3, -5)
+        row = (await real_session.execute(
+            text("SELECT passive_experience, active_experience FROM character_attributes WHERE character_id = 3")
+        )).fetchone()
+        assert tuple(row) == (5, 4)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

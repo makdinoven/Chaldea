@@ -2761,9 +2761,11 @@ def add_rewards_to_character(
         if row:
             current_xp = row[0] or 0
             new_xp = current_xp + xp
+            # FEAT-241: every passive XP gain brings the same active XP (1:1); a deduction does not.
             db.execute(
-                sa_text("UPDATE character_attributes SET passive_experience = :xp WHERE character_id = :cid"),
-                {"xp": new_xp, "cid": character_id},
+                sa_text("UPDATE character_attributes SET passive_experience = :xp, "
+                        "active_experience = COALESCE(active_experience, 0) + :axp WHERE character_id = :cid"),
+                {"xp": new_xp, "axp": max(int(xp), 0), "cid": character_id},
             )
             logger.info(f"XP обновлён для персонажа {character_id}: {current_xp} -> {new_xp}")
         else:
@@ -3178,11 +3180,13 @@ def _grant_title_xp(
 
 def add_passive_xp(db: Session, character_id: int, xp: int) -> Optional[int]:
     """FEAT-205 §3.6: add passive XP in the caller's transaction (no commit, no level check — the caller runs
-    `check_and_update_level` after its commit). Returns the new total, None when the attributes row is missing."""
+    `check_and_update_level` after its commit). Returns the new total, None when the attributes row is missing.
+    FEAT-241: the same amount of active XP comes with it (1:1)."""
     if xp <= 0:
         return None
     updated = db.execute(
-        sa_text("UPDATE character_attributes SET passive_experience = COALESCE(passive_experience, 0) + :xp "
+        sa_text("UPDATE character_attributes SET passive_experience = COALESCE(passive_experience, 0) + :xp, "
+                "active_experience = COALESCE(active_experience, 0) + :xp "
                 "WHERE character_id = :cid"),
         {"xp": int(xp), "cid": int(character_id)},
     ).rowcount

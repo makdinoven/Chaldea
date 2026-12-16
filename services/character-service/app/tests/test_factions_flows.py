@@ -577,6 +577,9 @@ class TestLevelUpHook:
         assert grants(fw, ALPHA) == [r1, r2, r3]
         assert [(k, s) for _i, k, s, *_r in deliveries(fw, ALPHA)] == [("xp", "done"), ("xp", "done")]
         assert passive_xp(fw, ALPHA) == 1110                                             # every XP exactly once
+        # FEAT-241: rank XP (1000 + 10) comes with the same active XP; the hand-set 100 does not
+        assert int(q(fw, "SELECT active_experience FROM character_attributes WHERE character_id = :c", c=ALPHA)
+                   or 0) == 1010
         messages = [n["message"] for n in notices(fw)]
         assert sum("«Ветеран»" in m for m in messages) == 1 and sum("«Капитан»" in m for m in messages) == 1
 

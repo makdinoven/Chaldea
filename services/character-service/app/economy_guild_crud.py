@@ -772,7 +772,9 @@ def hand_in(db: Session, ctx: GuildContext, body, *, xp_multiplier: float = 1.0,
 
     # 10a. XP into character_attributes (after the ledger, like add_rewards_to_character)
     if xp.granted > 0:
-        db.execute(text("UPDATE character_attributes SET passive_experience = COALESCE(passive_experience, 0) + :x "
+        # FEAT-241: the same amount of active XP comes with the passive (1:1).
+        db.execute(text("UPDATE character_attributes SET passive_experience = COALESCE(passive_experience, 0) + :x, "
+                        "active_experience = COALESCE(active_experience, 0) + :x "
                         "WHERE character_id = :c"), {"x": xp.granted, "c": ctx.character_id})
 
     # 10b. FEAT-197 reputation (same transaction, same idempotency key as the posting; daily cap per region)
