@@ -28,6 +28,7 @@ import {
 import { type PartyAcceptOutcome, QuestPartyConfirmModal, QuestPartyResultModal } from '../QuestPartyDialogs';
 import BoardNote, { ClosedNote } from './BoardNote';
 import BoardNoteDetail from './BoardNoteDetail';
+import QuestRequirementText from '../../../CommonComponents/QuestRequirementText';
 
 /** Closed backs drawn when the count is unknown / zero, so the board never looks bare */
 const MIN_CLOSED_NOTES = 3;
@@ -319,7 +320,7 @@ const QuestBoardModal = ({
                           }`}
                         >
                           <span aria-hidden className="shrink-0">{r.met ? '✓' : '✗'}</span>
-                          <span className="min-w-0">{r.text}</span>
+                          <QuestRequirementText requirement={r} />
                         </li>
                       ))}
                     </ul>

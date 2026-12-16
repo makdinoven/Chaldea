@@ -370,11 +370,12 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
             continue  # a board quest without an active board cannot be taken — nothing to announce
         quest = SimpleNamespace(min_level=d[3], npc_id=d[2], min_reputation_tier=d[4], min_fame_tier=d[5],
                                 board_id=board_id, take_conditions=d[11] if len(d) > 11 else None)
-        results = await quest_requirements.evaluate(
-            ctx, quest_requirements.quest_requirements(quest, prereqs.get(int(d[0]), [])))
+        results = await quest_requirements.evaluate(  # FEAT-245: only the verdict matters, no «Где взять» read
+            ctx, quest_requirements.quest_requirements(quest, prereqs.get(int(d[0]), [])), source_hints=False)
         take = quest_requirements.take_requirements(quest)  # FEAT-227: the take conditions gate it too
         if take:
-            results = list(results) + await quest_requirements.evaluate(ctx, take, dialogue=True)
+            results = list(results) + await quest_requirements.evaluate(ctx, take, dialogue=True,
+                                                                        source_hints=False)
         if quest_requirements.locked_reason(results) is not None:
             continue
         if is_board:

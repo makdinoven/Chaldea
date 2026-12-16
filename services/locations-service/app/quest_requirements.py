@@ -121,6 +121,11 @@ TEXT_ITEM_LESS = "предмета «{name}» меньше {qty}"
 TEXT_LEVEL_BELOW = "уровень ниже {level}"
 TEXT_REPUTATION_BELOW = "репутация в крае ниже: {name}"
 TEXT_FAME_BELOW = "слава ниже: {name}"
+# FEAT-245: where an unmet required quest is given (appended to the «задание «X»» line as `source_hint`)
+TEXT_SOURCE_NPC = "Где взять: {location} — {npc}"
+TEXT_SOURCE_BOARD = "Где взять: {location} — доска «{board}»"
+TEXT_SOURCE_PLACE = "Где взять: {location}"
+SOURCE_NPC, SOURCE_BOARD, SOURCE_PLACE = "npc", "board", "place"  # = schemas.QUEST_SOURCE_* (no import here)
 TEXT_UNAVAILABLE = "условие больше не выполнимо"  # a dangling reference (quest / stage / item deleted)
 # FEAT-221
 TEXT_NPC_DEAD = "погиб «{name}»"
@@ -157,9 +162,13 @@ class RequirementResult:
     kind: str
     text: str
     met: bool
+    source_hint: Optional[str] = None  # FEAT-245: «Где взять: …» of an unmet required quest
 
     def as_dict(self) -> dict:
-        return {"kind": self.kind, "text": self.text, "met": self.met}
+        out = {"kind": self.kind, "text": self.text, "met": self.met}
+        if self.source_hint:  # the key exists only when there is a hint
+            out["source_hint"] = self.source_hint
+        return out
 
 
 @dataclass(frozen=True)
@@ -229,6 +238,8 @@ class RequirementContext:
         # FEAT-227 (world memory)
         self._world: Dict[int, Optional[Tuple[str, Optional[str], Optional[int]]]] = {}
         self._mobs: Dict[int, Optional[Tuple[str, bool]]] = {}
+        # FEAT-245: «Где взять: …» per required quest (None = no hint)
+        self._source_hints: Dict[int, Optional[str]] = {}
 
     async def level(self) -> int:
         if self._level is None:
@@ -258,6 +269,40 @@ class RequirementContext:
             for q in missing:
                 self._quest_infos[q] = found.get(q, (None, None))
         return self._quest_infos
+
+    async def source_hints(self, quest_ids: Iterable[int]) -> Dict[int, Optional[str]]:
+        """FEAT-245: {quest_id: «Где взять: …» | None} — missing ids fetched in ONE query (quest + giver NPC +
+        board + place, each with its location). No hint (None) when the quest is gone, inactive, closed for the
+        world, a faction quest (its title is masked too), marked «Скрыть, где берут» (`hide_source_hint`), a
+        hidden «находка» (`discovery_hidden_until_met`), from an item / personal / board-less source, or when the
+        giver NPC is dead / unplaced, or the board is inactive / a faction board. Read-only; an unreadable
+        table reads as «no hint» (a hint is never worth a failed page)."""
+        missing = sorted({int(q) for q in quest_ids} - set(self._source_hints))
+        if not missing:
+            return self._source_hints
+        placeholders, params = _in("rsh", missing)
+        try:
+            rows = (await self.session.execute(text(f"""
+                SELECT q.id, q.is_active, q.hide_source_hint, q.faction_id, q.world_closed_at, q.source_type,
+                       q.discovery_hidden_until_met,
+                       n.name, n.is_npc, n.npc_status, nl.name,
+                       b.name, b.is_active, b.faction_id, bl.name,
+                       pl.name
+                FROM quests q
+                LEFT JOIN characters n ON q.source_type = '{SOURCE_NPC}' AND n.id = q.npc_id
+                LEFT JOIN Locations nl ON nl.id = n.current_location_id
+                LEFT JOIN quest_boards b ON q.source_type = '{SOURCE_BOARD}' AND b.id = q.board_id
+                LEFT JOIN Locations bl ON bl.id = b.location_id
+                LEFT JOIN Locations pl ON q.source_type = '{SOURCE_PLACE}' AND pl.id = q.place_location_id
+                WHERE q.id IN ({placeholders})
+            """), params)).fetchall()
+        except SQLAlchemyError as exc:
+            logger.warning("Подсказка «где взять» недоступна: %s", exc)
+            rows = []
+        found = {int(r[0]): _source_hint_text(r) for r in rows}
+        for q in missing:
+            self._source_hints[q] = found.get(q)
+        return self._source_hints
 
     async def active_quests(self) -> Dict[int, Tuple[int, Optional[int]]]:
         """{quest_id: (character_quest_id, current_stage_id)} of the character's ACTIVE quests. FEAT-221: an
@@ -463,6 +508,28 @@ class RequirementContext:
             location_id = await quest_anchor.anchor_location(self.session, ref)
             self._anchor_regions[ref] = await reputation_read.location_region(self.session, location_id)
         return self._anchor_regions[ref]
+
+
+def _source_hint_text(row) -> Optional[str]:
+    """FEAT-245: one `source_hints` row -> «Где взять: …» or None (see `RequirementContext.source_hints`)."""
+    (_qid, is_active, hide, faction_id, world_closed_at, source_type, discovery_hidden,
+     npc_name, is_npc, npc_status, npc_location, board_name, board_active, board_faction, board_location,
+     place_location) = row
+    if not is_active or hide or faction_id or world_closed_at is not None:
+        return None
+    if source_type == SOURCE_NPC:
+        if not npc_name or not is_npc or npc_status == NPC_STATUS_DEAD or not npc_location:
+            return None
+        return TEXT_SOURCE_NPC.format(location=npc_location, npc=npc_name)
+    if source_type == SOURCE_BOARD:
+        if not board_name or not board_active or board_faction or not board_location:
+            return None
+        return TEXT_SOURCE_BOARD.format(location=board_location, board=board_name)
+    if source_type == SOURCE_PLACE:
+        if discovery_hidden or not place_location:
+            return None
+        return TEXT_SOURCE_PLACE.format(location=place_location)
+    return None  # item / personal: given nowhere in particular
 
 
 def _naive_utc(value) -> Optional[datetime]:
@@ -734,12 +801,35 @@ async def prefetch(ctx: RequirementContext, requirements: Iterable[Requirement])
         await ctx.mob_states(mob_ids)
 
 
+def hint_quest_ids(requirements: Iterable[Requirement]) -> List[Optional[int]]:
+    """FEAT-245: the quest ids whose «Где взять: …» a requirement list may show (non-negated `quest_completed`)."""
+    return [_int(r.params.get("quest_id")) for r in requirements
+            if r.kind == REQ_QUEST_COMPLETED and not _negated(r.params)]
+
+
+async def prefetch_source_hints(ctx: RequirementContext, quest_ids: Iterable[Optional[int]]) -> None:
+    """FEAT-245: warm the «Где взять: …» hints of the required quests the character has NOT completed yet (a
+    completed one never shows a hint) — one query for a whole list (callers pass every prerequisite at once)."""
+    ids = {q for q in quest_ids if q is not None}
+    if not ids:
+        return
+    pending = ids - await ctx.completed_quest_ids()
+    if pending:
+        await ctx.source_hints(pending)
+
+
 async def evaluate(
     ctx: RequirementContext, requirements: Sequence[Requirement], dialogue: bool = False,
+    source_hints: bool = True,
 ) -> List[RequirementResult]:
     """Results in the given order; open / not applicable requirements (see module doc) are left out.
-    `dialogue` = dialogue-option texts (state named: «… выполнено»); ``not`` is honoured for every kind."""
+    `dialogue` = dialogue-option texts (state named: «… выполнено»); ``not`` is honoured for every kind.
+    FEAT-245 `source_hints=False`: callers that only need the verdict / «Нужно: …» string (dialogue options,
+    unlock notices) skip the «Где взять» read; list callers warm it for the whole list first
+    (`prefetch_source_hints`), so this list's own read finds everything cached."""
     await prefetch(ctx, requirements)
+    if source_hints:
+        await prefetch_source_hints(ctx, hint_quest_ids(requirements))
     results: List[RequirementResult] = []
     for requirement in requirements:
         evaluator = _EVALUATORS.get(requirement.kind)
@@ -751,7 +841,13 @@ async def evaluate(
         negate = _negated(requirement.params)
         text_ = (outcome.text_not or outcome.text) if negate else outcome.text
         met = False if outcome.broken else (outcome.met != negate)
-        results.append(RequirementResult(requirement.kind, text_, met))
+        hint = None
+        if source_hints and requirement.kind == REQ_QUEST_COMPLETED and not negate and not met \
+                and not outcome.broken:
+            # FEAT-245: where the required quest is given (already prefetched above, None = hidden / none)
+            quest_id = _int(requirement.params.get("quest_id"))
+            hint = (await ctx.source_hints([quest_id])).get(quest_id) if quest_id is not None else None
+        results.append(RequirementResult(requirement.kind, text_, met, hint))
     return results
 
 

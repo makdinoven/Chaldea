@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import QuestRequirementText from '../../CommonComponents/QuestRequirementText';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { BASE_URL } from '../../../api/api';
@@ -490,7 +491,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                         }`}
                       >
                         <span className="shrink-0 mt-px" aria-hidden>{req.met ? '✓' : '✗'}</span>
-                        <span className="min-w-0">{req.text}</span>
+                        <QuestRequirementText requirement={req} />
                       </li>
                     ))}
                   </ul>

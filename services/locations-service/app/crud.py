@@ -5097,7 +5097,8 @@ async def filter_dialogue_options(
         reason = None
         if logic["conditions"]:
             results = await quest_requirements.evaluate(
-                ctx, _condition_requirements(logic["conditions"], npc_id), dialogue=True)
+                ctx, _condition_requirements(logic["conditions"], npc_id), dialogue=True,
+                source_hints=False)  # FEAT-245: an option shows only the «Нужно: …» string
             reason = quest_requirements.locked_reason(results)
         if reason is None:
             visible.append(entry)
@@ -5141,7 +5142,8 @@ async def apply_dialogue_option(
             return [], None  # the choice is already made — a repeated click just navigates
     if logic.get("conditions"):
         results = await quest_requirements.evaluate(
-            ctx, _condition_requirements(logic["conditions"], npc_id), dialogue=True)
+            ctx, _condition_requirements(logic["conditions"], npc_id), dialogue=True,
+            source_hints=False)  # FEAT-245: a 403 carries only the «Нужно: …» string
         reason = quest_requirements.locked_reason(results)
         if reason is not None:
             raise HTTPException(status_code=403, detail=(
@@ -8355,6 +8357,7 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         is_world=bool(data.get("is_world")),  # FEAT-227
         take_conditions=data.get("take_conditions") or None,
         pool_pinned=bool(data.get("pool_pinned")),  # FEAT-230
+        hide_source_hint=bool(data.get("hide_source_hint")),  # FEAT-245
     )
     session.add(quest)
     await session.flush()
@@ -8838,6 +8841,8 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         quest.take_conditions = data["take_conditions"] or None
     if data.get("pool_pinned") is not None:  # FEAT-230
         quest.pool_pinned = bool(data["pool_pinned"])
+    if data.get("hide_source_hint") is not None:  # FEAT-245
+        quest.hide_source_hint = bool(data["hide_source_hint"])
 
     # FEAT-220: stages first (new ones need ids), objectives get the id of their stage
     stage_rows: List[models.QuestStage] = []
@@ -8958,6 +8963,10 @@ async def quest_requirement_results(
     all_required = [r for reqs in prereqs.values() for r in reqs]
     if all_required:
         await ctx.quest_infos(all_required)
+    # FEAT-245: «Где взять» of every required quest of the list (prerequisites + take conditions) in one read
+    hint_ids = all_required + [qid for q in quests
+                               for qid in quest_requirements.hint_quest_ids(quest_requirements.take_requirements(q))]
+    await quest_requirements.prefetch_source_hints(ctx, hint_ids)
     out = {}
     for q in quests:
         out[int(q.id)] = await quest_requirements.evaluate(
@@ -9704,6 +9713,9 @@ async def board_access(session: AsyncSession, character_id: int, boards,
     ctx = ctx or quest_requirements.RequirementContext(session, character_id)
     faction_gates = await faction_read.quest_faction_gates(
         session, character_id, [(b.faction_id, b.min_faction_rank_id) for b in boards])
+    # FEAT-245: «Где взять» of every quest named by the boards' conditions in one read
+    await quest_requirements.prefetch_source_hints(
+        ctx, [qid for b in boards for qid in quest_requirements.hint_quest_ids(board_conditions(b))])
     out: Dict[int, BoardAccess] = {}
     for board in boards:
         results = await quest_requirements.evaluate(ctx, board_conditions(board), dialogue=True)

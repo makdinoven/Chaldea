@@ -2486,6 +2486,8 @@ class QuestCreate(BaseModel):
     take_conditions: Optional[List[DialogueConditionValue]] = None
     # FEAT-230: «всегда на доске» — shown outside the rotating pool of its source
     pool_pinned: Optional[bool] = None
+    # FEAT-245: «Скрыть, где берут это задание» (no source hint in other quests' requirement lines)
+    hide_source_hint: Optional[bool] = None
 
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
     _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
@@ -2577,6 +2579,8 @@ class QuestUpdate(BaseModel):
     take_conditions: Optional[List[DialogueConditionValue]] = None
     # FEAT-230: «всегда на доске» — shown outside the rotating pool of its source
     pool_pinned: Optional[bool] = None
+    # FEAT-245: «Скрыть, где берут это задание» (no source hint in other quests' requirement lines)
+    hide_source_hint: Optional[bool] = None
 
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
     _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
@@ -2688,6 +2692,7 @@ class QuestRead(BaseModel):
     world_state: Optional["WorldQuestStateRead"] = None
     take_conditions: Optional[List[dict]] = None
     pool_pinned: bool = False  # FEAT-230
+    hide_source_hint: bool = False  # FEAT-245
     # admin hints: dead / deleted / unplaced turn-in NPC, inactive previous quest, stage / dialogue hints
     warnings: List[str] = []
 
@@ -2703,7 +2708,7 @@ class QuestRead(BaseModel):
     def _default_turn_in_mode(cls, value):
         return value or QUEST_TURN_IN_JOURNAL  # a transient (unsaved) ORM quest has no server default yet
 
-    @validator("fail_is_final", "is_party", "is_world", "pool_pinned", pre=True, always=True)
+    @validator("fail_is_final", "is_party", "is_world", "pool_pinned", "hide_source_hint", pre=True, always=True)
     def _default_flags(cls, value):
         return bool(value)  # FEAT-221: NULL of a transient quest = off
 
@@ -3346,6 +3351,9 @@ class QuestRequirementRead(BaseModel):
     kind: str  # quest_completed | min_level | reputation_tier | fame_tier
     text: str  # Russian, without «Нужно: »
     met: bool
+    # FEAT-245: an unmet «задание «X»» line — where X is given («Где взять: Застава — Наставник»); the key is
+    # left out when there is no hint (hidden by the admin, secret faction, inactive, item / personal source …)
+    source_hint: Optional[str] = None
 
 
 class TurnInOffer(BaseModel):

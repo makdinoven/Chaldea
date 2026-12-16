@@ -190,6 +190,8 @@ interface QuestFormData {
   courier: QuestCourierForm;
   /** FEAT-230: «Всегда на доске» — shown every day outside the source's rotating pool (daily / weekly only) */
   pool_pinned: boolean;
+  /** FEAT-245: «Скрыть, где берут это задание» — no «Где взять: …» in other quests' requirement lines */
+  hide_source_hint: boolean;
 }
 
 interface QuestListItem {
@@ -343,6 +345,7 @@ const BASE_FORM: QuestFormData = {
   take_conditions: [],
   courier: EMPTY_COURIER,
   pool_pinned: false,
+  hide_source_hint: false,
 };
 
 /** FEAT-222: an empty form of a new quest of this source */
@@ -854,6 +857,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
         // FEAT-229
         courier: courierFromRead(q),
         pool_pinned: !!q.pool_pinned, // FEAT-230
+        hide_source_hint: !!q.hide_source_hint, // FEAT-245
       });
       setWorldState(q.world_state ?? null);
       setSourceItemsInfo(Array.isArray(q.source_items) ? q.source_items : []);
@@ -1325,6 +1329,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
       // FEAT-229: sent every time ([] / null clear)
       ...courierPayload(form.courier),
       pool_pinned: form.pool_pinned, // FEAT-230
+      hide_source_hint: form.hide_source_hint, // FEAT-245
     };
 
     setSaving(true);
@@ -2175,6 +2180,24 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
                 </span>
               </label>
             )}
+
+          {/* FEAT-245: hide where this quest is given from the requirement lines of the quests that need it */}
+          <label className="flex items-start gap-2 cursor-pointer select-none bg-white/[0.03] rounded-card p-3 sm:p-4">
+            <input
+              type="checkbox"
+              checked={form.hide_source_hint}
+              onChange={(e) => setForm((prev) => ({ ...prev, hide_source_hint: e.target.checked }))}
+              className="w-4 h-4 mt-0.5 accent-gold shrink-0"
+            />
+            <span className="flex flex-col gap-1 min-w-0">
+              <span className="text-white/90 text-sm">Скрыть, где берут это задание</span>
+              <span className="text-white/40 text-xs leading-snug">
+                Если другое задание требует это, игрок видит под строкой «задание «…»» подсказку «Где взять: локация —
+                житель / доска». С этой отметкой подсказки нет — начало цепочки придётся искать самому. Для заданий
+                фракций, неактивных, из предметов, личных и скрытых находок подсказки нет и так.
+              </span>
+            </span>
+          </label>
 
           {/* FEAT-219: «Требования» — what a character needs to take the quest (all of them) */}
           <div className="flex flex-col gap-3 bg-white/[0.03] rounded-card p-3 sm:p-4">

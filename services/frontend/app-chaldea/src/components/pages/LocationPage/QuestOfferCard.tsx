@@ -7,6 +7,7 @@ import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
 import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import QuestRepeatDeadlineHint from '../../CommonComponents/QuestRepeatDeadlineHint';
+import QuestRequirementText from '../../CommonComponents/QuestRequirementText';
 import { type QuestOfferCardData, formatMinutes, formatServerDateTime } from '../../../types/quests';
 
 const QUEST_TYPE_LABELS: Record<string, string> = {
@@ -214,7 +215,7 @@ const QuestOfferCard = ({
                 <span className="shrink-0 mt-px" aria-hidden>
                   {req.met ? '✓' : '✗'}
                 </span>
-                <span className="min-w-0">{req.text}</span>
+                <QuestRequirementText requirement={req} />
               </li>
             ))}
           </ul>

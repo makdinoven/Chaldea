@@ -153,6 +153,8 @@ export interface QuestRequirement {
   kind: string;
   text: string;
   met: boolean;
+  /** FEAT-245: an unmet «задание «X»» — where X is given («Где взять: Застава — Наставник»); absent = hidden */
+  source_hint?: string;
 }
 
 /** A quest the character can turn in at this NPC (`GET /npcs/{id}/turn-ins`, dialogue `turn_ins`) */

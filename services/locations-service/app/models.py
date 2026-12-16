@@ -706,6 +706,9 @@ class Quest(Base):
     # FEAT-230: «всегда на доске / у жителя» — a daily / weekly quest of a pooled source shown every day, outside
     # the rotating N of M (e.g. weekly bounties); ignored when the source has no pool
     pool_pinned = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    # FEAT-245: «Скрыть, где берут это задание» — when another quest requires this one, its requirement line
+    # does NOT show where this quest is given (secret chain starts stay a riddle)
+    hide_source_hint = Column(Boolean, nullable=False, default=False, server_default=text("0"))
 
     objectives = relationship("QuestObjective", back_populates="quest", cascade="all, delete-orphan")
     # FEAT-219: 0 or 2..6 reward variants, the player picks one at turn-in
