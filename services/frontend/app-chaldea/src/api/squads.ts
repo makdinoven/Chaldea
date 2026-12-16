@@ -70,6 +70,8 @@ export interface PlayerOnLocation {
   name: string;
   avatar: string | null;
   level?: number;
+  /** Owner account (FEAT-239: own characters cannot be invited). */
+  user_id?: number | null;
 }
 
 export interface PartyOnLocationMember {

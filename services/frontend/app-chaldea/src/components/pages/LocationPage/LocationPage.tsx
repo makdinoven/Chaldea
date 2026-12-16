@@ -7,6 +7,7 @@ import { useBodyBackground } from '../../../hooks/useBodyBackground';
 import { useAppSelector, useAppDispatch } from '../../../redux/store';
 import { setCharacterLocation, getMe } from '../../../redux/slices/userSlice';
 import { isStaff } from '../../../utils/permissions';
+import { isOwnAccount, SAME_ACCOUNT_HINT } from '../../../utils/sameAccount';
 import { parseServerDate } from '../../../utils/serverDate';
 import { LocationData, NeighborLocation, NpcInLocation, Post } from './types';
 import type {
@@ -694,8 +695,13 @@ const LocationPage = () => {
     () =>
       (location?.players ?? [])
         .filter((p) => p.id !== character?.id)
-        .map((p) => ({ id: p.id, name: p.name })),
-    [location?.players, character?.id],
+        // FEAT-239: the own account's other characters stay listed, greyed out with the reason.
+        .map((p) => ({
+          id: p.id,
+          name: p.name,
+          ...(isOwnAccount(p.user_id, userId) ? { disabledHint: SAME_ACCOUNT_HINT } : {}),
+        })),
+    [location?.players, character?.id, userId],
   );
 
   // Gate targets available on this location for the post editor (FEAT-145 v2).

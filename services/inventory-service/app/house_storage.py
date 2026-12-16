@@ -17,6 +17,7 @@ from pydantic import BaseModel, validator
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+import account_links  # FEAT-239
 import backpack
 import crud
 import house_workshop
@@ -78,6 +79,9 @@ def _rights(db: Session, house_id: int, character_id: int) -> dict:
         if not resident:
             raise HTTPException(status_code=403, detail="Персонаж не живёт в этом доме")
         can_take, can_put = bool(resident[0]), bool(resident[1])
+        # FEAT-239 (use-time): a resident of the owner's own account (legacy row / FEAT-240 link) has no rights.
+        if account_links.characters_share_account(db, house[0], character_id):
+            can_take = can_put = False
     location = crud.get_character_location(db, character_id)
     at_house = location is not None and int(location) == int(house[1])
     return {

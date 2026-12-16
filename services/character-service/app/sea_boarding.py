@@ -44,6 +44,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
+import account_links  # FEAT-239
 import activity_lock
 import econ_core as core
 import econ_ledger
@@ -232,6 +233,10 @@ def target_refusal(db: Session, ship: "models.SeaShip", target: Optional["models
         return MSG_TARGET_FIGHT
     if has_active_boarding(db, target.id):
         return MSG_TARGET_BOARDED
+    # FEAT-239: never board a ship owned by another character of the attacker's account.
+    if (target.owner_character_id and ship.owner_character_id and account_links.characters_share_account(
+            db, int(ship.owner_character_id), int(target.owner_character_id))):
+        return account_links.FIGHT_MESSAGE
     return None
 
 

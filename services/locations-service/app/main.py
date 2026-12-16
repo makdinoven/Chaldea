@@ -38,6 +38,7 @@ import quest_pools  # FEAT-230
 import quest_attention  # FEAT-231
 import region_quests  # FEAT-231
 import post_skills  # FEAT-238
+import account_links  # FEAT-239
 import world_alerts  # FEAT-231
 from database import get_db, async_session
 from fastapi.middleware.cors import CORSMiddleware
@@ -2759,6 +2760,15 @@ async def pickup_loot(
     current_location = profile_data.get("current_location_id")
     if current_location is None or int(current_location) != location_id:
         raise HTTPException(status_code=400, detail="Персонаж не находится в этой локации")
+
+    # FEAT-239: another character of the dropper's account cannot pick the item up
+    # (the dropper itself may; mob/NPC drops have no dropper). Checked before the row is taken.
+    dropper = (await session.execute(
+        select(models.LocationLoot.dropped_by_character_id).where(models.LocationLoot.id == loot_id)
+    )).scalar()
+    if dropper is not None and await account_links.characters_share_account(
+            session, int(dropper), int(body.character_id)):
+        raise HTTPException(status_code=403, detail=account_links.LOOT_PICKUP_MESSAGE)
 
     # 3. Забираем лут (SELECT FOR UPDATE + delete)
     loot_data = await crud.pickup_location_loot(session, loot_id)

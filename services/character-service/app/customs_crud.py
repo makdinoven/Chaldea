@@ -25,6 +25,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+import account_links  # FEAT-239
 import activity_lock
 import customs_core
 import econ_core as core
@@ -701,6 +702,9 @@ def begin_inspection(db: Session, caravan_id: int, character_id: int, group: boo
                 or here is None or row.current_location_id is None or int(row.current_location_id) != here
                 or caravan_crud.active_raid_status(db, int(row.id)) is not None):
             raise nothing
+        # FEAT-239: the officer never fights an escort of the own account (refused before the raid row).
+        if account_links.same_account_character_ids(db, int(character_id), raid_crud.active_escort_ids(db, int(row.id))):
+            raise EconomyApiError(409, account_links.FIGHT_MESSAGE)
         raid_id = _insert_check(db, row, kind=customs_core.KIND_CUSTOMS, leader_id=character_id, group=group, now=now)
         location_id = int(row.current_location_id)
         db.commit()

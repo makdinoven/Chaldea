@@ -138,6 +138,8 @@ export const toWireGate = (actionType: string, targets: number[]): PostGate => (
 export interface GateOption {
   id: number;
   name: string;
+  /** FEAT-239: listed but not selectable (e.g. another character of the own account) — the reason. */
+  disabledHint?: string;
 }
 
 export type GateOptions = Partial<Record<string, GateOption[]>>;

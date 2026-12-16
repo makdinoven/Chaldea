@@ -534,7 +534,8 @@ const PostActionsPicker = ({
                                 type="button"
                                 aria-pressed={on}
                                 onClick={() => onToggleGate(at, o.id)}
-                                disabled={disabled}
+                                disabled={disabled || (Boolean(o.disabledHint) && !on)}
+                                title={o.disabledHint}
                                 className={`text-[11.5px] px-3 min-h-[32px] max-w-full rounded-full border break-words transition-all duration-200 ease-site disabled:opacity-40 disabled:cursor-not-allowed ${
                                   on
                                     ? gateStyle(at).activeCls
@@ -543,6 +544,7 @@ const PostActionsPicker = ({
                               >
                                 {on ? '✓ ' : ''}
                                 {o.name}
+                                {o.disabledHint && <span className="ml-1 text-white/45">· {o.disabledHint}</span>}
                               </button>
                             );
                           })}

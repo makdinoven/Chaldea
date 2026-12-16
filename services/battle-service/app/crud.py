@@ -7,10 +7,36 @@ from typing import Sequence
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from mongo_client import get_mongo_db
 
+from fastapi import HTTPException
+
+import account_links
 import models, schemas
 
 
 DEFAULT_DEADLINE_HOURS = 24
+
+
+class SameAccountConflict(HTTPException):
+    """FEAT-239 safety net: two characters of one account on opposite teams. Every creator maps to 409."""
+
+    def __init__(self):
+        super().__init__(status_code=409, detail=account_links.FIGHT_MESSAGE)
+
+
+async def assert_no_cross_team_accounts(db: AsyncSession, player_ids, teams) -> None:
+    """Raises SameAccountConflict when one account key sits on two different teams. Same-team duplicates
+    are allowed here (server-forced rosters such as a sea monster raid); NPCs/mobs have no key."""
+    if len(set(teams or [])) < 2:
+        return
+    keys = await account_links.account_keys(db, player_ids)
+    team_of_key: dict = {}
+    for cid, team in zip(player_ids, teams):
+        k = keys.get(int(cid))
+        if k is None:
+            continue
+        if k in team_of_key and team_of_key[k] != team:
+            raise SameAccountConflict()
+        team_of_key.setdefault(k, team)
 
 
 async def create_battle(
@@ -25,6 +51,9 @@ async def create_battle(
     sea_raid_id: int = None,
     sea_boarding_id: int = None,
 ) -> tuple[models.Battle, list[models.BattleParticipant]]:
+
+    # FEAT-239: the single choke point — never two characters of one account against each other.
+    await assert_no_cross_team_accounts(db, player_ids, teams)
 
     battle = models.Battle(
         battle_type=battle_type, location_id=location_id,

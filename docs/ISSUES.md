@@ -925,6 +925,12 @@ UPDATE `users`, обнуление `characters.user_id`) объединены в
 
 ## LOW
 
+### Тесты battle-service зависят от порядка сбора файлов (обнаружено на ревью FEAT-239)
+- **Приоритет:** LOW · **Сервис:** battle-service (только тесты) · **Найдено:** ревью FEAT-239 (2026-12-16)
+- **Где:** `services/battle-service/app/tests/test_gated_interactions.py` (модульный уровень: `sys.modules.setdefault("motor"/"aioredis"/"celery", MagicMock())`, подмена `tasks`, `mongo_client`, `*_client`), и все файлы, которые его импортируют (`test_same_account_feat239.py`).
+- **Описание:** импорт харнесса подменяет модули в `sys.modules` на MagicMock на всю сессию pytest. Пока он импортируется после `test_battle_fixes` / `test_join_requests` / `test_pvp_*` / `test_redis_state` — всё зелёное; если файл, импортирующий его, назвать раньше по алфавиту (проверено: `test_aa_*.py`), падают 28 тестов этих файлов. Поэтому тест FEAT-239 назван `test_same_account_feat239.py`, а не `test_account_links.py`.
+- **Решение:** перенести подмены в фикстуру с `monkeypatch.setitem(sys.modules, ...)` и откатом (или в `conftest.py` единообразно для всех файлов), чтобы порядок сбора не влиял.
+
 ### Метка «В бою» у мобов и стай на странице локации никогда не появляется (обнаружено на ревью FEAT-235)
 - **Приоритет:** LOW · **Сервисы:** battle-service, character-service · **Найдено:** ревью FEAT-235 (2026-12-15)
 - **Где:** `services/battle-service/app/main.py` — `/battles/pack-attack`, `/battles/party/pack-attack` и одиночные атаки мобов; `services/character-service/app/crud.py` — `_recalc_pack_status` и `/characters/internal/active-mob-status/{id}`.

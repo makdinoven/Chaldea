@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 import models
 import crud
+import account_links
 import internal_auth
 import main
 from auth_http import UserRead, get_current_user_via_http
@@ -57,6 +58,12 @@ def _setup(monkeypatch):
     # FEAT-237 stage 3: the squad invite checks the leader's `party_invite` post gate in
     # locations-service — open by default here; test_invite_gate.py drives the real check.
     monkeypatch.setattr(main, "_has_action_gate", lambda *args, **kwargs: True)
+    # FEAT-239: the account keys come from the same registry (the `characters` table is not in SQLite).
+    monkeypatch.setattr(account_links, "account_keys", lambda db, ids: {
+        int(i): (account_links.account_key(CHARS[int(i)]["user_id"], CHARS[int(i)].get("is_npc"))
+                 if int(i) in CHARS else None)
+        for i in (ids or []) if i is not None
+    })
     monkeypatch.setattr(
         crud, "get_character_ids_at_location",
         lambda db, loc: [cid for cid, c in CHARS.items() if c["current_location_id"] == loc],

@@ -913,7 +913,7 @@ class TestMigration071:
         cfg = Config()
         cfg.set_main_option("script_location", os.path.join(os.path.dirname(__file__), "..", "alembic"))
         script = ScriptDirectory.from_config(cfg)
-        assert script.get_heads() == ["080_post_skill_uses"]  # FEAT-238 (080 post skill uses) moved the head
+        assert script.get_heads() == ["081_same_account_cleanup"]  # FEAT-239 (081 same-account cleanup) moved the head
         rev = script.get_revision("071_riddle_attempts")
         assert rev.down_revision == "070_quest_assignments" and len(rev.revision) <= 32
 

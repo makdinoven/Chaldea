@@ -40,6 +40,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
+import account_links  # FEAT-239
 import activity_lock
 import caravan_escort_crud as escort_crud
 import customs_core
@@ -302,6 +303,9 @@ def begin_raid(db: Session, caravan_id: int, character_id: int, group: bool,
         if not guard_pool_ids(db):
             raise EconomyApiError(409, MSG_NO_GUARDS)
         location_id = int(row.current_location_id)
+        # FEAT-239: never raid a caravan guarded by a character of the own account (before any spawn).
+        if account_links.same_account_character_ids(db, int(character_id), active_escort_ids(db, int(row.id))):
+            raise EconomyApiError(409, account_links.FIGHT_MESSAGE)
         if not has_open_gate(db, character_id, location_id, int(row.id)):
             raise EconomyApiError(403, MSG_GATE_REQUIRED)
         region_id, _country = econ_ledger.resolve_location(db, crime_location(db, row, location_id))

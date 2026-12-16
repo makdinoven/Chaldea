@@ -34,6 +34,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+import account_links  # FEAT-239
 import activity_lock
 import customs_core
 import econ_caravan
@@ -510,6 +511,12 @@ def hire(db: Session, ctx: CaravaneerContext, caravan_id: int, now: Optional[dat
     refusal = _character_refusal(db, character, caravan, now)
     if refusal is not None:
         raise EconomyApiError(*refusal)
+    # FEAT-239: one account guards a caravan with at most one character.
+    others = [int(r[0]) for r in db.execute(text(
+        "SELECT character_id FROM econ_caravan_escorts WHERE caravan_id = :c AND status = :s"),
+        {"c": int(caravan.id), "s": STATUS_ACTIVE}).fetchall()]
+    if account_links.same_account_character_ids(db, int(character.id), others):
+        raise EconomyApiError(409, account_links.ESCORT_MESSAGE)
     # hire location = where he signed up (at a fence: the fence's location — the FEAT-212 public mask shows him there)
     db.add(models.EconCaravanEscort(caravan_id=int(caravan.id), character_id=int(character.id), status=STATUS_ACTIVE,
                                     hire_location_id=character.current_location_id, joined_at=now))

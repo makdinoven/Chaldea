@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 import models
 import crud
+import account_links  # FEAT-239
 import schemas
 from config import settings
 from database import get_db, engine
@@ -332,6 +333,19 @@ def incoming_invites(
     return out
 
 
+def _squad_character_ids(db: Session, party_id: int, statuses=None) -> List[int]:
+    q = db.query(models.PartyMember.character_id).filter(models.PartyMember.party_id == party_id)
+    if statuses:
+        q = q.filter(models.PartyMember.status.in_(statuses))
+    return [int(r[0]) for r in q.all()]
+
+
+def _ensure_squad_account_free(db: Session, party_id: int, character_id: int) -> None:
+    """FEAT-239: 403 when any member of the squad (invited or accepted) shares ``character_id``'s account."""
+    if account_links.same_account_character_ids(db, character_id, _squad_character_ids(db, party_id)):
+        raise HTTPException(403, account_links.PARTY_MESSAGE)
+
+
 @router.post("/{party_id}/invite", response_model=schemas.PartyOut)
 def invite_member(
     party_id: int,
@@ -364,6 +378,9 @@ def invite_member(
         raise HTTPException(409, "Игрок уже приглашён или состоит в отряде")
     if crud.get_accepted_membership(db, req.character_id):
         raise HTTPException(409, "Игрок уже состоит в другом отряде")
+
+    # FEAT-239: no two characters of one account in a squad (invited or accepted) — before the gate check.
+    _ensure_squad_account_free(db, party_id, req.character_id)
 
     # FEAT-237 stage 3: the leader needs a «Пригласить в отряд» post naming the target (checked, not consumed).
     if not _has_action_gate(
@@ -426,6 +443,13 @@ def respond_invite(
         raise HTTPException(409, "Вы уже состоите в отряде")
     if crud.count_committed_members(db, party_id) > settings.PARTY_MAX_SIZE:
         raise HTTPException(400, "Отряд уже заполнен")
+    # FEAT-239 (use-time): another character of this account may have joined meanwhile (or FEAT-240 links) —
+    # the invite is dropped.
+    if account_links.same_account_character_ids(
+            db, req.character_id, _squad_character_ids(db, party_id, [models.MemberStatus.accepted])):
+        db.delete(member)
+        db.commit()
+        raise HTTPException(403, account_links.PARTY_MESSAGE)
 
     member.status = models.MemberStatus.accepted
     # Drop this character's pending invites to OTHER parties (one squad only).

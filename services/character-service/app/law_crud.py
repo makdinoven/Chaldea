@@ -27,6 +27,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+import account_links  # FEAT-239
 import activity_lock
 import econ_core
 import econ_ledger
@@ -1261,7 +1262,8 @@ class BailResult:
 def bail_other(db: Session, *, user_id: int, payer_id: int, banker_id: int, prisoner_id: int,
                request_id: str) -> BailResult:
     """``POST /characters/law/bail`` — any player at a banker (any region) pays a prisoner's bail into the jail
-    region treasury (user decision 6). Own alts may pay; the payer must not be activity-locked."""
+    region treasury (user decision 6). FEAT-239 supersedes decision 6:
+    a character of the payer's own account may NOT be bailed out (403); the payer must not be activity-locked."""
     now = now_utc()
     ids = sorted({int(payer_id), int(prisoner_id)})
     locked = {}
@@ -1296,6 +1298,10 @@ def bail_other(db: Session, *, user_id: int, payer_id: int, banker_id: int, pris
         raise LawError(exc.status_code, exc.detail)
     if prisoner.is_npc:
         raise LawError(404, MSG_CHARACTER_NOT_FOUND)
+    own_key = account_links.account_key(payer.user_id, payer.is_npc)
+    if (int(prisoner.id) != int(payer.id) and own_key is not None
+            and own_key == account_links.account_key(prisoner.user_id, prisoner.is_npc)):
+        raise LawError(403, account_links.BAIL_MESSAGE)
     term = active_term(db, prisoner.id, now, lock=True)
     if term is None:
         last = (db.query(models.LawJailTerm).filter(models.LawJailTerm.character_id == int(prisoner.id))

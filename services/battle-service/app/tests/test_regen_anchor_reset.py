@@ -286,6 +286,8 @@ class TestJoinedAt:
         added = []
         session.add = lambda obj: setattr(obj, "id", 55)
         session.add_all = lambda objs: added.extend(objs)
+        # FEAT-239: create_battle reads the account keys first (no rows -> no conflict)
+        session.execute = AsyncMock(return_value=MagicMock(fetchall=MagicMock(return_value=[])))
 
         before = datetime.utcnow()
         battle, participants = await crud.create_battle(session, [1, 2, 3], [0, 1, 1])

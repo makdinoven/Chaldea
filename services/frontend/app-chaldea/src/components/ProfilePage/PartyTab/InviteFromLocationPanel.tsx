@@ -10,6 +10,8 @@ import PanelToolbar from '../shared/PanelToolbar';
 import PanelScrollArea from '../shared/PanelScrollArea';
 import ProfileCard from '../shared/ProfileCard';
 import GoldIconFrame from '../shared/GoldIconFrame';
+import { useAppSelector } from '../../../redux/store';
+import { isOwnAccount, SAME_ACCOUNT_HINT } from '../../../utils/sameAccount';
 
 interface InviteFromLocationPanelProps {
   /** Name of the viewer's current location (null when unknown) */
@@ -31,6 +33,7 @@ const InviteFromLocationPanel = ({
   onInvite,
   className = '',
 }: InviteFromLocationPanelProps) => {
+  const myUserId = useAppSelector((s) => s.user.id);
   return (
     <PanelShell
       title="Пригласить с локации"
@@ -61,8 +64,11 @@ const InviteFromLocationPanel = ({
               />
             ) : (
               <div className="flex flex-col gap-2.5">
-                {players.map((p) => (
-                  <ProfileCard key={p.id} className="flex items-center gap-3 p-3">
+                {players.map((p) => {
+                  // FEAT-239: the own account's other characters are listed but cannot be invited.
+                  const own = isOwnAccount(p.user_id, myUserId);
+                  return (
+                  <ProfileCard key={p.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 p-3">
                     <GoldIconFrame
                       size={40}
                       shape="circle"
@@ -78,15 +84,19 @@ const InviteFromLocationPanel = ({
                     </div>
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || own}
+                      title={own ? SAME_ACCOUNT_HINT : undefined}
                       onClick={() => onInvite(p.id)}
-                      className="flex items-center gap-1.5 shrink-0 min-h-[36px] px-3.5 py-2 rounded-[9px] border border-gold/40 bg-gold/10 text-gold text-[11px] font-medium uppercase tracking-[0.04em] cursor-pointer hover:bg-gold/20 transition-colors duration-200 ease-site disabled:opacity-50"
+                      className="flex items-center gap-1.5 shrink-0 min-h-[36px] px-3.5 py-2 rounded-[9px] border border-gold/40 bg-gold/10 text-gold text-[11px] font-medium uppercase tracking-[0.04em] cursor-pointer hover:bg-gold/20 transition-colors duration-200 ease-site disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <Plus size={13} strokeWidth={2.2} className="shrink-0" />
                       Позвать
                     </button>
+                    {/* full-width line under the row — readable even on a 360px screen */}
+                    {own && <span className="basis-full text-[11px] text-gold/80">{SAME_ACCOUNT_HINT}</span>}
                   </ProfileCard>
-                ))}
+                  );
+                })}
               </div>
             )}
 

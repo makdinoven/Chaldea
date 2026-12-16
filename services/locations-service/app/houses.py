@@ -87,6 +87,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import crud
 import models
 import post_skills  # FEAT-238
+import account_links  # FEAT-239
 import reputation_read
 import schemas
 from auth_http import UserRead, get_current_user_via_http, require_permission
@@ -1636,6 +1637,8 @@ async def add_resident(
     )).fetchone()
     if not row or row[0] or row[1] is None:
         raise HTTPException(404, "Персонаж не найден")
+    if await account_links.characters_share_account(db, house.owner_character_id, body.resident_character_id):
+        raise HTTPException(403, account_links.HOUSE_MEMBER_MESSAGE)  # FEAT-239
     halls = (await db.execute(select(models.HouseRoom.id).where(
         models.HouseRoom.house_id == house_id, models.HouseRoom.room_type == "hall"))).scalars().all()
     resident = models.HouseResident(house_id=house_id, character_id=body.resident_character_id)
@@ -2396,6 +2399,8 @@ async def buy_listed_house(
         raise HTTPException(409, "Дом не продаётся")
     if house.owner_character_id == body.character_id:
         raise HTTPException(400, "Это ваш дом")
+    if await account_links.characters_share_account(db, house.owner_character_id, body.character_id):
+        raise HTTPException(403, account_links.HOUSE_BUY_MESSAGE)  # FEAT-239
     plot = await _plot(db, house.plot_id)
     if character["location_id"] is None or int(character["location_id"]) != plot.location_id:
         raise HTTPException(400, "Дом покупают на месте — дойдите до его локации")
@@ -3127,6 +3132,8 @@ async def invite_guest(
                             {"cid": body.guest_character_id})).fetchone()
     if not row or row[0] or row[1] is None:
         raise HTTPException(404, "Персонаж не найден")
+    if await account_links.characters_share_account(db, house.owner_character_id, body.guest_character_id):
+        raise HTTPException(403, account_links.HOUSE_MEMBER_MESSAGE)  # FEAT-239
     if (await db.execute(select(models.HouseResident.id).where(
             models.HouseResident.house_id == house_id,
             models.HouseResident.character_id == body.guest_character_id))).first():

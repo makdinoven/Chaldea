@@ -13,12 +13,16 @@ import {
 } from '../../../api/party';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import { battlePath } from '../../../utils/battlePath';
+import { useAppSelector } from '../../../redux/store';
+import { isOwnAccount, SAME_ACCOUNT_HINT } from '../../../utils/sameAccount';
 
 export interface PartyPlayer {
   id: number;
   name: string;
   level: number;
   avatar: string | null;
+  /** FEAT-239: the owner account — own characters cannot be invited. */
+  user_id?: number;
 }
 
 interface PartyLobbyModalProps {
@@ -40,6 +44,7 @@ const PartyLobbyModal = ({
   onClose,
 }: PartyLobbyModalProps) => {
   const navigate = useNavigate();
+  const myUserId = useAppSelector((state) => state.user.id);
   const [party, setParty] = useState<PartyState | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -282,29 +287,34 @@ const PartyLobbyModal = ({
                 </p>
               ) : (
                 <div className="flex flex-col gap-1.5">
-                  {invitable.map((p) => (
-                    <div
-                      key={p.id}
-                      className="flex items-center gap-2 bg-white/5 rounded p-1.5"
-                    >
-                      <div className="flex-1 min-w-0">
-                        <p className="text-white text-xs truncate">{p.name}</p>
-                        <span className="text-white/40 text-[10px]">
-                          Ур.{p.level}
-                        </span>
+                  {invitable.map((p) => {
+                    const own = isOwnAccount(p.user_id, myUserId);
+                    return (
+                      <div
+                        key={p.id}
+                        className="flex items-center gap-2 bg-white/5 rounded p-1.5"
+                      >
+                        <div className="flex-1 min-w-0">
+                          <p className="text-white text-xs truncate">{p.name}</p>
+                          <span className="text-white/40 text-[10px]">
+                            Ур.{p.level}
+                            {own && <span className="text-gold/80"> · {SAME_ACCOUNT_HINT}</span>}
+                          </span>
+                        </div>
+                        {TEAMS.map((team) => (
+                          <button
+                            key={team}
+                            onClick={() => handleInvite(p.id, team)}
+                            disabled={busy || own}
+                            title={own ? SAME_ACCOUNT_HINT : undefined}
+                            className="btn-line text-[10px] px-2 py-1 min-h-[32px] disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            → К{team + 1}
+                          </button>
+                        ))}
                       </div>
-                      {TEAMS.map((team) => (
-                        <button
-                          key={team}
-                          onClick={() => handleInvite(p.id, team)}
-                          disabled={busy}
-                          className="btn-line text-[10px] px-2 py-1 disabled:opacity-40"
-                        >
-                          → К{team + 1}
-                        </button>
-                      ))}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

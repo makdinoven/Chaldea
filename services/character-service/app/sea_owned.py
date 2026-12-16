@@ -24,6 +24,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.orm import Session
 
+import account_links  # FEAT-239
 import activity_lock
 import econ_core as core
 import econ_ledger
@@ -800,6 +801,9 @@ def buy_owned_ticket(db: Session, character_id: int, user_id: int, ship_id: int,
     if refusal:
         raise SeaError(*refusal)
     ship, character = st.ship, st.character
+    # FEAT-239: not on a ship owned by another character of the same account (gold at a free price / crew).
+    if account_links.characters_share_account(db, _i(ship.owner_character_id), int(character.id)):
+        raise SeaError(403, account_links.OWN_SHIP_MESSAGE)
     from_port, to_port = int(ship.docked_port_id), int(ship.voyage_port_id)
     price = _i(ship.ticket_price)
     locs = sea_crud.location_infos(db, [from_port, to_port])
@@ -843,6 +847,9 @@ def join_crew(db: Session, character_id: int, user_id: int, ship_id: int,
     if refusal:
         raise SeaError(*refusal)
     ship, character = st.ship, st.character
+    # FEAT-239: not on a ship owned by another character of the same account (gold at a free price / crew).
+    if account_links.characters_share_account(db, _i(ship.owner_character_id), int(character.id)):
+        raise SeaError(403, account_links.OWN_SHIP_MESSAGE)
     port = int(ship.docked_port_id)
     port_name = _loc_name(db, port)
     row = models.SeaPass(

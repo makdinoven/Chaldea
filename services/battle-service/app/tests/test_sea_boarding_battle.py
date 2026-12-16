@@ -697,6 +697,8 @@ class TestAssembleBattleBoardingTag:
         db.commit = AsyncMock()
         db.refresh = AsyncMock()
         db.add = MagicMock()
+        # FEAT-239: create_battle reads the account keys first (no player rows here)
+        db.execute = AsyncMock(return_value=MagicMock(fetchall=MagicMock(return_value=[])))
         try:
             await crud.create_battle(db, [1, 2], [0, 1], battle_type="pve", location_id=5,
                                      sea_boarding_id=GROUP)
@@ -715,6 +717,8 @@ class TestAssembleBattleBoardingTag:
         db.commit = AsyncMock()
         db.refresh = AsyncMock()
         db.add = MagicMock()
+        # FEAT-239: create_battle reads the account keys first (no player rows here)
+        db.execute = AsyncMock(return_value=MagicMock(fetchall=MagicMock(return_value=[])))
         try:
             await crud.create_battle(db, [1, 2], [0, 1], battle_type="pve", location_id=5)
         except Exception:

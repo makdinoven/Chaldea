@@ -13,6 +13,7 @@ import models
 import schemas
 import crud
 import activity_lock
+import account_links  # FEAT-239
 import backpack
 import equipment_rules
 import house_workshop
@@ -1980,6 +1981,10 @@ def trade_propose(
     if existing:
         raise HTTPException(status_code=400, detail="Между этими персонажами уже есть активное предложение обмена")
 
+    # FEAT-239: no trade between two characters of one account (before the gate is looked at).
+    if account_links.characters_share_account(db, req.initiator_character_id, req.target_character_id):
+        raise HTTPException(status_code=403, detail=account_links.TRADE_MESSAGE)
+
     # FEAT-237 stage 3: the initiator needs a «Обмен» post naming the target (checked, not consumed).
     if not _has_action_gate(req.initiator_character_id, init_loc, TRADE_GATE_TYPE, req.target_character_id):
         raise HTTPException(status_code=403, detail=TRADE_GATE_MESSAGE)
@@ -2074,6 +2079,12 @@ def trade_confirm(
         raise HTTPException(status_code=403, detail="Вы не являетесь участником этого обмена")
 
     verify_character_ownership(db, req.character_id, current_user.id)
+    # FEAT-239 (use-time): an offer between two characters of one account (made before the rule or before
+    # FEAT-240 linked the accounts) is cancelled instead of executed — nothing has moved yet.
+    if account_links.characters_share_account(db, trade.initiator_character_id, trade.target_character_id):
+        trade.status = 'cancelled'
+        db.commit()
+        raise HTTPException(status_code=403, detail=account_links.TRADE_MESSAGE)
     # FEAT-175: both sides must be free (no dungeon run, not knocked out).
     check_not_activity_locked(db, trade.initiator_character_id,
                               subject="Ваш персонаж" if req.character_id == trade.initiator_character_id else "Другой участник обмена")

@@ -67,6 +67,7 @@ import faction_passives
 import httpx
 import logging
 import activity_lock
+import account_links  # FEAT-239
 import os
 import random
 import uuid
@@ -1781,6 +1782,9 @@ async def pvp_forced_request(
         raise HTTPException(400, "Целевой персонаж уже в бою")
     await _ensure_not_activity_locked(db, req.attacker_character_id)
     await _ensure_not_activity_locked(db, req.victim_character_id, subject="Цель")
+    # FEAT-239: never against a character of the own account (before the gate is consumed).
+    if await account_links.characters_share_account(db, req.attacker_character_id, req.victim_character_id):
+        raise HTTPException(403, account_links.FIGHT_MESSAGE)
     if not await _consume_pvp_gate(req.attacker_character_id, loc, req.victim_character_id):
         raise HTTPException(403, PVP_GATE_MESSAGE)
 
@@ -1819,9 +1823,12 @@ async def admin_approve_pvp_request(
             or await _is_activity_locked(db, r["victim_character_id"])):
         await _pvp_req_delete(request_id)
         raise HTTPException(409, "Один из участников находится в подземелье или без сознания")
+    # FEAT-239: re-check at approval (old requests / accounts linked later) — the request is rejected.
+    if await account_links.characters_share_account(db, r["attacker_character_id"], r["victim_character_id"]):
+        await _pvp_req_delete(request_id)
+        raise HTTPException(409, account_links.FIGHT_MESSAGE)
     loc = r["location_id"]
-    team0 = await _pvp_side_roster(db, r["attacker_character_id"], loc)
-    team1 = await _pvp_side_roster(db, r["victim_character_id"], loc)
+    team0, team1 = await _pvp_rosters(db, r["attacker_character_id"], loc, r["victim_character_id"], loc)
     battle_obj, participant_objs, first_actor_pid, deadline = await _assemble_battle(
         db, team0 + team1, [0] * len(team0) + [1] * len(team1),
         BattleType(r.get("battle_type", "pvp_death")), loc,
@@ -2202,6 +2209,13 @@ async def internal_create_caravan_raid_battle(
         if await _escort_available(db, cid, loc):
             escort_ids.append(cid)
 
+    # FEAT-239: the leader never fights an escort of the own account (refused before the gate is consumed);
+    # auto-pulled squadmates sharing an account with an escort are skipped silently.
+    if await account_links.same_account_character_ids(db, leader_id, escort_ids):
+        raise HTTPException(409, account_links.FIGHT_MESSAGE)
+    attackers = [cid for cid in attackers if cid == leader_id] + await account_links.drop_conflicting(
+        db, [cid for cid in attackers if cid != leader_id], escort_ids)
+
     # GATE (FEAT-145 / FEAT-211): the leader's post must have named this caravan.
     if not await _consume_action_gate(leader_id, loc, CARAVAN_GATE_TYPE, body.caravan_id):
         raise HTTPException(403, CARAVAN_GATE_REQUIRED)
@@ -2316,6 +2330,14 @@ async def internal_create_customs_fight(
             continue
         if await _escort_available(db, cid, loc):
             escort_ids.append(cid)
+
+    if has_leader:
+        # FEAT-239: the officer never fights an escort of the own account; squadmates sharing an account
+        # with an escort are skipped silently.
+        if await account_links.same_account_character_ids(db, leader_id, escort_ids):
+            raise HTTPException(409, account_links.FIGHT_MESSAGE)
+        attackers = [cid for cid in attackers if cid == leader_id] + await account_links.drop_conflicting(
+            db, [cid for cid in attackers if cid != leader_id], escort_ids)
 
     if not has_leader and not escort_ids:
         raise HTTPException(409, CUSTOMS_NO_DEFENDERS)
@@ -2611,6 +2633,11 @@ async def internal_create_sea_boarding_battle(
             taken.add(cid)
     if not defenders and not guard_ids:
         raise HTTPException(409, BOARDING_NO_DEFENDERS)
+    # FEAT-239: attackers sharing an account with a defender are skipped silently (the victim ship's owner
+    # check is in character-service); none left -> the usual «no attackers».
+    attackers = await account_links.drop_conflicting(db, attackers, defenders)
+    if not attackers:
+        raise HTTPException(409, BOARDING_NO_ATTACKERS)
 
     player_ids = attackers + defenders + guard_ids
     teams = ([BOARDING_ATTACKER_TEAM] * len(attackers)
@@ -5752,6 +5779,10 @@ async def send_pvp_invitation(
     await _ensure_not_activity_locked(db, req.initiator_character_id)
     await _ensure_not_activity_locked(db, req.target_character_id, subject="Цель")
 
+    # FEAT-239: no duel with a character of the own account (before the gate is consumed).
+    if await account_links.characters_share_account(db, req.initiator_character_id, req.target_character_id):
+        raise HTTPException(403, account_links.FIGHT_MESSAGE)
+
     # No duplicate pending invitation
     dup_result = await db.execute(
         text("""
@@ -5882,6 +5913,16 @@ async def _pvp_side_roster(db, char_id: int, location_id: int) -> list:
     return [char_id]
 
 
+async def _pvp_rosters(db, a: int, a_loc, b: int, b_loc) -> tuple:
+    """FEAT-239: both PvP sides; auto-pulled squadmates who share an account with the other side are
+    skipped silently (the two leaders were checked by the caller)."""
+    team0 = await _pvp_side_roster(db, a, a_loc)
+    team1 = await _pvp_side_roster(db, b, b_loc)
+    team1 = [b] + await account_links.drop_conflicting(db, team1[1:], team0)
+    team0 = [a] + await account_links.drop_conflicting(db, team0[1:], team1)
+    return team0, team1
+
+
 # ---------------------------------------------------------------------------
 # PvP: Respond to invitation (Task 1.4)
 # ---------------------------------------------------------------------------
@@ -5966,6 +6007,15 @@ async def respond_to_pvp_invitation(
         raise HTTPException(400, "Персонаж уже в бою")
     await _ensure_not_activity_locked(db, init_char_id, subject="Персонаж инициатора")
     await _ensure_not_activity_locked(db, target_char_id)
+    # FEAT-239: an invitation between two characters of one account (made before the rule / FEAT-240) is
+    # cancelled instead of starting a battle.
+    if await account_links.characters_share_account(db, init_char_id, target_char_id):
+        await db.execute(
+            text("UPDATE pvp_invitations SET status = 'cancelled' WHERE id = :iid"),
+            {"iid": invitation_id},
+        )
+        await db.commit()
+        raise HTTPException(403, account_links.FIGHT_MESSAGE)
 
     # Update invitation status
     await db.execute(
@@ -5979,8 +6029,8 @@ async def respond_to_pvp_invitation(
     # they lead a party, otherwise stays solo.
     pvp_location_id = initiator["current_location_id"] if initiator else None
     bt = BattleType(inv_battle_type)
-    team0 = await _pvp_side_roster(db, init_char_id, pvp_location_id)
-    team1 = await _pvp_side_roster(db, target_char_id, target["current_location_id"])
+    team0, team1 = await _pvp_rosters(db, init_char_id, pvp_location_id,
+                                      target_char_id, target["current_location_id"])
     battle_obj, participant_objs = await create_battle(
         db,
         player_ids=team0 + team1,
@@ -6855,6 +6905,17 @@ async def admin_approve_join_request(
     # FEAT-175: the joiner may have entered a dungeon / been knocked out since.
     await _ensure_not_activity_locked(db, character_id)
 
+    # FEAT-239: re-check — a character of the joiner's account may have entered meanwhile (or FEAT-240 links).
+    own_conflict = await _same_account_participant_team(db, battle_id, character_id)
+    if own_conflict is not None:
+        await db.execute(
+            text("UPDATE battle_join_requests SET status = 'rejected', reviewed_at = :now, reviewed_by = :aid "
+                 "WHERE id = :rid"),
+            {"now": datetime.utcnow(), "aid": admin.id, "rid": request_id},
+        )
+        await db.commit()
+        raise HTTPException(409, _join_conflict_message(own_conflict, team))
+
     # 3. Update request status
     now = datetime.utcnow()
     await db.execute(
@@ -7045,6 +7106,24 @@ async def admin_reject_join_request(
 # ---------------------------------------------------------------------------
 # Join Requests: submit + list (FEAT-069 T5)
 # ---------------------------------------------------------------------------
+async def _same_account_participant_team(db, battle_id: int, character_id: int):
+    """FEAT-239: the team of a participant of this battle that shares ``character_id``'s account, else None."""
+    rows = (await db.execute(
+        text("SELECT character_id, team FROM battle_participants WHERE battle_id = :bid"), {"bid": battle_id},
+    )).fetchall()
+    team_of = {int(r[0]): r[1] for r in rows}
+    same = await account_links.same_account_character_ids(db, character_id, list(team_of))
+    for cid in sorted(same):
+        return team_of[cid]
+    return None
+
+
+def _join_conflict_message(conflict_team, join_team) -> str:
+    """Opposite team = a fight against the own character; same team = co-op with it."""
+    return (account_links.JOIN_BATTLE_MESSAGE if conflict_team == join_team
+            else account_links.FIGHT_MESSAGE)
+
+
 @router.post(
     "/{battle_id}/join-request",
     response_model=JoinRequestResponse,
@@ -7113,6 +7192,11 @@ async def create_join_request(
         )
         if part_result.fetchone():
             raise HTTPException(400, "Персонаж уже является участником этого боя")
+
+        # FEAT-239: no joining a battle where another character of the own account takes part (either team).
+        own_conflict = await _same_account_participant_team(db, battle_id, req.character_id)
+        if own_conflict is not None:
+            raise HTTPException(403, _join_conflict_message(own_conflict, req.team))
 
         # 7. No existing join request for this character in this battle
         existing_result = await db.execute(
@@ -8087,6 +8171,17 @@ async def _get_party_for_leader(db, party_id, current_user) -> BattleParty:
     return party
 
 
+async def _ensure_lobby_account_free(db, character_id: int, team, members) -> None:
+    """FEAT-239: 403 when a lobby member shares ``character_id``'s account — on the other team it would be a
+    fight against the own character, on the same team a squad with it."""
+    by_char = {int(m.character_id): m for m in members}
+    same = await account_links.same_account_character_ids(db, character_id, list(by_char))
+    if same:
+        other = by_char[sorted(same)[0]]
+        raise HTTPException(403, account_links.LOBBY_MESSAGE if other.team == team
+                            else account_links.FIGHT_MESSAGE)
+
+
 @router.post("/pvp/party/{party_id}/invite", response_model=PartyStateResponse)
 async def invite_to_party(
     party_id: int,
@@ -8114,6 +8209,12 @@ async def invite_to_party(
     )
     if team_count >= settings.BATTLE_MAX_TEAM_SIZE:
         raise HTTPException(400, f"В команде максимум {settings.BATTLE_MAX_TEAM_SIZE} участников")
+
+    # FEAT-239: no second character of one account in the lobby, on any team (before the gate is consumed).
+    await _ensure_lobby_account_free(
+        db, req.character_id, req.team,
+        [m for m in members if m.status != PartyMemberStatus.declined],
+    )
 
     # FEAT-237 stage 3 (Q4): inviting into a group-battle lobby is a challenge — the leader needs a
     # «Вызов на бой» post naming this player (consumed).
@@ -8180,6 +8281,12 @@ async def respond_to_party(
         if await get_active_battle_for_character(db, req.character_id):
             raise HTTPException(400, "Вы уже в бою")
         await _ensure_not_activity_locked(db, req.character_id)
+        # FEAT-239: re-check — another character of this account may be in the lobby by now.
+        await _ensure_lobby_account_free(
+            db, req.character_id, member.team,
+            [m for m in await _party_members(db, party_id)
+             if m.status == PartyMemberStatus.accepted and m.character_id != req.character_id],
+        )
         member.status = PartyMemberStatus.accepted
     else:
         member.status = PartyMemberStatus.declined
@@ -8290,6 +8397,12 @@ async def start_party_battle(
         if await get_active_battle_for_character(db, m.character_id):
             raise HTTPException(400, "Один из участников уже в бою")
         await _ensure_not_activity_locked(db, m.character_id)
+    # FEAT-239 (use-time, legacy lobbies / FEAT-240): every account at most once among the accepted members.
+    keys = await account_links.account_keys(db, [m.character_id for m in members])
+    seen_keys = [keys.get(int(m.character_id)) for m in members]
+    seen_keys = [k for k in seen_keys if k is not None]
+    if len(seen_keys) != len(set(seen_keys)):
+        raise HTTPException(403, account_links.LOBBY_MESSAGE)
 
     player_ids = [m.character_id for m in members]
     teams = [m.team for m in members]

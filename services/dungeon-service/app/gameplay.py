@@ -1022,6 +1022,18 @@ def _lock_refusal(profile: dict, reason: str) -> str:
     return "Персонаж должен находиться на локации подземелья"
 
 
+# FEAT-239: same rule as the mirrored ``account_links.account_key`` of the other services (FEAT-240 seam).
+SAME_ACCOUNT_PARTY_DETAIL = "Нельзя быть в одном отряде со своим персонажем"
+
+
+def _account_key(profile: dict):
+    """The account key of a character profile: ``user_id`` of a player character, None for NPCs / unlinked."""
+    uid = (profile or {}).get("user_id")
+    if uid is None or (profile or {}).get("is_npc"):
+        return None
+    return int(uid)
+
+
 async def start_run(
     db: AsyncSession,
     dungeon_id: int,
@@ -1075,6 +1087,11 @@ async def start_run(
                 continue
             profiles[cid] = prof
             member_ids.append(cid)
+        # FEAT-239 (use-time, legacy squads / FEAT-240): one account enters a run with at most one character.
+        keys = [_account_key(profiles[cid]) for cid in member_ids]
+        keys = [k for k in keys if k is not None]
+        if len(keys) != len(set(keys)):
+            raise HTTPException(status_code=409, detail=SAME_ACCOUNT_PARTY_DETAIL)
 
     # FEAT-207: a faction dungeon — the WHOLE assembled group must pass (no skipping); fails closed (503)
     access = await http_clients.check_faction_access(dungeon_id, member_ids)

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import text, and_, or_, func
 from sqlalchemy.exc import IntegrityError
 import activity_lock
+import account_links  # FEAT-239
 import econ_ledger
 import house_workshop
 import models
@@ -3127,6 +3128,9 @@ def place_bid(
     # 5. Cannot bid on own listing
     if listing.seller_character_id == data.character_id:
         raise HTTPException(status_code=400, detail="Нельзя делать ставку на свой лот")
+    # FEAT-239: nor on a lot of another character of the same account
+    if account_links.characters_share_account(db, listing.seller_character_id, data.character_id):
+        raise HTTPException(status_code=403, detail=account_links.AUCTION_MESSAGE)
 
     # 6. Amount checks
     if data.amount < listing.start_price:
@@ -3284,6 +3288,9 @@ def execute_buyout(
     # 6. Cannot buy own listing
     if listing.seller_character_id == data.character_id:
         raise HTTPException(status_code=400, detail="Нельзя выкупить свой лот")
+    # FEAT-239: nor on a lot of another character of the same account
+    if account_links.characters_share_account(db, listing.seller_character_id, data.character_id):
+        raise HTTPException(status_code=403, detail=account_links.AUCTION_MESSAGE)
 
     buyout_price = listing.buyout_price
 

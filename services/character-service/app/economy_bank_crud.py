@@ -34,6 +34,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+import account_links  # FEAT-239
 import activity_lock
 import econ_bank
 import econ_core as core
@@ -721,6 +722,9 @@ def _recipient(db: Session, name: str, sender_id: int) -> int:
     recipient_id = int(rows[0][0])
     if recipient_id == int(sender_id):
         raise EconomyApiError(400, MSG_SELF_TRANSFER)
+    # FEAT-239: no money to another character of the sender's account.
+    if account_links.characters_share_account(db, int(sender_id), recipient_id):
+        raise EconomyApiError(403, account_links.BANK_SEND_MESSAGE)
     return recipient_id
 
 

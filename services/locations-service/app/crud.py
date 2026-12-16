@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 import os
 from config import settings
 import econ_core
+import account_links
 import econ_ledger
 import reputation_read
 import fame_read
@@ -247,10 +248,10 @@ async def validate_character_gate_targets(
             status_code=400, detail=PLAYER_NOT_HERE_MESSAGE if player_ids else NPC_NOT_HERE_MESSAGE,
         )
     from sqlalchemy import bindparam
-    ids = sorted(player_ids | npc_ids)
+    ids = sorted(player_ids | npc_ids | ({int(author_character_id)} if author_character_id is not None else set()))
     rows = (await session.execute(
         text(
-            "SELECT id, is_npc, npc_role, current_location_id FROM characters WHERE id IN :ids"
+            "SELECT id, is_npc, npc_role, current_location_id, user_id FROM characters WHERE id IN :ids"
         ).bindparams(bindparam("ids", expanding=True)),
         {"ids": ids},
     )).fetchall()
@@ -260,6 +261,14 @@ async def validate_character_gate_targets(
         r = info.get(cid)
         if (r is None or bool(r[1]) or r[3] is None or int(r[3]) != loc):
             raise HTTPException(status_code=400, detail=PLAYER_NOT_HERE_MESSAGE)
+    # FEAT-239: a player-interaction gate can never target another character of the author's account.
+    author = info.get(int(author_character_id)) if author_character_id is not None else None
+    author_key = account_links.account_key(author[4], author[1]) if author is not None else None
+    if author_key is not None:
+        for cid in player_ids:
+            r = info[cid]
+            if account_links.account_key(r[4], r[1]) == author_key:
+                raise HTTPException(status_code=403, detail=account_links.GATE_TARGET_MESSAGE)
     for cid in npc_ids:
         r = info.get(cid)
         if (r is None or not bool(r[1]) or (r[2] or "") == "mob"
