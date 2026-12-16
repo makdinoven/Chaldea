@@ -365,6 +365,8 @@ class TestBoardPool:
         shown_day = _find_day("board", BOARD, (1, 2, 3, 4), 1, 1, shown=True)
         assert (await _accept(db, 1, BOARD, now=shown_day))["detail"] == "Квест принят"
         hidden_day = _find_day("board", BOARD, (1, 2, 3, 4), 1, 1, shown=False, start=shown_day)
+        # FEAT-242: a daily expires 24 h after accept — keep the held row alive until the hidden day
+        await db.execute(text("UPDATE character_quests SET deadline_at = :d"), {"d": hidden_day + timedelta(days=1)})
         await db.execute(text("UPDATE character_quest_progress SET current_count = 1, is_completed = 1"))
         await db.commit()
         assert 1 in await _board_ids(db, now=hidden_day)                     # the holder still sees it

@@ -63,6 +63,7 @@ KIND_READY = "ready"
 KIND_UNLOCKED = "unlocked"
 KIND_STAGE = "stage"  # FEAT-220
 KIND_FAILED = "failed"  # FEAT-221
+KIND_EXPIRED = "expired"  # FEAT-242: a daily / weekly quest missed its deadline — removed, no penalty
 KIND_PARTY_ACCEPTED = "party_accepted"    # FEAT-221 §3.4.2
 KIND_PARTY_COMPLETED = "party_completed"  # FEAT-221 §3.4.5
 KIND_DISCOVERED = "discovered"  # FEAT-223 D11
@@ -87,6 +88,7 @@ MSG_UNLOCKED_NPC = " — {npc}"
 MSG_UNLOCKED_BOARD = " — на доске «{npc}»"  # FEAT-222
 MSG_STAGE = "Задание «{title}»: новый этап — «{stage}»"
 MSG_FAILED = "Задание «{title}» провалено: {reason}"
+MSG_EXPIRED = "Срок задания «{title}» истёк — оно снято без штрафа"  # FEAT-242
 MSG_FAILED_RETRY = "Взять снова можно после {when}."
 MSG_FAILED_FINAL = "Задание закрыто навсегда."
 SENTENCE_ENDINGS = (".", "!", "?", "…")
@@ -465,6 +467,10 @@ async def build_failure_messages(session: AsyncSession, failures: List[dict]) ->
         if user_id is None or is_npc:
             continue
         failure = by_cq[int(cq_id)]
+        if failure.get("reason") == quest_failure.REASON_EXPIRED:  # FEAT-242: neutral, not a failure
+            messages.append({"user_id": int(user_id), "message": MSG_EXPIRED.format(title=title),
+                             "character_id": int(character_id), "quest_id": int(quest_id), "kind": KIND_EXPIRED})
+            continue
         message = MSG_FAILED.format(title=title, reason=quest_failure.reason_text(failure.get("fail_text"))
                                     or quest_failure.TEXT_ADMIN)
         if failure.get("reason") in quest_failure.PENALISING_REASONS:

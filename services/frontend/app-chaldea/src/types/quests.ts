@@ -839,6 +839,28 @@ export const formatServerDateTime = (iso: string | null | undefined, withYear = 
   });
 };
 
+/** FEAT-242: the deadline a daily / weekly quest gets at accept (mirrors `quest_failure.accept_deadline`) */
+export const QUEST_REPEAT_LIMIT_MINUTES: Record<string, number> = { daily: 24 * 60, weekly: 7 * 24 * 60 };
+
+const QUEST_REPEAT_LIMIT_TEXTS: Record<string, string> = {
+  daily: 'Ежедневное: срок — сутки с момента взятия',
+  weekly: 'Еженедельное: срок — 7 дней с момента взятия',
+};
+
+/** FEAT-242: «Ежедневное: срок — сутки…» for a card before accept; null when the rule does not apply (not daily /
+ * weekly, a courier quest with issued items, or an own time limit that is shorter or equal — that one is shown) */
+export const repeatDeadlineText = (quest: {
+  quest_type: string;
+  time_limit_minutes?: number | null;
+  issued_items?: QuestIssuedItem[];
+}): string | null => {
+  const limit = QUEST_REPEAT_LIMIT_MINUTES[quest.quest_type];
+  if (!limit || (quest.issued_items?.length ?? 0) > 0) return null;
+  const own = quest.time_limit_minutes ?? 0;
+  if (own > 0 && own <= limit) return null;
+  return QUEST_REPEAT_LIMIT_TEXTS[quest.quest_type] ?? null;
+};
+
 /** «2 ч», «1 ч 30 мин», «3 д», «45 мин» — a duration given in minutes */
 export const formatMinutes = (minutes: number): string => {
   const m = Math.max(0, Math.round(minutes));

@@ -1,7 +1,7 @@
 // FEAT-221 — the countdown of a timed quest (journal row chip / detail block).
 // Runs from `ends_at_ms` (client time of the load + server `seconds_left`), ticks every second,
 // calls `onExpire` once per deadline when it hits zero (the journal re-fetches and the quest
-// moves to «Проваленные»).
+// moves to «Проваленные»; FEAT-242: a daily / weekly deadline just removes it, no failure).
 import { useEffect, useRef, useState } from 'react';
 import { Hourglass } from 'lucide-react';
 import {
@@ -37,6 +37,20 @@ export const useCountdown = (endsAtMs: number | null | undefined): number | null
   return left;
 };
 
+/** FEAT-242: a daily / weekly deadline («срок») removes the quest quietly, a FEAT-221 limit fails it */
+const expiredLabel = (quiet: boolean): string => (quiet ? 'Срок истёк' : 'Время вышло');
+
+const timerHint = (running: boolean, quiet: boolean): string => {
+  if (quiet) {
+    return running
+      ? 'Не успеете — задание снимется без штрафа, его можно будет взять снова. Время идёт и когда вы не в игре.'
+      : 'Срок истёк — задание снимается, журнал обновляется…';
+  }
+  return running
+    ? 'Не успеете — задание будет провалено. Время идёт и когда вы не в игре.'
+    : 'Задание провалено — журнал обновляется…';
+};
+
 interface QuestTimerProps {
   quest: ActiveQuest;
   variant: 'chip' | 'block';
@@ -60,7 +74,7 @@ const QuestTimer = ({ quest, variant, onExpire }: QuestTimerProps) => {
 
   if (left == null) return null;
   const level = timerLevel(left, quest.time_limit_minutes);
-  const text = left > 0 ? formatTimeLeft(left) : 'Время вышло';
+  const text = left > 0 ? formatTimeLeft(left) : expiredLabel(Boolean(quest.expires_quietly));
 
   if (variant === 'chip') {
     return (
@@ -83,12 +97,10 @@ const QuestTimer = ({ quest, variant, onExpire }: QuestTimerProps) => {
       <Hourglass size={18} strokeWidth={1.8} className="shrink-0" />
       <div className="flex flex-col gap-0.5 min-w-0">
         <span className={`text-[15px] font-medium font-mono tabular-nums ${QUEST_TIMER_TEXT_CLASSES[level]}`}>
-          {left > 0 ? `Осталось ${text}` : 'Время вышло'}
+          {left > 0 ? `Осталось ${text}` : text}
         </span>
         <span className="text-white/55 text-xs">
-          {left > 0
-            ? 'Не успеете — задание будет провалено. Время идёт и когда вы не в игре.'
-            : 'Задание провалено — журнал обновляется…'}
+          {timerHint(left > 0, Boolean(quest.expires_quietly))}
         </span>
       </div>
     </div>

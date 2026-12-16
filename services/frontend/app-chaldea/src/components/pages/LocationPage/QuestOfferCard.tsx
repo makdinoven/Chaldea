@@ -6,6 +6,7 @@ import { AlertTriangle, CheckCircle2, Clock, Hourglass, Lock, MapPin, RotateCcw,
 import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
 import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
+import QuestRepeatDeadlineHint from '../../CommonComponents/QuestRepeatDeadlineHint';
 import { type QuestOfferCardData, formatMinutes, formatServerDateTime } from '../../../types/quests';
 
 const QUEST_TYPE_LABELS: Record<string, string> = {
@@ -143,6 +144,9 @@ const QuestOfferCard = ({
           </span>
         ) : null}
       </div>
+
+      {/* FEAT-242: a daily / weekly quest has a deadline counted from the take */}
+      <QuestRepeatDeadlineHint quest={quest} />
 
       {/* What fails the quest */}
       {(quest.fail_conditions?.length ?? 0) > 0 && (

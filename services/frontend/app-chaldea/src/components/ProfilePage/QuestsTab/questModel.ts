@@ -114,6 +114,8 @@ export interface ActiveQuest {
   deadline_at?: string | null;
   seconds_left?: number | null;
   time_limit_minutes?: number | null;
+  /** FEAT-242: the deadline is the daily / weekly limit — missing it removes the quest without a penalty */
+  expires_quietly?: boolean;
   /** FEAT-221: «Провал, если: …» — quest-level + current-stage conditions */
   fail_conditions?: QuestFailConditionView[];
   /** FEAT-221: the party block (null = solo quest) */
@@ -202,7 +204,9 @@ export const QUEST_TIMER_CHIP_CLASSES: Record<QuestTimerLevel, string> = {
 
 /** FEAT-221: abandoning a timed / conditioned quest counts as a failure (server rule, §3.1.2) */
 export const abandonCountsAsFailure = (quest: ActiveQuest): boolean =>
-  quest.deadline_at != null || (quest.time_limit_minutes ?? 0) > 0 || (quest.fail_conditions?.length ?? 0) > 0;
+  (quest.deadline_at != null && !quest.expires_quietly) ||
+  (quest.time_limit_minutes ?? 0) > 0 ||
+  (quest.fail_conditions?.length ?? 0) > 0;
 
 export const QUEST_TYPE_LABELS: Record<string, string> = {
   standard: 'Обычный',

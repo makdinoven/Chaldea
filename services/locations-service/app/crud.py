@@ -9853,12 +9853,16 @@ async def _new_character_quest(session: AsyncSession, quest: Quest, character_id
     an IntegrityError (`uq_character_quest_active`) propagates. FEAT-223: `anchor_location_id` (item quests —
     D15) and `source_item_id` (the note read — D16). FEAT-224: `assignment_id` (given by a GM)."""
     objective_ids = [objective.id for objective in quest.objectives]
+    # FEAT-221 §3.1: the limit covers the whole quest, fixed at accept (admin edits apply to new accepts);
+    # FEAT-242: a daily / weekly quest gets 24 h / 7 d (own shorter limit wins) — missing it expires quietly
+    deadline_at, quiet_expiry = quest_failure.accept_deadline(
+        quest.quest_type, quest.time_limit_minutes, getattr(quest, "issue_items", None), now)
     cq = CharacterQuest(
         character_id=character_id,
         quest_id=quest.id,
         status='active',
-        # FEAT-221 §3.1: the limit covers the whole quest, fixed at accept (admin edits apply to new accepts)
-        deadline_at=now + timedelta(minutes=int(quest.time_limit_minutes)) if quest.time_limit_minutes else None,
+        deadline_at=deadline_at,
+        quiet_expiry=quiet_expiry,
         party_run_id=party_run_id,
         anchor_location_id=anchor_location_id,
         source_item_id=source_item_id,
@@ -10169,7 +10173,7 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
                    q.turn_in_board_id, q.place_location_id, cq.source_item_id, cq.anchor_location_id,
                    q.is_world, q.shadow_reward, qs.is_ending, qs.reward_shadow,
                    q.issue_items, q.fail_reputation_penalty, q.fail_shadow_penalty,
-                   q.reward_title_id, qs.reward_title_id
+                   q.reward_title_id, qs.reward_title_id, cq.quiet_expiry
             FROM character_quests cq
             JOIN quests q ON cq.quest_id = q.id
             LEFT JOIN quest_stages qs ON qs.id = cq.current_stage_id AND qs.quest_id = cq.quest_id
@@ -10359,6 +10363,8 @@ async def _journal_failure_fields(session: AsyncSession, character_id: int, rows
             "deadline_at": quest_failure.as_utc(deadline),
             "seconds_left": max(0, int((deadline - now).total_seconds())) if deadline is not None else None,
             "time_limit_minutes": r[15],
+            # FEAT-242: the deadline is the daily / weekly limit — missing it removes the quest without a penalty
+            "expires_quietly": bool(r[35]) if len(r) > 35 else False,
             "fail_conditions": texts,
             "party": blocks.get(int(r[18])) if len(r) > 18 and r[18] is not None else None,
         }
@@ -11504,12 +11510,13 @@ async def reserve_turn_in(session: AsyncSession, character_quest_id: int) -> boo
 
 async def latest_quest_failure(session: AsyncSession, character_id: int, quest_id: int) -> Optional[dict]:
     """The character's newest row of the quest when it is FAILED ({reason, fail_text}), else None — tells a
-    turn-in / abandon of a quest that just failed («Время на задание вышло») from one never taken (404)."""
+    turn-in / abandon of a quest that just failed («Время на задание вышло») from one never taken (404).
+    FEAT-242: a quietly expired newest row answers too (reason 'expired' -> «Срок задания истёк»)."""
     row = (await session.execute(
         text("SELECT status, fail_reason, fail_text FROM character_quests WHERE character_id = :cid "
              "AND quest_id = :qid ORDER BY id DESC LIMIT 1"),
         {"cid": int(character_id), "qid": int(quest_id)})).first()
-    if row is None or row[0] != quest_failure.STATUS_FAILED:
+    if row is None or row[0] not in (quest_failure.STATUS_FAILED, quest_failure.STATUS_EXPIRED):
         return None
     return {"reason": row[1], "fail_text": row[2]}
 

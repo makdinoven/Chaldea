@@ -838,6 +838,8 @@ class CharacterQuest(Base):
     # FEAT-221: deadline (naive UTC, fixed at accept), failure (status 'failed' + when / why / text), the
     # turn-in reservation against expiry, the sweep's fail-condition stamp and the party run of the row
     deadline_at = Column(DateTime, nullable=True)
+    # FEAT-242: the deadline is the daily / weekly repeat limit — expiry sets status 'expired' (no failure)
+    quiet_expiry = Column(Boolean, nullable=False, default=False, server_default=text("0"))
     failed_at = Column(DateTime, nullable=True)
     fail_reason = Column(String(20), nullable=True)
     fail_text = Column(String(255), nullable=True)

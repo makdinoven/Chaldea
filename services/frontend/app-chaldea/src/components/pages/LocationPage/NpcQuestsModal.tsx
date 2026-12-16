@@ -9,6 +9,7 @@ import QuestRewardChips, { QuestShadowChip, QuestTitleChips } from '../../Common
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
 import QuestRotationHint from '../../CommonComponents/QuestRotationHint';
+import QuestRepeatDeadlineHint from '../../CommonComponents/QuestRepeatDeadlineHint';
 import useQuestTurnIn from '../../ProfilePage/QuestsTab/useQuestTurnIn';
 import { AlertTriangle, Hourglass, Lock, RotateCcw, Users, XCircle } from 'lucide-react';
 import { type PartyAcceptOutcome, QuestPartyConfirmModal, QuestPartyResultModal } from './QuestPartyDialogs';
@@ -382,6 +383,9 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                   ) : null}
                 </div>
               )}
+
+              {/* FEAT-242: a daily / weekly quest has a deadline counted from the take */}
+              <QuestRepeatDeadlineHint quest={quest} className="mb-2" />
 
               {/* Description */}
               <p className="text-white/70 text-xs sm:text-sm mb-3 leading-relaxed">

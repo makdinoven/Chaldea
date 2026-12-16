@@ -6015,8 +6015,9 @@ async def abandon_quest(
     A quest that already failed (deadline passed) -> `failed: true` with that reason."""
     await verify_character_ownership(session, body.character_id, current_user.id)
     own_failure = _own_failure(await _refresh_quests(session, body.character_id), body.character_id, quest_id)
-    if own_failure is not None:
-        return {"detail": quest_failure.failure_detail(own_failure), "failed": True}
+    if own_failure is not None:  # FEAT-242: a quiet expiry is not a failure
+        return {"detail": quest_failure.failure_detail(own_failure),
+                "failed": own_failure.get("reason") != quest_failure.REASON_EXPIRED}
     outcome: dict = {}
     abandoned = await crud.abandon_quest(session, body.character_id, quest_id, outcome)
     if not abandoned:

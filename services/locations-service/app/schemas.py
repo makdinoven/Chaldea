@@ -3264,6 +3264,7 @@ class ActiveQuestRead(BaseModel):
     deadline_at: Optional[datetime] = None
     seconds_left: Optional[int] = None
     time_limit_minutes: Optional[int] = None
+    expires_quietly: bool = False  # FEAT-242: daily / weekly limit — expiry removes the quest without a penalty
     fail_conditions: List[QuestFailConditionRead] = []
     party: Optional[QuestPartyRead] = None
     # FEAT-222: where a board quest came from (the board + its location, the customer signature) and the

@@ -68,6 +68,13 @@ TEXT_TARGET_GONE = "Цель уничтожена другими"          # FEA
 # FEAT-227: reasons whose text is the whole 409 answer (no «Задание провалено: » prefix)
 PLAIN_DETAIL_REASONS = (REASON_WORLD_CLOSED, REASON_TARGET_GONE)
 
+# FEAT-242: the deadline every daily / weekly quest gets at accept (a shorter own `time_limit_minutes` wins).
+# Missing it removes the quest quietly — status 'expired', no failure, no penalty, no retake block.
+STATUS_EXPIRED = "expired"
+REASON_EXPIRED = "expired"  # stored in fail_reason of an expired row (never in FAIL_REASONS / PENALISING_REASONS)
+TEXT_EXPIRED = "Срок задания истёк"
+REPEAT_LIMIT_MINUTES = {"daily": 24 * 60, "weekly": 7 * 24 * 60}
+
 # §3.1.1: a turn-in reserved before the deadline finishes; the expiry skips such a row for this long
 TURN_IN_RESERVATION_MINUTES = 10
 EXPIRE_BATCH_LIMIT = 500
@@ -125,9 +132,28 @@ def reason_text(fail_text: Optional[str]) -> str:
     return fail_text
 
 
+def accept_deadline(quest_type: Optional[str], own_limit_minutes: Optional[int], issue_items,
+                    now: datetime) -> Tuple[Optional[datetime], bool]:
+    """FEAT-221 + FEAT-242: (deadline_at, quiet) of a row taken at `now`.
+
+    A daily / weekly quest without issued items (courier quests keep their own failure rules) gets the repeat
+    limit (24 h / 7 d); its own `time_limit_minutes` wins when it is shorter or equal (that deadline is a real
+    FEAT-221 timeout -> failure). quiet = the repeat limit decided the deadline (expiry removes the row quietly).
+    Any other quest: its own limit (a timeout) or no deadline."""
+    own = int(own_limit_minutes) if own_limit_minutes else None
+    repeat = REPEAT_LIMIT_MINUTES.get(quest_type or "")
+    if repeat is not None and quest_courier.parse_issue_items(issue_items):
+        repeat = None
+    if repeat is not None and (own is None or repeat < own):
+        return now + timedelta(minutes=repeat), True
+    return (now + timedelta(minutes=own), False) if own else (None, False)
+
+
 def failure_detail(failure: Dict) -> str:
     """The 409 / response text for a failure dict (``fail_rows`` shape): «Время на задание вышло» for a
-    timeout, else «Задание провалено: …»."""
+    timeout, FEAT-242 «Срок задания истёк» for a quiet expiry, else «Задание провалено: …»."""
+    if failure.get("reason") == REASON_EXPIRED:
+        return TEXT_EXPIRED
     if failure.get("reason") == REASON_TIMEOUT:
         return MSG_TIME_IS_UP
     if failure.get("reason") in PLAIN_DETAIL_REASONS and failure.get("fail_text"):
@@ -192,10 +218,11 @@ async def expire_due(
     deadline). A row with a turn-in reserved less than ``TURN_IN_RESERVATION_MINUTES`` ago is skipped (that
     turn-in finishes). A party row takes its whole run along (all active rows share the deadline) — unless any
     row of the run holds a fresh reservation. `character_id` limits the scan to one character's rows (lazy read
-    paths); without it the oldest deadlines go first (sweep). No commit."""
+    paths); without it the oldest deadlines go first (sweep). No commit.
+    FEAT-242: a row (run) with ``quiet_expiry`` is not failed but removed quietly (`expire_quietly`)."""
     now = now or _utcnow()
     reserved_after = now - timedelta(minutes=TURN_IN_RESERVATION_MINUTES)
-    sql = ("SELECT id, party_run_id, deadline_at FROM character_quests "
+    sql = ("SELECT id, party_run_id, deadline_at, quiet_expiry FROM character_quests "
            "WHERE status = 'active' AND deadline_at IS NOT NULL AND deadline_at <= :now "
            "AND (turn_in_started_at IS NULL OR turn_in_started_at < :reserved_after)")
     params: Dict = {"now": now, "reserved_after": reserved_after, "limit": int(limit)}
@@ -207,6 +234,7 @@ async def expire_due(
         return []
     groups: Dict[object, List[int]] = {}
     deadlines: Dict[object, datetime] = {}
+    quiet: Dict[object, bool] = {}
     run_ids = sorted({int(r[1]) for r in rows if r[1] is not None})
     blocked_runs = set()
     if run_ids:
@@ -222,14 +250,57 @@ async def expire_due(
             continue
         groups.setdefault(key, []).append(int(r[0]))
         deadlines.setdefault(key, r[2])
+        quiet.setdefault(key, bool(r[3]))
     failures: List[Dict] = []
     for key in sorted(groups, key=lambda k: (k[0], k[1])):
         ids = groups[key]
         if key[0] == "run":
             ids = await quest_party.active_run_rows(session, [key[1]])
-        failures += await fail_rows(session, ids, REASON_TIMEOUT, TEXT_TIMEOUT, now=now,
-                                    failed_at=_as_datetime(deadlines[key]) or now)
+        at = _as_datetime(deadlines[key]) or now
+        if quiet[key]:
+            failures += await expire_quietly(session, ids, now=now, expired_at=at)
+        else:
+            failures += await fail_rows(session, ids, REASON_TIMEOUT, TEXT_TIMEOUT, now=now, failed_at=at)
     return failures
+
+
+async def expire_quietly(session: AsyncSession, cq_ids: Iterable[int], now: Optional[datetime] = None,
+                         expired_at: Optional[datetime] = None) -> List[Dict]:
+    """FEAT-242: every ACTIVE row among `cq_ids` -> ``status = 'expired'`` (``failed_at`` = `expired_at`, the
+    deadline; ``fail_reason = 'expired'``; no fail text). Not a failure: no penalty claim, never listed in
+    «Проваленные», never a retake block (``last_failures`` reads ``status = 'failed'``), never a completion. The
+    open stage-path row is closed; a party run left without an active row is closed with reason 'expired'.
+    Returns ``fail_rows``-shaped dicts (reason 'expired') for the neutral notice. No commit."""
+    ids = sorted({int(i) for i in cq_ids})
+    if not ids:
+        return []
+    now = now or _utcnow()
+    expired_at = expired_at or now
+    placeholders, params = _in("eq", ids)
+    rows = (await session.execute(
+        text(f"SELECT id, character_id, quest_id, party_run_id FROM character_quests "
+             f"WHERE status = 'active' AND id IN ({placeholders}) ORDER BY id"), params)).fetchall()
+    out: List[Dict] = []
+    for row in rows:
+        result = await session.execute(
+            text("UPDATE character_quests SET status = :expired, failed_at = :at, fail_reason = :reason, "
+                 "fail_text = NULL WHERE id = :cq AND status = 'active'"),
+            {"expired": STATUS_EXPIRED, "at": expired_at, "reason": REASON_EXPIRED, "cq": int(row[0])})
+        if not result.rowcount:
+            continue
+        await session.execute(
+            text("UPDATE character_quest_stages SET completed_at = :at "
+                 "WHERE character_quest_id = :cq AND completed_at IS NULL"),
+            {"at": expired_at, "cq": int(row[0])})
+        out.append({
+            "character_quest_id": int(row[0]), "character_id": int(row[1]), "quest_id": int(row[2]),
+            "party_run_id": int(row[3]) if row[3] is not None else None,
+            "reason": REASON_EXPIRED, "fail_text": TEXT_EXPIRED, "failed_at": expired_at,
+        })
+    run_ids = {e["party_run_id"] for e in out if e["party_run_id"] is not None}
+    if run_ids:
+        await quest_party.close_empty_runs(session, run_ids, REASON_EXPIRED, now)
+    return out
 
 
 def _as_datetime(value) -> Optional[datetime]:
