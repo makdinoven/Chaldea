@@ -3899,12 +3899,11 @@ async def _make_action_core(
         raise HTTPException(403, "Сейчас не ваш ход")
 
     # ------------------------------------------------------------------------------
-    # 3. Уменьшаем длительность кулдаунов в начале хода.
-    # Эффекты (баффы/дебаффы) тикают в КОНЦЕ хода их владельца — см. секцию 9.6,
-    # чтобы 1-ходовые баффы успели сработать на этом же ходу, а длительные
-    # эффекты не убывали на ходу противника.
+    # 3. Кулдауны тикают ТОЛЬКО у ходящего участника — после проверки
+    # `_ensure_not_on_cooldown` (конец шага 4), до `set_cooldown` навыков
+    # этого хода. Эффекты (баффы/дебаффы) тикают в КОНЦЕ хода их владельца —
+    # см. секцию 9.6.
     # ------------------------------------------------------------------------------
-    decrement_cooldowns(battle_state)
 
     # ------------------------------------------------------------------------------
     # 4. Валидация владения ранками
@@ -3933,6 +3932,12 @@ async def _make_action_core(
         ] if s_id
     ]
     _ensure_not_on_cooldown(battle_state, request.participant_id, skill_ids)
+    # Own-turn cooldown tick: CD N blocks exactly the N following own turns
+    # (available on the N+1-th), regardless of how many fighters are in the
+    # battle. Runs after the check (the stored value is "own turns still
+    # blocked, this one included") and before this turn's set_cooldown, so a
+    # skill used now is not decremented in the same turn.
+    decrement_cooldowns(battle_state, request.participant_id)
 
     # ------------------------------------------------------------------------------
     # 5. Готовим атрибуты + активные модификаторы атакующего
@@ -7595,6 +7600,9 @@ async def handle_expired_turn(
         return "already_out"
 
     # --- the drop itself ----------------------------------------------------
+    # A turn lost to the timeout is still the participant's own turn: tick
+    # their cooldowns like any accepted action (same rule as _make_action_core).
+    decrement_cooldowns(state, participant_id)
     pdata["dropped_out"] = True
     pdata["hp"] = 0
     pdata["defeated"] = True

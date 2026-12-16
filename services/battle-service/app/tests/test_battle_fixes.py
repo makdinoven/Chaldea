@@ -452,48 +452,55 @@ class TestBattleEndsOnHpZero:
 
 
 class TestCooldownDecrement:
-    """Verify that decrement_cooldowns properly reduces cooldowns
-    and removes them when they reach 0."""
+    """decrement_cooldowns ticks ONLY the given participant's cooldowns
+    (own-turn semantics) and removes them when they reach 0."""
 
     def test_cooldowns_decrement_by_one(self):
-        """Each call to decrement_cooldowns reduces values by 1."""
+        """One call reduces the acting participant's values by 1; others untouched."""
         state = _make_battle_state(
             cooldowns_p1={"10": 3, "20": 1},
             cooldowns_p2={"30": 2},
         )
-        decrement_cooldowns(state)
+        decrement_cooldowns(state, 1)
 
         assert state["participants"]["1"]["cooldowns"]["10"] == 2
         assert "20" not in state["participants"]["1"]["cooldowns"]
-        assert state["participants"]["2"]["cooldowns"]["30"] == 1
+        # The other participant's cooldown does not tick on p1's turn.
+        assert state["participants"]["2"]["cooldowns"]["30"] == 2
 
     def test_cooldowns_removed_at_zero(self):
         """Cooldowns reaching 0 are removed from the dict entirely."""
         state = _make_battle_state(
             cooldowns_p1={"10": 1, "20": 1},
         )
-        decrement_cooldowns(state)
+        decrement_cooldowns(state, 1)
         assert state["participants"]["1"]["cooldowns"] == {}
 
     def test_multiple_decrements(self):
         """Successive calls correctly decrement each time."""
         state = _make_battle_state(cooldowns_p1={"10": 3})
 
-        decrement_cooldowns(state)
+        decrement_cooldowns(state, 1)
         assert state["participants"]["1"]["cooldowns"]["10"] == 2
 
-        decrement_cooldowns(state)
+        decrement_cooldowns(state, 1)
         assert state["participants"]["1"]["cooldowns"]["10"] == 1
 
-        decrement_cooldowns(state)
+        decrement_cooldowns(state, 1)
         assert state["participants"]["1"]["cooldowns"] == {}
 
     def test_empty_cooldowns_no_error(self):
         """Decrementing with no cooldowns does not raise."""
         state = _make_battle_state()
-        decrement_cooldowns(state)
+        decrement_cooldowns(state, 1)
+        decrement_cooldowns(state, 2)
         assert state["participants"]["1"]["cooldowns"] == {}
         assert state["participants"]["2"]["cooldowns"] == {}
+
+    def test_unknown_participant_is_noop(self):
+        state = _make_battle_state(cooldowns_p1={"10": 2})
+        decrement_cooldowns(state, 999)
+        assert state["participants"]["1"]["cooldowns"] == {"10": 2}
 
     def test_set_cooldown_then_decrement(self):
         """set_cooldown + decrement_cooldowns work together."""
@@ -501,16 +508,19 @@ class TestCooldownDecrement:
         set_cooldown(state, 1, 42, 2)
         assert state["participants"]["1"]["cooldowns"]["42"] == 2
 
-        decrement_cooldowns(state)
+        decrement_cooldowns(state, 2)  # opponent's turn: no tick
+        assert state["participants"]["1"]["cooldowns"]["42"] == 2
+
+        decrement_cooldowns(state, 1)
         assert state["participants"]["1"]["cooldowns"]["42"] == 1
 
-        decrement_cooldowns(state)
+        decrement_cooldowns(state, 1)
         assert "42" not in state["participants"]["1"]["cooldowns"]
 
     def test_skill_on_cooldown_returns_400(self):
         """Using a skill that is on cooldown returns HTTP 400."""
-        # Rank 1 has cooldown of 2. After decrement at start of turn -> 1
-        # which is still > 0, so it should fail.
+        # Skill 1 has 2 own turns of cooldown left: this turn is blocked
+        # (the check reads the value before the own-turn tick).
         state = _make_battle_state(cooldowns_p1={"1": 2})
         attack_rank = {
             "id": 1,
@@ -1146,3 +1156,192 @@ class TestAoeTargets:
 
     def test_falls_back_to_single_when_alone(self):
         assert main.resolve_aoe_targets("all", 1, [1]) == [(1, 1.0)]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Own-turn cooldowns: CD N = exactly N following OWN turns blocked,
+# available on the (N+1)-th, independent of the number of fighters.
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _cd_state(pids):
+    return {"participants": {str(p): {"cooldowns": {}} for p in pids}}
+
+
+def _ready(state, pid, sid):
+    return state["participants"][str(pid)]["cooldowns"].get(str(sid), 0) <= 0
+
+
+def _own_turn(state, pid, use=None):
+    """Mirror _make_action_core's order: check -> own tick -> set_cooldown.
+
+    use: (skill_id, cooldown) or None. Returns False if the skill was on
+    cooldown (the action is rejected and nothing changes), True otherwise.
+    """
+    if use is not None and not _ready(state, pid, use[0]):
+        return False
+    decrement_cooldowns(state, pid)
+    if use is not None and use[1]:
+        set_cooldown(state, pid, use[0], use[1])
+    return True
+
+
+def _round(state, order, actor, use=None):
+    """One full round over `order`; only `actor` tries to use the skill.
+    A rejected attempt is retried without it (the own turn still happens)."""
+    result = None
+    for pid in order:
+        if pid == actor:
+            result = _own_turn(state, pid, use)
+            if not result:
+                _own_turn(state, pid)
+        else:
+            _own_turn(state, pid)
+    return result
+
+
+class TestOwnTurnCooldownSemantics:
+
+    @pytest.mark.parametrize("order", [[1, 2], [1, 2, 3, 4], [1, 4, 2, 5, 3, 6]])
+    def test_cd3_blocks_three_own_turns_any_roster(self, order):
+        """1v1, 1v3 and 3v3 interleaved: used on own turn 1 with CD 3 ->
+        blocked on own turns 2, 3, 4 -> usable on own turn 5."""
+        state = _cd_state(order)
+        skill = (7, 3)
+        assert _round(state, order, 1, skill) is True            # own turn 1
+        for own_turn in (2, 3, 4):
+            assert _round(state, order, 1, skill) is False, own_turn
+        assert _round(state, order, 1, skill) is True             # own turn 5
+
+    def test_other_participants_turns_do_not_tick(self):
+        state = _cd_state([1, 2, 3, 4])
+        _own_turn(state, 1, (7, 3))
+        for pid in (2, 3, 4, 2, 3, 4):
+            _own_turn(state, pid)
+        assert state["participants"]["1"]["cooldowns"] == {"7": 3}
+
+    def test_teammates_tick_independently_in_3v3(self):
+        order = [1, 4, 2, 5, 3, 6]
+        state = _cd_state(order)
+        _own_turn(state, 1, (7, 2))
+        _own_turn(state, 4)
+        _own_turn(state, 2, (7, 2))  # teammate uses the same skill id
+        assert state["participants"]["1"]["cooldowns"] == {"7": 2}
+        assert state["participants"]["2"]["cooldowns"] == {"7": 2}
+        _own_turn(state, 5)
+        _own_turn(state, 3)
+        _own_turn(state, 6)
+        _own_turn(state, 1)
+        assert state["participants"]["1"]["cooldowns"] == {"7": 1}
+        assert state["participants"]["2"]["cooldowns"] == {"7": 2}
+
+    def test_newly_used_skill_not_decremented_same_turn(self):
+        state = _cd_state([1, 2])
+        # An older cooldown ticks, the skill used now keeps its full value.
+        state["participants"]["1"]["cooldowns"] = {"5": 2}
+        _own_turn(state, 1, (7, 3))
+        assert state["participants"]["1"]["cooldowns"] == {"5": 1, "7": 3}
+
+    def test_cd0_is_always_available(self):
+        state = _cd_state([1, 2])
+        for _ in range(3):
+            assert _round(state, [1, 2], 1, (7, 0)) is True
+        assert state["participants"]["1"]["cooldowns"] == {}
+
+    def test_cd1_blocks_exactly_the_next_own_turn(self):
+        order = [1, 2, 3]
+        state = _cd_state(order)
+        assert _round(state, order, 1, (7, 1)) is True
+        assert _round(state, order, 1, (7, 1)) is False
+        assert _round(state, order, 1, (7, 1)) is True
+
+    def test_turn_without_the_skill_still_counts(self):
+        """A turn spent on other skills / stunned / skipped is an own turn."""
+        state = _cd_state([1, 2])
+        _own_turn(state, 1, (7, 2))
+        _own_turn(state, 1)   # own turn 2: did something else (or stunned)
+        assert not _ready(state, 1, 7)
+        _own_turn(state, 1)   # own turn 3
+        assert _ready(state, 1, 7)
+
+
+class TestOwnTurnCooldownViaActionEndpoint:
+    """End-to-end through POST /battles/{id}/action with the real engine
+    helpers: the cooldown only ticks on the actor's own accepted turns."""
+
+    CD_SKILL, FREE_SKILL = 1, 2
+
+    def _rank(self, sid, _cid=None):
+        return {
+            "id": sid, "skill_id": sid,
+            "damage_entries": [{"damage_type": "physical", "amount": 1, "chance": 100}],
+            "effects": [],
+            "cooldown": 3 if sid == self.CD_SKILL else 0,
+            "cost_energy": 0, "cost_mana": 0, "cost_stamina": 0,
+        }
+
+    def _play(self, state, moves):
+        """moves: list of (participant_id, skill_id). Returns status codes."""
+        patches = _build_common_patches(
+            state, self._rank(self.CD_SKILL),
+            damage_result=(1.0, {"damage_type": "physical", "final": 1.0}),
+        )
+        patches["main.get_resolved_skill"] = AsyncMock(side_effect=self._rank)
+        patches["main.decrement_cooldowns"] = MagicMock(side_effect=decrement_cooldowns)
+        patches["main.set_cooldown"] = MagicMock(side_effect=set_cooldown)
+        owners = {p["character_id"]: 5 for p in state["participants"].values()}
+        mock_db = _make_mock_db(owners)
+
+        async def _fake_get_db():
+            yield mock_db
+
+        codes = []
+        with _PatchContext(patches):
+            app.dependency_overrides[get_db] = _fake_get_db
+            try:
+                with TestClient(app) as client:
+                    for pid, sid in moves:
+                        r = client.post(
+                            "/battles/1/action",
+                            json={"participant_id": pid, "skills": {
+                                "attack_skill_id": sid, "defense_skill_id": None,
+                                "support_skill_id": None, "item_id": None}},
+                            headers={"Authorization": "Bearer fake-token"},
+                        )
+                        codes.append((r.status_code, r.json()))
+            finally:
+                app.dependency_overrides.pop(get_db, None)
+        return codes
+
+    def test_1v3_cd3_blocked_three_own_turns(self):
+        state = _make_group_state(
+            [(1, 10, 0, 100), (2, 20, 1, 100), (3, 30, 1, 100), (4, 40, 1, 100)])
+        F, C = self.FREE_SKILL, self.CD_SKILL
+        enemies = [(2, F), (3, F), (4, F)]
+        moves = [(1, C)] + enemies
+        for _ in range(3):  # own turns 2..4: try CD skill (400), then act
+            moves += [(1, C), (1, F)] + enemies
+        moves += [(1, C)]   # own turn 5
+        codes = self._play(state, moves)
+
+        assert codes[0][0] == 200
+        assert all(c == 200 for c, _ in codes[1:4])
+        idx = 4
+        for own_turn in (2, 3, 4):
+            rejected, accepted = codes[idx], codes[idx + 1]
+            assert rejected[0] == 400, (own_turn, rejected)
+            assert "перезарядке" in rejected[1]["detail"].lower()
+            assert accepted[0] == 200, (own_turn, accepted)
+            idx += 5
+        assert codes[idx][0] == 200, codes[idx]
+
+    def test_rejected_cooldown_action_does_not_tick(self):
+        state = _make_battle_state(cooldowns_p1={"1": 2})
+        codes = self._play(state, [(1, self.CD_SKILL), (1, self.CD_SKILL)])
+        assert [c for c, _ in codes] == [400, 400]
+        assert state["participants"]["1"]["cooldowns"] == {"1": 2}
+
+    def test_enemy_turns_leave_my_cooldown_untouched(self):
+        state = _make_battle_state()
+        codes = self._play(state, [(1, self.CD_SKILL), (2, self.FREE_SKILL)])
+        assert [c for c, _ in codes] == [200, 200]
+        assert state["participants"]["1"]["cooldowns"] == {"1": 3}

@@ -144,6 +144,9 @@ admin-эндпоинтов соседей. Это строго лучше «вы
 
 ## HIGH
 
+### ~~Баг: перезарядка навыков тикает на ходах всех участников боя~~ DONE (2026-12-16)
+- **Сервис:** battle-service. Исправлено: `decrement_cooldowns(state, pid)` тикает только ходящего, после `_ensure_not_on_cooldown` и до `set_cooldown`; то же в `handle_expired_turn`. КД N = ровно N своих ходов блок, доступен на N+1-м. Тесты: `test_battle_fixes.py` (`TestOwnTurnCooldown*`), `test_turn_timeout.py`. Эффективные КД выросли (в 1×1 примерно вдвое) — возможен ребаланс значений.
+
 ### ~~Баг: любой игрок может выключить автобой моба (и любого участника, включённого изнутри) — бесплатная победа в PvE~~ DONE (FEAT-212, 2026-11-12)
 - **Сервис:** autobattle-service
 - **Файлы:** `services/autobattle-service/app/main.py:210-222` (`POST /unregister`), `:188-207` (`/internal/register` не заполняет `OWNER`), `:225-235` (`/speed` — то же)

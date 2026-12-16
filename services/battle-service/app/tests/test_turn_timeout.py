@@ -783,3 +783,42 @@ class TestZsetHygieneOnTurnAdvance:
         assert min(prev_actor_zrems) < max(zadds), (
             "the previous actor's ZREM must come before the next actor's ZADD"
         )
+
+
+# ===========================================================================
+# Own-turn cooldowns: a turn lost to the timeout is the participant's own turn
+# ===========================================================================
+def _real_decrement_cooldowns():
+    """The real battle_engine function, even if another test module left a
+    MagicMock in sys.modules / on main."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "battle_engine_real_for_cd", os.path.join(APP_DIR, "battle_engine.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.decrement_cooldowns
+
+
+class TestExpiredTurnTicksOwnCooldowns:
+
+    @pytest.mark.asyncio
+    async def test_timed_out_turn_ticks_only_the_dropouts_cooldowns(
+            self, db, rds, spies, monkeypatch):
+        monkeypatch.setattr(main, "decrement_cooldowns", _real_decrement_cooldowns())
+        parts = {
+            1: make_participant(10, team=0, hp=40),
+            2: make_participant(20, team=0, hp=55),
+            3: make_participant(30, team=1, hp=80),
+        }
+        parts[1]["cooldowns"] = {"7": 3, "8": 1}
+        parts[2]["cooldowns"] = {"7": 2}
+        parts[3]["cooldowns"] = {"9": 1}
+        seed_battle(db, rds, 1, parts, next_actor=1, deadline_at=_deadline(PAST))
+
+        outcome = await main.handle_expired_turn(db, 1, 1)
+
+        assert outcome == "participant_dropped"
+        state = _state(rds)
+        assert state["participants"]["1"]["cooldowns"] == {"7": 2}
+        assert state["participants"]["2"]["cooldowns"] == {"7": 2}
+        assert state["participants"]["3"]["cooldowns"] == {"9": 1}

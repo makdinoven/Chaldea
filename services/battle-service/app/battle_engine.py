@@ -244,19 +244,28 @@ def set_cooldown(state: dict, pid: int, skill_id: int, cd: int) -> None:
     p["cooldowns"][str(skill_id)] = cd
 
 
-def decrement_cooldowns(state: dict) -> None:
+def decrement_cooldowns(state: dict, pid: int) -> None:
     """
-    В конце хода пробегаемся по всем участникам и уменьшаем
-    оставшиеся кулдауны. 0 → удаляем ключ.
+    Тикаем кулдауны ОДНОГО участника — того, кто сейчас ходит.
+
+    Семантика: кулдаун N = навык недоступен ровно на N следующих СОБСТВЕННЫХ
+    ходах участника и доступен на (N+1)-м, сколько бы участников ни было в бою.
+    Вызывается на каждом принятом ходе участника (включая ход, съеденный
+    оглушением), ПОСЛЕ проверки `_ensure_not_on_cooldown` и ДО `set_cooldown`
+    для навыков этого хода — так только что применённый навык в этот же ход
+    не уменьшается. Значение в state = «сколько своих ходов ещё заблокировано,
+    включая ближайший». 0 → ключ удаляется.
     """
-    for p in state["participants"].values():
-        cd_map = p.get("cooldowns", {})
-        to_delete = []
-        for skill_id, remaining in cd_map.items():
-            new_val = remaining - 1
-            if new_val <= 0:
-                to_delete.append(skill_id)
-            else:
-                cd_map[skill_id] = new_val
-        for sid in to_delete:
-            cd_map.pop(sid, None)
+    p = state["participants"].get(str(pid))
+    if p is None:
+        return
+    cd_map = p.get("cooldowns") or {}
+    to_delete = []
+    for skill_id, remaining in cd_map.items():
+        new_val = remaining - 1
+        if new_val <= 0:
+            to_delete.append(skill_id)
+        else:
+            cd_map[skill_id] = new_val
+    for sid in to_delete:
+        cd_map.pop(sid, None)
