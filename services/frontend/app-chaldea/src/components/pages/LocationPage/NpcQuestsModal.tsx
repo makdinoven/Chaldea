@@ -379,7 +379,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                   ) : (quest.retry_cooldown_minutes ?? 0) > 0 ? (
                     <span className={chipClass('gold')} title="Через сколько можно взять снова после провала">
                       <RotateCcw size={11} strokeWidth={2} className="shrink-0" />
-                      Откат {formatMinutes(quest.retry_cooldown_minutes ?? 0)}
+                      Провал — снова через {formatMinutes(quest.retry_cooldown_minutes ?? 0)}
                     </span>
                   ) : null}
                 </div>

@@ -141,7 +141,7 @@ const QuestOfferCard = ({
         ) : cooldown > 0 ? (
           <span className={chipClass('gold')} title="Через сколько можно взять снова после провала">
             <RotateCcw size={11} strokeWidth={2} className="shrink-0" />
-            Откат {formatMinutes(cooldown)}
+            Провал — снова через {formatMinutes(cooldown)}
           </span>
         ) : null}
       </div>
