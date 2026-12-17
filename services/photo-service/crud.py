@@ -1,3 +1,4 @@
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from models import (
     User, Character, Area, Country, Region, District,
@@ -227,9 +228,24 @@ def update_origin_image(db: Session, origin_id: int, kind: str, url: str) -> boo
 
 
 def update_mob_template_avatar(db: Session, mob_template_id: int, avatar_url: str):
+    """Set a mob template's avatar and pass it on to the mobs already spawned from it.
+
+    A spawned mob is its own `characters` row that copies the template avatar at spawn time, so mobs placed
+    before the picture was uploaded would keep an empty one (no picture on the battle card). Only spawned mobs
+    whose avatar is still empty or still the template's previous picture are updated.
+    """
     mob = db.query(MobTemplate).filter(MobTemplate.id == mob_template_id).first()
     if mob:
+        old_avatar = mob.avatar or ""
         mob.avatar = avatar_url
+        db.execute(
+            text(
+                "UPDATE characters SET avatar = :new_avatar "
+                "WHERE id IN (SELECT character_id FROM active_mobs WHERE mob_template_id = :template_id) "
+                "AND (avatar IS NULL OR avatar = '' OR avatar = :old_avatar)"
+            ),
+            {"new_avatar": avatar_url, "template_id": mob_template_id, "old_avatar": old_avatar},
+        )
         db.commit()
 
 

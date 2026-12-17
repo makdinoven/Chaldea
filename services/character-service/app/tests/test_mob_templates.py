@@ -819,3 +819,52 @@ class TestFillMobXp:
             assert resp.status_code in (401, 403)
         finally:
             app.dependency_overrides.clear()
+
+
+# ============================================================
+# Template avatar reaches mobs already spawned from it
+# ============================================================
+
+
+class TestMobAvatarSync:
+    """PUT /characters/admin/mob-templates/{id} with a new avatar updates spawned mobs that had none / the old one."""
+
+    @staticmethod
+    def _spawned(db_session, template_id, avatar):
+        ch = models.Character(
+            name="Моб", id_race=1, id_subrace=1, id_class=1, appearance="", avatar=avatar,
+            is_npc=True, npc_role="mob", level=1,
+        )
+        db_session.add(ch)
+        db_session.flush()
+        db_session.add(models.ActiveMob(
+            mob_template_id=template_id, character_id=ch.id, location_id=1, status="alive", spawn_type="manual",
+        ))
+        db_session.commit()
+        return ch.id
+
+    def test_new_avatar_fills_empty_and_old_but_keeps_custom(self, mob_client, _create_template, db_session):
+        template = _create_template(name="Лис", avatar="old.webp")
+        empty_id = self._spawned(db_session, template.id, "")
+        old_id = self._spawned(db_session, template.id, "old.webp")
+        custom_id = self._spawned(db_session, template.id, "custom.webp")
+        other = _create_template(name="Барсук")
+        other_id = self._spawned(db_session, other.id, "")
+
+        resp = mob_client.put(f"/characters/admin/mob-templates/{template.id}", json={"avatar": "new.webp"})
+        assert resp.status_code == 200
+
+        db_session.expire_all()
+        avatar = lambda cid: db_session.query(models.Character).get(cid).avatar  # noqa: E731
+        assert avatar(empty_id) == "new.webp"
+        assert avatar(old_id) == "new.webp"
+        assert avatar(custom_id) == "custom.webp"
+        assert avatar(other_id) == ""
+
+    def test_update_without_avatar_leaves_spawned_mobs(self, mob_client, _create_template, db_session):
+        template = _create_template(name="Рысь", avatar="lynx.webp")
+        empty_id = self._spawned(db_session, template.id, "")
+        resp = mob_client.put(f"/characters/admin/mob-templates/{template.id}", json={"level": 3})
+        assert resp.status_code == 200
+        db_session.expire_all()
+        assert db_session.query(models.Character).get(empty_id).avatar == ""

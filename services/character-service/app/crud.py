@@ -1778,13 +1778,32 @@ def create_mob_template(db: Session, data: schemas.MobTemplateCreate):
     return template
 
 
+def sync_spawned_mob_avatars(db: Session, template_id: int, new_avatar: str, old_avatar: str) -> None:
+    """Pass a template's new picture on to the mobs already spawned from it (no commit).
+
+    A spawned mob copies the template avatar into its own `characters` row at spawn time, so mobs placed before
+    the picture was set keep an empty one. Only rows still empty or still showing the old template picture change.
+    """
+    db.execute(
+        sa_text(
+            "UPDATE characters SET avatar = :new_avatar "
+            "WHERE id IN (SELECT character_id FROM active_mobs WHERE mob_template_id = :template_id) "
+            "AND (avatar IS NULL OR avatar = '' OR avatar = :old_avatar)"
+        ),
+        {"new_avatar": new_avatar, "template_id": template_id, "old_avatar": old_avatar},
+    )
+
+
 def update_mob_template(db: Session, template: MobTemplate, data: schemas.MobTemplateUpdate):
     """Update an existing mob template."""
     update_data = data.dict(exclude_unset=True)
     if update_data.get("is_unique", False) is None:
         update_data.pop("is_unique")  # FEAT-227: NOT NULL column — null means «unchanged»
+    old_avatar = template.avatar or ""
     for field, value in update_data.items():
         setattr(template, field, value)
+    if "avatar" in update_data and (template.avatar or "") != old_avatar:
+        sync_spawned_mob_avatars(db, template.id, template.avatar or "", old_avatar)
     db.commit()
     db.refresh(template)
     return template
