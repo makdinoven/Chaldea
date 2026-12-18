@@ -3323,6 +3323,8 @@ async def admin_create_npc(
             request_id=None,
             reputation_min_tier=data.reputation_min_tier,
             reputation_kill_points=data.reputation_kill_points,
+            npc_ai_enabled=bool(data.npc_ai_enabled),  # FEAT-246
+            npc_romance=data.npc_romance,
         )
         db.add(new_npc)
         db.flush()
@@ -3409,6 +3411,9 @@ def admin_get_npc(
         "npc_status": npc.npc_status,
         "reputation_min_tier": npc.reputation_min_tier,
         "reputation_kill_points": npc.reputation_kill_points,
+        # FEAT-246: AI replies toggle and romance attitude
+        "npc_ai_enabled": bool(npc.npc_ai_enabled),
+        "npc_romance": npc.npc_romance,
         # FEAT-209: admin-only «Готов» mark
         "npc_ready": bool(npc.npc_ready),
         "npc_ready_at": npc.npc_ready_at,
@@ -3472,6 +3477,9 @@ async def admin_update_npc(
         raise HTTPException(status_code=404, detail="NPC не найден")
 
     update_data = data.dict(exclude_unset=True)
+    # FEAT-246: an explicit null on the NOT NULL toggle means «off», not a DB error.
+    if "npc_ai_enabled" in update_data and update_data["npc_ai_enabled"] is None:
+        update_data["npc_ai_enabled"] = False
     if not update_data:
         raise HTTPException(status_code=400, detail="Нет данных для обновления")
 

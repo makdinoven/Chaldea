@@ -16,6 +16,7 @@ Admin (user-service permissions, no new ones — user decision 9):
     POST    /characters/admin/law/characters/{id}/clear-wanted           (reputation:manage)
 Internal (X-Internal-Token; nginx answers 403 on /characters/internal/ from outside):
     POST /characters/internal/law/battle-result
+    GET  /characters/internal/{character_id}/law-summary?region_id=   (FEAT-246, read-only)
 
 Notifications are published after the commit (sync pika in the threadpool).
 """
@@ -210,6 +211,14 @@ async def post_battle_result(body: schemas.LawBattleResultIn, db: Session = Depe
         aborted=body.aborted))
     await _publish(notices)
     return out
+
+
+@router.get("/internal/{character_id}/law-summary", response_model=schemas.LawSummaryInternalOut)
+def get_law_summary_internal(character_id: int, region_id: int = Query(..., ge=1),
+                             db: Session = Depends(get_db), _: None = Depends(verify_internal_token)):
+    """FEAT-246: read-only law standing in one region for an NPC's AI reply context (locations-service).
+    404 unknown character. Never writes (lazy decay is computed, not persisted)."""
+    return _read(db, lambda: law_crud.law_summary(db, character_id, region_id))
 
 
 # ---------------------------------------------------------------------------------------------- player

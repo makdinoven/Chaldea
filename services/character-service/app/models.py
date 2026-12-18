@@ -64,6 +64,10 @@ class Character(Base):
     is_npc = Column(Boolean, nullable=False, default=False, index=True)
     npc_role = Column(String(50), nullable=True)
     npc_status = Column(Enum('alive', 'dead', name='npc_status_enum'), nullable=False, default='alive', server_default='alive')
+    # FEAT-246 (060): «Отвечает сам» — the NPC answers npc_dialogue intent posts via AI (locations-service);
+    # «Отношение к романам» — open | shy | closed | taken (schemas.NPC_ROMANCE_VALUES), NULL = not set.
+    npc_ai_enabled = Column(Boolean, nullable=False, default=False, server_default='0')
+    npc_romance = Column(String(10), nullable=True)
     last_teleport_at = Column(DateTime, nullable=True)
     travel_cooldown_until = Column(TIMESTAMP, nullable=True, default=None)
     # FEAT-175 activity lock (see activity_lock.py): in a dungeon run / knocked out.

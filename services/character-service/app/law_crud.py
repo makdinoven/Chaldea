@@ -928,6 +928,28 @@ def player_state(db: Session, character_id: int) -> dict:
     }
 
 
+def law_summary(db: Session, character_id: int, region_id: int) -> dict:
+    """FEAT-246 internal ``GET /characters/internal/{id}/law-summary`` — the character's standing with the law
+    in one region, for an NPC's AI reply context. Strictly read-only: wanted decay is computed lazily
+    (``law_core.effective_wanted``), nothing is persisted. ``wanted_level`` = 1-based position of the level
+    in the ordered level list (0 = not wanted); jailed = ``jailed_until`` still ahead or a serving term."""
+    character = _require_character(db, character_id)
+    now = now_utc()
+    wanted_level, wanted_label = 0, None
+    if not character.is_npc:
+        settings, levels = load_settings(db), load_levels(db)
+        value = dict(_wanted_rows(db, character_id, settings, now)).get(int(region_id), 0)
+        level = lc.level_for(value, levels) if value > 0 and levels else None
+        if level is not None:
+            ordered = lc.sorted_levels(levels)
+            wanted_level = next(i for i, lv in enumerate(ordered, start=1) if lv.code == level.code)
+            wanted_label = level.name
+    jailed = character.jailed_until is not None and character.jailed_until > now  # both naive UTC
+    if not jailed:
+        jailed = active_term(db, character_id, now) is not None
+    return {"jailed": jailed, "wanted_level": wanted_level, "wanted_label": wanted_label}
+
+
 def player_encounter(db: Session, character_id: int) -> Optional[dict]:
     character = _require_character(db, character_id)
     enc = open_encounter(db, character)

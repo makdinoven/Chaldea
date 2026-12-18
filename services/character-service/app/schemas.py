@@ -788,6 +788,23 @@ def _reputation_kill_points(v):
     return v
 
 
+# FEAT-246: «Отношение к романам» (characters.npc_romance); None / "" = not set.
+NPC_ROMANCE_VALUES = ("open", "shy", "closed", "taken")
+
+
+def _npc_romance(v):
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("Отношение к романам должно быть строкой")
+    v = v.strip()
+    if not v:
+        return None
+    if v not in NPC_ROMANCE_VALUES:
+        raise ValueError("Отношение к романам: open, shy, closed или taken")
+    return v
+
+
 class NpcCreate(BaseModel):
     name: str
     id_class: int
@@ -809,9 +826,12 @@ class NpcCreate(BaseModel):
     current_location_id: Optional[int] = None
     reputation_min_tier: Optional[str] = None       # FEAT-197 NPC gate (tier code, null = none)
     reputation_kill_points: Optional[int] = None    # FEAT-197 per-NPC kill weight (null = role weight)
+    npc_ai_enabled: Optional[bool] = None           # FEAT-246 «Отвечает сам» (null = off)
+    npc_romance: Optional[str] = None               # FEAT-246 «Отношение к романам» (NPC_ROMANCE_VALUES, null = not set)
 
     _rep_tier = validator("reputation_min_tier", pre=True, allow_reuse=True)(_reputation_tier_code)
     _rep_kill = validator("reputation_kill_points", pre=True, allow_reuse=True)(_reputation_kill_points)
+    _romance = validator("npc_romance", pre=True, allow_reuse=True)(_npc_romance)
 
 
 class NpcUpdate(BaseModel):
@@ -836,9 +856,12 @@ class NpcUpdate(BaseModel):
     npc_status: Optional[str] = None
     reputation_min_tier: Optional[str] = None       # FEAT-197 NPC gate (tier code, null = none)
     reputation_kill_points: Optional[int] = None    # FEAT-197 per-NPC kill weight (null = role weight)
+    npc_ai_enabled: Optional[bool] = None           # FEAT-246 «Отвечает сам» (null = off)
+    npc_romance: Optional[str] = None               # FEAT-246 «Отношение к романам» (NPC_ROMANCE_VALUES, null = not set)
 
     _rep_tier = validator("reputation_min_tier", pre=True, allow_reuse=True)(_reputation_tier_code)
     _rep_kill = validator("reputation_kill_points", pre=True, allow_reuse=True)(_reputation_kill_points)
+    _romance = validator("npc_romance", pre=True, allow_reuse=True)(_npc_romance)
 
     @validator("npc_status")
     def validate_npc_status(cls, v):
@@ -858,6 +881,7 @@ class NpcListItem(BaseModel):
     current_location_id: Optional[int] = None
     location_name: Optional[str] = None
     npc_status: Optional[str] = None
+    npc_ai_enabled: bool = False                    # FEAT-246 «Отвечает сам» (small «ИИ» badge in the list)
     # FEAT-209: admin-only «Готов» mark
     npc_ready: bool = False
     npc_ready_at: Optional[datetime] = None
@@ -4276,6 +4300,13 @@ class LawWantedOut(BaseModel):
     fine: int
     jail_hours: int
     decaying: bool
+
+
+class LawSummaryInternalOut(BaseModel):
+    """FEAT-246 internal law summary for one region (NPC AI reply context)."""
+    jailed: bool
+    wanted_level: int                   # 0 = not wanted; 1..N = position in the ordered law levels
+    wanted_label: Optional[str] = None  # the level's display name
 
 
 class LawStateOut(BaseModel):
