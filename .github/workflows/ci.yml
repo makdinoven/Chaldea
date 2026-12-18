@@ -149,6 +149,27 @@ jobs:
           ssh $SSH_OPTS "$TARGET" "mkdir -p ~/deploy"
           scp $SSH_OPTS frontend-dist.tar.gz "$TARGET:deploy/frontend-$RUN_ID.tar.gz"
 
+      - name: Sync the Anthropic API key into the server .env
+        # The key goes over SSH stdin, never on a command line; without the
+        # secret the step does nothing and the AI NPC replies stay off
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "ANTHROPIC_API_KEY secret is not set, skipping"
+            exit 0
+          fi
+          printf '%s' "$ANTHROPIC_API_KEY" | ssh $SSH_OPTS "$TARGET" 'set -e
+            key=$(cat)
+            f=~/rpgroll/.env
+            touch "$f"
+            tmp=$(mktemp)
+            grep -v "^ANTHROPIC_API_KEY=" "$f" > "$tmp" || true
+            printf "ANTHROPIC_API_KEY=%s\n" "$key" >> "$tmp"
+            cat "$tmp" > "$f"
+            rm -f "$tmp"
+            echo "ANTHROPIC_API_KEY synced"'
+
       - name: Start deploy on the server
         run: |
           # The script is taken from the pushed commit, not from the server's

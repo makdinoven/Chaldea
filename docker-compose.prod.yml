@@ -179,6 +179,8 @@ services:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN is required in production}
       QUEST_SWEEP_ENABLED: ${QUEST_SWEEP_ENABLED:-1}
       QUEST_SWEEP_SECONDS: ${QUEST_SWEEP_SECONDS:-60}
+      # FEAT-246: ИИ-ответы жителей. Необязательный: пусто = функция выключена (не `:?`).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
 
   battle-pass-service:
     <<: *restart

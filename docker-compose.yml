@@ -439,6 +439,8 @@ services:
       # FEAT-221: фоновая проверка квестов (истёкший срок / условия провала) раз в минуту (0 = выключена)
       QUEST_SWEEP_ENABLED: ${QUEST_SWEEP_ENABLED:-1}
       QUEST_SWEEP_SECONDS: ${QUEST_SWEEP_SECONDS:-60}
+      # FEAT-246: ИИ-ответы жителей. Пусто = функция выключена.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     depends_on:
       mysql:
         condition: service_healthy
