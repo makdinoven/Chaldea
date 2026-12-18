@@ -336,7 +336,7 @@ async def _reply_locked(*, row_id: int, post_id: int, npc_id: int, character_id:
         except Exception as exc:
             logger.warning("npc_ai: notify failed for row %s (%s)", row_id, type(exc).__name__)
 
-    source_text = crud.strip_html_tags(source.get("content") or "")
+    source_text = prompts.post_plain_text(source.get("content"))
     note = await rewrite_memory(row_id, model, ctx, old_note, prompts.clip(source_text, 4000), body)
     if note:
         try:

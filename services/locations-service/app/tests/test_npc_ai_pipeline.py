@@ -681,6 +681,25 @@ class TestContext:
         assert "в работе у скитальца: «Долгая дорога», сейчас: Первый шаг — Дойти до брода" in ctx.user_text
         assert "ФИНАЛ-СЕКРЕТ" not in ctx.user_text and "Предательство" not in ctx.user_text
 
+    def test_quest_block_with_only_taken_quests_says_there_is_no_work(self):
+        # prod 2026-12-18: every quest already taken + purpose «work» → the model invented an errand
+        import npc_ai_context
+        block = npc_ai_context.format_quests([], ["«Долгая дорога», сейчас: Первый шаг"])
+        assert "Новых поручений для него у тебя сейчас нет, работу не придумывай" in block
+        assert "Можно предложить" not in block
+        assert "в работе у скитальца: «Долгая дорога»" in block
+        assert "нечего ему поручить" in npc_ai_context.format_quests([], [])
+
+    def test_source_post_keeps_paragraphs(self):
+        # shape of a real prod post: thought right-aligned, speech in a coloured span, narration after the dash
+        import npc_ai_prompts
+        html = ('<p>Он зашёл внутрь.</p><p style="text-align: right;">Довольно неплохо.</p>'
+                '<p>Подумал он.</p><p style="text-align: center;">–<span style="color: rgb(1,2,3);"> Налей ещё!'
+                '</span> – харизмы ему не занимать&nbsp;&amp; всё.</p>')
+        assert npc_ai_prompts.post_plain_text(html) == (
+            "Он зашёл внутрь.\nДовольно неплохо.\nПодумал он.\n– Налей ещё! – харизмы ему не занимать & всё.")
+        assert npc_ai_prompts.post_plain_text(None) == "" and npc_ai_prompts.post_plain_text("a<br>b<br/>c") == "a\nb\nc"
+
     @pytest.mark.asyncio
     async def test_recent_posts_window(self, env):
         for i in range(8):
@@ -755,9 +774,15 @@ class TestPure:
         ("Сказала `тихо` " + "ж" * 90, "служебная разметка"),
         ("Ну что, красавица, " + "ж" * 90, "обращение"),
         ("Слушай, ДРУЖИЩЕ, " + "ж" * 90, "обращение"),
+        ("Монеты на стойку, гость. " + "ж" * 90, "монеты как деньги"),
+        ("Брось пару медяков. " + "ж" * 90, "монеты как деньги"),
+        ("Ни гроша за душой. " + "ж" * 90, "монеты как деньги"),
     ])
     def test_validate_rejects(self, text_, problem):
         assert problem in prompts.validate(text_)
+
+    def test_validate_allows_marks_and_the_mint(self):
+        assert prompts.validate(GOOD_REPLY + "\n— Марки на стойку, а за остальным — на монетный двор.") == ""
 
     def test_split_quest_tag(self):
         assert prompts.split_quest_tag("Текст\n[задание 3]\n\n") == ("Текст", 3)

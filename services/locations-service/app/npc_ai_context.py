@@ -22,7 +22,7 @@ import fame_read
 import reputation_read
 from config import settings
 from npc_ai_prompts import (
-    CRIMINAL_ROLES, ROLE_LABELS, SEX_LABELS, clip, neutralize, purpose_hint, romance_attitude,
+    CRIMINAL_ROLES, ROLE_LABELS, SEX_LABELS, clip, neutralize, post_plain_text, purpose_hint, romance_attitude,
 )
 from npc_purposes import purpose_label
 
@@ -163,7 +163,8 @@ def format_quests(offerable: List[OfferableQuest], active: List[str]) -> str:
     lines += [f"в работе у скитальца: {neutralize(a)}" for a in active]
     if not lines:
         return "<задания>\nсейчас тебе нечего ему поручить\n</задания>"
-    head = ("Можно предложить (номер для строки [задание N] — число после З):\n" if offerable else "")
+    head = ("Можно предложить (номер для строки [задание N] — число после З):\n" if offerable
+            else "Новых поручений для него у тебя сейчас нет, работу не придумывай. Он уже взял у тебя:\n")
     return "<задания>\n" + head + "\n".join(lines) + "\n</задания>"
 
 
@@ -343,13 +344,13 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
     memory_row = (await session.execute(SQL_MEMORY, {"cid": character_id, "npc": npc_id})).first()
     recent_rows = (await session.execute(SQL_RECENT_POSTS, {
         "loc": location_id, "src": int(source_post["id"]), "lim": RECENT_POSTS})).fetchall()
-    recent = [{"author": r[2], "text": clip(crud.strip_html_tags(r[1] or ""), RECENT_POST_MAX)} for r in recent_rows]
+    recent = [{"author": r[2], "text": clip(post_plain_text(r[1]), RECENT_POST_MAX)} for r in recent_rows]
     character_name = character.get("name") or "скиталец"
     user_text = format_user(
         character_name=character_name, location_name=location["name"], npc_name=npc["name"], purpose=purpose,
         memory=memory_row[0] if memory_row else None, reputation=reputation,
         quests_block=format_quests(offerable, active), recent=recent,
-        source_text=clip(crud.strip_html_tags(source_post.get("content") or ""), SOURCE_POST_MAX))
+        source_text=clip(post_plain_text(source_post.get("content")), SOURCE_POST_MAX))
     return NpcAiContext(npc_id=npc_id, npc_name=npc["name"], location_id=location_id,
                         location_name=location["name"], character_name=character_name, purpose=purpose,
                         static_text=static_text, user_text=user_text, offerable=offerable, refused=refused)
