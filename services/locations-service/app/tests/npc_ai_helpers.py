@@ -72,7 +72,12 @@ DDL = (
     "CREATE TABLE quests (id INTEGER PRIMARY KEY, npc_id INTEGER, title TEXT, description TEXT)",
     "CREATE TABLE quest_stages (id INTEGER PRIMARY KEY, quest_id INTEGER, title TEXT, description TEXT)",
     "CREATE TABLE character_quests (id INTEGER PRIMARY KEY, character_id INTEGER, quest_id INTEGER, "
-    "status TEXT, current_stage_id INTEGER)",
+    "status TEXT, current_stage_id INTEGER, completed_at TIMESTAMP)",
+    "CREATE TABLE quest_objectives (id INTEGER PRIMARY KEY, quest_id INTEGER, description TEXT, "
+    "objective_type TEXT, target_count INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0, "
+    "stage_id INTEGER)",
+    "CREATE TABLE character_quest_progress (id INTEGER PRIMARY KEY, character_quest_id INTEGER, "
+    "objective_id INTEGER, current_count INTEGER NOT NULL DEFAULT 0, is_completed INTEGER NOT NULL DEFAULT 0)",
 )
 MODELS = (models.Location, models.LocationNeighbor, models.Post, models.ActionGate, models.PostQuestObjective,
           models.CharacterPostCounter, models.PostSkillUse, models.PostNpcPurpose, models.NpcAiReply,

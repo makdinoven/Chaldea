@@ -10,7 +10,7 @@ later quest stages, dialogue branches other than a few sample lines, any other c
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 import httpx
@@ -35,7 +35,10 @@ NEARBY_NPCS_MAX = 8
 NEARBY_BIO_MAX = 150
 EXAMPLE_LINE_MAX = 300
 BIO_MAX = 3000
-QUEST_DESC_MAX = 300
+QUEST_DESC_MAX = 700  # 300 cut «Первая смена» before its rats → the model invented boats (prod 2026-12-18)
+QUEST_GOALS_MAX = 5
+DONE_RECENT_DAYS = 14
+DONE_MAX = 3
 QUESTS_MAX = 8
 RECENT_POSTS = 6
 RECENT_POST_MAX = 600
@@ -68,9 +71,19 @@ SQL_INFAMY_TIERS = text(
     "SELECT code, name, min_value, sort_order FROM renown_tiers WHERE scale = 'infamy' ORDER BY sort_order")
 SQL_MEMORY = text("SELECT note FROM npc_ai_memories WHERE character_id = :cid AND npc_id = :npc")
 SQL_ACTIVE_FROM_NPC = text(
-    "SELECT q.title, s.title, s.description FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
-    "LEFT JOIN quest_stages s ON s.id = cq.current_stage_id "
+    "SELECT q.title, s.title, s.description, cq.id, q.id, cq.current_stage_id FROM character_quests cq "
+    "JOIN quests q ON q.id = cq.quest_id LEFT JOIN quest_stages s ON s.id = cq.current_stage_id "
     "WHERE cq.character_id = :cid AND cq.status = 'active' AND q.npc_id = :npc ORDER BY cq.id LIMIT 5")
+# goals of the CURRENT stage (or of a stageless quest) with this character's progress
+SQL_ACTIVE_GOALS = text(
+    "SELECT o.description, o.target_count, COALESCE(p.current_count, 0), COALESCE(p.is_completed, 0) "
+    "FROM quest_objectives o LEFT JOIN character_quest_progress p "
+    "ON p.objective_id = o.id AND p.character_quest_id = :cqid "
+    "WHERE o.quest_id = :qid AND (o.stage_id IS NULL OR o.stage_id = :stage) ORDER BY o.sort_order, o.id")
+SQL_DONE_FROM_NPC = text(
+    "SELECT q.title FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
+    "WHERE cq.character_id = :cid AND cq.status = 'completed' AND q.npc_id = :npc AND cq.completed_at >= :since "
+    "ORDER BY cq.completed_at DESC LIMIT :lim")
 
 DEFAULT_INFAMY_TIERS = [  # shadow_core.DEFAULT_TIERS (infamy scale): (code, name, min_value, sort_order)
     ("none", "О вас не говорят", 0, 1),
@@ -99,6 +112,7 @@ class OfferableQuest:
     quest_id: int
     title: str
     description: str
+    goals: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -157,10 +171,17 @@ def format_static(npc: dict, location: dict, neighbors: List[dict], nearby: List
     return "<контекст>\n" + "\n\n".join(p for p in parts if p) + "\n</контекст>"
 
 
-def format_quests(offerable: List[OfferableQuest], active: List[str]) -> str:
-    lines = [f"[З{q.number}] «{neutralize(q.title)}»: {neutralize(clip(q.description, QUEST_DESC_MAX))}"
-             for q in offerable]
+def _offer_line(q: OfferableQuest) -> str:
+    line = f"[З{q.number}] «{neutralize(q.title)}»: {neutralize(clip(q.description, QUEST_DESC_MAX))}"
+    if q.goals:
+        line += "\n   Что сделать: " + "; ".join(neutralize(g) for g in q.goals)
+    return line
+
+
+def format_quests(offerable: List[OfferableQuest], active: List[str], done: Optional[List[str]] = None) -> str:
+    lines = [_offer_line(q) for q in offerable]
     lines += [f"в работе у скитальца: {neutralize(a)}" for a in active]
+    lines += [f"уже выполнил и сдал тебе (работа принята, награда выдана): «{neutralize(t)}»" for t in (done or [])]
     if not lines:
         return "<задания>\nсейчас тебе нечего ему поручить\n</задания>"
     head = ("Можно предложить (номер для строки [задание N] — число после З):\n" if offerable
@@ -248,8 +269,10 @@ async def _offerable_quests(session: AsyncSession, npc_id: int, character_id: in
     out: List[OfferableQuest] = []
     for card in cards:
         if card.get("player_status") == "available" and not card.get("locked_reason"):
+            goals = [crud.strip_html_tags(o.get("description") or "") for o in (card.get("objectives") or [])]
             out.append(OfferableQuest(len(out) + 1, int(card["id"]), card.get("title") or "",
-                                      crud.strip_html_tags(card.get("description") or "")))
+                                      crud.strip_html_tags(card.get("description") or ""),
+                                      [g for g in goals if g][:QUEST_GOALS_MAX]))
             if len(out) >= QUESTS_MAX:
                 break
     return out
@@ -258,14 +281,28 @@ async def _offerable_quests(session: AsyncSession, npc_id: int, character_id: in
 async def _active_from_npc(session: AsyncSession, npc_id: int, character_id: int) -> List[str]:
     rows = (await session.execute(SQL_ACTIVE_FROM_NPC, {"cid": character_id, "npc": npc_id})).fetchall()
     out = []
-    for title, stage_title, stage_desc in rows:
+    for title, stage_title, stage_desc, cq_id, quest_id, stage_id in rows:
         line = f"«{title}»"
         if stage_title:  # FEAT-220: only the CURRENT stage, later stages stay hidden
             line += f", сейчас: {stage_title}"
             if stage_desc:
                 line += f" — {clip(crud.strip_html_tags(stage_desc), 200)}"
+        goals = (await session.execute(SQL_ACTIVE_GOALS, {"cqid": cq_id, "qid": quest_id, "stage": stage_id})).fetchall()
+        if goals:
+            parts = [f"{clip(crud.strip_html_tags(d or ''), 160)} — {min(int(cur), int(cnt or 1))}/{int(cnt or 1)}"
+                     + (" (готово)" if done else "") for d, cnt, cur, done in goals[:QUEST_GOALS_MAX]]
+            line += "; цели: " + "; ".join(parts)
+            if all(bool(g[3]) for g in goals):
+                line += ". Все цели выполнены — осталось сдать задание (сдача — в окне заданий под твоим постом)"
         out.append(line)
     return out
+
+
+async def _done_from_npc(session: AsyncSession, npc_id: int, character_id: int) -> List[str]:
+    since = _utcnow() - timedelta(days=DONE_RECENT_DAYS)
+    rows = (await session.execute(SQL_DONE_FROM_NPC, {"cid": character_id, "npc": npc_id, "since": since,
+                                                      "lim": DONE_MAX})).fetchall()
+    return [r[0] for r in rows]
 
 
 async def fetch_law_summary(character_id: int, region_id: Optional[int]) -> Optional[dict]:
@@ -341,6 +378,7 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
     refused = bool(reputation.get("refused"))
     offerable = [] if refused else await _offerable_quests(session, npc_id, character_id)
     active = await _active_from_npc(session, npc_id, character_id)
+    done = await _done_from_npc(session, npc_id, character_id)
     memory_row = (await session.execute(SQL_MEMORY, {"cid": character_id, "npc": npc_id})).first()
     recent_rows = (await session.execute(SQL_RECENT_POSTS, {
         "loc": location_id, "src": int(source_post["id"]), "lim": RECENT_POSTS})).fetchall()
@@ -349,7 +387,7 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
     user_text = format_user(
         character_name=character_name, location_name=location["name"], npc_name=npc["name"], purpose=purpose,
         memory=memory_row[0] if memory_row else None, reputation=reputation,
-        quests_block=format_quests(offerable, active), recent=recent,
+        quests_block=format_quests(offerable, active, done), recent=recent,
         source_text=clip(post_plain_text(source_post.get("content")), SOURCE_POST_MAX))
     return NpcAiContext(npc_id=npc_id, npc_name=npc["name"], location_id=location_id,
                         location_name=location["name"], character_name=character_name, purpose=purpose,

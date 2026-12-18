@@ -681,6 +681,45 @@ class TestContext:
         assert "в работе у скитальца: «Долгая дорога», сейчас: Первый шаг — Дойти до брода" in ctx.user_text
         assert "ФИНАЛ-СЕКРЕТ" not in ctx.user_text and "Предательство" not in ctx.user_text
 
+    @pytest.mark.asyncio
+    async def test_active_quest_goals_with_progress_and_ready_to_hand_in(self, env):
+        for sql in (
+            f"INSERT INTO quests (id, npc_id, title) VALUES (601, {NPC}, 'Первая смена')",
+            "INSERT INTO quest_objectives (id, quest_id, description, objective_type, target_count, sort_order) "
+            "VALUES (1, 601, 'Победить любых тварей ×2', 'kill_mob_any', 2, 0), "
+            "(2, 601, 'Доставить «Крысиный хвост» ×1', 'deliver', 1, 1)",
+            f"INSERT INTO character_quests (id, character_id, quest_id, status) VALUES (70, {CHAR}, 601, 'active')",
+            "INSERT INTO character_quest_progress (character_quest_id, objective_id, current_count, is_completed) "
+            "VALUES (70, 1, 2, 1), (70, 2, 1, 1)",
+        ):
+            await execute(env.F, sql)
+        ctx = await _ctx(env)
+        assert "Победить любых тварей ×2 — 2/2 (готово)" in ctx.user_text
+        assert "Доставить «Крысиный хвост» ×1 — 1/1 (готово)" in ctx.user_text
+        assert "Все цели выполнены — осталось сдать задание" in ctx.user_text
+
+    @pytest.mark.asyncio
+    async def test_recently_completed_quest_is_known_old_one_is_not(self, env):
+        # prod 2026-12-18: the quest was handed in, the NPC did not know and kept doubting the player
+        for sql in (
+            f"INSERT INTO quests (id, npc_id, title) VALUES (602, {NPC}, 'Первая смена'), (603, {NPC}, 'Давнее дело')",
+            f"INSERT INTO character_quests (character_id, quest_id, status, completed_at) VALUES "
+            f"({CHAR}, 602, 'completed', CURRENT_TIMESTAMP), ({CHAR}, 603, 'completed', '2020-01-01 00:00:00')",
+        ):
+            await execute(env.F, sql)
+        ctx = await _ctx(env)
+        assert "уже выполнил и сдал тебе (работа принята, награда выдана): «Первая смена»" in ctx.user_text
+        assert "Давнее дело" not in ctx.user_text
+
+    def test_offer_line_carries_goals_and_long_description(self):
+        import npc_ai_context
+        desc = "Сценка у стойки. " * 20 + "Там мелочь: крысы, вороньё, лиса."
+        q = npc_ai_context.OfferableQuest(1, 995, "Первая смена", desc,
+                                          ["Победить любых тварей ×2 («Берег Лох-Мордан»)", "Доставить «Крысиный хвост» ×1"])
+        block = npc_ai_context.format_quests([q], [])
+        assert "крысы, вороньё, лиса" in block  # 300 chars used to cut it off
+        assert "Что сделать: Победить любых тварей ×2 («Берег Лох-Мордан»); Доставить «Крысиный хвост» ×1" in block
+
     def test_quest_block_with_only_taken_quests_says_there_is_no_work(self):
         # prod 2026-12-18: every quest already taken + purpose «work» → the model invented an errand
         import npc_ai_context
