@@ -925,6 +925,12 @@ UPDATE `users`, обнуление `characters.user_id`) объединены в
 
 ## LOW
 
+### `require_private_access` пропускает любой запрос, если `character_id` — НПС (обнаружено на ревью FEAT-246)
+- **Приоритет:** LOW · **Сервис:** locations-service · **Найдено:** QA и ревью FEAT-246 (2026-12-18)
+- **Где:** `services/locations-service/app/visibility.py` — `can_view_private` (`owner_id is None` → `True`, правило Q6 из FEAT-171) и все эндпоинты с `require_private_access`, в том числе новый `GET /locations/npcs/{npc_id}/capabilities?character_id=`.
+- **Описание:** поведение существовало до FEAT-246 и задумано (у НПС нет приватного слоя). Следствие: любой вошедший пользователь может спросить «приватные» чтения от имени НПС (`character_id` = id НПС): квесты, сдачу заданий, личные цены, возможности другого НПС «для этого НПС». Утечки данных игроков нет, но так появляются бессмысленные чтения от имени НПС, и это легко упустить в новом эндпоинте, где важно, чей персонаж.
+- **Решение:** в эндпоинтах, где `character_id` должен быть персонажем игрока (capabilities, квесты, turn-ins), отвечать 404/422 на `is_npc = 1`, либо отдельной зависимостью `require_player_character`.
+
 ### Тесты battle-service зависят от порядка сбора файлов (обнаружено на ревью FEAT-239)
 - **Приоритет:** LOW · **Сервис:** battle-service (только тесты) · **Найдено:** ревью FEAT-239 (2026-12-16)
 - **Где:** `services/battle-service/app/tests/test_gated_interactions.py` (модульный уровень: `sys.modules.setdefault("motor"/"aioredis"/"celery", MagicMock())`, подмена `tasks`, `mongo_client`, `*_client`), и все файлы, которые его импортируют (`test_same_account_feat239.py`).
