@@ -1,3 +1,5 @@
+import type { AiReplyMark, NpcPurposeMark } from '../../../types/npcAi';
+
 export interface Player {
   id: number;
   user_id: number;
@@ -69,6 +71,10 @@ export interface Post {
   quest_marks?: QuestMark[];
   /** FEAT-238: skills used in this post (snapshot at publication; read-only). */
   skill_marks?: SkillMark[];
+  /** FEAT-246: purpose of each addressed NPC («Торговля», «Запрос на задания»…), on the source post. */
+  npc_purposes?: NpcPurposeMark[];
+  /** FEAT-246: set on an NPC post written by the AI in reply to a player's post. */
+  ai_reply?: AiReplyMark | null;
   /**
    * FEAT-159: set when the post's text was edited after publication.
    * `null` / absent for an untouched post. ISO timestamp from the server.

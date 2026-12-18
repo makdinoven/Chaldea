@@ -3,6 +3,7 @@ import { Post, Player } from './types';
 import type { SkillMark } from './types';
 import { resourceLabel } from './PostActionsPicker/skillChips';
 import PlayerActionsMenu from './PlayerActionsMenu';
+import AiReplyPanel from './AiReplyPanel';
 import useNpcAttack from '../../../hooks/useNpcAttack';
 import ArchiveLinkPreview from '../../CommonComponents/ArchiveLinkPreview/ArchiveLinkPreview';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
@@ -40,6 +41,10 @@ interface PostCardProps {
    * entry is never shown.
    */
   onShowHistory?: (post: Post) => void;
+  /** FEAT-246: NPC names of the location — for «Имя — Торговля» in the «Диалог с НПС» chip. */
+  npcNames?: Record<number, string>;
+  /** FEAT-246: a button under an AI reply — open the NPC window on this action. */
+  onOpenNpcAction?: (npcId: number, action: string) => void;
 }
 
 
@@ -187,6 +192,8 @@ const PostCard = ({
   currentUserRole = null,
   onEdit,
   onShowHistory,
+  npcNames,
+  onOpenNpcAction,
 }: PostCardProps) => {
   const permissions = useAppSelector(selectPermissions);
   const isLiked = currentCharacterId !== null && post.liked_by.includes(currentCharacterId);
@@ -228,6 +235,17 @@ const PostCard = ({
    */
   const canViewHistory =
     !!onShowHistory && !!post.edited_at && hasPermission(permissions, 'posts:history');
+
+  // FEAT-246: the buttons under an AI reply are for the addressed character only (3.0-Q2).
+  const aiReply = post.ai_reply ?? null;
+  const showAiActions = aiReply !== null && currentCharacterId !== null && aiReply.character_id === currentCharacterId;
+  /** «Имя — Торговля» for each addressed NPC with a chosen purpose (source post). */
+  const purposeText = (post.npc_purposes ?? [])
+    .map((m) => {
+      const name = m.npc_name ?? npcNames?.[m.npc_id];
+      return name ? `${name} — ${m.label}` : m.label;
+    })
+    .join('; ');
 
   // Filter out the current user from players list (prevent self-tagging)
   const taggablePlayers = players.filter((p) => p.user_id !== currentUserId);
@@ -505,6 +523,7 @@ const PostCard = ({
               >
                 {m.icon} {m.label}
                 {(count as number) > 1 ? ` ×${count}` : ''}
+                {at === 'npc_dialogue' && purposeText && <span className="opacity-80 break-words">: {purposeText}</span>}
               </span>
             );
           })}
@@ -560,6 +579,16 @@ const PostCard = ({
             );
           })}
         </div>
+      )}
+
+      {/* FEAT-246: what the addressed character can do with this AI reply. */}
+      {showAiActions && aiReply && currentCharacterId !== null && (
+        <AiReplyPanel
+          mark={aiReply}
+          npcId={post.character_id}
+          isCharacterHere={isCharacterHere}
+          onOpenNpcAction={onOpenNpcAction}
+        />
       )}
 
       {/* Footer: like + tag + length counter */}
@@ -661,8 +690,17 @@ const PostCard = ({
             counts. `post.length` now IS that figure: the backend builds it with
             `crud.strip_html_tags`, the same helper behind post XP and the gate
             budgets, so the count lives in exactly one place. */}
-        <span className="ml-auto text-white/30 text-[11px] shrink-0">
-          {post.length} симв.
+        <span className="ml-auto flex items-center gap-2 min-w-0 text-[11px]">
+          {/* FEAT-246: an AI-written NPC reply is always marked, for every viewer. */}
+          {aiReply && (
+            <span
+              className="text-white/40 italic truncate"
+              title="Этот пост жителя написан нейросетью по данным игры. Пожаловаться можно через меню поста."
+            >
+              Сгенерировано ИИ
+            </span>
+          )}
+          <span className="text-white/30 shrink-0">{post.length} симв.</span>
         </span>
       </div>
 

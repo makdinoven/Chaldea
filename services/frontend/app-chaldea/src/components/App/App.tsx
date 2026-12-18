@@ -45,6 +45,7 @@ import FactionsPage from "../pages/FactionsPage/FactionsPage";
 import AdminClassTreePage from "../AdminClassTreeEditor/AdminClassTreePage";
 import AdminModerationPage from "../AdminModerationPage/AdminModerationPage";
 import AdminNpcsPage from "../AdminNpcsPage/AdminNpcsPage";
+import NpcAiAdminPage from "../Admin/NpcAiAdminPage/NpcAiAdminPage";
 import AdminPersonalQuestsPage from "../Admin/PersonalQuestsPage/AdminPersonalQuestsPage";
 import AdminWorldPage from "../Admin/WorldPage/AdminWorldPage";
 import AdminRegionQuestsPage from "../Admin/RegionQuestsPage/AdminRegionQuestsPage";
@@ -296,6 +297,11 @@ const App = () => {
             <Route path="admin/npcs" element={
               <ProtectedRoute requiredPermission="npcs:read">
                 <AdminNpcsPage />
+              </ProtectedRoute>
+            } />
+            <Route path="admin/npc-ai" element={
+              <ProtectedRoute requiredPermission="npcs:read">
+                <NpcAiAdminPage />
               </ProtectedRoute>
             } />
             <Route path="admin/personal-quests" element={

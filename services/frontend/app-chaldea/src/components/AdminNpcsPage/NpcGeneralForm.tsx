@@ -3,7 +3,7 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 import { BASE_URL } from '../../api/api';
 import useDebounce from '../../hooks/useDebounce';
-import { NPC_ROLES, NPC_SEXES, NPC_CLASSES, NPC_RACES } from '../../constants/npc';
+import { NPC_ROLES, NPC_SEXES, NPC_CLASSES, NPC_RACES, NPC_ROMANCE_OPTIONS } from '../../constants/npc';
 import ReputationTierSelect from '../Admin/ReputationPage/ReputationTierSelect';
 import { roleKillWeight, useReputationRoleWeights } from '../Admin/ReputationPage/useReputationRefs';
 import { useDirtyReport } from '../Admin/ExpandableList/useDirtyReport';
@@ -33,6 +33,10 @@ interface NpcFormData {
   reputation_min_tier: string | null;
   /** FEAT-197: typed kill weight; '' = the role weight */
   reputation_kill_points: string;
+  /** FEAT-246: the NPC answers «Поговорить с НПС» posts by itself (AI) */
+  npc_ai_enabled: boolean;
+  /** FEAT-246: open / shy / closed / taken; '' = not set (the server stores NULL) */
+  npc_romance: string;
 }
 
 interface LocationOption {
@@ -80,6 +84,8 @@ const INITIAL_FORM: NpcFormData = {
   currency_balance: 0,
   reputation_min_tier: null,
   reputation_kill_points: '',
+  npc_ai_enabled: false,
+  npc_romance: '',
 };
 
 const KILL_POINTS_LIMIT = 1000;
@@ -134,6 +140,8 @@ const NpcGeneralForm = ({ npcId, racesData, onSaved, onCancel, onDirtyChange }: 
           currency_balance: npc.currency_balance || 0,
           reputation_min_tier: npc.reputation_min_tier ?? null,
           reputation_kill_points: npc.reputation_kill_points == null ? '' : String(npc.reputation_kill_points),
+          npc_ai_enabled: Boolean(npc.npc_ai_enabled),
+          npc_romance: typeof npc.npc_romance === 'string' ? npc.npc_romance : '',
         };
         setForm(loaded);
         setSnapshot(JSON.stringify(loaded));
@@ -325,6 +333,30 @@ const NpcGeneralForm = ({ npcId, racesData, onSaved, onCancel, onDirtyChange }: 
             className="input-underline"
           />
           <span className="text-white/40 text-xs">Каждому победителю, в регионе НПС; пусто — вес роли</span>
+        </label>
+
+        {/* FEAT-246: AI replies + attitude to romance */}
+        <label className="flex flex-col gap-1 min-w-0">
+          <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Отношение к романам</span>
+          <select name="npc_romance" value={form.npc_romance} onChange={handleChange} className="input-underline">
+            {NPC_ROMANCE_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value} className="bg-site-dark text-white">{o.label}</option>
+            ))}
+          </select>
+          <span className="text-white/40 text-xs">Подсказка для ИИ-ответов: только тон, без механики</span>
+        </label>
+
+        <label className="flex items-start gap-2 min-w-0 cursor-pointer sm:self-end py-1">
+          <input
+            type="checkbox"
+            checked={form.npc_ai_enabled}
+            onChange={(e) => setForm((prev) => ({ ...prev, npc_ai_enabled: e.target.checked }))}
+            className="w-4 h-4 mt-0.5 accent-gold shrink-0"
+          />
+          <span className="flex flex-col gap-0.5 min-w-0">
+            <span className="text-white text-sm">Отвечает сам</span>
+            <span className="text-white/40 text-xs">Житель сам отвечает на посты «Поговорить с НПС» (ИИ)</span>
+          </span>
         </label>
 
         {/* Class */}

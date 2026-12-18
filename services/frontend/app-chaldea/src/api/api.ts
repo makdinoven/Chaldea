@@ -1,4 +1,5 @@
 import axios from "axios";
+import type { AiReplyMark } from "../types/npcAi";
 
 export const BASE_URL = import.meta.env.VITE_BASE_URL || "";
 
@@ -27,6 +28,8 @@ export interface LatestRoleplayPost {
   liked_by: number[];
   location_id: number;
   location_name: string;
+  /** FEAT-246: set when the post is an NPC's AI-written reply (marked «Сгенерировано ИИ»). */
+  ai_reply?: AiReplyMark | null;
 }
 
 /** Fetch the latest roleplay posts across all locations (newest first). */

@@ -56,6 +56,9 @@ import { apiErrorMessage } from '../../../api/errors';
 import { SEA_MOVED_EVENTS, fetchDeck, onSeaNotice } from '../../../api/sea';
 import ShipDeckHeader from './ShipDeckHeader';
 import DockedShips from './DockedShips';
+import NpcProfileModal from './NpcProfileModal';
+import { fetchLastPostId, onNpcAiReply } from '../../../api/npcAi';
+import type { NpcPurposeIn } from '../../../types/npcAi';
 
 /** FEAT-198/203: the law outcome of an entry (move_and_post / quick_move PostResponse). */
 interface LawArrivalResponse {
@@ -68,6 +71,21 @@ const LAW_SLIPPED_TOAST = 'Вы проскользнули мимо стражи
 /** FEAT-204: how often the «НПС» list is re-read so patrolling guards come and go without a reload. */
 const NPC_POLL_INTERVAL_MS = 60_000;
 const NPC_POLL_ERROR_TOAST = 'Не удалось обновить список НПС';
+
+/** FEAT-246: the feed checks for new posts (AI replies included) this often while the tab is visible. */
+const FEED_POLL_INTERVAL_MS = 20_000;
+const FEED_POLL_ERROR_TOAST = 'Не удалось проверить новые посты';
+/** FEAT-246: «… обдумывает ответ…» disappears silently after this (failures are invisible by design). */
+const AI_REPLY_WAIT_MS = 90_000;
+
+/** FEAT-246: an addressed NPC whose AI reply is awaited after the player's post. */
+interface AwaitedReply {
+  npcId: number;
+  /** Newest post id when the wait started — the reply is a newer post by this NPC. */
+  afterPostId: number;
+  /** Distinguishes waits for the same NPC (its timeout must not drop a newer one). */
+  token: number;
+}
 
 /** FEAT-213: a port ↔ deck passage is walked by a post only — the move choice names the direction. */
 const PASSAGE_MOVE_LABELS: Record<string, string> = {
@@ -290,6 +308,105 @@ const LocationPage = () => {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [locationId]);
+
+  // --- FEAT-246: live feed — AI replies (and ordinary posts) without a reload ---
+  // The author is pushed over WS (`npc_ai_reply`); everyone on the page polls the cheap
+  // `posts/last-id` and re-reads the details only when it changed. A re-read keeps the
+  // page (no spinner) and never touches the composer, so a draft being typed survives.
+  const newestPostIdRef = useRef<number | null>(null);
+  newestPostIdRef.current =
+    location && String(location.id) === String(locationId) && location.posts.length > 0
+      ? Math.max(...location.posts.map((p) => p.post_id))
+      : location && String(location.id) === String(locationId)
+        ? 0
+        : null;
+
+  useEffect(
+    () =>
+      onNpcAiReply((data) => {
+        if (typeof data.location_id === 'number' && String(data.location_id) === String(locationId)) {
+          void fetchLocationData();
+        }
+      }),
+    [fetchLocationData, locationId],
+  );
+
+  useEffect(() => {
+    if (!locationId) return;
+    let cancelled = false;
+    let errorShown = false;
+    const pollFeed = async () => {
+      if (document.visibilityState !== 'visible') return;
+      const known = newestPostIdRef.current;
+      if (known === null) return; // details not loaded yet — nothing to compare with
+      try {
+        const lastId = await fetchLastPostId(locationId);
+        if (cancelled) return;
+        errorShown = false;
+        if ((lastId ?? 0) !== known) void fetchLocationData();
+      } catch {
+        if (cancelled || errorShown) return;
+        errorShown = true;
+        toast.error(FEED_POLL_ERROR_TOAST);
+      }
+    };
+    const timer = window.setInterval(pollFeed, FEED_POLL_INTERVAL_MS);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void pollFeed();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [locationId, fetchLocationData]);
+
+  // «{Имя} обдумывает ответ…» after the player's post to NPCs that answer by themselves.
+  const [awaitedReplies, setAwaitedReplies] = useState<AwaitedReply[]>([]);
+  const awaitTokenRef = useRef(0);
+  const awaitTimersRef = useRef<number[]>([]);
+  const handleAwaitNpcReplies = useCallback((npcIds: number[]) => {
+    const afterPostId = newestPostIdRef.current ?? 0;
+    const added = npcIds.map((npcId) => {
+      awaitTokenRef.current += 1;
+      return { npcId, afterPostId, token: awaitTokenRef.current };
+    });
+    setAwaitedReplies((prev) => [...prev.filter((w) => !npcIds.includes(w.npcId)), ...added]);
+    const tokens = added.map((w) => w.token);
+    const timer = window.setTimeout(() => {
+      setAwaitedReplies((prev) => prev.filter((w) => !tokens.includes(w.token)));
+    }, AI_REPLY_WAIT_MS);
+    awaitTimersRef.current.push(timer);
+  }, []);
+  // A new location (or leaving the page) forgets the waits.
+  useEffect(() => {
+    setAwaitedReplies([]);
+    return () => {
+      awaitTimersRef.current.forEach((t) => window.clearTimeout(t));
+      awaitTimersRef.current = [];
+    };
+  }, [locationId]);
+  // The reply arrived — a newer post by that NPC.
+  useEffect(() => {
+    if (!location || awaitedReplies.length === 0) return;
+    setAwaitedReplies((prev) => {
+      const next = prev.filter(
+        (w) => !location.posts.some((p) => p.character_id === w.npcId && p.post_id > w.afterPostId),
+      );
+      return next.length === prev.length ? prev : next;
+    });
+  }, [location, awaitedReplies.length]);
+
+  /** FEAT-246: the NPC window opened from a button under an AI reply. */
+  const [npcAction, setNpcAction] = useState<{ npcId: number; action: string } | null>(null);
+  const openNpcAction = useCallback((npcId: number, action: string) => setNpcAction({ npcId, action }), []);
+  const closeNpcAction = useCallback(() => setNpcAction(null), []);
+  /** NPC names of this location — «Имя — Торговля» in a post's «Диалог с НПС» chip. */
+  const npcNames = useMemo(
+    () => Object.fromEntries((location?.npcs ?? []).map((n) => [n.id, n.name])) as Record<number, string>,
+    [location?.npcs],
+  );
 
   // --- Squads on this location (FEAT-153 §3.5) ---
   // Lifted out of the deleted PartiesOnLocation so the players↔squads join
@@ -763,6 +880,7 @@ const LocationPage = () => {
       gates: { action_type: string; targets: number[] }[] = [],
       questObjectiveIds: number[] = [],
       skillUses: PostSkillUse[] = [],
+      npcPurposes: NpcPurposeIn[] = [],
     ) => {
       try {
         const { data } = await axios.post<LawArrivalResponse>(
@@ -774,6 +892,8 @@ const LocationPage = () => {
             gates,
             quest_objective_ids: questObjectiveIds,
             skill_uses: skillUses,
+            // FEAT-246: «Цель обращения» per addressed NPC
+            npc_purposes: npcPurposes,
           },
         );
         // FEAT-198: the guards met the character on arrival — the refreshed
@@ -1421,6 +1541,7 @@ const LocationPage = () => {
                   currentEnergy={skillOptions?.current_energy ?? null}
                   skillOptionsError={skillOptionsError}
                   onRetrySkillOptions={refetchSkillOptions}
+                  onAwaitNpcReplies={handleAwaitNpcReplies}
                   disabled={
                     (actionsLocked && !jailPostingAllowed) ||
                     (!isCharacterHere && !isNeighborLocation && !userIsStaff)
@@ -1431,6 +1552,20 @@ const LocationPage = () => {
                 />
               )
             )
+          )}
+
+          {/* FEAT-246: the addressed NPCs that answer by themselves are «thinking». */}
+          {awaitedReplies.length > 0 && (
+            <div className="flex flex-col gap-1 px-1" aria-live="polite">
+              {awaitedReplies.map((w) => {
+                const name = location.npcs?.find((n) => n.id === w.npcId)?.name ?? 'Житель';
+                return (
+                  <span key={w.token} className="text-white/50 text-xs italic animate-pulse break-words">
+                    {name} обдумывает ответ…
+                  </span>
+                );
+              })}
+            </div>
           )}
 
           {/* Posts feed */}
@@ -1462,6 +1597,8 @@ const LocationPage = () => {
                   currentUserRole={userRole}
                   onEdit={setEditingPost}
                   onShowHistory={(p) => setHistoryPostId(p.post_id)}
+                  npcNames={npcNames}
+                  onOpenNpcAction={openNpcAction}
                 />
               ))}
             </div>
@@ -1498,6 +1635,17 @@ const LocationPage = () => {
           questOptions={editQuestOwn ? editQuestOptions : undefined}
           questOptionsError={editQuestOptionsError}
           onRetryQuestOptions={refetchEditQuestOptions}
+        />
+      )}
+
+      {/* FEAT-246: the NPC window opened from a button under an AI reply. */}
+      {npcAction !== null && (
+        <NpcProfileModal
+          key={`${npcAction.npcId}-${npcAction.action}`}
+          npcId={npcAction.npcId}
+          onClose={closeNpcAction}
+          isCharacterHere={isCharacterHere}
+          initialAction={npcAction.action}
         />
       )}
 

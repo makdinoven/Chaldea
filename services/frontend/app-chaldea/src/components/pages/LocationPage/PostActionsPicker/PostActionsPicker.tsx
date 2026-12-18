@@ -30,6 +30,17 @@ import {
   questIntentUnmet,
 } from './questChips';
 import { skillChipLabel, skillCostText, skillEffectHint, targetsForSkill } from './skillChips';
+import type { NpcCapabilitiesResponse } from '../../../../types/npcAi';
+import { NPC_PURPOSE_CHAT } from '../../../../types/npcAi';
+
+/** FEAT-246: the capabilities of one addressed NPC, as the composer loaded them. */
+export type NpcPurposeState =
+  | { status: 'loading' }
+  | { status: 'ok'; caps: NpcCapabilitiesResponse }
+  | { status: 'error'; error: string };
+
+/** FEAT-246: the gate whose targets get a «Цель обращения» select. */
+const NPC_DIALOGUE_GATE = 'npc_dialogue';
 
 /** A gate the edited post already owns (or has requested) — shown, never removable. */
 export interface LockedGate {
@@ -78,6 +89,15 @@ export interface PostActionsPickerProps {
   skillSumHint?: string | null;
   /** FEAT-238, edit mode: skills used at publication — read-only chips. */
   lockedSkillMarks?: SkillMark[];
+  /**
+   * FEAT-246, create mode only: capabilities of each selected «Диалог с НПС» target.
+   * Omitted → no «Цель обращения» select (edit mode: the purpose cannot change after publication).
+   */
+  npcPurposeStates?: Record<number, NpcPurposeState>;
+  /** FEAT-246: the chosen purpose per NPC id (absent = «Просто поговорить»). */
+  npcPurposes?: Record<number, string>;
+  onSetNpcPurpose?: (npcId: number, purpose: string) => void;
+  onRetryNpcPurpose?: (npcId: number) => void;
   /** Total minimum the server will demand — shown in the summary line. */
   requiredSymbols: number;
   /** Blocks every toggle (e.g. while saving). */
@@ -135,6 +155,10 @@ const PostActionsPicker = ({
   onRetrySkillOptions,
   skillSumHint = null,
   lockedSkillMarks = [],
+  npcPurposeStates,
+  npcPurposes = {},
+  onSetNpcPurpose,
+  onRetryNpcPurpose,
   requiredSymbols,
   disabled = false,
   panelNote,
@@ -184,6 +208,78 @@ const PostActionsPicker = ({
   const targetName = (at: string, id: number) => {
     if (TARGETLESS_GATES.has(at)) return TARGETLESS_CHIP_LABEL[at] ?? gateLabel(at);
     return gateOptions[at]?.find((o) => o.id === id)?.name ?? `#${id}`;
+  };
+
+  /** FEAT-246: «Торговля» etc. for a selected NPC target; null for «Просто поговорить» / unknown. */
+  const purposeLabel = (npcId: number): string | null => {
+    const key = npcPurposes[npcId];
+    const state = npcPurposeStates?.[npcId];
+    if (!key || key === NPC_PURPOSE_CHAT || state?.status !== 'ok') return null;
+    return state.caps.purposes.find((p) => p.key === key)?.label ?? null;
+  };
+
+  /** FEAT-246: «Цель обращения» select (+ «отвечает сам») under each selected NPC target. */
+  const renderNpcPurposes = (selectedIds: number[]) => {
+    if (!npcPurposeStates || selectedIds.length === 0) return null;
+    return (
+      <div className="flex flex-col gap-2 pt-1 min-w-0">
+        {selectedIds.map((npcId) => {
+          const name = targetName(NPC_DIALOGUE_GATE, npcId);
+          const state = npcPurposeStates[npcId];
+          const selectId = `post-npc-purpose-${npcId}`;
+          return (
+            <div key={npcId} className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-1.5 min-w-0">
+              <label htmlFor={selectId} className="text-[11px] text-white/60 break-words">
+                Цель обращения — {name}
+              </label>
+              {(!state || state.status === 'loading') && (
+                <span className="text-[11px] text-white/40">загружаем…</span>
+              )}
+              {state?.status === 'error' && (
+                <span className="flex flex-wrap items-center gap-2 text-[11px] text-site-red break-words">
+                  <span>Не удалось загрузить цели обращения: {state.error}</span>
+                  {onRetryNpcPurpose && (
+                    <button
+                      type="button"
+                      onClick={() => onRetryNpcPurpose(npcId)}
+                      className="text-site-blue hover:text-white transition-colors duration-200 ease-site underline underline-offset-2"
+                    >
+                      Повторить
+                    </button>
+                  )}
+                </span>
+              )}
+              {state?.status === 'ok' && (
+                <>
+                  <select
+                    id={selectId}
+                    value={npcPurposes[npcId] ?? NPC_PURPOSE_CHAT}
+                    disabled={disabled || state.caps.purposes.length <= 1}
+                    onChange={(e) => onSetNpcPurpose?.(npcId, e.target.value)}
+                    className="w-full sm:w-auto sm:min-w-[200px] bg-black/60 border border-white/20 text-white text-xs rounded-[10px] px-3 min-h-[32px] focus:border-gold focus:outline-none transition-colors duration-200 ease-site disabled:opacity-60"
+                  >
+                    {state.caps.purposes.length === 0 && <option value={NPC_PURPOSE_CHAT}>Просто поговорить</option>}
+                    {state.caps.purposes.map((p) => (
+                      <option key={p.key} value={p.key}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                  {state.caps.ai_replies && (
+                    <span
+                      className="text-[10.5px] text-site-blue/80 break-words"
+                      title="Житель ответит на пост сам, своими словами (ответ сгенерирован ИИ)"
+                    >
+                      ✦ отвечает сам
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
   };
 
   const selectedGateChips = (pickableTypes ?? GATE_ORDER).flatMap((at) =>
@@ -289,9 +385,11 @@ const PostActionsPicker = ({
         })}
         {selectedGateChips.map(({ at, id }) => {
           const name = targetName(at, id);
+          const purpose = at === NPC_DIALOGUE_GATE ? purposeLabel(id) : null;
           return (
             <span key={`g-${at}-${id}`} className={`${CHIP_BASE} pr-0.5 ${gateStyle(at).activeCls}`}>
               {gateStyle(at).icon} {name}
+              {purpose && <span className="opacity-75">· {purpose}</span>}
               {removeBtn(`${gateLabel(at)} — ${name}`, () => onToggleGate(at, id))}
             </span>
           );
@@ -566,6 +664,7 @@ const PostActionsPicker = ({
                             <span className="text-white/40 text-[11px]">Ничего не найдено</span>
                           )}
                         </div>
+                        {at === NPC_DIALOGUE_GATE && renderNpcPurposes(sel)}
                         {sel.length > 0 && selectedGateNote && (
                           <span className="text-gold/70 text-[10.5px] break-words">{selectedGateNote}</span>
                         )}

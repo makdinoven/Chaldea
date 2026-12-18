@@ -121,7 +121,7 @@ const ReputationRolesTab = ({ canEdit }: ReputationRolesTabProps) => {
       )}
       <p className="text-white/50 text-sm">
         Сколько репутации получает каждый победитель за убийство мирного НПС этой роли в регионе НПС (отрицательное —
-        потеря; у разбойников может быть положительным). У конкретного НПС вес можно переопределить в его карточке.
+        потеря; у преступников может быть положительным). У конкретного НПС вес можно переопределить в его карточке.
       </p>
 
       <section className="bg-site-bg rounded-card border border-white/[0.07] p-3 sm:p-4 flex flex-col divide-y divide-white/[0.06] min-w-0">

@@ -138,6 +138,8 @@ const RoleplayPostCard = ({ post, onOpen }: CardProps) => {
             <path d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z" />
           </svg>
           <span>{post.likes_count}</span>
+          {/* FEAT-246: an NPC's AI-written reply is marked everywhere it is shown. */}
+          {post.ai_reply && <span className="ml-auto italic truncate">Сгенерировано ИИ</span>}
         </div>
       </div>
     </button>

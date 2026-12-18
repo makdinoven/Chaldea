@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { BASE_URL } from '../../../api/api';
@@ -18,7 +18,10 @@ import CaptainModal from './CaptainModal/CaptainModal';
 import CustomsOfficerModal from './CustomsOfficerModal/CustomsOfficerModal';
 import ShipyardModal from './ShipyardModal/ShipyardModal';
 import QuartermasterModal from './QuartermasterModal/QuartermasterModal';
-import { QM_SILENT_TEXT, probeQuartermaster, type QuartermasterProbeState } from '../../../api/factions';
+import { QM_SILENT_TEXT } from '../../../api/factions';
+import { clearNpcCapabilitiesCache, getNpcCapabilitiesCached } from '../../../api/npcAi';
+import { apiErrorMessage } from '../../../api/errors';
+import type { NpcCapabilitiesResponse } from '../../../types/npcAi';
 import TeleportMenu from './TeleportMenu';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 
@@ -40,16 +43,19 @@ interface NpcProfileModalProps {
   npcId: number;
   onClose: () => void;
   isCharacterHere?: boolean;
+  /**
+   * FEAT-246: open this action's window right away (a button under an AI reply).
+   * Keys are the purpose keys of section 3.3 (`trade`, `quests`, `bank`…). Closing a
+   * window opened this way closes the whole modal; `teleport` just shows the profile.
+   */
+  initialAction?: string | null;
 }
 
-const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfileModalProps) => {
+const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false, initialAction = null }: NpcProfileModalProps) => {
   const [npc, setNpc] = useState<NpcDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [hasDialogue, setHasDialogue] = useState(false);
   const [dialogueOpen, setDialogueOpen] = useState(false);
-  const [hasShop, setHasShop] = useState(false);
   const [shopOpen, setShopOpen] = useState(false);
-  const [hasQuests, setHasQuests] = useState(false);
   const [questsOpen, setQuestsOpen] = useState(false);
   const [auctionOpen, setAuctionOpen] = useState(false);
   const [bankOpen, setBankOpen] = useState(false);
@@ -62,8 +68,13 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
   const [customsOpen, setCustomsOpen] = useState(false);
   /** FEAT-217: «Владелец порта» — the shipyard (buy / repair / restore own ships). */
   const [shipyardOpen, setShipyardOpen] = useState(false);
-  /** FEAT-206: faction quartermaster binding as seen by this character (none / silent / open). */
-  const [qmState, setQmState] = useState<QuartermasterProbeState>('none');
+  /**
+   * FEAT-246: what this NPC offers this character — the single source of the buttons below
+   * (dialogue, shop, quests, role windows, quartermaster). `null` while loading / failed.
+   */
+  const [caps, setCaps] = useState<NpcCapabilitiesResponse | null>(null);
+  const [capsError, setCapsError] = useState<string | null>(null);
+  const [capsAttempt, setCapsAttempt] = useState(0);
   const [qmOpen, setQmOpen] = useState(false);
   const [qmSilentShown, setQmSilentShown] = useState(false);
   /** The teleport dialog sits on top of this one and owns Escape while open. */
@@ -92,76 +103,70 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
     fetchNpc();
   }, [npcId, onClose]);
 
-  // Check if NPC has a dialogue tree
-  useEffect(() => {
-    const checkDialogue = async () => {
-      try {
-        await axios.get(`${BASE_URL}/locations/npcs/${npcId}/dialogue`);
-        setHasDialogue(true);
-      } catch {
-        setHasDialogue(false);
-      }
-    };
-    checkDialogue();
-  }, [npcId]);
-
-  // Check if NPC has a shop
-  useEffect(() => {
-    const checkShop = async () => {
-      try {
-        const res = await axios.get(`${BASE_URL}/locations/npcs/${npcId}/shop`);
-        setHasShop(Array.isArray(res.data) && res.data.length > 0);
-      } catch {
-        setHasShop(false);
-      }
-    };
-    checkShop();
-  }, [npcId]);
-
-  // Check if NPC has quests (available OR dialogue-only)
-  useEffect(() => {
-    const checkQuests = async () => {
-      try {
-        const [questsRes, dqRes, turnInsRes] = await Promise.allSettled([
-          characterId
-            ? axios.get(`${BASE_URL}/locations/npcs/${npcId}/quests`, { params: { character_id: characterId } })
-            : Promise.resolve({ data: [] }),
-          axios.get<number[]>(`${BASE_URL}/locations/npcs/${npcId}/dialogue-quest-ids`),
-          // FEAT-219: an NPC that only takes quests back still needs the «Задания» button
-          characterId
-            ? axios.get(`${BASE_URL}/locations/npcs/${npcId}/turn-ins`, { params: { character_id: characterId } })
-            : Promise.resolve({ data: [] }),
-        ]);
-        const hasAvailable = questsRes.status === 'fulfilled' && Array.isArray(questsRes.value.data) && questsRes.value.data.length > 0;
-        const hasDialogueQuests = dqRes.status === 'fulfilled' && Array.isArray(dqRes.value.data) && dqRes.value.data.length > 0;
-        const hasTurnIns = turnInsRes.status === 'fulfilled' && Array.isArray(turnInsRes.value.data) && turnInsRes.value.data.length > 0;
-        setHasQuests(hasAvailable || hasDialogueQuests || hasTurnIns);
-      } catch {
-        setHasQuests(false);
-      }
-    };
-    checkQuests();
-  }, [npcId, characterId]);
-
-  // FEAT-206: is this NPC a faction quartermaster for this character? (secret factions answer «silent» or «none»)
+  // FEAT-246: one capabilities request replaces the old dialogue / shop / quests / turn-ins /
+  // quartermaster probes. Asked fresh on every open (quests and the quartermaster change),
+  // the shared page cache is refreshed for the composer along the way.
   useEffect(() => {
     if (!characterId) {
-      setQmState('none');
+      setCaps(null);
+      setCapsError(null);
       return;
     }
     let alive = true;
-    probeQuartermaster(npcId, characterId)
-      .then((state) => {
-        if (alive) setQmState(state);
+    setCapsError(null);
+    clearNpcCapabilitiesCache(npcId);
+    getNpcCapabilitiesCached(npcId, characterId)
+      .then((data) => {
+        if (alive) setCaps(data);
       })
-      .catch(() => {
-        // No quartermaster button when the check fails — same as the other capability checks above.
-        if (alive) setQmState('none');
+      .catch((err: unknown) => {
+        if (!alive) return;
+        setCaps(null);
+        setCapsError(apiErrorMessage(err, 'Не удалось узнать, что предлагает житель'));
       });
     return () => {
       alive = false;
     };
-  }, [npcId, characterId]);
+  }, [npcId, characterId, capsAttempt]);
+
+  const offers = (key: string): boolean => caps?.purposes.some((p) => p.key === key) ?? false;
+  const hasDialogue = caps?.has_dialogue ?? false;
+  const hasShop = offers('trade');
+  const hasQuests = offers('quests');
+  /** FEAT-206: faction quartermaster binding as seen by this character (none / silent / open). */
+  const qmState: 'none' | 'silent' | 'open' = caps?.quartermaster_state ?? 'none';
+
+  // FEAT-246: a window opened straight from a button under an AI reply closes back to the feed.
+  const directRef = useRef(false);
+  const initialAppliedRef = useRef(false);
+  useEffect(() => {
+    if (!npc || !initialAction || initialAppliedRef.current) return;
+    initialAppliedRef.current = true;
+    const openers: Record<string, Dispatch<SetStateAction<boolean>>> = {
+      chat: setDialogueOpen,
+      quests: setQuestsOpen,
+      trade: setShopOpen,
+      auction: setAuctionOpen,
+      bank: setBankOpen,
+      mint: setMintOpen,
+      fence: setFenceOpen,
+      guild: setGuildOpen,
+      caravan: setCaravaneerOpen,
+      captain: setCaptainOpen,
+      customs: setCustomsOpen,
+      shipyard: setShipyardOpen,
+      quartermaster: setQmOpen,
+    };
+    const open = openers[initialAction];
+    if (!open) return; // `teleport` / unknown → the profile with its buttons
+    directRef.current = true;
+    open(true);
+  }, [npc, initialAction]);
+
+  const closeSub = (setter: Dispatch<SetStateAction<boolean>>) => () => {
+    setter(false);
+    if (directRef.current) onClose();
+  };
 
   const roleLabel = npc?.npc_role ? (NPC_ROLE_LABELS[npc.npc_role] || npc.npc_role) : null;
 
@@ -171,7 +176,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setBankOpen(false)}
+        onClose={closeSub(setBankOpen)}
       />
     );
   }
@@ -182,7 +187,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setMintOpen(false)}
+        onClose={closeSub(setMintOpen)}
       />
     );
   }
@@ -193,7 +198,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setFenceOpen(false)}
+        onClose={closeSub(setFenceOpen)}
       />
     );
   }
@@ -204,7 +209,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setGuildOpen(false)}
+        onClose={closeSub(setGuildOpen)}
       />
     );
   }
@@ -215,7 +220,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setCaravaneerOpen(false)}
+        onClose={closeSub(setCaravaneerOpen)}
       />
     );
   }
@@ -226,7 +231,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setCaptainOpen(false)}
+        onClose={closeSub(setCaptainOpen)}
       />
     );
   }
@@ -237,7 +242,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setCustomsOpen(false)}
+        onClose={closeSub(setCustomsOpen)}
       />
     );
   }
@@ -248,7 +253,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setShipyardOpen(false)}
+        onClose={closeSub(setShipyardOpen)}
       />
     );
   }
@@ -259,7 +264,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setQmOpen(false)}
+        onClose={closeSub(setQmOpen)}
       />
     );
   }
@@ -270,7 +275,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setAuctionOpen(false)}
+        onClose={closeSub(setAuctionOpen)}
       />
     );
   }
@@ -281,7 +286,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setQuestsOpen(false)}
+        onClose={closeSub(setQuestsOpen)}
       />
     );
   }
@@ -292,7 +297,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setShopOpen(false)}
+        onClose={closeSub(setShopOpen)}
       />
     );
   }
@@ -303,7 +308,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
         npcId={npc.id}
         npcName={npc.name}
         npcAvatar={npc.avatar}
-        onClose={() => setDialogueOpen(false)}
+        onClose={closeSub(setDialogueOpen)}
         // FEAT-218: the dialogue action «Открыть магазин» swaps the dialogue for this NPC's shop
         onOpenShop={() => {
           setDialogueOpen(false);
@@ -391,6 +396,20 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
             </div>
           )}
 
+          {/* FEAT-246: the capabilities request failed — the action buttons are unknown */}
+          {capsError && isCharacterHere && (
+            <div className="w-full flex flex-col sm:flex-row items-center justify-center gap-2 text-center text-sm text-site-red">
+              <span>{capsError}</span>
+              <button
+                type="button"
+                onClick={() => setCapsAttempt((n) => n + 1)}
+                className="site-link text-xs min-h-[32px]"
+              >
+                Повторить
+              </button>
+            </div>
+          )}
+
           {/* Talk button */}
           {hasDialogue && isCharacterHere && (
             <button
@@ -432,7 +451,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Auction button */}
-          {npc.npc_role === 'auctioneer' && isCharacterHere && (
+          {offers('auction') && isCharacterHere && (
             <button
               onClick={() => setAuctionOpen(true)}
               className="
@@ -452,7 +471,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Bank button — banker NPCs, character in the same location (FEAT-184) */}
-          {npc.npc_role === 'banker' && isCharacterHere && characterId && (
+          {offers('bank') && isCharacterHere && characterId && (
             <button
               onClick={() => setBankOpen(true)}
               className="
@@ -472,7 +491,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Mint button — minter NPCs (capital only, checked by the server), character in the same location (FEAT-191) */}
-          {npc.npc_role === 'minter' && isCharacterHere && characterId && (
+          {offers('mint') && isCharacterHere && characterId && (
             <button
               onClick={() => setMintOpen(true)}
               className="
@@ -493,7 +512,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Fence button — «Скупщик» NPCs buy stolen bales, character in the same location (FEAT-211) */}
-          {npc.npc_role === 'fence' && isCharacterHere && characterId && (
+          {offers('fence') && isCharacterHere && characterId && (
             <button
               onClick={() => setFenceOpen(true)}
               className="
@@ -513,7 +532,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Guild button — «Гильдия торговцев» NPCs, character in the same location (FEAT-193) */}
-          {npc.npc_role === 'guild' && isCharacterHere && characterId && (
+          {offers('guild') && isCharacterHere && characterId && (
             <button
               onClick={() => setGuildOpen(true)}
               className="
@@ -533,7 +552,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Caravans button — «Караванщик» NPCs hire caravan escorts, character in the same location (FEAT-212) */}
-          {npc.npc_role === 'caravaneer' && isCharacterHere && characterId && (
+          {offers('caravan') && isCharacterHere && characterId && (
             <button
               onClick={() => setCaravaneerOpen(true)}
               className="
@@ -553,7 +572,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Ship button — a «Капитан» NPC sells passage on his ship, in the port or on the deck (FEAT-213) */}
-          {npc.npc_role === 'captain' && isCharacterHere && characterId && (
+          {offers('captain') && isCharacterHere && characterId && (
             <button
               onClick={() => setCaptainOpen(true)}
               className="
@@ -571,7 +590,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Customs button — a «Таможенник» NPC at a customs post takes on customs officers (FEAT-216) */}
-          {npc.npc_role === 'customs' && isCharacterHere && characterId && (
+          {offers('customs') && isCharacterHere && characterId && (
             <button
               onClick={() => setCustomsOpen(true)}
               className="
@@ -589,7 +608,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Shipyard button — a «Владелец порта» NPC sells, repairs and restores own ships (FEAT-217) */}
-          {npc.npc_role === 'port_owner' && isCharacterHere && characterId && (
+          {offers('shipyard') && isCharacterHere && characterId && (
             <button
               onClick={() => setShipyardOpen(true)}
               className="
@@ -632,7 +651,7 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false }: NpcProfile
           )}
 
           {/* Teleport button — only for teleport_master NPCs and present characters */}
-          {npc.npc_role === 'teleport_master' && isCharacterHere && (
+          {offers('teleport') && isCharacterHere && (
             <TeleportMenu npcId={npc.id} npcName={npc.name} onOpenChange={setTeleportOpen} />
           )}
 

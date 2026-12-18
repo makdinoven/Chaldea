@@ -12,6 +12,7 @@ import NpcShopEditor from './NpcShopEditor';
 import TeleportLinksPanel from './TeleportLinksPanel';
 import GuardPatrolPanel from './GuardPatrolPanel';
 import FenceSettingsPanel from './FenceSettingsPanel';
+import NpcAiMemoryPanel from './NpcAiMemoryPanel';
 import { NPC_TAB_LABELS, type NpcTabKey } from './npcTabKeys';
 import type { NpcListItem } from './NpcRow';
 
@@ -95,6 +96,8 @@ const NpcExpandedPanel = ({
         return <GuardPatrolPanel npcId={npc.id} onDirtyChange={onDirtyChange} />;
       case 'fence':
         return <FenceSettingsPanel npcId={npc.id} onDirtyChange={onDirtyChange} />;
+      case 'ai_memory':
+        return <NpcAiMemoryPanel npcId={npc.id} onDirtyChange={onDirtyChange} />;
       default:
         return null;
     }

@@ -9,7 +9,7 @@ export const NPC_ROLES = [
   { value: 'alchemist', label: 'Алхимик' },
   { value: 'mercenary', label: 'Наёмник' },
   { value: 'priest', label: 'Жрец' },
-  { value: 'bandit', label: 'Разбойник' },
+  { value: 'bandit', label: 'Преступник' },
   { value: 'wanderer', label: 'Странник' },
   { value: 'healer', label: 'Целитель' },
   { value: 'bard', label: 'Бард' },
@@ -59,6 +59,15 @@ export const NPC_ROLE_ICONS: Record<string, string> = {
   customs: '🛃',
   port_owner: '⛵',
 };
+
+/** FEAT-246: «Отношение к романам» — goes into the AI reply context (tone only). '' = not set. */
+export const NPC_ROMANCE_OPTIONS = [
+  { value: '', label: 'Не указано' },
+  { value: 'open', label: 'Открыт' },
+  { value: 'shy', label: 'Застенчив' },
+  { value: 'closed', label: 'Закрыт' },
+  { value: 'taken', label: 'В браке / занят' },
+] as const;
 
 export const NPC_SEXES = [
   { value: 'male', label: 'Мужской' },

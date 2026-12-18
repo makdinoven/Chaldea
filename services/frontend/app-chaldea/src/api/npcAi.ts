@@ -1,0 +1,121 @@
+import axios from 'axios';
+import { BASE_URL } from './api';
+import type {
+  LastPostIdResponse,
+  NpcAiMemory,
+  NpcAiRepliesPage,
+  NpcAiRepliesQuery,
+  NpcAiReplyEventData,
+  NpcAiSettings,
+  NpcAiSettingsUpdate,
+  NpcCapabilitiesResponse,
+} from '../types/npcAi';
+
+/**
+ * FEAT-246 API (locations-service). Auth header comes from axiosSetup.
+ *
+ * Player: capabilities of an NPC for a character (the purpose select of the
+ * composer, the NPC window buttons) and the cheap «last post id» of a location
+ * (the feed poll). Admin: settings / spend, replies log, memories.
+ */
+const LOCATIONS = `${BASE_URL}/locations`;
+const ADMIN = `${LOCATIONS}/admin/npc-ai`;
+
+/* ── Player ── */
+
+/** What this NPC offers this character (read-only; `chat` first). */
+export const fetchNpcCapabilities = async (
+  npcId: number,
+  characterId: number,
+): Promise<NpcCapabilitiesResponse> =>
+  (
+    await axios.get<NpcCapabilitiesResponse>(`${LOCATIONS}/npcs/${npcId}/capabilities`, {
+      params: { character_id: characterId },
+    })
+  ).data;
+
+/**
+ * Page-lifetime cache per (npc, character), as section 3.4-C asks: the
+ * composer and the NPC window ask lazily and share one request. A failed
+ * request is dropped from the cache so «Повторить» really asks again.
+ */
+const capabilitiesCache = new Map<string, Promise<NpcCapabilitiesResponse>>();
+
+export const getNpcCapabilitiesCached = (
+  npcId: number,
+  characterId: number,
+): Promise<NpcCapabilitiesResponse> => {
+  const key = `${npcId}:${characterId}`;
+  const cached = capabilitiesCache.get(key);
+  if (cached) return cached;
+  const request = fetchNpcCapabilities(npcId, characterId).catch((err: unknown) => {
+    capabilitiesCache.delete(key);
+    throw err;
+  });
+  capabilitiesCache.set(key, request);
+  return request;
+};
+
+/** Forget cached capabilities (all, or one NPC) — e.g. after the location changed. */
+export const clearNpcCapabilitiesCache = (npcId?: number): void => {
+  if (npcId === undefined) {
+    capabilitiesCache.clear();
+    return;
+  }
+  for (const key of Array.from(capabilitiesCache.keys())) {
+    if (key.startsWith(`${npcId}:`)) capabilitiesCache.delete(key);
+  }
+};
+
+/** Id of the newest post on the location (`null` = no posts) — the feed poll compares it. */
+export const fetchLastPostId = async (locationId: number | string): Promise<number | null> => {
+  const { data } = await axios.get<LastPostIdResponse>(`${LOCATIONS}/${locationId}/posts/last-id`);
+  return typeof data?.last_post_id === 'number' ? data.last_post_id : null;
+};
+
+/* ── WS `npc_ai_reply` → the open location page ── */
+
+export const NPC_AI_REPLY_EVENT = 'chaldea:npc-ai-reply';
+
+/** Called by useWebSocket when an NPC answered one of the player's posts. */
+export const announceNpcAiReply = (data: NpcAiReplyEventData): void => {
+  window.dispatchEvent(new CustomEvent<NpcAiReplyEventData>(NPC_AI_REPLY_EVENT, { detail: data }));
+};
+
+/** Subscribes to NPC AI replies; returns the unsubscribe function. */
+export const onNpcAiReply = (handler: (data: NpcAiReplyEventData) => void): (() => void) => {
+  const listener = (e: Event) => handler((e as CustomEvent<NpcAiReplyEventData>).detail ?? {});
+  window.addEventListener(NPC_AI_REPLY_EVENT, listener);
+  return () => window.removeEventListener(NPC_AI_REPLY_EVENT, listener);
+};
+
+/* ── Admin ── */
+
+/** `npcs:read` — settings and this month's spend. */
+export const fetchNpcAiSettings = async (): Promise<NpcAiSettings> =>
+  (await axios.get<NpcAiSettings>(`${ADMIN}/settings`)).data;
+
+/** Admin only (strict) — master switch, monthly limit, model. */
+export const updateNpcAiSettings = async (body: NpcAiSettingsUpdate): Promise<NpcAiSettings> =>
+  (await axios.put<NpcAiSettings>(`${ADMIN}/settings`, body)).data;
+
+/** `npcs:read` — the replies log, newest first. */
+export const fetchNpcAiReplies = async (query: NpcAiRepliesQuery = {}): Promise<NpcAiRepliesPage> =>
+  (await axios.get<NpcAiRepliesPage>(`${ADMIN}/replies`, { params: query })).data;
+
+/** `npcs:read` — the NPC's memory notes, one per character. */
+export const fetchNpcAiMemories = async (npcId: number): Promise<NpcAiMemory[]> =>
+  (await axios.get<NpcAiMemory[]>(`${ADMIN}/memories`, { params: { npc_id: npcId } })).data;
+
+/** `npcs:update` — rewrite a note (≤ NPC_AI_MEMORY_MAX_CHARS). */
+export const updateNpcAiMemory = async (
+  npcId: number,
+  characterId: number,
+  note: string,
+): Promise<NpcAiMemory> =>
+  (await axios.put<NpcAiMemory>(`${ADMIN}/memories/${npcId}/${characterId}`, { note })).data;
+
+/** `npcs:update` — erase a note (idempotent). */
+export const deleteNpcAiMemory = async (npcId: number, characterId: number): Promise<void> => {
+  await axios.delete(`${ADMIN}/memories/${npcId}/${characterId}`);
+};

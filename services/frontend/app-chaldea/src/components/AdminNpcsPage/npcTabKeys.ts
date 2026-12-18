@@ -9,7 +9,8 @@ export type NpcTabKey =
   | 'shop'
   | 'teleports'
   | 'patrol'
-  | 'fence';
+  | 'fence'
+  | 'ai_memory';
 
 export const NPC_TAB_KEYS: readonly NpcTabKey[] = [
   'general',
@@ -21,6 +22,7 @@ export const NPC_TAB_KEYS: readonly NpcTabKey[] = [
   'teleports',
   'patrol',
   'fence',
+  'ai_memory',
 ];
 
 export const NPC_TAB_LABELS: Record<NpcTabKey, string> = {
@@ -33,6 +35,7 @@ export const NPC_TAB_LABELS: Record<NpcTabKey, string> = {
   teleports: 'Телепорты',
   patrol: 'Патруль',
   fence: 'Скупка',
+  ai_memory: 'Память ИИ',
 };
 
 const BASE_TABS: NpcTabKey[] = ['general', 'stats', 'equipment', 'dialogues', 'quests'];
@@ -51,5 +54,6 @@ export const isNpcTabKey = (value: string | null): value is NpcTabKey =>
 export const availableTabs = (role: string | null, isNew: boolean): NpcTabKey[] => {
   if (isNew) return ['general'];
   const roleTab = role ? ROLE_TABS[role] : undefined;
-  return roleTab ? [...BASE_TABS, roleTab] : BASE_TABS;
+  // FEAT-246: «Память ИИ» last, for every saved NPC (notes exist only where replies happened).
+  return roleTab ? [...BASE_TABS, roleTab, 'ai_memory'] : [...BASE_TABS, 'ai_memory'];
 };

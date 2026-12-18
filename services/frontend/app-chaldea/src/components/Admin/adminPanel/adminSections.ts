@@ -131,6 +131,12 @@ export const ADMIN_SECTIONS: AdminSection[] = [
     keywords: ['нпс', 'npc', 'непись', 'житель', 'торговец', 'стражник', 'диалог', 'квест', 'задание', 'размещение'],
   },
   {
+    id: 'npc-ai', label: 'ИИ-жители', route: '/admin/npc-ai', group: 'quests', icon: '🤖', module: 'npcs',
+    permission: 'npcs:read',
+    description: 'Ответы жителей нейросетью: выключатель, лимит расходов, журнал ответов',
+    keywords: ['ии', 'ai', 'нейросеть', 'житель', 'нпс', 'npc', 'ответ', 'лимит', 'расход', 'предохранитель', 'модель'],
+  },
+  {
     id: 'personal-quests', label: 'Персональные задания', route: '/admin/personal-quests', group: 'quests', icon: '✉️',
     module: 'quests', permission: 'quests:assign',
     description: 'Сюжетные задания от ГМа: создание, выдача персонажам, журнал выдач',

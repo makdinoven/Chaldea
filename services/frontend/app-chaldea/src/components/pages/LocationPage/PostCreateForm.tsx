@@ -13,7 +13,10 @@ import { NpcInLocation } from './types';
 import type { PostQuestOption, PostSkillOption, PostSkillTarget, PostSkillUse } from './types';
 import ConfirmDialog from './ConfirmDialog';
 import DraftsPanel from './DraftsPanel';
-import PostActionsPicker from './PostActionsPicker/PostActionsPicker';
+import PostActionsPicker, { type NpcPurposeState } from './PostActionsPicker/PostActionsPicker';
+import { getNpcCapabilitiesCached } from '../../../api/npcAi';
+import { apiErrorMessage } from '../../../api/errors';
+import { NPC_PURPOSE_CHAT, type NpcPurposeIn } from '../../../types/npcAi';
 import { questIntentBlocker, questIntentUnmet } from './PostActionsPicker/questChips';
 import { skillSumBlocker } from './PostActionsPicker/skillChips';
 import {
@@ -40,7 +43,13 @@ interface PostCreateFormProps {
     gates?: PostGate[],
     questObjectiveIds?: number[],
     skillUses?: PostSkillUse[],
+    npcPurposes?: NpcPurposeIn[],
   ) => Promise<void>;
+  /**
+   * FEAT-246: called after a successful post with the addressed NPCs that answer
+   * by themselves — the page shows «… обдумывает ответ…» until the reply arrives.
+   */
+  onAwaitNpcReplies?: (npcIds: number[]) => void;
   onSubmitAsNpc?: (npcId: number, content: string) => Promise<void>;
   disabled?: boolean;
   isStaff?: boolean;
@@ -89,6 +98,7 @@ const PostCreateForm = ({
   currentEnergy = null,
   skillOptionsError = null,
   onRetrySkillOptions,
+  onAwaitNpcReplies,
 }: PostCreateFormProps) => {
   const [content, setContent] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -102,6 +112,9 @@ const PostCreateForm = ({
   const [selectedQuestIds, setSelectedQuestIds] = useState<number[]>([]);
   // FEAT-238: skills used in this post (each once), with an optional peaceful target.
   const [selectedSkills, setSelectedSkills] = useState<PostSkillUse[]>([]);
+  // FEAT-246: purpose of each addressed NPC («Цель обращения») and what each NPC offers.
+  const [npcPurposes, setNpcPurposes] = useState<Record<number, string>>({});
+  const [npcPurposeStates, setNpcPurposeStates] = useState<Record<number, NpcPurposeState>>({});
   // FEAT-156: «Отмена» must not silently destroy a written post.
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   // FEAT-156 (T13): «Пост» / «Черновики» switch and the draft-related dialogs.
@@ -218,6 +231,77 @@ const PostCreateForm = ({
       return { ...prev, [actionType]: next };
     });
   };
+
+  // ── FEAT-246: «Цель обращения» for every selected «Диалог с НПС» target ──
+  const selectedDialogueNpcIds = useMemo(() => selectedGates.npc_dialogue ?? [], [selectedGates]);
+
+  const loadNpcPurposes = useCallback(
+    (npcId: number) => {
+      if (characterId === null) return;
+      setNpcPurposeStates((prev) => ({ ...prev, [npcId]: { status: 'loading' } }));
+      getNpcCapabilitiesCached(npcId, characterId)
+        .then((caps) => setNpcPurposeStates((prev) => ({ ...prev, [npcId]: { status: 'ok', caps } })))
+        .catch((err: unknown) =>
+          setNpcPurposeStates((prev) => ({
+            ...prev,
+            [npcId]: { status: 'error', error: apiErrorMessage(err, 'ошибка сервера') },
+          })),
+        );
+    },
+    [characterId],
+  );
+
+  // Lazy: an NPC's capabilities are asked for only once it is selected (cached per page).
+  useEffect(() => {
+    selectedDialogueNpcIds.forEach((npcId) => {
+      if (!npcPurposeStates[npcId]) loadNpcPurposes(npcId);
+    });
+  }, [selectedDialogueNpcIds, npcPurposeStates, loadNpcPurposes]);
+
+  // A removed target drops its purpose; a purpose the NPC no longer offers falls back to «Просто поговорить».
+  useEffect(() => {
+    setNpcPurposes((prev) => {
+      const next: Record<number, string> = {};
+      Object.entries(prev).forEach(([id, key]) => {
+        const npcId = Number(id);
+        if (!selectedDialogueNpcIds.includes(npcId)) return;
+        const state = npcPurposeStates[npcId];
+        if (state?.status === 'ok' && !state.caps.purposes.some((p) => p.key === key)) return;
+        next[npcId] = key;
+      });
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
+    });
+  }, [selectedDialogueNpcIds, npcPurposeStates]);
+
+  // Another character → other capabilities.
+  useEffect(() => {
+    setNpcPurposeStates({});
+    setNpcPurposes({});
+  }, [characterId]);
+
+  const setNpcPurpose = (npcId: number, purpose: string) =>
+    setNpcPurposes((prev) => ({ ...prev, [npcId]: purpose }));
+
+  /**
+   * Wire `npc_purposes`: an entry for every addressed NPC whose purpose was loaded
+   * and is either a real choice or matters to an NPC that answers by itself.
+   * «Просто поговорить» to an ordinary NPC is left out (no label on the chip).
+   */
+  const buildNpcPurposes = (): NpcPurposeIn[] =>
+    selectedDialogueNpcIds.flatMap((npcId) => {
+      const state = npcPurposeStates[npcId];
+      if (state?.status !== 'ok') return [];
+      const purpose = npcPurposes[npcId] ?? NPC_PURPOSE_CHAT;
+      if (purpose === NPC_PURPOSE_CHAT && !state.caps.ai_replies) return [];
+      return [{ npc_id: npcId, purpose }];
+    });
+
+  /** Addressed NPCs that will answer by themselves. */
+  const aiNpcIds = (): number[] =>
+    selectedDialogueNpcIds.filter((npcId) => {
+      const state = npcPurposeStates[npcId];
+      return state?.status === 'ok' && state.caps.ai_replies;
+    });
 
   // FEAT-237: drop selections whose objective is no longer offered (stage changed, expired, completed).
   useEffect(() => {
@@ -346,7 +430,15 @@ const PostCreateForm = ({
 
     setSubmitting(true);
     try {
-      await onSubmit(content, activeGates, selectedQuests.map((o) => o.objective_id), activeSkills);
+      const awaitIds = aiNpcIds();
+      await onSubmit(
+        content,
+        activeGates,
+        selectedQuests.map((o) => o.objective_id),
+        activeSkills,
+        buildNpcPurposes(),
+      );
+      if (awaitIds.length > 0) onAwaitNpcReplies?.(awaitIds);
       // Reset only after a genuine success — see the catch below.
       // The server archives the live draft inside `move_and_post`; `markSent`
       // only drops the local mirror and the pending autosave.
@@ -357,6 +449,7 @@ const PostCreateForm = ({
       setSelectedGates({});
       setSelectedQuestIds([]);
       setSelectedSkills([]);
+      setNpcPurposes({});
       setActiveTab('post');
     } catch {
       // The parent already showed the error toast. Keep the text and keep the
@@ -407,6 +500,7 @@ const PostCreateForm = ({
     setSelectedGates({});
     setSelectedQuestIds([]);
     setSelectedSkills([]);
+    setNpcPurposes({});
     setActiveTab('post');
     spellCheck.reset();
     // «Очистить поле» retires the text instead of destroying it (3.13): the
@@ -660,6 +754,10 @@ const PostCreateForm = ({
                 skillOptionsError={skillOptionsError}
                 onRetrySkillOptions={onRetrySkillOptions}
                 skillSumHint={skillSumHint}
+                npcPurposeStates={characterId !== null ? npcPurposeStates : undefined}
+                npcPurposes={npcPurposes}
+                onSetNpcPurpose={setNpcPurpose}
+                onRetryNpcPurpose={loadNpcPurposes}
                 requiredSymbols={requiredSymbols}
                 disabled={submitting}
               />

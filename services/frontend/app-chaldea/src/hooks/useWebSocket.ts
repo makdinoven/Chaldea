@@ -57,6 +57,7 @@ import { alertPlayer } from '../utils/alertPlayer';
 import { battlePath } from '../utils/battlePath';
 import { showBattleLinkToast } from '../utils/battleLinkToast';
 import { announceSeaNotice } from '../api/sea';
+import { announceNpcAiReply } from '../api/npcAi';
 import type { SeaNoticeData } from '../types/sea';
 
 /**
@@ -156,6 +157,9 @@ const bellLink = (type: string, data: BellEventData): string | undefined => {
       if (data.kind === 'discovered' && typeof data.location_id === 'number') return `/location/${data.location_id}`;
       return '/profile?tab=quests';
     // FEAT-231: staff alert «край: закрыто «…» / убит уникальный «…»» — that region's quest page
+    // FEAT-246: «Житель X отвечает вам в «…»» — the location with the reply
+    case 'npc_ai_reply':
+      return typeof data.location_id === 'number' ? `/location/${data.location_id}` : undefined;
     case 'world_admin_alert':
       return `/admin/region-quests?region=${typeof data.region_id === 'number' ? data.region_id : 'none'}`;
     default:
@@ -614,6 +618,8 @@ const useWebSocket = (): UseWebSocketReturn => {
               if (parsed.type === 'quest_update') {
                 window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail: data ?? {} }));
               }
+              // FEAT-246: an open location page re-reads its feed (the NPC's reply appears)
+              if (parsed.type === 'npc_ai_reply') announceNpcAiReply(data ?? {});
               if (LAW_LOCK_REFRESH_TYPES.has(parsed.type)) {
                 void dispatch(getMe());
               }
