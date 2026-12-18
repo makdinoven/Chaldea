@@ -319,10 +319,12 @@ def test_migration_054_is_followed_by_055_single_head():
             d = getattr(mod, "down_revision", None)
             downs.update(r for r in (d if isinstance(d, (tuple, list)) else (d,)) if r)
     # FEAT-216: 055_customs_smuggling follows 054; FEAT-217: 056_player_ships follows 055;
-    # FEAT-226: 057_guild_marks_daily_cap follows 056; FEAT-227: 058_unique_mobs follows 057; 059_mob_avatar_backfill follows 058 and is now the single head
+    # FEAT-226: 057_guild_marks_daily_cap follows 056; FEAT-227: 058_unique_mobs follows 057; 059_mob_avatar_backfill follows 058;
+    # FEAT-246: 060_npc_ai_fields follows 059 and is now the single head
     assert "054_sea_caravans" in downs
     assert "055_customs_smuggling" in downs
     assert "056_player_ships" in downs
     assert "057_guild_marks_daily_cap" in downs
     assert "058_unique_mobs" in downs
-    assert revs - downs == {"059_mob_avatar_backfill"}
+    assert "059_mob_avatar_backfill" in downs
+    assert revs - downs == {"060_npc_ai_fields"}
