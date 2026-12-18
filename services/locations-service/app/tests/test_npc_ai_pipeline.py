@@ -1089,3 +1089,25 @@ class TestOpenRouter:
         with pytest.raises(RuntimeError):
             npc_ai.get_openrouter_client()
         assert not npc_ai_state.openrouter_key_configured()
+
+
+
+@pytest.mark.parametrize("text,sex,bad", [
+    ("Энмаджи оглядывает гостью.", "female", False),   # prod 2026-12-18: female character, reply was wrongly rejected
+    ("Энмаджи оглядывает гостью.", "male", True),
+    ("Энмаджи оглядывает гостью.", None, True),
+    ("Слушай, парень, налей.", "male", False),
+    ("Слушай, парень, налей.", "female", True),
+    ("Слушай, красавица.", "genderless", True),
+])
+def test_gendered_address_follows_player_sex(text, sex, bad):
+    problem = prompts.validate(text + " " + "ж" * 90, sex)
+    assert ("обращение" in problem) is bad
+
+
+def test_player_sex_in_user_block():
+    from npc_ai_context import format_user
+    kw = dict(character_name="Клавдия", location_name="Таджон", npc_name="Энмаджи", purpose="chat", memory=None,
+              reputation={}, quests_block="", recent=[], source_text="— Привет.")
+    assert "Скиталец «Клавдия», женщина" in format_user(character_sex="female", **kw)
+    assert "Скиталец «Клавдия»\n" in format_user(character_sex=None, **kw)

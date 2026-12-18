@@ -48,7 +48,7 @@ LAW_TIMEOUT_S = 3.0
 SQL_NPC = text(
     "SELECT id, name, sex, age, npc_role, biography, personality, appearance, npc_status, unconscious_until, "
     "current_location_id, npc_ai_enabled, npc_romance FROM characters WHERE id = :id AND is_npc = 1")
-SQL_CHARACTER = text("SELECT id, name, age, user_id FROM characters WHERE id = :id")
+SQL_CHARACTER = text("SELECT id, name, age, sex, user_id FROM characters WHERE id = :id")
 SQL_LOCATION = text("SELECT id, name, description, region_id FROM Locations WHERE id = :id")
 SQL_NEIGHBORS = text(
     "SELECT l.name, l.description FROM LocationNeighbors n JOIN Locations l ON l.id = n.neighbor_id "
@@ -127,6 +127,7 @@ class NpcAiContext:
     user_text: str                   # the dynamic user message
     offerable: List[OfferableQuest] = field(default_factory=list)
     refused: bool = False            # the NPC's regional reputation gate refuses this character (§3.0-Q1)
+    character_sex: Optional[str] = None  # 'male' / 'female' from the card; anything else = unknown
 
     def quest_id_for(self, number: Optional[int]) -> Optional[int]:
         for q in self.offerable:
@@ -210,11 +211,17 @@ def format_reputation(rep: dict) -> str:
     return "<репутация>\n" + body + "\n</репутация>"
 
 
+PLAYER_SEX_LABELS = {"male": "мужчина", "female": "женщина"}
+
+
 def format_user(*, character_name: str, location_name: str, npc_name: str, purpose: str, memory: Optional[str],
-                reputation: dict, quests_block: str, recent: List[dict], source_text: str) -> str:
+                reputation: dict, quests_block: str, recent: List[dict], source_text: str,
+                character_sex: Optional[str] = None) -> str:
     recent_lines = [f"— {neutralize(p['author'] or 'кто-то')}: {neutralize(p['text'])}" for p in reversed(recent)]
     parts = [
-        f"<собеседник>\nСкиталец «{neutralize(character_name)}»\n</собеседник>",
+        f"<собеседник>\nСкиталец «{neutralize(character_name)}»"
+        + (f", {PLAYER_SEX_LABELS[character_sex]}" if character_sex in PLAYER_SEX_LABELS else "")
+        + "\n</собеседник>",
         f"<цель>\n{purpose_label(purpose)}. {purpose_hint(purpose)}\n</цель>",
         "<память>\n" + (neutralize(memory.strip()) if memory and memory.strip() else "вы раньше не говорили")
         + "\n</память>",
@@ -384,11 +391,13 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
         "loc": location_id, "src": int(source_post["id"]), "lim": RECENT_POSTS})).fetchall()
     recent = [{"author": r[2], "text": clip(post_plain_text(r[1]), RECENT_POST_MAX)} for r in recent_rows]
     character_name = character.get("name") or "скиталец"
+    character_sex = character.get("sex") if character.get("sex") in PLAYER_SEX_LABELS else None
     user_text = format_user(
+        character_sex=character_sex,
         character_name=character_name, location_name=location["name"], npc_name=npc["name"], purpose=purpose,
         memory=memory_row[0] if memory_row else None, reputation=reputation,
         quests_block=format_quests(offerable, active, done), recent=recent,
         source_text=clip(post_plain_text(source_post.get("content")), SOURCE_POST_MAX))
     return NpcAiContext(npc_id=npc_id, npc_name=npc["name"], location_id=location_id,
                         location_name=location["name"], character_name=character_name, purpose=purpose,
-                        static_text=static_text, user_text=user_text, offerable=offerable, refused=refused)
+                        character_sex=character_sex, static_text=static_text, user_text=user_text, offerable=offerable, refused=refused)

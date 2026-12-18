@@ -4,7 +4,7 @@
 
 | Field | Value |
 |-------|-------|
-| **Status** | IN_PROGRESS |
+| **Status** | DONE |
 | **Created** | 2026-12-18 |
 | **Author** | PM (Orchestrator) |
 | **Priority** | MEDIUM |
@@ -105,4 +105,5 @@ Live check (localhost, Chrome, own tab, closed afterwards):
 ---
 
 ## 7. Completion Summary (на русском)
-—
+
+На проде с 18.12 (6bd8edf + 997cdb5). В «ИИ-жителях» три модели: Haiku, Sonnet, DeepSeek V4.1 Flash (через OpenRouter, без провайдеров, обучающихся на данных; точная стоимость идёт в общий месячный лимит). Правила стиля и эталонные ответы жителей редактируются в админке, у каждого поля «Вернуть по умолчанию». Деплой синхронизирует оба ключа (ANTHROPIC_API_KEY, OPENROUTER_API_KEY) из GitHub-секретов. Проверка ответа ловит женские формы обращения («гостью», «странница»…). Первый CI упал на пропущенном тесте головы миграций (test_quest_shadow) — поправлено вторым коммитом.

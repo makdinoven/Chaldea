@@ -305,7 +305,7 @@ async def generate_reply(row_id: int, model: str, ctx: npc_ai_context.NpcAiConte
             raise _Fail("max_tokens")
         raw = _response_text(resp)
         body, number = prompts.split_quest_tag(raw)
-        problem = prompts.validate(body)
+        problem = prompts.validate(body, ctx.character_sex)
         if not problem:
             return body, number, retried
         if attempt == 1:
