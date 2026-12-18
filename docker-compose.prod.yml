@@ -181,6 +181,8 @@ services:
       QUEST_SWEEP_SECONDS: ${QUEST_SWEEP_SECONDS:-60}
       # FEAT-246: ИИ-ответы жителей. Необязательный: пусто = функция выключена (не `:?`).
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # FEAT-247: ключ OpenRouter для DeepSeek. Необязательный (не `:?`).
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
 
   battle-pass-service:
     <<: *restart

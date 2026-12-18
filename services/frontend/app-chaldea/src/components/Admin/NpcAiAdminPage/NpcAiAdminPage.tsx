@@ -4,14 +4,17 @@ import toast from 'react-hot-toast';
 import { apiErrorMessage } from '../../../api/errors';
 import { fetchNpcAiReplies, fetchNpcAiSettings, updateNpcAiSettings } from '../../../api/npcAi';
 import type { NpcAiRepliesPage, NpcAiReplyStatus, NpcAiSettings, NpcAiSettingsUpdate } from '../../../types/npcAi';
+import { NPC_AI_MODEL_LABELS, isOpenRouterModel } from '../../../types/npcAi';
 import { useAppSelector } from '../../../redux/store';
 import { selectRole } from '../../../redux/slices/userSlice';
 import { formatServerDateTime } from '../../../utils/serverDate';
 import AdminPagination from '../AdminPagination/AdminPagination';
+import NpcAiStyleSection from './NpcAiStyleSection';
 
 /*
   FEAT-246 — «ИИ-жители»: the master switch, the monthly spend fuse and the
-  model of AI replies, this month's spend, and the log of every reply attempt.
+  model of AI replies, this month's spend, the editable reply style (FEAT-247)
+  and the log of every reply attempt.
   Everyone with `npcs:read` sees it; only the admin role changes settings
   (the server enforces it too).
 */
@@ -167,6 +170,13 @@ const NpcAiAdminPage = () => {
   const spent = toNumber(settings?.spent_usd);
   const limit = toNumber(settings?.monthly_limit_usd);
   const spentPct = limit > 0 ? Math.min(100, (spent / limit) * 100) : spent > 0 ? 100 : 0;
+  // FEAT-247: the key of the model selected in the form (an older backend has no `keys` → the saved model's flag).
+  const selectedOpenRouter = isOpenRouterModel(model);
+  const selectedKeyMissing = settings
+    ? settings.keys
+      ? !(selectedOpenRouter ? settings.keys.openrouter : settings.keys.anthropic)
+      : !settings.api_key_configured
+    : false;
 
   return (
     <div className="w-full max-w-[1100px] mx-auto flex flex-col gap-6 min-w-0">
@@ -192,10 +202,11 @@ const NpcAiAdminPage = () => {
 
         {settings && (
           <>
-            {!settings.api_key_configured && (
+            {selectedKeyMissing && (
               <div className="rounded-card border border-site-red/40 bg-site-red/10 px-4 py-3 text-sm text-white/85">
-                <span className="text-site-red font-medium">Ключ не задан.</span> На сервере нет ключа нейросети —
-                жители молчат, механика работает как обычно.
+                <span className="text-site-red font-medium">Ключ не задан.</span> На сервере нет ключа{' '}
+                {selectedOpenRouter ? 'OpenRouter' : 'Anthropic'} для выбранной модели — с ней жители молчат, механика
+                работает как обычно.
               </div>
             )}
             {settings.fuse_tripped && (
@@ -261,7 +272,7 @@ const NpcAiAdminPage = () => {
                   {(settings.models.includes(settings.model) ? settings.models : [settings.model, ...settings.models]).map(
                     (m) => (
                       <option key={m} value={m} className="bg-site-dark text-white">
-                        {m}
+                        {NPC_AI_MODEL_LABELS[m] ?? m}
                       </option>
                     ),
                   )}
@@ -287,6 +298,8 @@ const NpcAiAdminPage = () => {
           </>
         )}
       </section>
+
+      {settings && <NpcAiStyleSection settings={settings} isAdmin={isAdmin} onSaved={setSettings} />}
 
       {/* Replies log */}
       <section className="flex flex-col gap-3 min-w-0">

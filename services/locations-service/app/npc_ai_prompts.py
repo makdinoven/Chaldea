@@ -19,12 +19,27 @@ from npc_ai_style_examples import STYLE_EXAMPLES
 
 # --------------------------------------------------------------------------------------------------- prices
 
+# FEAT-247: the allowed models (the admin select is built from this list). An id with «/» is an OpenRouter model
+# (OpenAI-compatible API, own key); the others go through the Anthropic SDK.
+MODEL_HAIKU = "claude-haiku-5-5"
+MODEL_SONNET = "claude-sonnet-5-5"
+MODEL_DEEPSEEK = "deepseek/deepseek-v4.1-flash"
+NPC_AI_MODELS = (MODEL_HAIKU, MODEL_SONNET, MODEL_DEEPSEEK)
+
+
+def is_openrouter_model(model: Optional[str]) -> bool:
+    return "/" in (model or "")
+
+
 # model id -> ($/1M input, $/1M output, $/1M cache read). Cache write (5-minute ephemeral) = 1.25 × input.
 # Source: Claude API pricing (claude-api skill model table, cached 2026-11-03; re-checked by PM 2026-12-17):
 # Haiku 5.5 $0.10 / $0.50, Sonnet 5.5 $2.00 / $10.00; cache read: Haiku 0.1 × input, Sonnet 5.5 $0.10.
+# DeepSeek V4.1 Flash via OpenRouter (checked by PM 2026-12-18): ~$0.05 / $0.48. Only a fallback: OpenRouter
+# returns the exact cost of every call (``usage.cost``), and that is what goes to the spend.
 NPC_AI_PRICES = {
-    "claude-haiku-5-5": (Decimal("0.10"), Decimal("0.50"), Decimal("0.01")),
-    "claude-sonnet-5-5": (Decimal("2.00"), Decimal("10.00"), Decimal("0.10")),
+    MODEL_HAIKU: (Decimal("0.10"), Decimal("0.50"), Decimal("0.01")),
+    MODEL_SONNET: (Decimal("2.00"), Decimal("10.00"), Decimal("0.10")),
+    MODEL_DEEPSEEK: (Decimal("0.05"), Decimal("0.48"), Decimal("0.05")),
 }
 CACHE_WRITE_MULTIPLIER = Decimal("1.25")
 _MILLION = Decimal(1_000_000)
@@ -44,6 +59,14 @@ def call_cost(model: str, input_tokens: int, output_tokens: int, cache_read_toke
              + Decimal(int(cache_read_tokens or 0)) * p_cache
              + Decimal(int(output_tokens or 0)) * p_out) / _MILLION
     return total.quantize(_COST_QUANT)
+
+
+def quantize_cost(value) -> Decimal:
+    """A provider-reported cost (USD, float/str) → ``cost_usd`` precision; negative/garbage → error."""
+    cost = Decimal(str(value))
+    if not cost.is_finite() or cost < 0:
+        raise ValueError("bad cost")
+    return cost.quantize(_COST_QUANT)
 
 
 # --------------------------------------------------------------------------------------------------- labels
@@ -156,7 +179,8 @@ RULES = """Ты — житель мира браузерной ролевой и
 - Не выдаёшь предметов, денег, наград; не засчитываешь задания; не ведёшь сцену за персонажа игрока (не пиши, что он сделал или почувствовал).
 """
 
-STYLE_TEMPLATE = """Литературный стиль:
+# FEAT-247: the style rules are editable in the admin page (``npc_ai_settings.style_text``, NULL = this default).
+DEFAULT_STYLE_TEXT = """Литературный стиль:
 - Пиши просто и естественно, как пишет живой игрок в ролевой: обычные слова и понятные фразы. Читаться должно легко, без усилия.
 - Главное в посте — речь персонажа: живая, разговорная, по-простому, со своим характером (может ворчать, шутить, грубить, если так в характере).
 - Действий мало: одно-два простых действия на весь пост («налил», «кивнул», «вытер стойку»), не к каждой реплике. Свои действия из прошлых постов не повторяй.
@@ -166,14 +190,38 @@ STYLE_TEMPLATE = """Литературный стиль:
 - У жителя свой интерес: торгуется, ворчит, думает о своём деле; не поддакивает.
 - Мир по именам (марки, скитальцы, названия мест и жителей из контекста), без «героя», «путника», «искателя приключений» — в этом мире «скиталец».
 - Не писать штампы: «решать тебе», «что-то тут не так», «не к добру», «я X, а не Y», «тёмные силы», «древнее зло», канцелярит.
-- Оформление: каждая реплика с новой строки через длинное тире «—». Без тильд, заголовков, многоточий в каждой строке.
-Ниже — фрагменты постов игроков как образец манеры (опечатки и пунктуацию в них не повторять; это чужие персонажи — бери только манеру):
+- Оформление: каждая реплика с новой строки через длинное тире «—». Без тильд, заголовков, многоточий в каждой строке."""
+
+# Default examples: fragments of real player posts (manner only).
+PLAYER_EXAMPLES_TEMPLATE = """Ниже — фрагменты постов игроков как образец манеры (опечатки и пунктуацию в них не повторять; это чужие персонажи — бери только манеру):
 <образцы>
 {examples}
 </образцы>
 """
 
+# FEAT-247: admin-written reference replies of NPCs (``npc_ai_settings.reply_examples``) replace the player fragments.
+REPLY_EXAMPLES_TEMPLATE = """Эталонные ответы жителей — пиши так же:
+<образцы>
+{examples}
+</образцы>
+"""
+
+STYLE_TEMPLATE = DEFAULT_STYLE_TEXT + "\n" + PLAYER_EXAMPLES_TEMPLATE
+
 STYLE = STYLE_TEMPLATE.replace("{examples}", STYLE_EXAMPLES)
+
+
+def build_style(style_text: Optional[str] = None, reply_examples: Optional[str] = None) -> str:
+    """The STYLE system block: admin style rules (or the default) + admin reference replies (or the player
+    fragments). Both custom texts are stored already neutralised (no ``<``/``>``), so they cannot close a block.
+    Defaults give exactly ``STYLE``."""
+    rules = (style_text or "").strip() or DEFAULT_STYLE_TEXT
+    examples = (reply_examples or "").strip()
+    if examples:
+        tail = REPLY_EXAMPLES_TEMPLATE.replace("{examples}", examples)
+    else:
+        tail = PLAYER_EXAMPLES_TEMPLATE.replace("{examples}", STYLE_EXAMPLES)
+    return rules + "\n" + tail
 
 RETRY_INSTRUCTION = "Перепиши ответ целиком: {problem}. Остальное сохрани."
 
@@ -240,7 +288,7 @@ def validate(text: str) -> str:
         return "латиница внутри русского слова"
     if re.search(r"[A-Za-z]{2,}", text):  # live test: «Он barely шевелит пальцами»
         return "английское слово в русском тексте — замени русским"
-    if re.search(r"\b(парень|парнишка|девушка|красавица|красотка|приятель|дружище|сынок|дочка)\b", text, re.I):
+    if re.search(r"\b(парень|парнишка|девушка|красавица|красотка|приятель|приятельница|дружище|сынок|дочка|гостья|гостью|гостьи|гостье|странница|странницу|скиталица|скиталицу)\b", text, re.I):
         return ("обращение, угадывающее пол собеседника (слова «парень», «девушка», «приятель», «красавица» и т.п. — "
                 "замени на «скиталец», «гость» или обойдись без обращения)")
     if COIN_RE.search(text):

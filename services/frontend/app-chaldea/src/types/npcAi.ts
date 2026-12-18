@@ -99,25 +99,60 @@ export interface NpcAiReplyEventData {
 
 /* ── Admin (section 3.4-E) ── */
 
+/** FEAT-247: which provider keys are set on the server (booleans only). */
+export interface NpcAiKeys {
+  anthropic: boolean;
+  openrouter: boolean;
+}
+
 export interface NpcAiSettings {
   enabled: boolean;
   /** Decimal on the server — serialised as a number (a string is tolerated). */
   monthly_limit_usd: number | string;
   model: string;
   models: string[];
+  /** The key of the SAVED model is set. */
   api_key_configured: boolean;
+  /** FEAT-247 — optional: an older backend does not send it. */
+  keys?: NpcAiKeys;
   /** UTC `YYYY-MM`. */
   month: string;
   spent_usd: number | string;
   calls: number;
   fuse_tripped: boolean;
+  /* FEAT-247: editable style (effective values) — optional for an older backend. */
+  style_text?: string;
+  style_is_default?: boolean;
+  default_style_text?: string;
+  /** `''` = default (fragments of player posts). */
+  reply_examples?: string;
+  examples_is_default?: boolean;
 }
 
 export interface NpcAiSettingsUpdate {
   enabled?: boolean;
   monthly_limit_usd?: number;
   model?: string;
+  /** FEAT-247: empty = default. */
+  style_text?: string;
+  reply_examples?: string;
+  reset_style?: boolean;
+  reset_examples?: boolean;
 }
+
+/** FEAT-247: server limits of the style texts (chars, trimmed). */
+export const NPC_AI_STYLE_TEXT_MAX = 6000;
+export const NPC_AI_REPLY_EXAMPLES_MAX = 12000;
+
+/** FEAT-247: an id with «/» goes through OpenRouter (own key), the rest through Anthropic. */
+export const isOpenRouterModel = (model: string): boolean => model.includes('/');
+
+/** FEAT-247: labels of the model select (an unknown id is shown as is). */
+export const NPC_AI_MODEL_LABELS: Record<string, string> = {
+  'claude-haiku-5-5': 'Haiku 5.5 — дёшево',
+  'claude-sonnet-5-5': 'Sonnet 5.5 — лучше, дороже',
+  'deepseek/deepseek-v4.1-flash': 'DeepSeek V4.1 Flash — дёшево, через OpenRouter',
+};
 
 export type NpcAiReplyStatus = 'pending' | 'done' | 'failed' | 'skipped';
 

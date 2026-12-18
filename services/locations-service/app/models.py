@@ -2133,6 +2133,9 @@ class NpcAiSettings(Base):
     monthly_limit_usd = Column(Numeric(8, 2), nullable=False, default=25, server_default="25.00")
     model = Column(String(40), nullable=False, default='claude-haiku-5-5', server_default='claude-haiku-5-5')
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), nullable=True)
+    # FEAT-247 (migration 085): admin-edited style rules / reference replies; NULL = the default from code
+    style_text = Column(Text, nullable=True)
+    reply_examples = Column(Text, nullable=True)
 
 
 class NpcAiSpend(Base):

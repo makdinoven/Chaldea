@@ -85,7 +85,7 @@ class TestMigration067:
             m = _load_migration(name)
             revs.add(m.revision)
             downs.add(m.down_revision)
-        assert revs - downs == {"084_npc_ai_replies"}  # FEAT-246 (084 npc ai replies) moved the head; 067 stays a parent
+        assert revs - downs == {"085_npc_ai_custom_style"}  # FEAT-247 (085 npc ai custom style) moved the head; 067 stays a parent
         assert REV in downs
 
     def test_upgrade_twice_then_downgrade(self, tmp_path):

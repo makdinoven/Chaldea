@@ -913,7 +913,7 @@ class TestMigration071:
         cfg = Config()
         cfg.set_main_option("script_location", os.path.join(os.path.dirname(__file__), "..", "alembic"))
         script = ScriptDirectory.from_config(cfg)
-        assert script.get_heads() == ["084_npc_ai_replies"]  # FEAT-246 (084 npc ai replies) moved the head
+        assert script.get_heads() == ["085_npc_ai_custom_style"]  # FEAT-247 (085 npc ai custom style) moved the head
         rev = script.get_revision("071_riddle_attempts")
         assert rev.down_revision == "070_quest_assignments" and len(rev.revision) <= 32
 

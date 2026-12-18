@@ -95,7 +95,7 @@ export const onNpcAiReply = (handler: (data: NpcAiReplyEventData) => void): (() 
 export const fetchNpcAiSettings = async (): Promise<NpcAiSettings> =>
   (await axios.get<NpcAiSettings>(`${ADMIN}/settings`)).data;
 
-/** Admin only (strict) — master switch, monthly limit, model. */
+/** Admin only (strict) — master switch, monthly limit, model, style rules / reference replies (FEAT-247). */
 export const updateNpcAiSettings = async (body: NpcAiSettingsUpdate): Promise<NpcAiSettings> =>
   (await axios.put<NpcAiSettings>(`${ADMIN}/settings`, body)).data;
 

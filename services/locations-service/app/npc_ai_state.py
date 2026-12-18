@@ -3,7 +3,8 @@
 Shared by the capability builder (``ai_replies`` flag), the background pipeline (eligibility + spend accounting)
 and the admin endpoints. Read-only helpers except ``add_spend`` (atomic upsert, MySQL).
 
-The feature is ON when all of: ``ANTHROPIC_API_KEY`` is set, ``npc_ai_settings.enabled`` and the fuse is not
+The feature is ON when all of: the key of the selected model is set (FEAT-247: ``ANTHROPIC_API_KEY`` for
+``claude-*``, ``OPENROUTER_API_KEY`` for ``vendor/model`` ids), ``npc_ai_settings.enabled`` and the fuse is not
 tripped (this UTC month's spend < ``monthly_limit_usd``). Per-NPC toggle ``characters.npc_ai_enabled`` is on
 top of that (checked by the callers).
 """
@@ -17,12 +18,13 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import models
+import npc_ai_prompts
 from config import settings
 
 SETTINGS_ID = 1
 DEFAULT_ENABLED = True
 DEFAULT_MONTHLY_LIMIT_USD = Decimal("25.00")
-DEFAULT_MODEL = "claude-haiku-5-5"
+DEFAULT_MODEL = npc_ai_prompts.MODEL_HAIKU
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,13 @@ class AiSettings:
     enabled: bool
     monthly_limit_usd: Decimal
     model: str
+    style_text: Optional[str] = None        # FEAT-247: NULL = default style rules
+    reply_examples: Optional[str] = None    # FEAT-247: NULL = player-post fragments
+
+    @property
+    def style(self) -> str:
+        """The effective STYLE system block."""
+        return npc_ai_prompts.build_style(self.style_text, self.reply_examples)
 
 
 @dataclass(frozen=True)
@@ -46,12 +55,26 @@ class AiStatus:
 
     @property
     def available(self) -> bool:
-        """The feature may call the API right now (key set, switched on, fuse not tripped)."""
+        """The feature may call the API right now (selected model's key set, switched on, fuse not tripped)."""
         return self.api_key_configured and self.settings.enabled and not self.fuse_tripped
 
 
-def api_key_configured() -> bool:
+def anthropic_key_configured() -> bool:
     return bool((settings.ANTHROPIC_API_KEY or "").strip())
+
+
+def openrouter_key_configured() -> bool:
+    return bool((settings.OPENROUTER_API_KEY or "").strip())
+
+
+def api_key_configured(model: Optional[str] = None) -> bool:
+    """FEAT-247: the key of ``model`` (OpenRouter for ``vendor/model`` ids, Anthropic otherwise).
+    Without a model: is ANY key set (cheap «can the feature be on at all» check, no DB read)."""
+    if model is None:
+        return anthropic_key_configured() or openrouter_key_configured()
+    if npc_ai_prompts.is_openrouter_model(model):
+        return openrouter_key_configured()
+    return anthropic_key_configured()
 
 
 def current_month(now: Optional[datetime] = None) -> str:
@@ -69,6 +92,8 @@ async def get_settings(session: AsyncSession) -> AiSettings:
         monthly_limit_usd=Decimal(str(row.monthly_limit_usd if row.monthly_limit_usd is not None
                                       else DEFAULT_MONTHLY_LIMIT_USD)),
         model=row.model or DEFAULT_MODEL,
+        style_text=getattr(row, "style_text", None) or None,
+        reply_examples=getattr(row, "reply_examples", None) or None,
     )
 
 
@@ -78,11 +103,11 @@ async def get_status(session: AsyncSession, now: Optional[datetime] = None) -> A
     spend = await session.get(models.NpcAiSpend, month)
     spent = Decimal(str(spend.usd)) if spend is not None and spend.usd is not None else Decimal("0")
     calls = int(spend.calls or 0) if spend is not None else 0
-    return AiStatus(api_key_configured(), cfg, month, spent, calls)
+    return AiStatus(api_key_configured(cfg.model), cfg, month, spent, calls)
 
 
 async def feature_available(session: AsyncSession) -> bool:
-    """Cheap «is the feature on» — no DB read at all when the key is empty."""
+    """Cheap «is the feature on» — no DB read at all when no key is set."""
     if not api_key_configured():
         return False
     return (await get_status(session)).available

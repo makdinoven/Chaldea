@@ -149,26 +149,33 @@ jobs:
           ssh $SSH_OPTS "$TARGET" "mkdir -p ~/deploy"
           scp $SSH_OPTS frontend-dist.tar.gz "$TARGET:deploy/frontend-$RUN_ID.tar.gz"
 
-      - name: Sync the Anthropic API key into the server .env
-        # The key goes over SSH stdin, never on a command line; without the
-        # secret the step does nothing and the AI NPC replies stay off
+      - name: Sync the AI API keys into the server .env
+        # FEAT-246/247: ANTHROPIC_API_KEY (Claude) and OPENROUTER_API_KEY (DeepSeek). Each key goes over SSH
+        # stdin, never on a command line; a key whose secret is empty is skipped (that provider stays off)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
-          if [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "ANTHROPIC_API_KEY secret is not set, skipping"
-            exit 0
-          fi
-          printf '%s' "$ANTHROPIC_API_KEY" | ssh $SSH_OPTS "$TARGET" 'set -e
-            key=$(cat)
-            f=~/rpgroll/.env
-            touch "$f"
-            tmp=$(mktemp)
-            grep -v "^ANTHROPIC_API_KEY=" "$f" > "$tmp" || true
-            printf "ANTHROPIC_API_KEY=%s\n" "$key" >> "$tmp"
-            cat "$tmp" > "$f"
-            rm -f "$tmp"
-            echo "ANTHROPIC_API_KEY synced"'
+          sync_key() {
+            name="$1"
+            value="$2"
+            if [ -z "$value" ]; then
+              echo "$name secret is not set, skipping"
+              return 0
+            fi
+            printf '%s' "$value" | ssh $SSH_OPTS "$TARGET" "set -e; name=$name; "'
+              key=$(cat)
+              f=~/rpgroll/.env
+              touch "$f"
+              tmp=$(mktemp)
+              grep -v "^${name}=" "$f" > "$tmp" || true
+              printf "%s=%s\n" "$name" "$key" >> "$tmp"
+              cat "$tmp" > "$f"
+              rm -f "$tmp"
+              echo "$name synced"'
+          }
+          sync_key ANTHROPIC_API_KEY "$ANTHROPIC_API_KEY"
+          sync_key OPENROUTER_API_KEY "$OPENROUTER_API_KEY"
 
       - name: Start deploy on the server
         run: |

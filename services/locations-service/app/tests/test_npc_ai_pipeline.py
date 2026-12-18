@@ -813,6 +813,7 @@ class TestPure:
         ("Сказала `тихо` " + "ж" * 90, "служебная разметка"),
         ("Ну что, красавица, " + "ж" * 90, "обращение"),
         ("Слушай, ДРУЖИЩЕ, " + "ж" * 90, "обращение"),
+        ("Саймон оглядывает гостью. " + "ж" * 90, "обращение"),  # live DeepSeek reply, 2026-12-18
         ("Монеты на стойку, гость. " + "ж" * 90, "монеты как деньги"),
         ("Брось пару медяков. " + "ж" * 90, "монеты как деньги"),
         ("Ни гроша за душой. " + "ж" * 90, "монеты как деньги"),
@@ -873,3 +874,218 @@ class TestPure:
         with pytest.raises(RuntimeError):
             npc_ai.get_client()
         assert not npc_ai_state.api_key_configured()
+
+
+# ------------------------------------------------------------------------------------------------ FEAT-247 OpenRouter
+
+import httpx  # noqa: E402
+
+DEEPSEEK = "deepseek/deepseek-v4.1-flash"
+OR_KEY = "sk-or-test-NOT-REAL"
+
+
+def or_resp(text_="", finish="stop", i=1200, o=300, cost=0.000205, status=200, raw=None):
+    """An OpenRouter chat-completions ``httpx.Response`` (only the fields the pipeline reads)."""
+    request = httpx.Request("POST", npc_ai.OPENROUTER_URL)
+    if raw is not None:
+        return httpx.Response(status, content=raw, request=request)
+    usage = {"prompt_tokens": i, "completion_tokens": o}
+    if cost is not None:
+        usage["cost"] = cost
+    body = {"id": "gen-1", "choices": [{"message": {"role": "assistant", "content": text_}, "finish_reason": finish}],
+            "usage": usage}
+    return httpx.Response(status, json=body, request=request)
+
+
+@pytest.fixture()
+def deepseek(env, monkeypatch):
+    """The selected model is DeepSeek, only the OpenRouter key is set, the Anthropic client must not be used."""
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "")
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", OR_KEY)
+
+    def _no_anthropic():
+        raise AssertionError("a DeepSeek reply must not touch the Anthropic client")
+
+    monkeypatch.setattr(npc_ai, "get_client", _no_anthropic)
+
+    def use(*effects):
+        fake = SimpleNamespace(post=AsyncMock(side_effect=list(effects)))
+        monkeypatch.setattr(npc_ai, "get_openrouter_client", lambda: fake)
+        env.openrouter = fake
+        return fake
+
+    env.use_or = use
+    return env
+
+
+async def _select_model(st, model=DEEPSEEK, style_text=None, reply_examples=None):
+    await execute(st.F, "UPDATE npc_ai_settings SET model = :m, style_text = :s, reply_examples = :e WHERE id = 1",
+                  {"m": model, "s": style_text, "e": reply_examples})
+
+
+class TestOpenRouter:
+
+    @pytest.mark.asyncio
+    async def test_deepseek_reply_published_with_exact_cost(self, deepseek):
+        fake = deepseek.use_or(or_resp(GOOD_REPLY + "\n[задание 1]", cost=0.000205),
+                               or_resp(GOOD_MEMORY, i=400, o=90, cost=0.0000612))
+        await _select_model(deepseek)
+        pid = await _source(deepseek)
+        await _run(deepseek, pid, purposes={NPC: "quests"})
+
+        [row] = await _replies(deepseek)
+        assert row["status"] == "done" and row["model"] == DEEPSEEK and row["offered_quest_id"] == 501
+        assert (row["input_tokens"], row["output_tokens"]) == (1600, 390)
+        assert (row["cache_read_tokens"], row["cache_write_tokens"]) == (0, 0)
+        assert _dec(row["cost_usd"]) == Decimal("0.000266")       # usage.cost, not the price table
+        assert await _spend(deepseek) == (Decimal("0.000266"), 2)
+        [post] = await _npc_posts(deepseek)
+        assert post["content"] == prompts.reply_to_html(GOOD_REPLY)
+        mem = (await rows(deepseek.F, "SELECT note FROM npc_ai_memories"))[0]["note"]
+        assert mem == GOOD_MEMORY
+
+        first, memory = fake.post.await_args_list
+        assert first.args == (npc_ai.OPENROUTER_URL,)
+        assert first.kwargs["headers"] == {"Authorization": f"Bearer {OR_KEY}", "Content-Type": "application/json"}
+        body = first.kwargs["json"]
+        assert set(body) == {"model", "messages", "max_tokens", "reasoning", "usage", "provider"}
+        assert body["model"] == DEEPSEEK
+        assert body["provider"] == {"data_collection": "deny"}
+        assert body["usage"] == {"include": True}
+        assert body["reasoning"] == {"effort": "low", "exclude": True}
+        assert body["max_tokens"] == npc_ai.NPC_AI_MAX_TOKENS + npc_ai.OPENROUTER_REASONING_HEADROOM == 3000
+        assert [m["role"] for m in body["messages"]] == ["system", "user"]
+        system = body["messages"][0]["content"]
+        assert system.startswith(prompts.RULES) and prompts.STYLE in system and "Гретхен" in system
+        assert "работы для скитальца" in body["messages"][1]["content"]
+        # no identifiers beyond the prompt itself: no user / character ids, no extra headers
+        assert "user" not in body and "transforms" not in body
+        assert memory.kwargs["json"]["max_tokens"] == npc_ai.NPC_AI_MEMORY_MAX_TOKENS + 1500
+        assert memory.kwargs["json"]["provider"] == {"data_collection": "deny"}
+
+    @pytest.mark.asyncio
+    async def test_claude_ids_still_go_to_anthropic(self, env, monkeypatch):
+        monkeypatch.setattr(settings, "OPENROUTER_API_KEY", OR_KEY)
+
+        def _no_openrouter():
+            raise AssertionError("a Claude reply must not touch OpenRouter")
+
+        monkeypatch.setattr(npc_ai, "get_openrouter_client", _no_openrouter)
+        client = env.use(resp(GOOD_REPLY), resp(GOOD_MEMORY))
+        await _select_model(env, "claude-sonnet-5-5")
+        pid = await _source(env)
+        await _run(env, pid)
+        [row] = await _replies(env)
+        assert row["status"] == "done" and row["model"] == "claude-sonnet-5-5"
+        assert client.calls[0].kwargs["model"] == "claude-sonnet-5-5"
+        # price table: Sonnet 1000 in × $2 + 200 out × $10 per 1M, twice
+        assert _dec(row["cost_usd"]) == Decimal("0.008")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish, reason", [("length", "max_tokens"), ("content_filter", "refusal")])
+    async def test_stop_reason_mapping(self, deepseek, finish, reason):
+        deepseek.use_or(or_resp(GOOD_REPLY, finish=finish))
+        await _select_model(deepseek)
+        pid = await _source(deepseek)
+        await _run(deepseek, pid)
+        [row] = await _replies(deepseek)
+        assert (row["status"], row["reason"]) == ("failed", reason)
+        assert await _npc_posts(deepseek) == [] and (await _spend(deepseek))[1] == 1   # the call is still paid
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("effect, reason", [
+        (or_resp(status=500, raw=b"upstream down"), "openrouter: http 500"),
+        (or_resp(status=429, raw=b'{"error": {"message": "rate limited"}}'), "openrouter: http 429"),
+        (or_resp(status=401, raw=b'{"error": {"message": "bad key"}}'), "openrouter: http 401"),
+        (or_resp(status=200, raw=b"<html>not json"), "openrouter: bad response"),
+        (or_resp(status=200, raw=b'{"choices": []}'), "openrouter: bad response"),
+        (or_resp(status=200, raw=b'{"error": {"code": 502, "message": "provider"}}'), "openrouter: error 502"),
+        (httpx.ReadTimeout("slow"), "timeout"),
+        (httpx.ConnectError("down"), "openrouter: ConnectError"),
+        (asyncio.TimeoutError(), "timeout"),
+    ])
+    async def test_http_errors_end_as_failed_rows(self, deepseek, effect, reason):
+        deepseek.use_or(effect)
+        await _select_model(deepseek)
+        pid = await _source(deepseek)
+        await _run(deepseek, pid)                 # never raises
+        [row] = await _replies(deepseek)
+        assert (row["status"], row["reason"]) == ("failed", reason)
+        assert OR_KEY not in row["reason"]
+        assert await _npc_posts(deepseek) == [] and await _spend(deepseek) == (Decimal(0), 0)
+        assert await _gate_status(deepseek, pid) == "open"
+        deepseek.notify.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_retry_turn_shape(self, deepseek):
+        bad = BAD_REPLIES[1][0]
+        fake = deepseek.use_or(or_resp(bad), or_resp(GOOD_REPLY), or_resp(GOOD_MEMORY))
+        await _select_model(deepseek)
+        pid = await _source(deepseek)
+        await _run(deepseek, pid)
+        [row] = await _replies(deepseek)
+        assert row["status"] == "done" and "английское слово" in row["retried"]
+        msgs = fake.post.await_args_list[1].kwargs["json"]["messages"]
+        assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]
+        assert msgs[2]["content"] == bad and msgs[3]["content"].startswith("Перепиши ответ целиком:")
+        assert (await _spend(deepseek))[1] == 3
+
+    @pytest.mark.asyncio
+    async def test_missing_cost_falls_back_to_price_table(self, deepseek):
+        deepseek.use_or(or_resp(GOOD_REPLY, i=1000, o=1000, cost=None), or_resp(GOOD_MEMORY, i=0, o=0, cost="junk"))
+        await _select_model(deepseek)
+        pid = await _source(deepseek)
+        await _run(deepseek, pid)
+        [row] = await _replies(deepseek)
+        # 1000 × $0.05 + 1000 × $0.48 per 1M; the memory call reported garbage → 0 tokens → 0
+        assert row["status"] == "done" and _dec(row["cost_usd"]) == Decimal("0.00053")
+
+    @pytest.mark.asyncio
+    async def test_custom_style_and_examples_reach_the_prompt(self, deepseek):
+        fake = deepseek.use_or(or_resp(GOOD_REPLY), or_resp(GOOD_MEMORY))
+        await _select_model(deepseek, style_text="Свои правила стиля.", reply_examples="— Эталонный ответ, скиталец.")
+        pid = await _source(deepseek)
+        await _run(deepseek, pid)
+        system = fake.post.await_args_list[0].kwargs["json"]["messages"][0]["content"]
+        assert "Свои правила стиля." in system and "— Эталонный ответ, скиталец." in system
+        assert "Эталонные ответы жителей — пиши так же" in system
+        assert prompts.DEFAULT_STYLE_TEXT not in system and "фрагменты постов игроков" not in system
+        assert system.startswith(prompts.RULES)          # RULES are not editable
+
+    @pytest.mark.asyncio
+    async def test_custom_style_with_anthropic(self, env):
+        client = env.use(resp(GOOD_REPLY), resp(GOOD_MEMORY))
+        await _select_model(env, "claude-haiku-5-5", style_text="Свои правила.")
+        pid = await _source(env)
+        await _run(env, pid)
+        system = client.calls[0].kwargs["system"]
+        assert system[1]["text"] == prompts.build_style("Свои правила.", None)
+        assert system[1]["text"].startswith("Свои правила.\n") and "фрагменты постов игроков" in system[1]["text"]
+
+    @pytest.mark.asyncio
+    async def test_selected_model_without_its_key_is_skipped(self, env, monkeypatch):
+        monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "")   # Anthropic key set, DeepSeek selected
+        env.use()
+        await _select_model(env)
+        pid = await _source(env)
+        await _run(env, pid)
+        [row] = await _replies(env)
+        assert (row["status"], row["reason"]) == ("skipped", "no_key")
+        assert env.client.calls == []
+
+    def test_openrouter_body_joins_system_blocks(self):
+        body = npc_ai.openrouter_body(DEEPSEEK, 600, [{"type": "text", "text": "A"}, {"type": "text", "text": "B",
+                                                                                      "cache_control": {}}],
+                                      [{"role": "user", "content": "привет"}])
+        assert body["messages"] == [{"role": "system", "content": "A\n\nB"}, {"role": "user", "content": "привет"}]
+        assert body["max_tokens"] == 2100
+
+    def test_models_list_and_prices(self):
+        assert prompts.NPC_AI_MODELS == ("claude-haiku-5-5", "claude-sonnet-5-5", DEEPSEEK)
+        assert set(prompts.NPC_AI_PRICES) == set(prompts.NPC_AI_MODELS)
+        assert prompts.is_openrouter_model(DEEPSEEK) and not prompts.is_openrouter_model("claude-haiku-5-5")
+
+    def test_conftest_blocks_the_real_openrouter_client(self):
+        with pytest.raises(RuntimeError):
+            npc_ai.get_openrouter_client()
+        assert not npc_ai_state.openrouter_key_configured()

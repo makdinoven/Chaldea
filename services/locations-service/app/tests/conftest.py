@@ -181,5 +181,10 @@ def _npc_ai_offline(monkeypatch):
     def _no_real_client():
         raise RuntimeError("FEAT-246: tests must never create the real Anthropic client")
 
+    def _no_real_openrouter():
+        raise RuntimeError("FEAT-247: tests must never create the real OpenRouter client")
+
     monkeypatch.setattr(_settings, "ANTHROPIC_API_KEY", "")
+    monkeypatch.setattr(_settings, "OPENROUTER_API_KEY", "")
     monkeypatch.setattr(_npc_ai, "get_client", _no_real_client)
+    monkeypatch.setattr(_npc_ai, "get_openrouter_client", _no_real_openrouter)

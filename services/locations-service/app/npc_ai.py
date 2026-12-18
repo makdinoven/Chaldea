@@ -11,7 +11,12 @@ posts never trigger AI) → row done → bell + WS to the author → memory rewr
 Every API call's cost goes to the row and the monthly counter right after the call, even if its text is then
 rejected. Fuse = check-then-call (no reservation): overshoot ≤ in-flight calls × ~$0.001.
 
-Tests: monkeypatch ``npc_ai.get_client`` (fake with ``messages.create`` AsyncMock) and ``npc_ai.async_session``.
+FEAT-247: ``_create`` dispatches by model id — ``claude-*`` → Anthropic SDK, ``vendor/model`` → OpenRouter
+(OpenAI-compatible chat completions over httpx, own key, providers that train on data excluded, exact cost from
+``usage.cost``). Both are normalised to the SDK shape the pipeline reads (``content`` / ``stop_reason`` / ``usage``).
+
+Tests: monkeypatch ``npc_ai.get_client`` (fake with ``messages.create`` AsyncMock), ``npc_ai.get_openrouter_client``
+(fake with ``post`` AsyncMock returning ``httpx.Response``) and ``npc_ai.async_session``.
 """
 
 import asyncio
@@ -20,6 +25,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Dict, List, Optional
 
+from types import SimpleNamespace
+
+import httpx
 from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError
 
@@ -50,7 +58,13 @@ REASON_STALE = "stale"
 
 STATUS_PENDING, STATUS_DONE, STATUS_FAILED, STATUS_SKIPPED = "pending", "done", "failed", "skipped"
 
+# FEAT-247: OpenRouter (DeepSeek). Reasoning tokens count against max_tokens → the cap gets a headroom on top.
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_REASONING_HEADROOM = 1500     # reply 1500 → 3000, memory 600 → 2100
+OPENROUTER_FINISH = {"stop": "end_turn", "length": "max_tokens", "content_filter": "refusal"}
+
 _client = None
+_openrouter_client = None
 _npc_locks: Dict[int, asyncio.Lock] = {}
 _semaphore: Optional[asyncio.Semaphore] = None
 
@@ -63,6 +77,14 @@ def get_client():
         _client = anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY, timeout=float(NPC_AI_TIMEOUT_S),
                                            max_retries=NPC_AI_MAX_RETRIES)
     return _client
+
+
+def get_openrouter_client() -> httpx.AsyncClient:
+    """Lazily created ``httpx.AsyncClient`` for OpenRouter (one per process). Tests monkeypatch this function."""
+    global _openrouter_client
+    if _openrouter_client is None:
+        _openrouter_client = httpx.AsyncClient(timeout=float(NPC_AI_CALL_DEADLINE_S))
+    return _openrouter_client
 
 
 def _npc_lock(npc_id: int) -> asyncio.Lock:
@@ -156,7 +178,8 @@ async def _account(row_id: int, model: str, usage) -> Decimal:
     tout = int(getattr(usage, "output_tokens", 0) or 0)
     tread = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
     twrite = int(getattr(usage, "cache_creation_input_tokens", 0) or 0)
-    cost = prompts.call_cost(model, tin, tout, tread, twrite)
+    reported = getattr(usage, "cost_usd", None)   # FEAT-247: OpenRouter reports the exact cost
+    cost = reported if isinstance(reported, Decimal) else prompts.call_cost(model, tin, tout, tread, twrite)
     async with async_session() as s:
         await s.execute(text(
             "UPDATE npc_ai_replies SET input_tokens = input_tokens + :i, output_tokens = output_tokens + :o, "
@@ -185,24 +208,92 @@ def _response_text(resp) -> str:
 
 
 async def _create(model: str, max_tokens: int, system, messages):
-    return await asyncio.wait_for(
-        get_client().messages.create(model=model, max_tokens=max_tokens, output_config={"effort": NPC_AI_EFFORT},
-                                     system=system, messages=messages),
-        timeout=NPC_AI_CALL_DEADLINE_S)
+    """One model call (FEAT-247 dispatch): ``vendor/model`` → OpenRouter, otherwise the Anthropic SDK."""
+    if prompts.is_openrouter_model(model):
+        call = _openrouter_create(model, max_tokens, system, messages)
+    else:
+        call = get_client().messages.create(model=model, max_tokens=max_tokens,
+                                            output_config={"effort": NPC_AI_EFFORT}, system=system,
+                                            messages=messages)
+    return await asyncio.wait_for(call, timeout=NPC_AI_CALL_DEADLINE_S)
 
 
-def build_system(static_text: str) -> list:
-    """RULES + STYLE (cache breakpoint, identical for all NPCs) + the NPC's static context (cache breakpoint)."""
+def openrouter_body(model: str, max_tokens: int, system, messages) -> dict:
+    """Chat-completions request: one system message (the system blocks joined) + the conversation as is.
+    Nothing but the prompt itself — no user / character identifiers."""
+    system_text = "\n\n".join(b["text"] for b in system if b.get("text"))
+    return {
+        "model": model,
+        "messages": [{"role": "system", "content": system_text}]
+                    + [{"role": m["role"], "content": m["content"]} for m in messages],
+        "max_tokens": int(max_tokens) + OPENROUTER_REASONING_HEADROOM,
+        "reasoning": {"effort": NPC_AI_EFFORT, "exclude": True},
+        "usage": {"include": True},
+        "provider": {"data_collection": "deny"},
+    }
+
+
+def _reported_cost(value) -> Optional[Decimal]:
+    """OpenRouter ``usage.cost`` (USD) or None (missing / garbage → ``_account`` falls back to the price table)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return prompts.quantize_cost(value)
+    except (ValueError, ArithmeticError):
+        return None
+
+
+async def _openrouter_create(model: str, max_tokens: int, system, messages):
+    """POST to OpenRouter and normalise to the Anthropic SDK shape. Errors → ``_Fail`` with a short reason
+    (never the key, never the response body: it may echo player text)."""
+    headers = {"Authorization": f"Bearer {settings.OPENROUTER_API_KEY}", "Content-Type": "application/json"}
+    try:
+        response = await get_openrouter_client().post(OPENROUTER_URL, headers=headers,
+                                                      json=openrouter_body(model, max_tokens, system, messages))
+    except httpx.TimeoutException:
+        raise _Fail("timeout")
+    except httpx.HTTPError as exc:
+        raise _Fail(f"openrouter: {type(exc).__name__}")
+    if response.status_code >= 400:
+        raise _Fail(f"openrouter: http {response.status_code}")
+    try:
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+        if data.get("error"):
+            raise _Fail(f"openrouter: error {str((data['error'] or {}).get('code', ''))[:20]}".rstrip())
+        choice = data["choices"][0]
+        text_ = (choice.get("message") or {}).get("content") or ""
+        finish = choice.get("finish_reason")
+        if finish == "error":
+            raise _Fail("openrouter: error")
+        usage = data.get("usage") or {}
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=str(text_))],
+            stop_reason=OPENROUTER_FINISH.get(finish, finish or "end_turn"),
+            usage=SimpleNamespace(input_tokens=int(usage.get("prompt_tokens") or 0),
+                                  output_tokens=int(usage.get("completion_tokens") or 0),
+                                  cache_read_input_tokens=0, cache_creation_input_tokens=0,
+                                  cost_usd=_reported_cost(usage.get("cost"))))
+    except _Fail:
+        raise
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, ArithmeticError):
+        raise _Fail("openrouter: bad response")
+
+
+def build_system(static_text: str, style: Optional[str] = None) -> list:
+    """RULES + STYLE (cache breakpoint, identical for all NPCs) + the NPC's static context (cache breakpoint).
+    FEAT-247: ``style`` = the effective style from the admin settings (default: ``prompts.STYLE``)."""
     return [
         {"type": "text", "text": prompts.RULES},
-        {"type": "text", "text": prompts.STYLE, "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": style or prompts.STYLE, "cache_control": {"type": "ephemeral"}},
         {"type": "text", "text": static_text, "cache_control": {"type": "ephemeral"}},
     ]
 
 
-async def generate_reply(row_id: int, model: str, ctx: npc_ai_context.NpcAiContext):
+async def generate_reply(row_id: int, model: str, ctx: npc_ai_context.NpcAiContext, style: Optional[str] = None):
     """(text without the tag, quest number or None, retried problem or None). Raises ``_Fail``."""
-    system = build_system(ctx.static_text)
+    system = build_system(ctx.static_text, style)
     messages = [{"role": "user", "content": ctx.user_text}]
     retried = None
     for attempt in range(2):
@@ -309,9 +400,10 @@ async def _reply_locked(*, row_id: int, post_id: int, npc_id: int, character_id:
         ctx = await npc_ai_context.build(s, npc=npc, character_id=character_id, location_id=location_id,
                                          source_post=source, purpose=purpose)
         model = status.settings.model
+        style = status.settings.style
         old_note = (await s.execute(npc_ai_context.SQL_MEMORY, {"cid": character_id, "npc": npc_id})).scalar()
 
-    body, number, retried = await generate_reply(row_id, model, ctx)
+    body, number, retried = await generate_reply(row_id, model, ctx, style)
     offered = None if ctx.refused else ctx.quest_id_for(number)
     actions = [] if ctx.refused else caps.actions(purpose)
 

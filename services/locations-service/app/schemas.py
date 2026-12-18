@@ -4881,22 +4881,44 @@ class LastPostIdResponse(BaseModel):
     last_post_id: Optional[int] = None
 
 
+class NpcAiKeys(BaseModel):
+    """FEAT-247: which provider keys are set (booleans only — the keys are never returned)."""
+    anthropic: bool
+    openrouter: bool
+
+
 class NpcAiSettingsRead(BaseModel):
     enabled: bool
     monthly_limit_usd: Decimal
     model: str
     models: List[str]
-    api_key_configured: bool
+    api_key_configured: bool            # the key of the SELECTED model
+    keys: NpcAiKeys
     month: str
     spent_usd: Decimal
     calls: int
     fuse_tripped: bool
+    # FEAT-247: editable style (effective values + defaults)
+    style_text: str
+    style_is_default: bool
+    default_style_text: str
+    reply_examples: str                 # '' = default (player-post fragments)
+    examples_is_default: bool
+
+
+# FEAT-247: limits of the admin-edited style texts (chars, after stripping)
+NPC_AI_STYLE_TEXT_MAX = 6000
+NPC_AI_REPLY_EXAMPLES_MAX = 12000
 
 
 class NpcAiSettingsUpdate(BaseModel):
     enabled: Optional[bool] = None
     monthly_limit_usd: Optional[condecimal(ge=0, le=1000, decimal_places=2)] = None
     model: Optional[str] = None
+    style_text: Optional[constr(strip_whitespace=True, max_length=NPC_AI_STYLE_TEXT_MAX)] = None
+    reply_examples: Optional[constr(strip_whitespace=True, max_length=NPC_AI_REPLY_EXAMPLES_MAX)] = None
+    reset_style: bool = False
+    reset_examples: bool = False
 
 
 class NpcAiReplyLogItem(BaseModel):

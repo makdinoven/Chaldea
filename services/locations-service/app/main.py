@@ -3222,12 +3222,31 @@ MSG_NPC_AI_NO_MEMORY_TARGET = "Житель или персонаж не най�
 
 async def _npc_ai_settings_read(session: AsyncSession) -> dict:
     status = await npc_ai_state.get_status(session)
+    cfg = status.settings
     return {
-        "enabled": status.settings.enabled, "monthly_limit_usd": status.settings.monthly_limit_usd,
-        "model": status.settings.model, "models": list(npc_ai_prompts.NPC_AI_PRICES.keys()),
-        "api_key_configured": status.api_key_configured, "month": status.month,
+        "enabled": cfg.enabled, "monthly_limit_usd": cfg.monthly_limit_usd,
+        "model": cfg.model, "models": list(npc_ai_prompts.NPC_AI_MODELS),
+        "api_key_configured": status.api_key_configured,
+        "keys": {"anthropic": npc_ai_state.anthropic_key_configured(),
+                 "openrouter": npc_ai_state.openrouter_key_configured()},
+        "month": status.month,
         "spent_usd": status.spent_usd, "calls": status.calls, "fuse_tripped": status.fuse_tripped,
+        # FEAT-247: editable style
+        "style_text": cfg.style_text or npc_ai_prompts.DEFAULT_STYLE_TEXT,
+        "style_is_default": cfg.style_text is None,
+        "default_style_text": npc_ai_prompts.DEFAULT_STYLE_TEXT,
+        "reply_examples": cfg.reply_examples or "",
+        "examples_is_default": cfg.reply_examples is None,
     }
+
+
+def _npc_ai_custom_text(value: Optional[str], default: Optional[str] = None) -> Optional[str]:
+    """FEAT-247: an admin-edited style text → what is stored. Already stripped by the schema; angle brackets
+    neutralised (they cannot open/close a prompt block); empty or equal to the default → NULL (= default)."""
+    value = npc_ai_prompts.neutralize(value).strip()
+    if not value or (default is not None and value == default):
+        return None
+    return value
 
 
 @router.get("/admin/npc-ai/settings", response_model=schemas.NpcAiSettingsRead)
@@ -3245,9 +3264,9 @@ async def admin_update_npc_ai_settings(
     session: AsyncSession = Depends(get_db),
     current_user: UserRead = Depends(get_strict_admin_user),
 ):
-    """FEAT-246: admin only (§3.0-Q4)."""
-    if body.model is not None and body.model not in npc_ai_prompts.NPC_AI_PRICES:
-        raise HTTPException(status_code=400, detail=MSG_NPC_AI_UNKNOWN_MODEL)
+    """FEAT-246: admin only (§3.0-Q4). FEAT-247: + style rules / reference replies (``reset_*`` → NULL = default)."""
+    if body.model is not None and body.model not in npc_ai_prompts.NPC_AI_MODELS:
+        raise HTTPException(status_code=422, detail=MSG_NPC_AI_UNKNOWN_MODEL)
     row = await session.get(models.NpcAiSettings, npc_ai_state.SETTINGS_ID)
     if row is None:
         row = models.NpcAiSettings(id=npc_ai_state.SETTINGS_ID, enabled=npc_ai_state.DEFAULT_ENABLED,
@@ -3260,6 +3279,14 @@ async def admin_update_npc_ai_settings(
         row.monthly_limit_usd = body.monthly_limit_usd
     if body.model is not None:
         row.model = body.model
+    if body.reset_style:
+        row.style_text = None
+    elif body.style_text is not None:
+        row.style_text = _npc_ai_custom_text(body.style_text, npc_ai_prompts.DEFAULT_STYLE_TEXT)
+    if body.reset_examples:
+        row.reply_examples = None
+    elif body.reply_examples is not None:
+        row.reply_examples = _npc_ai_custom_text(body.reply_examples)
     await session.commit()
     return await _npc_ai_settings_read(session)
 

@@ -20,5 +20,7 @@ class Settings(BaseSettings):
     QUEST_SWEEP_SECONDS: int = 60
     # FEAT-246: AI replies of NPCs. Empty key = the feature is off (no API calls, ai_replies=false everywhere).
     ANTHROPIC_API_KEY: str = ""
+    # FEAT-247: OpenRouter key for the `vendor/model` ids (DeepSeek). Empty = those models are unavailable.
+    OPENROUTER_API_KEY: str = ""
 
 settings = Settings()
