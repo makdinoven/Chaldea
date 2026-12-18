@@ -269,8 +269,37 @@ def validate_memory(text: str) -> str:
     return ""
 
 
+_SPEECH_DASH_RE = re.compile(r"\s[—–]\s")
+_SPEECH_OPEN_RE = re.compile(r"^[—–]\s*")
+_SPEECH_ENDS = ",.!?…"            # a dash after these closes a reply: «— Налей, — буркнул он»
+_NARRATION_ENDS = ",.!?…:;"      # a dash after these reopens it: «буркнул он. — Только плати»
+
+
+def bold_speech(line: str) -> str:
+    """Wrap the direct speech of a «— …» line (already HTML-escaped) in <strong>; author words stay plain.
+
+    Russian dialogue: «— Налей ещё, — буркнул он. — Только плати.» The line opens with speech; each
+    spaced dash after punctuation switches speech ↔ narration. A dash with no punctuation before it is
+    part of the sentence («Это — моё»), not a switch."""
+    opening = _SPEECH_OPEN_RE.match(line)
+    if not opening:
+        return line
+    rest = line[opening.end():]
+    parts, speech, start = [], True, 0
+    for m in _SPEECH_DASH_RE.finditer(rest):
+        before = rest[start:m.start()].rstrip()
+        if before and before[-1] in (_SPEECH_ENDS if speech else _NARRATION_ENDS):
+            parts.append((speech, rest[start:m.start()]))
+            speech, start = not speech, m.end()
+    parts.append((speech, rest[start:]))
+    out = [f"<strong>{chunk.strip()}</strong>" if is_speech and chunk.strip() else chunk.strip()
+           for is_speech, chunk in parts]
+    return "— " + " — ".join(x for x in out if x)
+
+
 def reply_to_html(text: str) -> str:
-    """Post content is HTML (the composer stores rich text); one <p> per non-empty line, text escaped."""
+    """Post content is HTML (the composer stores rich text); one <p> per non-empty line, text escaped,
+    direct speech in bold."""
     import html
-    paras = [html.escape(line.strip(), quote=False) for line in text.split("\n") if line.strip()]
+    paras = [bold_speech(html.escape(line.strip(), quote=False)) for line in text.split("\n") if line.strip()]
     return "".join(f"<p>{p}</p>" for p in paras)
