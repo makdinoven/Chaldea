@@ -4,7 +4,7 @@ import uuid
 import logging
 from datetime import date, datetime, timezone
 from typing import List, NamedTuple, Optional
-from fastapi import FastAPI, Depends, HTTPException, APIRouter, Request, BackgroundTasks, Query, Header
+from fastapi import FastAPI, Depends, HTTPException, APIRouter, Request, BackgroundTasks, Query, Header, Response
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
@@ -38,6 +38,11 @@ import quest_pools  # FEAT-230
 import quest_attention  # FEAT-231
 import region_quests  # FEAT-231
 import post_skills  # FEAT-238
+import npc_capabilities  # FEAT-246
+import npc_ai  # FEAT-246
+import npc_ai_prompts  # FEAT-246
+import npc_ai_state  # FEAT-246
+from npc_purposes import purpose_label  # FEAT-246
 import account_links  # FEAT-239
 import world_alerts  # FEAT-231
 from database import get_db, async_session
@@ -1218,6 +1223,55 @@ def _with_skill_marks(response, plan):
     return data
 
 
+MSG_NPC_PURPOSE_DUPLICATE = "Цель обращения к жителю указана дважды"
+MSG_NPC_PURPOSE_NOT_TARGET = "Цель обращения указана для жителя, к которому пост не обращён"
+
+
+def _npc_dialogue_targets(gate_list: list) -> List[int]:
+    """FEAT-246: NPC ids addressed by this post's `npc_dialogue` gate(s), in target order, unique."""
+    out: List[int] = []
+    for g in gate_list or []:
+        if g.get("action_type") == "npc_dialogue":
+            for t in g.get("targets") or []:
+                if int(t) not in out:
+                    out.append(int(t))
+    return out
+
+
+def _check_npc_purposes(npc_purposes, gate_list: list) -> None:
+    """FEAT-246 §3.4-A: each NPC at most once, and only NPCs this post addresses with `npc_dialogue`.
+    Whether the NPC currently offers that purpose is NOT checked (advisory; the pipeline downgrades to chat)."""
+    ids = [int(p.npc_id) for p in npc_purposes or []]
+    if len(set(ids)) != len(ids):
+        raise HTTPException(status_code=400, detail=MSG_NPC_PURPOSE_DUPLICATE)
+    targets = set(_npc_dialogue_targets(gate_list))
+    if any(i not in targets for i in ids):
+        raise HTTPException(status_code=400, detail=MSG_NPC_PURPOSE_NOT_TARGET)
+
+
+def _schedule_npc_ai(background_tasks: BackgroundTasks, *, post_id: int, character_id: int, user_id,
+                     location_id: int, gate_list: list, npc_purposes, authorization: Optional[str]) -> None:
+    """FEAT-246 §3.5: the AI-reply task, added LAST (after XP / quest tasks) and only for a post that addresses
+    NPCs with `npc_dialogue`. Everything else (AI-enabled filter, switch, fuse) is decided inside the task."""
+    targets = _npc_dialogue_targets(gate_list)
+    if not targets:
+        return
+    background_tasks.add_task(
+        npc_ai.handle_post, post_id=int(post_id), character_id=int(character_id),
+        user_id=int(user_id) if user_id else None, location_id=int(location_id), npc_ids=targets,
+        purposes={int(p.npc_id): p.purpose for p in npc_purposes or []}, authorization=authorization)
+
+
+def _with_npc_purposes(response, npc_purposes):
+    """FEAT-246: `npc_purposes` marks of a just-created post."""
+    if not npc_purposes:
+        return response
+    data = response if isinstance(response, dict) else schemas.PostResponse.from_orm(response).dict()
+    data["npc_purposes"] = [{"npc_id": int(p.npc_id), "purpose": p.purpose, "label": purpose_label(p.purpose)}
+                            for p in npc_purposes]
+    return data
+
+
 MSG_NPC_GATE = "Нужен пост-намерение «Диалог с НПС» с этим персонажем"
 MSG_NPC_DIALOGUE_GATE = "Нужен пост-намерение «Диалог с НПС» с этим персонажем, чтобы заговорить"
 
@@ -1331,6 +1385,7 @@ async def create_new_post(
     background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_db),
     current_user=Depends(get_current_user_via_http),
+    authorization: Optional[str] = Header(None),  # FEAT-246: forwarded to the quartermaster probe
 ):
     await verify_character_ownership(session, post_data.character_id, current_user.id)
     # FEAT-198: a jailed character may post in the location they are in (the jail).
@@ -1373,6 +1428,8 @@ async def create_new_post(
         getattr(post_data, "quest_objective_ids", None) or [], gate_list)
     skill_uses = getattr(post_data, "skill_uses", None) or []
     _check_skill_uses_shape(skill_uses)  # FEAT-238
+    npc_purposes = getattr(post_data, "npc_purposes", None) or []
+    _check_npc_purposes(npc_purposes, gate_list)  # FEAT-246
     _validate_intent_post(char_count, gate_list, _quest_min_chars(quest_selected), len(skill_uses),
                           quest_selected)
     # FEAT-211 3.12: caravan targets must stand in this location right now.
@@ -1390,6 +1447,8 @@ async def create_new_post(
     # Grant the action gates this intent post unlocks (FEAT-145).
     if gate_list:
         try:
+            # FEAT-246: the purposes go into the same commit as the gates
+            crud.add_post_npc_purposes(session, result.id, post_data.character_id, npc_purposes)
             await crud.create_action_gates(
                 session, post_data.character_id, post_data.location_id,
                 result.id, gate_list,
@@ -1440,7 +1499,13 @@ async def create_new_post(
                            post_skills.SKILL_GATE_SYMBOL_COST * len(skill_uses)),
     )
 
-    return _with_skill_marks(_with_quest_marks(result, quest_selected, quest_recorded), skill_plan)
+    # FEAT-246: the AI-reply task — last
+    _schedule_npc_ai(background_tasks, post_id=post_id, character_id=post_data.character_id,
+                     user_id=current_user.id, location_id=post_data.location_id, gate_list=gate_list,
+                     npc_purposes=npc_purposes, authorization=authorization)
+
+    return _with_npc_purposes(
+        _with_skill_marks(_with_quest_marks(result, quest_selected, quest_recorded), skill_plan), npc_purposes)
 
 @router.get("/posts/latest", response_model=List[schemas.LatestPostResponse])
 async def get_latest_posts(
@@ -1736,6 +1801,7 @@ async def move_and_post(
         background_tasks: BackgroundTasks,
         session: AsyncSession = Depends(get_db),
         current_user=Depends(get_current_user_via_http),
+        authorization: Optional[str] = Header(None),  # FEAT-246: forwarded to the quartermaster probe
 ):
     """
     Эндпоинт для перемещения персонажа в новую локацию и одновременного создания поста.
@@ -1867,6 +1933,8 @@ async def move_and_post(
         getattr(movement, "quest_objective_ids", None) or [], mp_gates)
     mp_skill_uses = getattr(movement, "skill_uses", None) or []
     _check_skill_uses_shape(mp_skill_uses)  # FEAT-238
+    mp_npc_purposes = getattr(movement, "npc_purposes", None) or []
+    _check_npc_purposes(mp_npc_purposes, mp_gates)  # FEAT-246
     _validate_intent_post(plain_char_count, mp_gates, _quest_min_chars(mp_quests), len(mp_skill_uses),
                           mp_quests)
     # FEAT-211 3.12: a caravan target must stand in the destination location.
@@ -1903,6 +1971,8 @@ async def move_and_post(
     # Grant the action gates this intent post unlocks (FEAT-145).
     if mp_gates:
         try:
+            # FEAT-246: the purposes go into the same commit as the gates
+            crud.add_post_npc_purposes(session, new_post.id, movement.character_id, mp_npc_purposes)
             await crud.create_action_gates(
                 session, movement.character_id, destination_location_id,
                 new_post.id, mp_gates,
@@ -2045,8 +2115,14 @@ async def move_and_post(
                            post_skills.SKILL_GATE_SYMBOL_COST * len(mp_skill_uses)),
     )
 
-    return _with_skill_marks(
-        _with_quest_marks(_post_response(new_post, law_arrival), mp_quests, mp_quests_recorded), mp_skill_plan)
+    # FEAT-246: the AI-reply task — last
+    _schedule_npc_ai(background_tasks, post_id=new_post_id, character_id=movement.character_id,
+                     user_id=current_user.id, location_id=destination_location_id, gate_list=mp_gates,
+                     npc_purposes=mp_npc_purposes, authorization=authorization)
+
+    return _with_npc_purposes(_with_skill_marks(
+        _with_quest_marks(_post_response(new_post, law_arrival), mp_quests, mp_quests_recorded), mp_skill_plan),
+        mp_npc_purposes)
 
 
 @router.post("/{destination_location_id}/quick_move", response_model=schemas.PostResponse)
@@ -3134,6 +3210,185 @@ async def _owns_character(session: AsyncSession, character_id: int, user_id: int
         text("SELECT user_id FROM characters WHERE id = :cid"), {"cid": character_id},
     )).first()
     return row is not None and row[0] == user_id
+
+
+# ------------------------------------------------------------------------------- FEAT-246 B8: AI replies admin
+
+NPC_AI_EXCERPT_MAX = 300
+NPC_AI_PAGE_SIZE_MAX = 100
+MSG_NPC_AI_UNKNOWN_MODEL = "Неизвестная модель"
+MSG_NPC_AI_NO_MEMORY_TARGET = "Житель или персонаж не найден"
+
+
+async def _npc_ai_settings_read(session: AsyncSession) -> dict:
+    status = await npc_ai_state.get_status(session)
+    return {
+        "enabled": status.settings.enabled, "monthly_limit_usd": status.settings.monthly_limit_usd,
+        "model": status.settings.model, "models": list(npc_ai_prompts.NPC_AI_PRICES.keys()),
+        "api_key_configured": status.api_key_configured, "month": status.month,
+        "spent_usd": status.spent_usd, "calls": status.calls, "fuse_tripped": status.fuse_tripped,
+    }
+
+
+@router.get("/admin/npc-ai/settings", response_model=schemas.NpcAiSettingsRead)
+async def admin_get_npc_ai_settings(
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npcs:read")),
+):
+    """FEAT-246: master switch, monthly fuse, model, this month's spend. The key itself is never returned."""
+    return await _npc_ai_settings_read(session)
+
+
+@router.put("/admin/npc-ai/settings", response_model=schemas.NpcAiSettingsRead)
+async def admin_update_npc_ai_settings(
+    body: schemas.NpcAiSettingsUpdate,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_strict_admin_user),
+):
+    """FEAT-246: admin only (§3.0-Q4)."""
+    if body.model is not None and body.model not in npc_ai_prompts.NPC_AI_PRICES:
+        raise HTTPException(status_code=400, detail=MSG_NPC_AI_UNKNOWN_MODEL)
+    row = await session.get(models.NpcAiSettings, npc_ai_state.SETTINGS_ID)
+    if row is None:
+        row = models.NpcAiSettings(id=npc_ai_state.SETTINGS_ID, enabled=npc_ai_state.DEFAULT_ENABLED,
+                                   monthly_limit_usd=npc_ai_state.DEFAULT_MONTHLY_LIMIT_USD,
+                                   model=npc_ai_state.DEFAULT_MODEL)
+        session.add(row)
+    if body.enabled is not None:
+        row.enabled = bool(body.enabled)
+    if body.monthly_limit_usd is not None:
+        row.monthly_limit_usd = body.monthly_limit_usd
+    if body.model is not None:
+        row.model = body.model
+    await session.commit()
+    return await _npc_ai_settings_read(session)
+
+
+def _excerpt(html: Optional[str]) -> Optional[str]:
+    if html is None:
+        return None
+    return npc_ai_prompts.clip(crud.strip_html_tags(html), NPC_AI_EXCERPT_MAX)
+
+
+@router.get("/admin/npc-ai/replies", response_model=schemas.NpcAiRepliesPage)
+async def admin_list_npc_ai_replies(
+    npc_id: Optional[int] = Query(None, ge=1),
+    status: Optional[str] = Query(None, regex="^(pending|done|failed|skipped)$"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=NPC_AI_PAGE_SIZE_MAX),
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npcs:read")),
+):
+    """FEAT-246: the replies log, newest first, with excerpts of both posts (deleted post → null excerpt)."""
+    await npc_ai.expire_stale_pending(session)   # rows a restart left «pending» forever → failed/stale
+    where, params = [], {}
+    if npc_id is not None:
+        where.append("r.npc_id = :npc")
+        params["npc"] = npc_id
+    if status is not None:
+        where.append("r.status = :st")
+        params["st"] = status
+    cond = ("WHERE " + " AND ".join(where)) if where else ""
+    total = int((await session.execute(text(f"SELECT COUNT(*) FROM npc_ai_replies r {cond}"), params)).scalar() or 0)
+    rows = (await session.execute(text(
+        "SELECT r.id, r.created_at, r.npc_id, n.name AS npc_name, r.character_id, c.name AS character_name, "
+        "r.purpose, r.status, r.reason, r.location_id, r.source_post_id, sp.content AS source_content, "
+        "r.reply_post_id, rp.content AS reply_content, r.cost_usd, r.model, r.retried "
+        "FROM npc_ai_replies r LEFT JOIN characters n ON n.id = r.npc_id "
+        "LEFT JOIN characters c ON c.id = r.character_id "
+        "LEFT JOIN posts sp ON sp.id = r.source_post_id LEFT JOIN posts rp ON rp.id = r.reply_post_id "
+        f"{cond} ORDER BY r.id DESC LIMIT :lim OFFSET :off"),
+        {**params, "lim": page_size, "off": (page - 1) * page_size})).mappings().all()
+    items = []
+    for r in rows:
+        item = dict(r)
+        item["source_excerpt"] = _excerpt(item.pop("source_content"))
+        item["reply_excerpt"] = _excerpt(item.pop("reply_content"))
+        items.append(item)
+    return {"items": items, "total": total}
+
+
+@router.get("/admin/npc-ai/memories", response_model=List[schemas.NpcAiMemoryRead])
+async def admin_list_npc_ai_memories(
+    npc_id: int = Query(..., ge=1),
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npcs:read")),
+):
+    """FEAT-246: the NPC's notes about characters (newest first)."""
+    rows = (await session.execute(text(
+        "SELECT m.character_id, c.name AS character_name, m.note, m.updated_at, m.updated_by_user_id "
+        "FROM npc_ai_memories m LEFT JOIN characters c ON c.id = m.character_id "
+        "WHERE m.npc_id = :npc ORDER BY m.updated_at DESC, m.id DESC"), {"npc": npc_id})).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@router.put("/admin/npc-ai/memories/{npc_id}/{character_id}", response_model=schemas.NpcAiMemoryRead)
+async def admin_put_npc_ai_memory(
+    npc_id: int,
+    character_id: int,
+    body: schemas.NpcAiMemoryUpdate,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npcs:update")),
+):
+    """FEAT-246: write / replace the note (≤1500); 404 unless npc_id is an NPC and character_id exists."""
+    npc_ok = (await session.execute(text("SELECT 1 FROM characters WHERE id = :id AND is_npc = 1"),
+                                    {"id": npc_id})).first()
+    char_row = (await session.execute(text("SELECT name FROM characters WHERE id = :id"),
+                                      {"id": character_id})).first()
+    if not npc_ok or not char_row:
+        raise HTTPException(status_code=404, detail=MSG_NPC_AI_NO_MEMORY_TARGET)
+    await session.execute(text(
+        "INSERT INTO npc_ai_memories (character_id, npc_id, note, updated_by_user_id) VALUES (:c, :n, :note, :u) "
+        "ON DUPLICATE KEY UPDATE note = VALUES(note), updated_by_user_id = VALUES(updated_by_user_id), "
+        "updated_at = NOW()"), {"c": character_id, "n": npc_id, "note": body.note, "u": current_user.id})
+    await session.commit()
+    row = (await session.execute(text(
+        "SELECT character_id, note, updated_at, updated_by_user_id FROM npc_ai_memories "
+        "WHERE character_id = :c AND npc_id = :n"), {"c": character_id, "n": npc_id})).mappings().first()
+    return {**dict(row), "character_name": char_row[0]}
+
+
+@router.delete("/admin/npc-ai/memories/{npc_id}/{character_id}", status_code=204)
+async def admin_delete_npc_ai_memory(
+    npc_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npcs:update")),
+):
+    """FEAT-246: forget the note (idempotent)."""
+    await session.execute(text("DELETE FROM npc_ai_memories WHERE npc_id = :n AND character_id = :c"),
+                          {"n": npc_id, "c": character_id})
+    await session.commit()
+    return Response(status_code=204)
+
+
+@router.get("/{location_id}/posts/last-id", response_model=schemas.LastPostIdResponse)
+async def get_location_last_post_id(location_id: int, session: AsyncSession = Depends(get_db)):
+    """FEAT-246 §3.7: id of the newest post on the location (public, like the feed) — the page polls it."""
+    last = (await session.execute(text("SELECT MAX(id) FROM posts WHERE location_id = :id"),
+                                  {"id": location_id})).scalar()
+    return {"last_post_id": int(last) if last is not None else None}
+
+
+@router.get("/npcs/{npc_id}/capabilities", response_model=schemas.NpcCapabilitiesResponse)
+async def get_npc_capabilities(
+    npc_id: int,
+    request: Request,
+    character_id: int = Query(..., ge=1),
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-246 §3.4-C: what this NPC offers this character — the gate purposes («цель обращения», 'chat'
+    first), whether it answers posts by itself (`ai_replies`), `has_dialogue` and `quartermaster_state` for
+    `NpcProfileModal`. Owner / admin only (the result depends on the character's quests). No gate needed —
+    it is asked BEFORE the post. Read-only: no `talk_to`, no quest refresh. 404 unknown NPC."""
+    await visibility.require_private_access(session, character_id, current_user)
+    caps = await npc_capabilities.build(session, npc_id, character_id,
+                                        authorization=request.headers.get("Authorization"))
+    return schemas.NpcCapabilitiesResponse(
+        npc_id=caps.npc_id, ai_replies=caps.ai_replies, purposes=caps.purpose_options(),
+        has_dialogue=caps.has_dialogue, quartermaster_state=caps.quartermaster_state,
+    )
 
 
 @router.get("/npcs/{npc_id}/dialogue-quest-ids")

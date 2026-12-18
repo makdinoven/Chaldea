@@ -45,7 +45,7 @@ VERSIONS_DIR = Path(__file__).resolve().parent.parent / "alembic" / "versions"
 HAVEN_REVISION = "062_pirate_havens"
 # FEAT-218: the quest repair migrations (063 -> 064) sit on top of 062; FEAT-219 065 is the head.
 QUEST_SCHEMA_REVISION = "063_quest_rework_schema"
-HEAD_REVISION = "083_quest_hide_source_hint"  # FEAT-245 (083 quest hide source hint)
+HEAD_REVISION = "084_npc_ai_replies"  # FEAT-246 (084 npc ai replies)
 CUSTOMS_REVISION = "061_customs_posts"
 MAX_REVISION_LEN = 32
 

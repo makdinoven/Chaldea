@@ -13,3 +13,4 @@ pytest
 pytest-asyncio
 aiosqlite
 alembic
+anthropic==2.22.0

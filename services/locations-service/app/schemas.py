@@ -1,8 +1,10 @@
 import json
 import unicodedata
-from pydantic import BaseModel, Field, validator, root_validator, conint, constr, conlist
+from pydantic import BaseModel, Field, validator, root_validator, conint, constr, conlist, condecimal
 from typing import Optional, List, Literal, Dict, Any
 from datetime import datetime
+from decimal import Decimal
+from npc_purposes import NPC_PURPOSES  # FEAT-246
 
 
 # -------------------------------
@@ -469,6 +471,64 @@ class PostSkillOptionsResponse(BaseModel):
     targets: List[PostSkillTarget] = []
 
 
+# FEAT-246: «цель обращения» — the gate sub-choice per NPC addressed with `npc_dialogue`
+NPC_PURPOSES_MAX = 10
+
+
+class NpcPurposeIn(BaseModel):
+    """FEAT-246: why the author addresses an NPC (key of ``npc_purposes.NPC_PURPOSES``). Advisory only."""
+    npc_id: conint(ge=1)
+    purpose: str
+
+    @validator("purpose")
+    def _known_purpose(cls, value):
+        if value not in NPC_PURPOSES:
+            raise ValueError("Неизвестная цель обращения к жителю")
+        return value
+
+
+class NpcPurposeMark(BaseModel):
+    """FEAT-246: on the player's source post — shown in its «Диалог с НПС» gate chip."""
+    npc_id: int
+    purpose: str
+    label: str
+    npc_name: Optional[str] = None   # feed only (the create response has no names)
+
+
+class AiReplyAction(BaseModel):
+    key: str
+    label: str
+
+
+class AiReplyOfferedQuest(BaseModel):
+    quest_id: int
+    title: str
+
+
+class AiReplyMark(BaseModel):
+    """FEAT-246: on an NPC reply post written by the AI. Buttons are for ``character_id`` only."""
+    source_post_id: int
+    character_id: int              # the addressed character
+    purpose: str
+    purpose_label: str
+    actions: List[AiReplyAction] = []   # snapshot at reply time, chosen purpose first; excludes 'chat'
+    offered_quest: Optional[AiReplyOfferedQuest] = None
+
+
+class NpcPurposeOption(BaseModel):
+    key: str
+    label: str
+
+
+class NpcCapabilitiesResponse(BaseModel):
+    """FEAT-246 §3.4-C: ``GET /locations/npcs/{npc_id}/capabilities``."""
+    npc_id: int
+    ai_replies: bool
+    purposes: List[NpcPurposeOption]
+    has_dialogue: bool
+    quartermaster_state: Optional[str] = None
+
+
 class PostCreate(BaseModel):
     character_id: int
     location_id: int
@@ -482,6 +542,8 @@ class PostCreate(BaseModel):
     quest_objective_ids: conlist(conint(gt=0), max_items=POST_QUEST_OBJECTIVES_MAX) = []
     # FEAT-238: skills used in this post (each once; resolved / priced server-side)
     skill_uses: conlist(PostSkillUseIn, max_items=POST_SKILLS_MAX) = []
+    # FEAT-246: «цель обращения» per NPC target of the `npc_dialogue` gate (ignored by the edit path)
+    npc_purposes: conlist(NpcPurposeIn, max_items=NPC_PURPOSES_MAX) = []
 
 
 class QuestMark(BaseModel):
@@ -535,11 +597,19 @@ class PostResponse(BaseModel):
     quest_marks: List[QuestMark] = []
     # FEAT-238: skills used in this post
     skill_marks: List[SkillMark] = []
+    # FEAT-246: purposes chosen for addressed NPCs / the AI-reply mark of an NPC reply post
+    npc_purposes: List[NpcPurposeMark] = []
+    ai_reply: Optional[AiReplyMark] = None
 
-    @validator("quest_marks", "skill_marks", pre=True)
+    @validator("quest_marks", "skill_marks", "npc_purposes", pre=True)
     def _quest_marks_list(cls, value):
         # an ORM `Post` has no such attribute — whatever orm_mode reads that is not a list means «none»
         return value if isinstance(value, list) else []
+
+    @validator("ai_reply", pre=True)
+    def _ai_reply_mark(cls, value):
+        # same idea: an ORM `Post` (or a test double) carries no real mark — anything but a mark/dict means «none»
+        return value if isinstance(value, (dict, AiReplyMark)) else None
 
     class Config:
         orm_mode = True
@@ -881,6 +951,9 @@ class ClientPost(BaseModel):
     quest_marks: List[QuestMark] = []
     # FEAT-238: skills used in this post ([SkillMark])
     skill_marks: List[SkillMark] = []
+    # FEAT-246: purposes chosen for addressed NPCs ([NpcPurposeMark]) / AI-reply mark (NPC reply posts only)
+    npc_purposes: List[NpcPurposeMark] = []
+    ai_reply: Optional[AiReplyMark] = None
     # FEAT-159: the «изменено» marker. None on posts that were never edited.
     edited_at: Optional[datetime] = None
     # Derived in crud.get_post_details by comparing posts.edited_by_user_id with
@@ -981,6 +1054,8 @@ class MovementPostRequest(BaseModel):
     quest_objective_ids: conlist(conint(gt=0), max_items=POST_QUEST_OBJECTIVES_MAX) = []
     # FEAT-238: same as PostCreate (targets on the DESTINATION location)
     skill_uses: conlist(PostSkillUseIn, max_items=POST_SKILLS_MAX) = []
+    # FEAT-246: same as PostCreate (NPC targets of the `npc_dialogue` gate on the DESTINATION location)
+    npc_purposes: conlist(NpcPurposeIn, max_items=NPC_PURPOSES_MAX) = []
 
 class QuickMoveRequest(BaseModel):
     character_id: int
@@ -1138,6 +1213,13 @@ class PostDeletionRequestRead(BaseModel):
     class Config:
         orm_mode = True
 
+class AiReplySource(BaseModel):
+    """FEAT-246: the player's post an AI NPC reply answered (moderation of complaints)."""
+    post_id: int
+    character_name: Optional[str] = None
+    content: Optional[str] = None   # None when the source post was deleted
+
+
 class PostReportRead(BaseModel):
     id: int
     # Nullable since migration 037 — see PostDeletionRequestRead.
@@ -1153,6 +1235,8 @@ class PostReportRead(BaseModel):
     post_character_name: Optional[str] = None
     post_created_at: Optional[datetime] = None
     requester_username: Optional[str] = None
+    # FEAT-246 §3.4-F: the reported post is an AI reply → the player's post it answered (None otherwise)
+    ai_source: Optional[AiReplySource] = None
 
     class Config:
         orm_mode = True
@@ -4789,3 +4873,64 @@ class QuestAdminNoteRead(BaseModel):
     quest_id: int
     note: Optional[str] = None
     updated_at: Optional[datetime] = None
+
+
+# --------------------------------------------------------------------------------------------------- FEAT-246 B8
+
+class LastPostIdResponse(BaseModel):
+    last_post_id: Optional[int] = None
+
+
+class NpcAiSettingsRead(BaseModel):
+    enabled: bool
+    monthly_limit_usd: Decimal
+    model: str
+    models: List[str]
+    api_key_configured: bool
+    month: str
+    spent_usd: Decimal
+    calls: int
+    fuse_tripped: bool
+
+
+class NpcAiSettingsUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    monthly_limit_usd: Optional[condecimal(ge=0, le=1000, decimal_places=2)] = None
+    model: Optional[str] = None
+
+
+class NpcAiReplyLogItem(BaseModel):
+    id: int
+    created_at: Optional[datetime] = None
+    npc_id: int
+    npc_name: Optional[str] = None
+    character_id: int
+    character_name: Optional[str] = None
+    purpose: str
+    status: str
+    reason: Optional[str] = None
+    location_id: int                    # where both posts are (admin page links to the location)
+    source_post_id: int
+    source_excerpt: Optional[str] = None
+    reply_post_id: Optional[int] = None
+    reply_excerpt: Optional[str] = None
+    cost_usd: Decimal
+    model: Optional[str] = None
+    retried: Optional[str] = None
+
+
+class NpcAiRepliesPage(BaseModel):
+    items: List[NpcAiReplyLogItem]
+    total: int
+
+
+class NpcAiMemoryRead(BaseModel):
+    character_id: int
+    character_name: Optional[str] = None
+    note: str
+    updated_at: Optional[datetime] = None
+    updated_by_user_id: Optional[int] = None
+
+
+class NpcAiMemoryUpdate(BaseModel):
+    note: constr(strip_whitespace=True, min_length=1, max_length=1500)

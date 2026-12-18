@@ -164,3 +164,22 @@ def _quest_side_effects_off(request, monkeypatch):
     main_module = _sys.modules.get("main")
     if main_module is not None and not request.node.get_closest_marker("real_quest_emit"):
         monkeypatch.setattr(main_module, "_emit_quest_events", _noop)
+
+
+# ---------------------------------------------------------------------------
+# FEAT-246 AI replies. The dev container has a real ANTHROPIC_API_KEY and the pipeline opens its OWN session
+# (database.async_session = the container's MySQL). Every test runs with the key cleared and the client
+# factory disabled, so a post with an `npc_dialogue` gate can never reach the real API. Tests of the pipeline
+# set a fake key and patch `npc_ai.get_client` / `npc_ai.async_session` themselves (tests/npc_ai_helpers.py).
+# ---------------------------------------------------------------------------
+import npc_ai as _npc_ai  # noqa: E402
+from config import settings as _settings  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _npc_ai_offline(monkeypatch):
+    def _no_real_client():
+        raise RuntimeError("FEAT-246: tests must never create the real Anthropic client")
+
+    monkeypatch.setattr(_settings, "ANTHROPIC_API_KEY", "")
+    monkeypatch.setattr(_npc_ai, "get_client", _no_real_client)

@@ -18,5 +18,7 @@ class Settings(BaseSettings):
     # FEAT-221 §3.3: background quest sweep (expiry / fail conditions); off -> failures happen lazily on reads
     QUEST_SWEEP_ENABLED: bool = True
     QUEST_SWEEP_SECONDS: int = 60
+    # FEAT-246: AI replies of NPCs. Empty key = the feature is off (no API calls, ai_replies=false everywhere).
+    ANTHROPIC_API_KEY: str = ""
 
 settings = Settings()

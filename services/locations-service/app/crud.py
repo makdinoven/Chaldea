@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List, NamedTuple, Optional, Dict, Tuple
 from sqlalchemy.orm import selectinload
-from sqlalchemy import text, delete, and_, or_, func as sa_func
+from sqlalchemy import text, delete, and_, or_, func as sa_func, bindparam
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 import os
 from config import settings
@@ -35,6 +35,7 @@ import quest_world
 import quest_pools  # FEAT-230
 import party_read
 import post_skills  # FEAT-238
+from npc_purposes import purpose_label  # FEAT-246
 from econ_ledger import AccountRef, InsufficientFunds, Leg
 
 
@@ -2408,6 +2409,8 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
     pending_gates_map = await pending_gates_for_posts(session, post_ids)
     quest_marks_map = await quest_marks_for_posts(session, post_ids)  # FEAT-237
     skill_marks_map = await post_skills.skill_marks_for_posts(session, post_ids)  # FEAT-238
+    npc_purposes_map = await npc_purpose_marks_for_posts(session, post_ids)  # FEAT-246
+    ai_reply_map = await ai_reply_marks_for_posts(session, post_ids)  # FEAT-246
 
     for detailed, post in zip(detailed_posts, posts):
         detailed["location_id"] = post.location_id
@@ -2417,6 +2420,8 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
         detailed["pending_gates"] = pending_gates_map.get(post.id, {})
         detailed["quest_marks"] = quest_marks_map.get(post.id, [])
         detailed["skill_marks"] = skill_marks_map.get(post.id, [])
+        detailed["npc_purposes"] = npc_purposes_map.get(post.id, [])
+        detailed["ai_reply"] = ai_reply_map.get(post.id)
 
     return detailed_posts
 
@@ -3047,6 +3052,8 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
     pending_gates_map = await pending_gates_for_posts(session, post_ids)
     quest_marks_map = await quest_marks_for_posts(session, post_ids)  # FEAT-237: one batch too
     skill_marks_map = await post_skills.skill_marks_for_posts(session, post_ids)  # FEAT-238: one batch too
+    npc_purposes_map = await npc_purpose_marks_for_posts(session, post_ids)  # FEAT-246: one batch
+    ai_reply_map = await ai_reply_marks_for_posts(session, post_ids)  # FEAT-246: one batch
     for post_dict in detailed_posts:
         pid = post_dict["post_id"]
         post_dict["likes_count"] = likes_map.get(pid, {}).get("likes_count", 0)
@@ -3055,6 +3062,8 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
         post_dict["pending_gates"] = pending_gates_map.get(pid, {})
         post_dict["quest_marks"] = quest_marks_map.get(pid, [])
         post_dict["skill_marks"] = skill_marks_map.get(pid, [])
+        post_dict["npc_purposes"] = npc_purposes_map.get(pid, [])
+        post_dict["ai_reply"] = ai_reply_map.get(pid)
 
     # 6. Получаем лут в локации
     loot_items = await get_location_loot(session, location_id)
@@ -4188,7 +4197,31 @@ async def get_pending_reports(session: AsyncSession) -> List[dict]:
             "post_location_id": post.location_id if post else None,
             "post_created_at": post.created_at if post else None,
         })
+    await _attach_ai_sources(session, items)  # FEAT-246 §3.4-F
     return await _enrich_moderation_items(items)
+
+
+async def _attach_ai_sources(session: AsyncSession, items: List[dict]) -> None:
+    """FEAT-246: a reported AI NPC reply carries the player's post it answered (`ai_source`). Two batch reads."""
+    post_ids = sorted({int(i["post_id"]) for i in items if i.get("post_id")})
+    if not post_ids:
+        return
+    links = (await session.execute(
+        text("SELECT reply_post_id, source_post_id FROM npc_ai_replies "
+             "WHERE status = 'done' AND reply_post_id IN :ids").bindparams(bindparam("ids", expanding=True)),
+        {"ids": post_ids})).fetchall()
+    if not links:
+        return
+    by_reply = {int(r[0]): int(r[1]) for r in links}
+    sources = {int(r[0]): (r[1], r[2]) for r in (await session.execute(
+        text("SELECT p.id, p.content, c.name FROM posts p LEFT JOIN characters c ON c.id = p.character_id "
+             "WHERE p.id IN :ids").bindparams(bindparam("ids", expanding=True)),
+        {"ids": sorted(set(by_reply.values()))})).fetchall()}
+    for item in items:
+        src_id = by_reply.get(int(item["post_id"])) if item.get("post_id") else None
+        if src_id is not None:
+            content, name = sources.get(src_id, (None, None))
+            item["ai_source"] = {"post_id": src_id, "character_name": name, "content": content}
 
 
 async def _close_sibling_moderation_rows(
@@ -16135,3 +16168,88 @@ async def delete_drafts_by_character(
     )
     await session.commit()
     return int(result.rowcount or 0)
+
+
+# --- FEAT-246: «цель обращения» and AI-reply marks -------------------------------------------------------------
+
+def add_post_npc_purposes(session: AsyncSession, post_id: int, character_id: int, npc_purposes) -> int:
+    """Stage the post's purposes (``[NpcPurposeIn]``, already validated) — the caller commits them together
+    with the action gates. Returns the number of rows staged."""
+    from models import PostNpcPurpose
+    n = 0
+    for p in npc_purposes or []:
+        session.add(PostNpcPurpose(post_id=int(post_id), character_id=int(character_id),
+                                   npc_id=int(p.npc_id), purpose=p.purpose))
+        n += 1
+    return n
+
+
+async def npc_purpose_marks_for_posts(session: AsyncSession, post_ids) -> Dict[int, List[dict]]:
+    """{post_id: [NpcPurposeMark]} — one batch query. Best effort (no marks on error)."""
+    ids = sorted({int(p) for p in post_ids or []})
+    if not ids:
+        return {}
+    try:
+        rows = (await session.execute(
+            text("SELECT pnp.post_id, pnp.npc_id, pnp.purpose, c.name FROM post_npc_purposes pnp "
+                 "LEFT JOIN characters c ON c.id = pnp.npc_id WHERE pnp.post_id IN :ids "
+                 "ORDER BY pnp.post_id, pnp.id").bindparams(bindparam("ids", expanding=True)),
+            {"ids": ids},
+        )).fetchall()
+    except Exception as e:
+        logger.warning(f"npc_purpose_marks_for_posts failed: {e}")
+        return {}
+    out: Dict[int, List[dict]] = {}
+    for post_id, npc_id, purpose, npc_name in rows:
+        out.setdefault(int(post_id), []).append(
+            {"npc_id": int(npc_id), "purpose": purpose, "label": purpose_label(purpose), "npc_name": npc_name})
+    return out
+
+
+def _json_list(value) -> list:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    return value if isinstance(value, list) else []
+
+
+async def ai_reply_marks_for_posts(session: AsyncSession, post_ids) -> Dict[int, dict]:
+    """{reply_post_id: AiReplyMark} for NPC reply posts written by the AI (status 'done') — two batch queries
+    (replies, then the offered quests' titles). No cost / token fields. Best effort (no marks on error)."""
+    ids = sorted({int(p) for p in post_ids or []})
+    if not ids:
+        return {}
+    try:
+        rows = (await session.execute(
+            text("SELECT reply_post_id, source_post_id, character_id, purpose, actions, offered_quest_id "
+                 "FROM npc_ai_replies WHERE reply_post_id IN :ids AND status = 'done'")
+            .bindparams(bindparam("ids", expanding=True)),
+            {"ids": ids},
+        )).fetchall()
+        quest_ids = sorted({int(r[5]) for r in rows if r[5]})
+        titles: Dict[int, str] = {}
+        if quest_ids:
+            titles = {int(q): t for q, t in (await session.execute(
+                text("SELECT id, title FROM quests WHERE id IN :ids").bindparams(bindparam("ids", expanding=True)),
+                {"ids": quest_ids},
+            )).fetchall()}
+    except Exception as e:
+        logger.warning(f"ai_reply_marks_for_posts failed: {e}")
+        return {}
+    out: Dict[int, dict] = {}
+    for reply_post_id, source_post_id, character_id, purpose, actions, offered_quest_id in rows:
+        offered = None
+        if offered_quest_id and int(offered_quest_id) in titles:
+            offered = {"quest_id": int(offered_quest_id), "title": titles[int(offered_quest_id)]}
+        out[int(reply_post_id)] = {
+            "source_post_id": int(source_post_id),
+            "character_id": int(character_id),
+            "purpose": purpose,
+            "purpose_label": purpose_label(purpose),
+            "actions": [{"key": a.get("key"), "label": a.get("label") or purpose_label(a.get("key"))}
+                        for a in _json_list(actions) if isinstance(a, dict) and a.get("key")],
+            "offered_quest": offered,
+        }
+    return out

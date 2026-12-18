@@ -4,7 +4,7 @@ import uuid
 
 from sqlalchemy import (
     Column, Integer, String, ForeignKey, Text, Boolean, Enum, BigInteger, TIMESTAMP,
-    func, Float, JSON, text, UniqueConstraint, Index, DateTime, CHAR, Computed, SmallInteger
+    func, Float, JSON, text, UniqueConstraint, Index, DateTime, CHAR, Computed, SmallInteger, Numeric
 )
 from sqlalchemy.dialects import mysql
 from sqlalchemy.dialects.mysql import MEDIUMTEXT, TINYINT
@@ -2047,3 +2047,99 @@ class QuestAdminNote(Base):
     note = Column(Text, nullable=False)
     updated_by_user_id = Column(Integer, nullable=True)
     updated_at = Column(DateTime, nullable=False)
+
+
+# --- FEAT-246: NPCs reply to posts themselves (AI replies) -------------------------------------------------
+# No FKs on purpose (posts are hard-deleted; rows stay for audit) — same convention as ``post_skill_uses``.
+
+class PostNpcPurpose(Base):
+    """FEAT-246: the gate sub-choice «цель обращения» — what the author wants from an NPC addressed with the
+    ``npc_dialogue`` gate. Immutable after publication; advisory only (never authorization)."""
+    __tablename__ = "post_npc_purposes"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    post_id = Column(Integer, nullable=False)
+    character_id = Column(Integer, nullable=False)
+    npc_id = Column(Integer, nullable=False)
+    purpose = Column(String(20), nullable=False)
+    created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint('post_id', 'npc_id', name='uq_pnp_post_npc'),
+    )
+
+
+class NpcAiReply(Base):
+    """FEAT-246: one row per (source post, NPC) — the claim of the background pipeline, its result
+    (``reply_post_id``, buttons snapshot, offered quest), spend log and audit for complaints.
+    status: 'pending' | 'done' | 'failed' | 'skipped'."""
+    __tablename__ = "npc_ai_replies"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    source_post_id = Column(Integer, nullable=False)
+    npc_id = Column(Integer, nullable=False)
+    character_id = Column(Integer, nullable=False)          # the addressing character
+    user_id = Column(Integer, nullable=True)
+    location_id = Column(BigInteger, nullable=False)
+    purpose = Column(String(20), nullable=False)
+    status = Column(String(10), nullable=False)
+    reason = Column(String(255), nullable=True)
+    reply_post_id = Column(Integer, nullable=True)
+    offered_quest_id = Column(Integer, nullable=True)
+    actions = Column(JSON, nullable=True)                   # [{key, label}] snapshot, chosen purpose first
+    dialogue_node_id = Column(Integer, nullable=True)       # stage-2 forks; always NULL in the pilot
+    model = Column(String(40), nullable=True)
+    input_tokens = Column(Integer, nullable=False, default=0, server_default="0")
+    output_tokens = Column(Integer, nullable=False, default=0, server_default="0")
+    cache_read_tokens = Column(Integer, nullable=False, default=0, server_default="0")
+    cache_write_tokens = Column(Integer, nullable=False, default=0, server_default="0")
+    cost_usd = Column(Numeric(10, 6), nullable=False, default=0, server_default="0")
+    retried = Column(String(120), nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
+    finished_at = Column(TIMESTAMP, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint('source_post_id', 'npc_id', name='uq_nair_src_npc'),
+        Index('ix_nair_reply_post', 'reply_post_id'),
+        Index('ix_nair_npc_created', 'npc_id', 'created_at'),
+        Index('ix_nair_created', 'created_at'),
+    )
+
+
+class NpcAiMemory(Base):
+    """FEAT-246: the NPC's note about one character (first person of the NPC, tone only).
+    ``updated_by_user_id`` NULL = written by the AI, otherwise edited by an admin."""
+    __tablename__ = "npc_ai_memories"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    character_id = Column(Integer, nullable=False)
+    npc_id = Column(Integer, nullable=False)
+    note = Column(Text, nullable=False)
+    updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), nullable=False)
+    updated_by_user_id = Column(Integer, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint('character_id', 'npc_id', name='uq_naim_char_npc'),
+        Index('ix_naim_npc', 'npc_id'),
+    )
+
+
+class NpcAiSettings(Base):
+    """FEAT-246: singleton (id 1) — master switch, monthly spend fuse and model of the AI replies."""
+    __tablename__ = "npc_ai_settings"
+
+    id = Column(Integer, primary_key=True)
+    enabled = Column(Boolean, nullable=False, default=True, server_default=text('1'))
+    monthly_limit_usd = Column(Numeric(8, 2), nullable=False, default=25, server_default="25.00")
+    model = Column(String(40), nullable=False, default='claude-haiku-5-5', server_default='claude-haiku-5-5')
+    updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), nullable=True)
+
+
+class NpcAiSpend(Base):
+    """FEAT-246: monthly spend counter (UTC ``YYYY-MM``), incremented atomically per API call."""
+    __tablename__ = "npc_ai_spend"
+
+    month = Column(CHAR(7), primary_key=True)
+    usd = Column(Numeric(10, 6), nullable=False, default=0, server_default="0")
+    calls = Column(Integer, nullable=False, default=0, server_default="0")
+    updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), nullable=True)
