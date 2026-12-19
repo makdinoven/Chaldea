@@ -294,7 +294,7 @@ class TestDialogueChooseHasNoOwnershipCheckByDesign:
         assert fields["character_id"].required is False
         src = inspect.getsource(main.choose_dialogue_option)
         assert "verify_character_ownership(session, body.character_id" in src
-        assert "check_not_activity_locked(session, body.character_id)" in src
+        assert "check_not_locked_for_quest(session, body.character_id" in src  # FEAT-248: prison-aware lock
 
 
 # ══════════════════════════════════════════════════════════════════════════════

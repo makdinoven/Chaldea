@@ -137,6 +137,8 @@ class _Inv:
         self.stack.enter_context(patch.object(quest_notify, "notify_party_accepted", AsyncMock(return_value=None)))
         if self.locked is not None:
             self.stack.enter_context(patch.object(main, "check_not_activity_locked", self.locked))
+            # FEAT-248: the discovery take goes through the prison-aware lock check
+            self.stack.enter_context(patch.object(main, "check_not_locked_for_quest", self.locked))
         return self
 
     def __exit__(self, *exc):

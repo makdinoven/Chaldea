@@ -557,8 +557,12 @@ class TestRegionJailLocation:
 # 4. Dialogue choose: optional character_id -> ownership + lock
 # ===========================================================================
 
-def _choose(session, body, ownership=None):
+NPC_ELSEWHERE = 4242  # FEAT-248: an NPC outside the jail (a prisoner may talk only to NPCs inside it)
+
+
+def _choose(session, body, ownership=None, npc_location=NPC_ELSEWHERE):
     with patch("main.verify_character_ownership", new_callable=AsyncMock, side_effect=ownership) as own, \
+            patch("crud.get_npc_location", new_callable=AsyncMock, return_value=npc_location), \
             patch("crud.get_dialogue_node", new_callable=AsyncMock, return_value=None) as node:
         r = _client(session).post("/locations/npcs/3/dialogue/5/choose", json=body)
     return r, own, node
@@ -593,6 +597,12 @@ class TestDialogueChoose:
         assert r.status_code == 409
         assert r.json()["detail"].startswith(prefix)
         node.assert_not_called()
+
+    def test_prisoner_may_talk_to_an_npc_inside_the_jail(self):
+        # FEAT-248: the NPC stands in the station the prisoner sits in -> past the lock (node lookup 404)
+        r, _, node = _choose(_session(jailed=SOON), {"option_id": 1, "character_id": CID}, npc_location=JAIL)
+        assert r.status_code == 404
+        node.assert_awaited_once()
 
 
 # ===========================================================================

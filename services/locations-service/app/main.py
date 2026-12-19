@@ -3,7 +3,7 @@ import math
 import uuid
 import logging
 from datetime import date, datetime, timezone
-from typing import List, NamedTuple, Optional
+from typing import Awaitable, Callable, List, NamedTuple, Optional, Set
 from fastapi import FastAPI, Depends, HTTPException, APIRouter, Request, BackgroundTasks, Query, Header, Response
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -370,6 +370,68 @@ async def check_not_locked_for_move(db: AsyncSession, character_id: int, locatio
         if await _is_prison_move(db, current, district, location_id):
             return
     _raise_lock(lock)
+
+
+async def _prison_locations(db: AsyncSession, character_id: int) -> Set[int]:
+    """FEAT-248: the locations of the prison a jailed character is held in — the country prison district subtree
+    (snapshot `jail_district_id`), else the one location they sit in (a region guard station). Empty = unknown."""
+    current, district = await _jail_position(db, character_id)
+    if district is not None:
+        return set(await crud.prison_location_ids(db, district))
+    return {current} if current is not None else set()
+
+
+async def check_not_locked_for_quest(db: AsyncSession, character_id: int,
+                                     source_location: Callable[[], Awaitable[Optional[int]]]) -> bool:
+    """FEAT-248: like check_not_activity_locked, but a prisoner may deal with a quest whose source (giver NPC,
+    board, hand-in NPC / board, «находка») stands inside the prison they are held in. `source_location` is
+    awaited only for a prisoner; None = no place (item / GM quests) -> the usual 409. Any other lock reason ->
+    the usual 409. Returns True when the prisoner pass was used, False for a free character."""
+    lock = await activity_lock.get_activity_lock(db, character_id)
+    if lock.get("reason") == activity_lock.REASON_JAIL:
+        prison = await _prison_locations(db, character_id)
+        location_id = await source_location() if prison else None
+        if location_id is not None and int(location_id) in prison:
+            return True
+    _raise_lock(lock)
+    return False
+
+
+async def _quest_origin_location(db: AsyncSession, quest) -> Optional[int]:
+    """FEAT-248: where a quest is offered — its board's location (board quests) or the giver NPC's location
+    (NPC quests); None for item / place / personal quests or a missing source."""
+    if quest is None:
+        return None
+    source = quest.source_type or schemas.QUEST_SOURCE_NPC
+    if source == schemas.QUEST_SOURCE_BOARD:
+        board = await crud.get_board(db, int(quest.board_id)) if quest.board_id else None
+        return int(board.location_id) if board is not None and board.location_id is not None else None
+    if source == schemas.QUEST_SOURCE_NPC and quest.npc_id:
+        return await crud.get_npc_location(db, int(quest.npc_id))
+    return None
+
+
+async def _const_location(location_id: int) -> Optional[int]:
+    return int(location_id)
+
+
+async def _quest_origin_location_by_id(db: AsyncSession, quest_id: int) -> Optional[int]:
+    return await _quest_origin_location(db, await crud.get_quest_by_id(db, quest_id))
+
+
+async def _quest_turn_in_location(db: AsyncSession, quest) -> Optional[int]:
+    """FEAT-248: where a quest is handed in — the effective turn-in NPC / board location, or (journal turn-in)
+    the place it was offered at."""
+    if quest is None:
+        return None
+    turn_in = await crud.resolve_turn_in(db, quest)
+    if turn_in["mode"] in (schemas.QUEST_TURN_IN_NPC, schemas.QUEST_TURN_IN_BOARD):
+        return turn_in.get("location_id")
+    return await _quest_origin_location(db, quest)
+
+
+async def _quest_turn_in_location_by_id(db: AsyncSession, quest_id: int) -> Optional[int]:
+    return await _quest_turn_in_location(db, await crud.get_quest_by_id(db, quest_id))
 
 
 LOCATION_UPDATE_REFUSED = "Перемещение сейчас невозможно"
@@ -3454,7 +3516,8 @@ async def choose_dialogue_option(
     """
     if body.character_id is not None:
         await verify_character_ownership(session, body.character_id, current_user.id)
-        await check_not_activity_locked(session, body.character_id)
+        # FEAT-248: a prisoner may talk to an NPC inside their prison (quest options / stage choices there)
+        await check_not_locked_for_quest(session, body.character_id, lambda: crud.get_npc_location(session, npc_id))
         await _refresh_quests(session, body.character_id)  # FEAT-221
     # Verify the option belongs to this node; FEAT-218: the node belongs to an active tree of THIS NPC
     node = await crud.get_dialogue_node(session, node_id, npc_id=npc_id)
@@ -3776,7 +3839,9 @@ async def run_dialogue_action(
     `open_shop` has no server effect (the shop routes keep their own checks)."""
     character_id = body.character_id
     await verify_character_ownership(session, character_id, current_user.id)
-    await check_not_activity_locked(session, character_id)
+    # FEAT-248: a prisoner may only take a quest (`give_quest`) from an NPC inside their prison
+    prisoner = await check_not_locked_for_quest(session, character_id,
+                                                lambda: crud.get_npc_location(session, npc_id))
     node = await crud.get_dialogue_node(session, node_id, npc_id=npc_id)
     if not node:
         raise HTTPException(status_code=404, detail=MSG_NODE_NOT_FOUND)
@@ -3786,6 +3851,8 @@ async def run_dialogue_action(
         action, data = schemas.normalize_dialogue_action(node.action_type, node.action_data)
     except ValueError:
         raise HTTPException(status_code=400, detail=MSG_ACTION_MISCONFIGURED)
+    if prisoner and action != "give_quest":
+        await check_not_activity_locked(session, character_id)
     claim_key = str(node.claim_key)
     await _require_npc_gate(session, character_id, npc_id, MSG_NPC_DIALOGUE_GATE)
     try:
@@ -3841,7 +3908,8 @@ async def deliver_to_npc(
     while the items were being taken, the items go back as a reward grant (409 with the refund text)."""
     character_id = body.character_id
     await verify_character_ownership(session, character_id, current_user.id)
-    await check_not_activity_locked(session, character_id)
+    # FEAT-248: a prisoner may hand quest items to an NPC inside their prison
+    await check_not_locked_for_quest(session, character_id, lambda: crud.get_npc_location(session, npc_id))
     await _require_npc_gate(session, character_id, npc_id, MSG_NPC_DIALOGUE_GATE)
     try:
         await check_not_in_battle(session, character_id, "Действие недоступно во время боя")
@@ -5035,7 +5103,9 @@ async def accept_quest(
     доску» gate (403) and the board's access (403); an orphaned / switched-off board -> 404; `board_id` on an
     NPC quest -> 409 «Это задание выдаёт житель»."""
     await verify_character_ownership(session, body.character_id, current_user.id)
-    await check_not_activity_locked(session, body.character_id)
+    # FEAT-248: a prisoner takes only quests offered inside their prison
+    await check_not_locked_for_quest(session, body.character_id,
+                                     lambda: _quest_origin_location_by_id(session, quest_id))
     # FEAT-222 D9: a board quest is taken only at its board (place + gate + board access, for the caller =
     # the party leader); an NPC quest without `board_id` is untouched. FEAT-223 D5: item / place quests are
     # never taken here (409) — only by reading the note / on the spot of the «находка».
@@ -5250,7 +5320,7 @@ async def take_location_discovery(
     unchanged. Response = the accept response."""
     character_id = body.character_id
     await verify_character_ownership(session, character_id, current_user.id)
-    await check_not_activity_locked(session, character_id)
+    await check_not_locked_for_quest(session, character_id, lambda: _const_location(location_id))  # FEAT-248
     await _refresh_quests(session, character_id)
     entries = await quest_sources.visible_discoveries(session, character_id, location_id, include_dismissed=True,
                                                       quest_ids=[quest_id])
@@ -5778,7 +5848,9 @@ async def complete_quest(
     option is added to the base gold / XP / items of the same commit, with `reward_snapshot`.
     """
     await verify_character_ownership(session, body.character_id, current_user.id)
-    await check_not_activity_locked(session, body.character_id)
+    # FEAT-248: a prisoner hands in only quests whose hand-in place (or, journal turn-in, origin) is in their prison
+    await check_not_locked_for_quest(session, body.character_id, lambda: _quest_turn_in_location_by_id(
+        session, quest_id))
 
     # FEAT-221 §3.2.1: expiry + fail conditions first — a quest that fails now -> 409 with the reason
     own_failure = _own_failure(await _refresh_quests(session, body.character_id), body.character_id, quest_id)

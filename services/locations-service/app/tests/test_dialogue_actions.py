@@ -347,7 +347,8 @@ class TestActionChecks:
     async def test_activity_lock_is_409(self, db):
         _t, node_id = await _tree(db, "give_xp", {"amount": 5})
         locked = AsyncMock(side_effect=HTTPException(status_code=409, detail="Персонаж в тюрьме"))
-        with patch.object(main, "check_not_activity_locked", locked):
+        # FEAT-248: the entry gate is the quest-aware lock check (prisoners: give_quest inside their prison)
+        with patch.object(main, "check_not_locked_for_quest", locked):
             with pytest.raises(HTTPException) as exc:
                 await main.run_dialogue_action(NPC, node_id, schemas.DialogueActionRequest(character_id=CHAR),
                                                session=db, current_user=_user())

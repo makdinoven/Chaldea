@@ -379,7 +379,7 @@ class TestChooseGate:
         lock = AsyncMock(side_effect=HTTPException(status_code=409, detail="Персонаж занят"))
         with ExitStack() as stack:
             dialogue_patches(stack)
-            stack.enter_context(patch.object(main, "check_not_activity_locked", lock))
+            stack.enter_context(patch.object(main, "check_not_locked_for_quest", lock))  # FEAT-248
             with pytest.raises(HTTPException) as exc:
                 await main.choose_dialogue_option(
                     NPC, ids[0], schemas.DialogueChooseRequest(option_id=opts["Привет"], character_id=CHAR),
