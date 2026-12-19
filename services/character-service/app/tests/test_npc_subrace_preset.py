@@ -292,6 +292,22 @@ class TestNonSubraceFieldsNoAttributeCalls:
 
     @patch("crud.send_recalculate_request", new_callable=AsyncMock)
     @patch("crud.send_attributes_update_request", new_callable=AsyncMock)
+    def test_innkeeper_role_is_accepted_and_stored(
+        self, mock_attr_update, mock_recalc, npc_client, create_npc, db_session
+    ):
+        """FEAT-249 stage 2: the new role «Трактирщик» (`innkeeper`) — no allow-list, stored as is."""
+        npc = create_npc(name="НПС-трактирщик", npc_role="merchant")
+
+        resp = npc_client.put(
+            f"/characters/admin/npcs/{npc.id}",
+            json={"npc_role": "innkeeper"},
+        )
+        assert resp.status_code == 200
+        db_session.expire_all()
+        assert db_session.query(models.Character).get(npc.id).npc_role == "innkeeper"
+
+    @patch("crud.send_recalculate_request", new_callable=AsyncMock)
+    @patch("crud.send_attributes_update_request", new_callable=AsyncMock)
     def test_update_npc_status_no_attribute_calls(
         self, mock_attr_update, mock_recalc, npc_client, create_npc
     ):

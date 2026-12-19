@@ -37,6 +37,8 @@ import npc_ai_context
 import npc_ai_prompts as prompts
 import npc_ai_state
 import npc_capabilities
+import quest_lead_notify
+import quest_leads
 from config import settings
 from database import async_session
 from npc_purposes import NPC_PURPOSES, PURPOSE_CHAT
@@ -292,7 +294,9 @@ def build_system(static_text: str, style: Optional[str] = None) -> list:
 
 
 async def generate_reply(row_id: int, model: str, ctx: npc_ai_context.NpcAiContext, style: Optional[str] = None):
-    """(text without the tag, quest number or None, retried problem or None). Raises ``_Fail``."""
+    """(text without the tags, quest number or None, retried problem or None, rumour quest id or None).
+    Raises ``_Fail``. FEAT-249 stage 2: ``[зацепка N]`` is stripped like ``[задание N]``; N is NOT validated
+    here (the caller maps it through ``ctx.rumour_for``)."""
     system = build_system(ctx.static_text, style)
     messages = [{"role": "user", "content": ctx.user_text}]
     retried = None
@@ -304,10 +308,10 @@ async def generate_reply(row_id: int, model: str, ctx: npc_ai_context.NpcAiConte
         if resp.stop_reason == "max_tokens":
             raise _Fail("max_tokens")
         raw = _response_text(resp)
-        body, number = prompts.split_quest_tag(raw)
+        body, number, rumour = prompts.split_tags(raw)
         problem = prompts.validate(body, ctx.character_sex)
         if not problem:
-            return body, number, retried
+            return body, number, retried, rumour
         if attempt == 1:
             raise _Fail(f"validation: {problem}")
         retried = problem[:120]
@@ -403,8 +407,9 @@ async def _reply_locked(*, row_id: int, post_id: int, npc_id: int, character_id:
         style = status.settings.style
         old_note = (await s.execute(npc_ai_context.SQL_MEMORY, {"cid": character_id, "npc": npc_id})).scalar()
 
-    body, number, retried = await generate_reply(row_id, model, ctx, style)
+    body, number, retried, rumour_id = await generate_reply(row_id, model, ctx, style)
     offered = None if ctx.refused else ctx.quest_id_for(number)
+    rumour = None if ctx.refused else ctx.rumour_for(rumour_id)  # an id outside this reply's list is ignored
     actions = [] if ctx.refused else caps.actions(purpose)
 
     async with async_session() as s:
@@ -416,8 +421,10 @@ async def _reply_locked(*, row_id: int, post_id: int, npc_id: int, character_id:
         reply_post_id = int(reply.id)
     await _finish(row_id, STATUS_DONE, None, reply_post_id=reply_post_id, offered_quest_id=offered,
                   actions=actions, purpose=purpose, retried=retried)
-    logger.info("npc_ai: post %s npc %s → done, reply %s, quest %s, retried=%s", post_id, npc_id, reply_post_id,
-                offered, bool(retried))
+    logger.info("npc_ai: post %s npc %s → done, reply %s, quest %s, rumour %s, retried=%s", post_id, npc_id,
+                reply_post_id, offered, rumour.quest_id if rumour else None, bool(retried))
+    if rumour is not None:
+        await _record_rumour_lead(character_id, rumour, npc_id, row_id)
 
     if user_id:
         try:
@@ -435,6 +442,19 @@ async def _reply_locked(*, row_id: int, post_id: int, npc_id: int, character_id:
             await _upsert_memory(character_id, npc_id, note)
         except Exception:
             logger.exception("npc_ai: memory upsert failed for row %s", row_id)
+
+
+async def _record_rumour_lead(character_id: int, rumour, npc_id: int, row_id: int) -> None:
+    """FEAT-249 stage 2: the NPC retold a rumour → a `heard` lead + the batched «Зацепки» notification. Own
+    session, best-effort (the reply is already published)."""
+    try:
+        async with async_session() as s:
+            written = await quest_leads.record_rumour(s, character_id, rumour, npc_id)
+            await s.commit()
+        if written:
+            quest_lead_notify.schedule([character_id])
+    except Exception as exc:
+        logger.warning("npc_ai: rumour lead failed for row %s (%s)", row_id, type(exc).__name__)
 
 
 # --------------------------------------------------------------------------------------------------- entry point

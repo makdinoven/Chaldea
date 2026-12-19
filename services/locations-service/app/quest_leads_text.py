@@ -111,6 +111,7 @@ _ROLE_GROUP = {
     "blacksmith": "smith",
     "mercenary": "mercenary", "hunter": "mercenary",
     "bard": "bard",
+    "innkeeper": "innkeeper",   # FEAT-249 stage 2
 }
 _SEEN_NPC_ROLE: Dict[str, Tuple[Variant, ...]] = {
     "guard": (
@@ -154,6 +155,11 @@ _SEEN_NPC_ROLE: Dict[str, Tuple[Variant, ...]] = {
         _v("{loc}. {npc} обрывает песню на полуслове, заметив меня. Есть разговор."),
         _v("{loc}. Между куплетами {npc} успевает шепнуть, что ищет помощника."),
         _v("{loc}. {npc} настраивает струны и посматривает на меня, будто песня без меня не сложится."),
+    ),
+    "innkeeper": (
+        _v("{loc}. {npc} протирает кружку и между делом спрашивает, не ищу ли я работу."),
+        _v("{loc}. За стойкой {npc} — похоже, у {pron} есть поручение для того, кто не сидит на месте."),
+        _v("{loc}: {npc} подливает и вполголоса намекает, что есть дело."),
     ),
 }
 
@@ -408,6 +414,175 @@ _HINT_B_EARLY: Tuple[Variant, ...] = (
        "Прозвучало название — «{title}». Вернусь к нему, когда окрепну."),
 )
 
+# --- source 2 (stage 2): a rumour told by an AI NPC ------------------------------------------------------------
+# {who} = the NPC who told it, {where} = where that NPC stands; {npc} / {loc} / {pron} = the giver. The teller's
+# verbs are present tense («говорит», «советует») — they never need the teller's gender.
+_RUMOUR: Tuple[Variant, ...] = (
+    _v("{where}, {who}: по словам этого жителя, {npc} ({loc}) ищет помощи."),
+    _v("Краем уха услышал ({where}, {who}): {npc} ({loc}) кого-то ищет для дела.",
+       "Краем уха услышала ({where}, {who}): {npc} ({loc}) кого-то ищет для дела.",
+       "Краем уха ({where}, {who}): {npc} ({loc}) кого-то ищет для дела."),
+    _v("{who} ({where}) между делом говорит, что {npc} ({loc}) ищет помощника."),
+    _v("Разговор вполголоса — {where}, {who}: {npc} ({loc}) нуждается в надёжных руках."),
+    _v("{where}. {who} советует наведаться: {loc}, {npc} — там есть работа."),
+    _v("Запомнил слух ({where}, {who}): {npc} ({loc}) ищет надёжного человека.",
+       "Запомнила слух ({where}, {who}): {npc} ({loc}) ищет надёжного человека.",
+       "Слух на заметку ({where}, {who}): {npc} ({loc}) ищет надёжного человека."),
+    _v("{where}, {who} — по слухам, {npc} ({loc}) ждёт того, кто возьмётся за дело."),
+    _v("Узнал от местных ({where}, {who}): {npc} ({loc}) ищет, кому поручить дело.",
+       "Узнала от местных ({where}, {who}): {npc} ({loc}) ищет, кому поручить дело.",
+       "Местные говорят ({where}, {who}): {npc} ({loc}) ищет, кому поручить дело."),
+)
+_RUMOUR_EARLY: Tuple[Variant, ...] = (
+    _v("{where}, {who}: по словам этого жителя, {npc} ({loc}) ищет людей покрепче. Мне пока рано."),
+    _v("Краем уха услышал ({where}, {who}): {npc} ({loc}) ищет помощи, но мне бы сперва набраться опыта.",
+       "Краем уха услышала ({where}, {who}): {npc} ({loc}) ищет помощи, но мне бы сперва набраться опыта.",
+       "Краем уха ({where}, {who}): {npc} ({loc}) ищет помощи, но мне бы сперва набраться опыта."),
+    _v("{who} ({where}) говорит, что {npc} ({loc}) ищет людей бывалых. Мне туда рано."),
+    _v("Разговор вполголоса — {where}, {who}: {npc} ({loc}) ищет людей. Вернусь к этому, когда окрепну."),
+    _v("{where}. {who} советует наведаться: {loc}, {npc}. Но мне такое пока не по силам."),
+    _v("Запомнил слух ({where}, {who}): {npc} ({loc}). Подрасту — наведаюсь.",
+       "Запомнила слух ({where}, {who}): {npc} ({loc}). Подрасту — наведаюсь.",
+       "Слух на заметку ({where}, {who}): {npc} ({loc}). Подрасту — наведаюсь."),
+    _v("{where}, {who} — по слухам, {npc} ({loc}) ищет помощника. Мне пока не по плечу."),
+    _v("Узнал от местных ({where}, {who}): {npc} ({loc}) ищет людей. Отложил до поры.",
+       "Узнала от местных ({where}, {who}): {npc} ({loc}) ищет людей. Отложила до поры.",
+       "Местные говорят ({where}, {who}): {npc} ({loc}) ищет людей. Это на потом."),
+)
+
+# --- «рано» by lock kind (stage 2 fix) -------------------------------------------------------------------------
+# The `*_EARLY` pools above speak of experience («окрепну», «набраться опыта») — right for a level lock (and the
+# default when the kind is unknown). Any other lock (reputation, fame, faction rank, other conditions) reads as a
+# lock-neutral head of the same record + one reason sentence of that lock kind; both picks are deterministic.
+LOCK_LEVEL = "level"
+LOCK_REPUTATION = "reputation"
+LOCK_FAME = "fame"
+LOCK_FACTION = "faction"
+LOCK_OTHER = "other"
+LOCK_KINDS = (LOCK_LEVEL, LOCK_REPUTATION, LOCK_FAME, LOCK_FACTION, LOCK_OTHER)
+
+EARLY_HEADS: Dict[str, Tuple[Variant, ...]] = {
+    "seen_npc": (
+        _v("{loc}. {npc} ищет людей, но со мной о деле пока говорить не станет."),
+        _v("{loc}. Дело тут есть — {npc} ищет помощника, — только меня к нему пока не подпустят."),
+        _v("{loc}. {npc} меряет меня взглядом и качает головой: не сейчас."),
+        _v("Запомнил: {loc}, {npc}. Работа есть, но пока не для меня.",
+           "Запомнила: {loc}, {npc}. Работа есть, но пока не для меня.",
+           "На заметку: {loc}, {npc}. Работа есть, но пока не для меня."),
+    ),
+    "board": (
+        _v("{loc}, {board} — есть объявление, но мне его пока не взять."),
+        _v("{loc}, {board}: записка нашлась, только откликаться мне пока рано."),
+        _v("Запомнил: {loc}, {board}. Работа там есть, но пока не для меня.",
+           "Запомнила: {loc}, {board}. Работа там есть, но пока не для меня.",
+           "На будущее: {loc}, {board}. Работа там есть, но пока не для меня."),
+        _v("{loc}, {board}. Работа ждёт, но не меня — пока."),
+    ),
+    "find": (
+        _v("{loc} — там что-то есть, но мне туда пока хода нет."),
+        _v("Запомнил место: {loc}. Вернусь, когда будет можно.",
+           "Запомнила место: {loc}. Вернусь, когда будет можно.",
+           "Место на заметку: {loc}. Вернусь, когда будет можно."),
+        _v("{loc}. Любопытно, но браться за это мне пока не с руки."),
+        _v("{loc} — мне там что-то показалось. Но браться за это рано."),
+    ),
+    "unlock_npc": (
+        _v("Весть: {npc} ({loc}) ищет людей для дела, только меня пока не возьмут."),
+        _v("Мне шепнули: {npc} ({loc}) держит работу — но не для меня, пока."),
+        _v("Получил весточку: {npc} ({loc}) ищет помощи. Только мне туда пока рано.",
+           "Получила весточку: {npc} ({loc}) ищет помощи. Только мне туда пока рано.",
+           "Пришла весточка: {npc} ({loc}) ищет помощи. Только мне туда пока рано."),
+        _v("Слух дошёл: {loc}, {npc} — дело есть, но мне его пока не дадут."),
+    ),
+    "unlock_board": (
+        _v("Весть: {loc}, {board} — новое объявление, только мне его пока не взять."),
+        _v("Мне шепнули: {loc}, {board}. Работа есть, но не для меня — пока."),
+        _v("Получил весточку: {loc}, {board} — свежая записка, но откликаться мне рано.",
+           "Получила весточку: {loc}, {board} — свежая записка, но откликаться мне рано.",
+           "Пришла весточка: {loc}, {board} — свежая записка, но откликаться мне рано."),
+        _v("Слух дошёл: {loc}, {board} — дело есть, но пока не моё."),
+    ),
+    "rumour": (
+        _v("{where}, {who}: по словам этого жителя, {npc} ({loc}) ищет помощи — только меня пока не возьмут."),
+        _v("Краем уха услышал ({where}, {who}): {npc} ({loc}) ищет людей. Но мне туда пока рано.",
+           "Краем уха услышала ({where}, {who}): {npc} ({loc}) ищет людей. Но мне туда пока рано.",
+           "Краем уха ({where}, {who}): {npc} ({loc}) ищет людей. Но мне туда пока рано."),
+        _v("{who} ({where}) говорит, что {npc} ({loc}) ищет помощника. Не для меня — пока."),
+        _v("Запомнил слух ({where}, {who}): {npc} ({loc}), дело есть, но мне его пока не дадут.",
+           "Запомнила слух ({where}, {who}): {npc} ({loc}), дело есть, но мне его пока не дадут.",
+           "Слух на заметку ({where}, {who}): {npc} ({loc}), дело есть, но мне его пока не дадут."),
+    ),
+    "hint_a": (
+        _v("{where}, {who}: работа есть, но начинать надо здесь — {target}. А туда меня пока не пустят."),
+        _v("Узнал, с чего начать: {target}. Только и это мне пока не дадут.",
+           "Узнала, с чего начать: {target}. Только и это мне пока не дадут.",
+           "С чего начать: {target}. Только и это мне пока не дадут."),
+        _v("{where}, {who}. Ключ к делу — {target}, но до него мне пока не добраться."),
+        _v("Запомнил цепочку: сначала {target}, потом {where}, {who}. Но не сейчас.",
+           "Запомнила цепочку: сначала {target}, потом {where}, {who}. Но не сейчас.",
+           "Цепочка на заметку: сначала {target}, потом {where}, {who}. Но не сейчас."),
+    ),
+    "hint_a_same": (
+        _v("{where}, {who}: начинать надо с поручения попроще у {pron} же — но и его мне пока не дадут."),
+        _v("{where}, {who} — сперва другое поручение у {pron}, только меня к нему пока не подпустят."),
+        _v("Узнал, с чего начать: {where}, {who}, поручение попроще. Но не сейчас.",
+           "Узнала, с чего начать: {where}, {who}, поручение попроще. Но не сейчас.",
+           "С чего начать: {where}, {who}, поручение попроще. Но не сейчас."),
+        _v("{where}, {who}. Ключ к делу — у {pron} же, а до него мне пока не добраться."),
+    ),
+    "hint_b": (
+        _v("{where}, {who}: сначала надо сделать «{title}» — а где его взять, не знаю. Да и не дадут мне его пока."),
+        _v("{where}, {who} — не возьмусь, пока нет «{title}». Только и его мне пока не доверят."),
+        _v("Запомнил: «{title}». Где искать — не знаю, да и не время пока.",
+           "Запомнила: «{title}». Где искать — не знаю, да и не время пока.",
+           "На заметку: «{title}». Где искать — не знаю, да и не время пока."),
+        _v("«{title}» — с этого всё начинается ({where}, {who}). Но мне до него пока не добраться."),
+    ),
+}
+
+EARLY_WHY: Dict[str, Tuple[Variant, ...]] = {
+    LOCK_REPUTATION: (
+        _v("Здесь меня пока плохо знают — сперва надо заслужить доверие края."),
+        _v("Пусть сначала в этих краях обо мне заговорят по-доброму."),
+        _v("Чужаку такое не доверят: надо, чтобы местные меня признали."),
+        _v("Сначала стоит помочь здешним людям — тогда и поговорим."),
+        _v("Доверия ко мне тут пока маловато."),
+        _v("Местные на меня косятся. Надо поправить своё имя в этих краях."),
+        _v("Вот поработаю на благо края — тогда и вернусь."),
+        _v("Здешние пока не считают меня своим."),
+    ),
+    LOCK_FAME: (
+        _v("Моё имя пока ничего не значит — нужно, чтобы обо мне услышали."),
+        _v("Тут ждут кого-то известного, а обо мне пока не говорят."),
+        _v("Безвестному такое не поручат — сперва надо прославиться."),
+        _v("Нужна громкая слава, а моя пока тише шёпота."),
+        _v("Когда моё имя начнут узнавать, тогда и подойду."),
+        _v("Надо сперва сделать себе имя."),
+        _v("Слава обо мне ещё не дошла до этих мест."),
+        _v("Пусть сперва обо мне заговорят — тогда и возьмусь."),
+    ),
+    LOCK_FACTION: (
+        _v("Такие дела доверяют только своим во фракции — и не новичкам."),
+        _v("Без нужного звания во фракции сюда не подступиться."),
+        _v("Тут нужно стоять во фракции повыше, чем я сейчас."),
+        _v("Сперва надо заслужить место и звание во фракции."),
+        _v("Это для тех, кто во фракции в чести. Я пока нет."),
+        _v("Фракция решает, кому такое доверить, — и пока не мне."),
+        _v("Придётся послужить фракции, прежде чем мне такое доверят."),
+        _v("Нужен чин повыше — вернусь, когда заслужу."),
+    ),
+    LOCK_OTHER: (
+        _v("Чего-то мне для этого пока не хватает."),
+        _v("Не всё ещё сходится — вернусь позже."),
+        _v("Сначала надо кое-что уладить."),
+        _v("Условия пока не те. Подожду."),
+        _v("Что-то пока мешает. Разберусь и вернусь."),
+        _v("Отложу до поры: сейчас не получится."),
+        _v("Не время. Но я запомню."),
+        _v("Надо подготовиться получше — тогда и возьмусь."),
+    ),
+}
+
 # --- status notes (taken / missed) ---------------------------------------------------------------------------
 _NOTE_TAKEN: Tuple[Variant, ...] = (
     _v("→ взялся", "→ взялась", "→ взято"),
@@ -464,6 +639,7 @@ ALL_POOLS: Dict[str, Tuple[Variant, ...]] = {
     "unlock_board": _UNLOCK_BOARD, "unlock_board_early": _UNLOCK_BOARD_EARLY,
     "hint_a": _HINT_A, "hint_a_early": _HINT_A_EARLY, "hint_b": _HINT_B, "hint_b_early": _HINT_B_EARLY,
     "hint_a_same": _HINT_A_SAME, "hint_a_same_early": _HINT_A_SAME_EARLY,
+    "rumour": _RUMOUR, "rumour_early": _RUMOUR_EARLY,
     "note_taken": _NOTE_TAKEN, "note_missed": _NOTE_MISSED,
 }
 
@@ -496,38 +672,65 @@ def _board_label(board_name: Optional[str]) -> str:
     return f"доска «{board_name}»" if board_name else FALLBACK_BOARD
 
 
-def _pool_for(source: str, early: bool, kind: str, npc_role: Optional[str]) -> Sequence[Variant]:
+def _pool_key(source: str, kind: str) -> str:
+    """The base pool of a record (the `ALL_POOLS` key without «_early»)."""
     if kind == KIND_PLACE or source == SOURCE_FIND:
-        return _FIND_EARLY if early else _FIND
+        return "find"
     if kind == KIND_BOARD:
-        if source == SOURCE_UNLOCK:
-            return _UNLOCK_BOARD_EARLY if early else _UNLOCK_BOARD
-        return _BOARD_EARLY if early else _BOARD
+        return "unlock_board" if source == SOURCE_UNLOCK else "board"
     if source == SOURCE_UNLOCK:
-        return _UNLOCK_NPC_EARLY if early else _UNLOCK_NPC
+        return "unlock_npc"
+    if source == SOURCE_RUMOUR:
+        return "rumour"
+    return "seen_npc"
+
+
+def _pool_for(source: str, early: bool, kind: str, npc_role: Optional[str]) -> Sequence[Variant]:
+    key = _pool_key(source, kind)
     if early:
-        return _SEEN_NPC_EARLY
-    group = role_group(npc_role)
-    return _SEEN_NPC + _SEEN_NPC_ROLE[group] if group else _SEEN_NPC
+        return ALL_POOLS[f"{key}_early"]
+    group = role_group(npc_role) if key == "seen_npc" else None
+    return ALL_POOLS[key] + _SEEN_NPC_ROLE[group] if group else ALL_POOLS[key]
+
+
+def _early_locked(head_key: str, g: str, lock_kind: Optional[str], character_id: Optional[int],
+                  quest_id: Optional[int], source: str) -> Optional[str]:
+    """«Рано» for a lock that is not about level: a lock-neutral head + one reason of the lock kind (a template,
+    still to be formatted). None for a level lock / an unknown kind (the experience-worded `*_EARLY` pools)."""
+    why_pool = EARLY_WHY.get(lock_kind or "")
+    heads = EARLY_HEADS.get(head_key)
+    if not why_pool or not heads:
+        return None
+    head = _pick(heads, g, character_id, quest_id, source)
+    why = _pick(why_pool, g, character_id, quest_id, f"why:{lock_kind}")
+    return f"{head} {why}"
 
 
 def lead_text(*, source: str, status: str, kind: str, character_sex: Optional[str] = None,
               npc_sex: Optional[str] = None, npc_name: Optional[str] = None,
               location_name: Optional[str] = None, board_name: Optional[str] = None,
               npc_role: Optional[str] = None, character_id: Optional[int] = None,
-              quest_id: Optional[int] = None) -> str:
-    """The first-person record of one lead. `status` early picks the «рано» wording; taken / missed keep the
-    memory text (the status note is separate, see `status_note`). The wording is chosen by
-    (character_id, quest_id, source)."""
+              quest_id: Optional[int] = None, lock_kind: Optional[str] = None,
+              teller_name: Optional[str] = None, teller_location: Optional[str] = None) -> str:
+    """The first-person record of one lead. `status` early picks the «рано» wording (`lock_kind`: level /
+    unknown -> the experience wording, reputation / fame / faction / other -> its own reason); taken / missed keep
+    the memory text (the status note is separate, see `status_note`). A rumour (stage 2) names who told it
+    (`teller_name`, `teller_location`). The wording is chosen by (character_id, quest_id, source)."""
     g = gender_key(character_sex)
     values = {
         "loc": location_name or FALLBACK_LOCATION,
         "npc": npc_name or FALLBACK_NPC,
         "pron": NPC_PRONOUN[gender_key(npc_sex)],
         "board": _board_label(board_name),
+        "who": teller_name or FALLBACK_NPC,
+        "where": teller_location or FALLBACK_LOCATION,
     }
-    pool = _pool_for(source, status == STATUS_EARLY, kind, npc_role)
-    return _pick(pool, g, character_id, quest_id, source).format(**values)
+    early = status == STATUS_EARLY
+    template = _early_locked(_pool_key(source, kind), g, lock_kind, character_id, quest_id, source) \
+        if early else None
+    if template is None:
+        template = _pick(_pool_for(source, early, kind, npc_role), g, character_id, quest_id, source)
+    return template.format(**values)
 
 
 def hint_target(*, npc_name: Optional[str] = None, board_name: Optional[str] = None,
@@ -543,20 +746,20 @@ def hint_text(*, where_known: bool, status: str, character_sex: Optional[str] = 
               seen_location: Optional[str] = None, seen_npc: Optional[str] = None,
               target: Optional[str] = None, title: Optional[str] = None,
               character_id: Optional[int] = None, quest_id: Optional[int] = None,
-              same_giver: bool = False, npc_sex: Optional[str] = None) -> str:
+              same_giver: bool = False, npc_sex: Optional[str] = None, lock_kind: Optional[str] = None) -> str:
     """Source 7 record. `where_known` (variant A, the FEAT-245 «Где взять» is visible) -> «… сначала — {target}»
     without the title; otherwise (variant B) the required quest's title and «где взять — не знаю». The title is
     allowed only here: the player already read it in the «Нужно: задание «X»» line. `same_giver` (variant A only):
     the NPC who showed the locked card also gives the required quest — the NPC is named once, then «у него же»
-    (`npc_sex` picks the pronoun)."""
+    (`npc_sex` picks the pronoun). `lock_kind` as in `lead_text`."""
     g = gender_key(character_sex)
     early = status == STATUS_EARLY
     if where_known and same_giver and seen_npc:
-        pool = _HINT_A_SAME_EARLY if early else _HINT_A_SAME
+        key = "hint_a_same"
     elif where_known:
-        pool = _HINT_A_EARLY if early else _HINT_A
+        key = "hint_a"
     else:
-        pool = _HINT_B_EARLY if early else _HINT_B
+        key = "hint_b"
     values = {
         "where": seen_location or FALLBACK_LOCATION,
         "who": seen_npc or FALLBACK_BOARD,
@@ -564,7 +767,11 @@ def hint_text(*, where_known: bool, status: str, character_sex: Optional[str] = 
         "title": (title or FALLBACK_TITLE) if not where_known else "",
         "pron": NPC_PRONOUN[gender_key(npc_sex)],
     }
-    return _pick(pool, g, character_id, quest_id, SOURCE_HINT).format(**values)
+    template = _early_locked(key, g, lock_kind, character_id, quest_id, SOURCE_HINT) if early else None
+    if template is None:
+        pool = ALL_POOLS[f"{key}_early" if early else key]
+        template = _pick(pool, g, character_id, quest_id, SOURCE_HINT)
+    return template.format(**values)
 
 
 def status_note(status: str, character_sex: Optional[str] = None, *, character_id: Optional[int] = None,

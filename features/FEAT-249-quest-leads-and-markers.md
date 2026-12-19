@@ -550,6 +550,25 @@ No new cross-service HTTP calls. RabbitMQ payloads are unchanged.
 - Opening the notebook marks it read on the server after 1.5 s (`MARK_READ_DELAY_MS`), so a profile that remounts while loading does not swallow the highlights. The highlights stay in component state until the player leaves the tab.
 - Hint icons: ClipboardList for A, FileQuestion for B.
 
+### 3.16 Stage 2 as built (deltas from §3.10, owner-approved 2026-12-19)
+
+- **No migration.** `quests.lead_hint` moves to stage 3 (the gist reads `getattr(q, 'lead_hint', None)`, so stage 3 only adds the column). `npc_ai_replies.rumour_quest_id` is not added: the lead row itself (`source='rumour'`, `source_npc_id`) is the record.
+- **Tag** is `[зацепка N]` (not `[слух N]`), and **N is the quest id**, which the `<слухи>` block prints. `split_rumour_tag` strips every occurrence wherever it stands and keeps the first id. `split_tags` then strips `[задание N]` from the last line, so the two tags may come in either order. `validate` runs on the cleaned text, and its bracket message names both tags. The id is valid only if it is in THIS reply's list (`NpcAiContext.rumour_for`); anything else is ignored.
+- **Cap and order.** `RUMOUR_MAX = 5` (not 3). The order is: not heard yet, then the distance (here 0 / neighbour 1 / region 2), then the quest id. One rumour per giver: the giver's first ready quest. At most `RUMOUR_EVAL_MAX = 60` candidates per reply, in `_quest_cards` batches of 20.
+- **Radius.** For guards and innkeepers, `region_location_ids(session, region_id)` does two reads (`Locations`, `Districts`) plus an in-memory parent walk, mirroring `SQL_RESOLVE_LOCATION`. It avoids a recursive query per location.
+- **Scope.** Only NPC quests are rumours. Boards and finds are excluded: a find's spot must not be told. A prisoner gets no rumours, because nothing outside the prison is takeable. A refused character (the NPC's reputation gate) gets no block entries and no lead.
+- **Gist.** `rumour_gist(title, description, hint)` takes the hint, or else the description's first sentence. It strips HTML, cuts out the title (word-bounded, case-insensitive), drops empty quotes and clips at 160 characters. Fewer than 12 characters left gives ''. The line reads «… ищет помощи. Суть, своими словами: …». In the live check the model called the old «: gist» line a quest name, so the RULES now say the «Суть» is a retelling, not a name.
+- **RULES** (the non-editable block, because the prod style text overrides STYLE): `<слухи>` is added to the known blocks. The NPC may send the player to people or work only from `<слухи>` and its own quests, and must never invent other workers or jobs. At most one rumour per post, only when the talk is about work, news or the surroundings. The «Суть» is not a title. The `[зацепка N]` line closes the post. The purpose hint `quests` allows one rumour from the block.
+- **Lead write.** `npc_ai._record_rumour_lead` runs after the reply is published, in its own session and best-effort. It calls `quest_leads.record_rumour`: a prefilter re-check, then `upsert_leads(heard, rumour, source_npc_id = teller)`. It never changes an existing row. Then `quest_lead_notify.schedule`.
+- **Journal text.** New pools `rumour` / `rumour_early` (8 + 8, m/f/neutral). They name the teller (`{who}`, the teller's current location `{where}`) and the giver (`{npc}`, `{loc}`). Teller verbs are in the present tense. The record is filed under the giver's location.
+- **«Рано» by lock kind (stage-1 leftover).** `gate_details` → `GateDetail(status, lock)`. `lock_kind(card, npc_gate)` returns:
+  - `faction` when the lock text is not the requirements' (the faction gate comes first);
+  - `reputation` for the NPC gate or a `reputation_tier` requirement;
+  - `fame`, then `level`, else `other` (chain kinds and the party leader are ignored).
+  `level` or unknown keeps the old experience-worded pools. The other kinds render as `EARLY_HEADS[record kind]` (4 each, lock-neutral) + `EARLY_WHY[lock]` (8 each). `gate_statuses` stays a thin wrapper for the old callers.
+- **Innkeeper.** There is no allow-list anywhere (character-service `npc_role` is `String(50)`, and the admin forms take free strings). The role was added to `ROLE_LABELS` («трактирщик»), to frontend `NPC_ROLES` / `NPC_ROLE_ICONS` (🍺), to `RUMOUR_REGION_ROLES` and to the «seen» role flavour in the lead texts. The reputation kill weight falls back to `*` (−150, like the peaceful roles); no seed row is needed.
+- **Not done (by design):** the §3.10 idea «`[задание N]` writes seen/knows». The player's own post in that location already wrote `knows` through source 1.
+
 ## 4. Tasks (filled by Architect — in English)
 
 Stage 1 only. Stages 2–3 get their own task breakdown when they start (the design is in §3.10). **No task may commit or push** (the user commits at the end).
@@ -565,6 +584,17 @@ Stage 1 only. Stages 2–3 get their own task breakdown when they start (the des
 | 7 | Backend tests (pytest, house fixtures): **migration** (revision ≤ 32, down_revision, FK backing index before the FK, single head); **eligibility** (repeatable / daily / weekly excluded; `hide_source_hint` excluded; secret faction excluded for a non-member and included for a member; world-closed / dead-target excluded; held or completed excluded; level-locked → early lead; prereq-only lock → no lead; item / personal never); **source 1** (a post creates `knows`/`seen` leads; the second post is a no-op; NPC posts and AI replies create none; the post returns 200 when the hook raises or times out; staff posting outside their location creates none); **source 5** (dismiss creates `find`; the dismiss still works when the lead write fails); **source 6** (unlock → `unlock` lead; discovered → `find` lead; notifications still sent when the lead write fails); **markers** («!» only for `knows` + ready; none for `heard` or early; one badge for several quests; «?» ready / pending incl. daily; jailed outside the prison → []; inside the prison → markers; 401 / 403 / 404); **journal** (derived taken / missed for a dead NPC, an unplaced NPC, world closed, an inactive quest; a faction-hidden quest is not listed; archive after 14 / 7 days, pinned never archived; the hidden view; gendered text male / female / genderless; **the title never in any text or field**; grouping and order); **PATCH** (pin / hide / restore; 404 for a foreign or missing lead; 422 for an empty body or a bad `view`); **admin** route permission (403 without `quests:progress`); **security** (a SQL-injection string in query params → 422 / no effect; a foreign character → 403). | QA Test | DONE | `app/tests/test_quest_leads.py` (new), `app/tests/test_quest_leads_routes.py` (new), `app/tests/test_quest_leads_text.py` (new) | 1, 2, 3, 4 | all new tests pass in the locations-service container; the full locations-service suite stays green (incl. the re-pinned head tests); each locations test finishes under the CI 30 s per-test limit |
 | 7a | Owner additions (§3.15): varied texts; source 7 «подсказка из условия» (A/B); unread state (`changed_at`/`change_kind`, `quest_lead_reads`, unread/read endpoints); batched `leads` notification; frontend counter / highlights / filters; notification-service category `leads`. Tests in `test_quest_leads_hints.py`, `test_quest_leads_text.py`, migration tests, notification-service preference tests. | Backend + Frontend Developer, QA Test | DONE | `app/quest_leads.py`, `app/quest_leads_text.py`, `app/quest_lead_notify.py` (new), `app/quest_world.py`, `app/quest_sources.py`, `app/quest_notify.py`, `app/main.py`, `app/schemas.py`, `app/models.py`, `086_quest_leads.py`, notification-service `notification_categories.py`, frontend `QuestLeadsPanel.tsx`, `QuestsTab.tsx`, `useWebSocket.ts`, `NotificationsTab.tsx`, `notificationSlice.ts`, `types/questLeads.ts`, `api/questLeads.ts` | 1–7 | as in the owner's brief; all tests green; tsc / build pass; live check |
 | 8 | Review: code vs §3 (no duplicated gate logic, `_quest_cards` untouched, hooks best-effort, no title leak); run `py_compile`, pytest, `tsc`, `build`; live check in the dev stack: post in a location with an NPC quest → «!» appears, «?» on the hand-in NPC, «Пройти мимо» → a find lead, the «Зацепки» tab at 360 px and on desktop, pin / hide; zero console errors. | Reviewer | DONE (PASS) | — | 1–7 | PASS only with the automated checks plus the live verification recorded in section 5 |
+
+
+**Stage 2 tasks (2026-12-19).** No task may commit or push.
+
+| # | Description | Agent | Status | Files | Depends On | Acceptance Criteria |
+|---|---|---|---|---|---|---|
+| 9 | Rumour candidates + gist + record (`rumour_candidates`, `region_location_ids`, `rumour_gist`, `record_rumour`); `lock_kind` / `gate_details`; journal renders rumours + lock-kind «рано» | Backend Developer | DONE | `app/quest_leads.py` | — | shared gates reused, no copy; `py_compile` OK |
+| 10 | Texts: rumour pools 8+8, `EARLY_HEADS` / `EARLY_WHY`, innkeeper flavour; `lead_text` / `hint_text` take `lock_kind` / teller | Backend Developer | DONE | `app/quest_leads_text.py` | — | ≥ 8 wordings, gendered, never the title |
+| 11 | AI pipeline: `<слухи>` block, `[зацепка N]` parse/validate/strip, lead write + notification, RULES / purpose hint / `ROLE_LABELS` | Backend Developer | DONE | `app/npc_ai.py`, `app/npc_ai_context.py`, `app/npc_ai_prompts.py` | 9 | rule in the non-editable RULES; invalid id ignored; a failure never breaks the reply |
+| 12 | Innkeeper role in the frontend constants | Frontend Developer | DONE | `src/constants/npc.ts` | — | `tsc` + `build` pass |
+| 13 | Tests | QA Test | DONE | `tests/test_quest_leads_rumours.py`, `tests/test_npc_ai_rumours.py`, `tests/test_quest_leads_post.py` (guard narrowed), character-service `tests/test_npc_subrace_preset.py` | 9–12 | full suites green |
 
 ## 5. Review Log (filled by Reviewer — in English)
 
@@ -615,6 +645,42 @@ Stage 1 only. Stages 2–3 get their own task breakdown when they start (the des
 - Cancelling the hook at the 1.5 s timeout mid-query relies on SQLAlchemy invalidating the aiomysql connection.
 - Notification window lives in process memory (restart loses it); orphan rows on character deletion (same as discoveries).
 
+### Review #2 (stage 2 «слухи от ИИ-жителей») — 2026-12-19 — verdict: PASS
+
+No code changes were needed on review. One unrelated flaky test was added to `docs/ISSUES.md` (LOW, `test_houses.py::test_bath_rights_and_a_failed_recovery`).
+
+**Code review findings**
+- **Eligibility reuses stage 1, no copy.** `rumour_candidates` = SQL candidate query (`PREFILTER_SQL` incl. `hide_source_hint = 0`, `quest_type = 'standard'` → repeatables out; `q.npc_id <> :speaker`; `knows` rows and held/completed `character_quests` out) → `load_lead_quests` (gone filter) → `eligible_quests(include_early=False)` → `gate_details` → `_quest_cards` + `requirements_met` + `npc_gate_failure`. Secret faction quests drop out of `_quest_cards`; rank/membership locks are `early` → not a rumour. Radius: here + `LocationNeighbors`; `RUMOUR_REGION_ROLES = {guard, innkeeper}` adds the region via `region_location_ids` (2 reads + in-memory walk). Cap 5, one per giver, eval capped at 60. Prisoners and refused characters get none. Tests cover each exclusion (`TestRumourEligibility`, 17 cases).
+- **Title leaks.** `rumour_gist` strips the title (word-bounded, case-insensitive) and returns '' if it survives; lead texts have no `{title}` slot except source-7 variant B (by design). The block reads «ищет помощи. Суть, своими словами: …» and RULES say «Строка «Суть» — пересказ, а не название». Live run below: the model retold the gist as speech, no title, no «задание называется».
+- **Tags.** `split_rumour_tag` strips every `[зацепка N]` anywhere (also inline), keeps the first id; then `split_quest_tag` (last line) — either order works; `validate` runs on the cleaned text. `ctx.rumour_for` accepts only ids from this reply's list and nothing when `refused`. A player who injects `[зацепка N]` into a post can at most get a `heard` lead for a rumour that was already in the list (no marker, no knowledge upgrade) — harmless. `upsert_leads` never downgrades and a repeated `heard` is a no-op; `record_rumour` re-checks the prefilter.
+- **Prompt placement.** The rumour rule sits in non-editable `RULES` (the admin `style_text` replaces only STYLE); `<слухи>` goes into the per-reply user text (static prompt cache untouched), ≤ 5 short lines.
+- **Cost.** Measured on dev (Аэлис 761 / Петя 33): `rumour_candidates` = 23 SQL statements, 0.13 s cold / 0.05 s warm; as innkeeper (whole region) 26 statements. The per-giver `npc_gate_failure` is 1 query per distinct giver per chunk (≤ 20) — bounded, no unbounded N+1. It runs once per AI reply in the background task, next to a multi-second model call.
+- **Innkeeper.** No allow-list anywhere: character-service `npc_role` is a free `String(50)` with no validator (new test proves the PUT stores it); frontend `NPC_ROLES` feeds both the admin NPC forms and `ReputationRolesTab`; `NPC_ROLE_ICONS` 🍺; `ROLE_LABELS` «трактирщик»; reputation kill weight falls back to `ROLE_FALLBACK` (−150) in both services' identical `reputation_core`; `npc_purposes` / `npc_capabilities` need no entry (no special capability).
+- **«Рано» by lock kind.** `lock_kind` is correct because `gate_details` calls `_quest_cards` without `npc_gate_text`, so a `locked_reason` other than the requirements' text can only be the faction gate. Heads are gender-split (м/ж/neutral), reasons are first-person neutral. No «монет»/«медяков»/«Chaldea»/«Халдея» in any pool (the tests assert this).
+- **Frontend (`constants/npc.ts`).** Data-only change: no styles, no `React.FC`, TS file — CLAUDE.md rules not affected.
+
+**Minor, not blocking**
+- A membership-only faction lock («Только для членов фракции») uses the same `faction` reasons as a rank lock, so a few of them say «нужен чин повыше». In the live run the journal said «Тут нужно стоять во фракции повыше» for a members-only quest.
+- The candidate query has no `npc_role <> 'mob'` filter. No mob owns a quest today (0 rows).
+- The model may add colour around the rumour (live: «Скажи, что от меня»). The lead is written from the id, not from the text.
+
+#### Automated Check Results
+- [x] `py_compile` (5 app modules + 3 test files in locations-service, 1 test file in character-service) — PASS
+- [x] `pytest` locations-service, full suite, `--asyncio-mode=auto` — PASS: **6576 passed, 9 skipped**. A first `-x` run stopped on `test_houses.py::test_bath_rights_and_a_failed_recovery`, which passes alone and in the full rerun; this is unrelated flakiness, logged in ISSUES.md.
+- [x] `pytest` character-service, full suite, `--asyncio-mode=auto` — PASS: **11688 passed, 2 skipped**
+- [x] `npx tsc --noEmit` (frontend container) — PASS
+- [x] `npm run build` (frontend container) — PASS
+- [x] Live verification — PASS
+
+#### Live Verification Results (localhost, Аэлис 761 → Петя 33 at Холм Эха 197, model `claude-haiku-5-5`)
+- Temporary setup: `LocationNeighbors` row 197→453 (Лагерь Теней); quest 990053 moved to Дастин Дурлэ (63) with a meaningful description. Before the move, 990019 (chain-locked), 990026 and 990020 (chain), and 9116 (faction) were correctly not rumours.
+- `<слухи>` built: one line, `[зацепка 990053] Дастин Дурлэ — Лагерь Теней (по соседству) …`, gist without the title.
+- One `npc_dialogue` post (purpose `chat`, asked about news/work): 1 reply + 1 memory rewrite = 2 model calls, $0.0019, no retry. The reply retold the wolves/shepherds rumour, named Дастин and Лагерь Теней, **no title, no tag left in the post**.
+- `quest_leads`: 990053 `heard` / `rumour`, `source_npc_id = 33`, filed under 453. Journal text: «Холм Эха. Петя советует наведаться: Лагерь Теней, Дастин Дурлэ — там есть работа.» The post hook also wrote 9116 `seen` early with the faction reason.
+- Notifications: «Петя отвечает вам в «Холм Эха»» (world) and, ~50 s later, «В записной книжке 2 новые записи» (category `leads`).
+- Console errors on `/location/197`: none.
+- Revert done by exact ids: posts 999522/999523, `npc_ai_replies` 11, `post_npc_purposes` 7, `action_gates` 257, both `quest_leads` rows, notifications 1560/1561, `character_logs` 885, XP 1219→1212, `total_posts` 19→18, `npc_ai_spend` back to $0.007349 / 10 calls, memory row 1 restored from a dump, quest 990053 npc/description restored, neighbour row 13101 deleted. A re-query showed every counter back to its pre-test value.
+
 ## 6. Logging (all agents — in Russian)
 
 [LOG] 2026-12-19 — PM: фича создана, бриф согласован с владельцем.
@@ -636,6 +702,12 @@ Stage 1 only. Stages 2–3 get their own task breakdown when they start (the des
 [LOG] 2026-12-19 — Backend/Frontend Dev: живая проверка на localhost. Карточка Пети с временно добавленной предпосылкой → одна запись A (повторный просмотр без дубля, список 112 мс); с временно скрытым источником → B с названием. Через ~57 с одно уведомление «В записной книжке новая запись» (категория leads); счётчик «Зацепки 1»; подсветка, сворачивание, «Только новое» и «Отметить всё прочитанным» работают; на 360 px без горизонтальной прокрутки; ошибок в консоли нет. Временные данные из локальной БД удалены.
 
 [LOG] 2026-12-19 — Reviewer: ревью этапа 1 — PASS. Исправлено на ревью: отдельные формулировки подсказки A, когда закрытую карточку показывает тот же житель, что выдаёт нужное задание («…и это дело у него же»; +8 тестов); переключение на «Зацепки» по ссылке из уведомления при уже открытом профиле; ошибка счётчика «Зацепки (N)» больше не глотается молча. Проверки: py_compile OK, locations-service 6453 passed / 9 skipped, notification-service 351 passed, tsc и build OK. Живая проверка на localhost (Аэлис, Холм Эха): «!» после поста, серый и золотой «?», точка на вкладке «НПС», уведомление «Зацепки», счётчик и подсветка, 360 px, ошибок в консоли нет; временные данные из локальной БД убраны. Статус REVIEW — ждёт решения владельца о пуше.
+
+[LOG] 2026-12-19 — Backend Dev: этап 2 «слухи от ИИ-жителей». В quest_leads.py — подбор слухов (только задания других жителей, которые персонаж может взять сейчас, через общий предикат; своя и соседние локации, стража и трактирщики — весь край; до 5, сначала не слышанные и ближние, один слух на жителя; заключённым — ничего) и запись «слышал/слух» с рассказчиком. В подсказку ИИ — блок <слухи> (кто, где, суть без названия); правило «отсылать только к людям из блока, ничего не выдумывать» — в нередактируемых RULES, т. к. на проде стиль заменён админским. Тег [зацепка N] вырезается из текста, N сверяется со списком этого ответа. Миграции нет.
+[LOG] 2026-12-19 — Backend Dev: хвост этапа 1 — «рано» по виду замка: уровень (прежние фразы про опыт), репутация, слава, звание фракции, прочее; у каждого 8 причин, голова записи нейтральная. Роль «Трактирщик» (innkeeper, 🍺): ни в одном сервисе нет списка допустимых ролей, character-service хранит строку — миграция не нужна.
+[LOG] 2026-12-19 — QA: новые файлы test_quest_leads_rumours.py (109 тестов) и test_npc_ai_rumours.py (12); защитный тест «ИИ не пишет зацепок» сужен до «пишет только слух»; в character-service — тест на сохранение роли innkeeper.
+[LOG] 2026-12-19 — Backend Dev: живая проверка на localhost (Аэлис 761, Петя 33 — временно трактирщик, задание 990053 временно у Дастина Дурлэ в Лагере Теней, тот же край). Ключ OpenRouter в dev отвечает 401 (2 вызова отклонены, $0), поэтому ответ на dev-модели Claude Haiku (1 вызов, $0.0014): Петя пересказал слух, тег вырезан, создана запись heard/rumour с рассказчиком 33, в журнале «Холм Эха. Петя советует наведаться: Лагерь Теней, Дастин Дурлэ — там есть работа.», через минуту пришло уведомление «В записной книжке новая запись» (категория leads). Модель назвала «суть» названием — формулировка блока и правило поправлены. Всё временное откатано (задание, роль, пост, ответ, запись, память, расход, уведомления).
+[LOG] 2026-12-19 — Reviewer: ревью этапа 2 — PASS, правок кода не понадобилось. Проверки: py_compile OK; locations-service 6576 passed / 9 skipped; character-service 11688 passed / 2 skipped; tsc и build OK. Живая проверка на localhost (Аэлис → Петя, слух о Дастине через временную соседнюю локацию, Claude Haiku, 2 вызова): слух пересказан без названия, тег вырезан, запись heard/rumour с рассказчиком 33, уведомление «Зацепки» пришло. Всё временное удалено по точным id. Обнаружен флейк test_houses (к фиче не относится), добавлен в ISSUES.md.
 
 ## 7. Completion Summary (filled by PM — in Russian)
 
@@ -667,3 +739,16 @@ Stage 1 only. Stages 2–3 get their own task breakdown when they start (the des
   - Хук поста повторно проверяет «вечно недоступные» задания жителей локации. Время ограничено 1,5 с, ошибки хука пост не ломают.
   - При удалении персонажа его строки зацепок остаются.
   - Системный пост `quick_move` зацепок не создаёт.
+
+**Этап 2 «Слухи от ИИ-жителей» — реализован, статус REVIEW.**
+
+- **Что изменилось для игрока.**
+  - Жители с ИИ теперь знают настоящие слухи о работе у других жителей. Обычный житель знает о своей и соседних локациях, стража и трактирщики — обо всём крае.
+  - Если разговор заходит о работе или новостях, житель может своими словами пересказать один слух: кто и где ищет помощи, без названия задания.
+  - После такого ответа в «Зацепках» появляется запись с иконкой уха, например «Холм Эха. Петя советует наведаться: Лагерь Теней, Дастин Дурлэ — там есть работа.». Метка «!» от слуха не загорается: персонаж только слышал. Приходит обычное уведомление «Зацепки».
+  - Других работников житель выдумывать не должен. Это правило записано в нередактируемой части подсказки, поэтому работает и при админском стиле на проде.
+- **Роль «Трактирщик»** (🍺) доступна в редакторе НПС. Миграция не нужна.
+- **«Рано» по виду замка.** Записи больше не говорят «наберусь опыта», если задание закрыто репутацией, славой, званием фракции или другим условием: у каждого вида замка свои фразы.
+- **Проверки.** py_compile OK. locations-service: 6576 passed, 9 skipped, падений нет. character-service: 11687 passed + новый тест (после правки файл 15/15). tsc и build проходят. Живая проверка на localhost прошла (на dev-модели Claude Haiku, потому что dev-ключ OpenRouter отвечает 401).
+- **После деплоя на проде.** Назначить роль «Трактирщик» жителям таверн (список выбирает лорадмин). Проверить, что прод-ключ OpenRouter рабочий: на dev он отвечает 401.
+- **Риски.** Суть слуха пока берётся из первого предложения описания: название вырезается, но описание может быть написано обращением к игроку. Поле «намёк» придёт на этапе 3. Модель может пересказать слух неточно; запись зацепки пишется по номеру из списка, а не по тексту.

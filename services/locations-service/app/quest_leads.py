@@ -14,6 +14,10 @@ revives its lead and no accept / world-close / NPC-death code needs a hook.
   («Пройти мимо», the caller's transaction), ``record_notified`` (the «Доступно новое задание» / «вы что-то
   заметили» pushes), ``record_hints_viewed`` (source 7: a locked card's «Нужно: задание «X»» line, own session —
   the lead is written for the REQUIRED quest X, `heard`).
+* Source 2 (stage 2): ``rumour_candidates`` (the ``<слухи>`` block of an AI NPC: ready quests of other NPCs within
+  the speaker's radius — here + neighbours; guards / innkeepers the whole region) and ``record_rumour`` (the
+  validated ``[зацепка N]`` tag -> `heard` / `rumour`, the teller in ``source_npc_id``).
+* «Рано» wording: ``gate_details`` adds the lock kind (``lock_kind``: level / reputation / fame / faction / other).
 * Unread state: every write that is worth telling stamps ``changed_at`` + ``change_kind`` (new / knows / where /
   ready / missed); ``quest_lead_reads.seen_at`` is when the notebook was last read. The account notification is
   batched per character by ``quest_lead_notify`` (it reads the stamps, so a rolled-back write tells nothing).
@@ -23,6 +27,7 @@ No function here commits except ``record_seen`` (own session) and ``update_lead`
 """
 
 import logging
+import re
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Dict, Iterable, List, NamedTuple, Optional, Set
@@ -208,8 +213,41 @@ def _lock_is_chain_only(card: dict) -> bool:
     return card.get("locked_reason") == quest_requirements.locked_reason(every_unmet)
 
 
-async def gate_statuses(session: AsyncSession, character_id: int, quests) -> Dict[int, str]:
-    """{quest_id: 'ready' | 'early' | 'chain'} of the quests whose card is `available` — the NPC list's own gates
+# stage 2: the «рано» wording follows the kind of the lock (most specific first when several fail at once)
+_LOCK_BY_REQUIREMENT = (
+    (quest_requirements.REQ_REPUTATION_TIER, lt.LOCK_REPUTATION),
+    (quest_requirements.REQ_FAME_TIER, lt.LOCK_FAME),
+    (quest_requirements.REQ_MIN_LEVEL, lt.LOCK_LEVEL),
+)
+
+
+def lock_kind(card: dict, npc_gate: Optional[str] = None) -> str:
+    """Why an `available` card is not takeable: `faction` (the faction gate wrote the lock text — rank / members
+    only), `reputation` (the NPC's regional gate or a reputation requirement), `fame`, `level`, else `other`
+    (item / world / take conditions). Pure; reads only the card the gates already built."""
+    requirements = card.get("requirements") or []
+    every_unmet = [SimpleNamespace(text=r.get("text"), met=False) for r in requirements if not r.get("met")]
+    locked = card.get("locked_reason")
+    if locked and locked != quest_requirements.locked_reason(every_unmet):
+        return lt.LOCK_FACTION  # the faction gate comes first in `locked_reason`
+    if npc_gate:
+        return lt.LOCK_REPUTATION
+    unmet = {r.get("kind") for r in requirements
+             if not r.get("met") and r.get("kind") not in CHAIN_REQUIREMENT_KINDS
+             and r.get("kind") != quest_requirements.REQ_PARTY_LEADER}
+    for kind, lock in _LOCK_BY_REQUIREMENT:
+        if kind in unmet:
+            return lock
+    return lt.LOCK_OTHER
+
+
+class GateDetail(NamedTuple):
+    status: str                 # 'ready' | 'early' | 'chain'
+    lock: Optional[str] = None  # early only: `lock_kind`
+
+
+async def gate_details(session: AsyncSession, character_id: int, quests) -> Dict[int, GateDetail]:
+    """{quest_id: GateDetail} of the quests whose card is `available` — the NPC list's own gates
     (`crud._quest_cards`, `requirements_met`, the NPC reputation gate). A quest missing from the result is
     faction-hidden, gone, or not available (held, completed, cooldown, final failure)."""
     quests = list(quests)
@@ -221,18 +259,23 @@ async def gate_statuses(session: AsyncSession, character_id: int, quests) -> Dic
     npc_ids = sorted({int(by_id[int(c["id"])].npc_id) for c in available
                       if by_id[int(c["id"])].source_type == schemas.QUEST_SOURCE_NPC and by_id[int(c["id"])].npc_id})
     npc_gates = {npc: await reputation_read.npc_gate_failure(session, int(character_id), npc) for npc in npc_ids}
-    out: Dict[int, str] = {}
+    out: Dict[int, GateDetail] = {}
     for card in available:
         quest = by_id[int(card["id"])]
         npc_gate = npc_gates.get(int(quest.npc_id)) if quest.source_type == schemas.QUEST_SOURCE_NPC \
             and quest.npc_id else None
         if npc_gate is None and quest_sources.requirements_met(card):
-            out[int(quest.id)] = STATUS_READY
+            out[int(quest.id)] = GateDetail(STATUS_READY)
         elif npc_gate is None and _lock_is_chain_only(card):
-            out[int(quest.id)] = "chain"
+            out[int(quest.id)] = GateDetail("chain")
         else:
-            out[int(quest.id)] = STATUS_EARLY
+            out[int(quest.id)] = GateDetail(STATUS_EARLY, lock_kind(card, npc_gate))
     return out
+
+
+async def gate_statuses(session: AsyncSession, character_id: int, quests) -> Dict[int, str]:
+    """{quest_id: 'ready' | 'early' | 'chain'} — `gate_details` without the lock kind."""
+    return {qid: d.status for qid, d in (await gate_details(session, character_id, quests)).items()}
 
 
 async def eligible_quests(session: AsyncSession, character_id: int, quests, *,
@@ -479,6 +522,170 @@ async def record_hints_viewed(owner_user_id: int, character_id: int, *, npc_id: 
             await session.commit()
             quest_lead_notify.schedule([character_id])
         return written
+
+
+# ------------------------------------------------------------------------------------------------ source 2
+# Stage 2: an AI NPC gets a short list of REAL rumours (quests of other NPCs the character can take right now) and
+# may retell one; the hidden tag `[зацепка N]` of its reply writes a `heard` / `rumour` lead (`record_rumour`).
+RUMOUR_MAX = 5                    # rumours per prompt (~5 short lines)
+RUMOUR_REGION_ROLES = frozenset({"guard", "innkeeper"})   # these hear the whole region; others: here + neighbours
+RUMOUR_EVAL_CHUNK = 20            # candidates per `_quest_cards` batch
+RUMOUR_EVAL_MAX = 60              # never evaluate more candidates than this per reply
+RUMOUR_GIST_MAX = 160
+RUMOUR_GIST_MIN = 12
+DIST_HERE, DIST_NEIGHBOUR, DIST_REGION = 0, 1, 2
+LOCATION_PARENT_DEPTH = 20        # cycle guard of the region walk (as region_quests)
+
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?…])\s+")
+_EMPTY_QUOTES_RE = re.compile(r"«\s*»|\"\s*\"|„\s*“")
+
+
+class Rumour(NamedTuple):
+    quest_id: int
+    npc_id: int
+    npc_name: str
+    location_id: int
+    location_name: str
+    distance: int       # DIST_HERE / DIST_NEIGHBOUR / DIST_REGION
+    gist: str           # a neutral hint, never the title ('' = nothing usable: «ищет помощи»)
+
+
+def rumour_gist(title: Optional[str], description: Optional[str], hint: Optional[str] = None) -> str:
+    """What the rumour says (pure): the quest's «намёк» when it has one (stage 3 field), else the first sentence
+    of its description — HTML stripped, the title cut out wherever it appears, trimmed to `RUMOUR_GIST_MAX`.
+    '' when too little is left (the NPC then only says «ищет помощи»)."""
+    text_ = re.sub(r"\s+", " ", crud.strip_html_tags(hint or "")).strip()
+    if not text_:
+        plain = re.sub(r"\s+", " ", crud.strip_html_tags(description or "")).strip()
+        text_ = _SENTENCE_END_RE.split(plain, 1)[0] if plain else ""
+    name = (title or "").strip()
+    if name:
+        text_ = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", "", text_, flags=re.IGNORECASE)
+    text_ = re.sub(r"\s+", " ", _EMPTY_QUOTES_RE.sub("", text_)).strip(" ,;:—–-")
+    if len(text_) > RUMOUR_GIST_MAX:
+        cut = text_[:RUMOUR_GIST_MAX - 1]
+        text_ = (cut.rsplit(" ", 1)[0] if " " in cut else cut).rstrip(" ,;:—–-") + "…"
+    if name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text_, flags=re.IGNORECASE):  # never a title
+        return ""
+    return text_ if len(text_) >= RUMOUR_GIST_MIN else ""
+
+
+async def _is_jailed(session: AsyncSession, character_id: int) -> bool:
+    row = (await session.execute(text("SELECT jailed_until FROM characters WHERE id = :c"),
+                                 {"c": int(character_id)})).first()
+    until = crud._as_datetime(row[0]) if row and row[0] is not None else None
+    return until is not None and until > crud._utcnow()
+
+
+async def region_location_ids(session: AsyncSession, region_id: int) -> Set[int]:
+    """Every location whose region (the `SQL_RESOLVE_LOCATION` walk: district's region, else the location's own,
+    else the nearest parent's) is `region_id`. Two small reads + an in-memory walk (no query per location)."""
+    rows = (await session.execute(text("SELECT id, parent_id, district_id, region_id FROM Locations"))).fetchall()
+    districts = {int(r[0]): (int(r[1]) if r[1] is not None else None) for r in (await session.execute(
+        text("SELECT id, region_id FROM Districts"))).fetchall()}
+    locations = {int(r[0]): (r[1], r[2], r[3]) for r in rows}
+    cache: Dict[int, Optional[int]] = {}
+
+    def region_of(loc_id: int) -> Optional[int]:
+        if loc_id in cache:
+            return cache[loc_id]
+        cur, depth, found = loc_id, 0, None
+        while cur is not None and depth <= LOCATION_PARENT_DEPTH and cur in locations:
+            parent, district, own = locations[cur]
+            found = districts.get(int(district)) if district is not None else None
+            if found is None and own is not None:
+                found = int(own)
+            if found is not None:
+                break
+            cur, depth = (int(parent) if parent is not None else None), depth + 1
+        cache[loc_id] = found
+        return found
+
+    return {loc for loc in locations if region_of(loc) == int(region_id)}
+
+
+async def _rumour_radius(session: AsyncSession, speaker: dict) -> Dict[int, int]:
+    """{location_id: distance} the speaker hears about: its location, its neighbours, and — for guards and
+    innkeepers — every location of its region."""
+    here = int(speaker["current_location_id"])
+    out = {here: DIST_HERE}
+    for (neighbour,) in (await session.execute(
+            text("SELECT neighbor_id FROM LocationNeighbors WHERE location_id = :l"), {"l": here})).fetchall():
+        out.setdefault(int(neighbour), DIST_NEIGHBOUR)
+    if (speaker.get("npc_role") or "") in RUMOUR_REGION_ROLES:
+        region_id = await reputation_read.location_region(session, here)
+        if region_id:
+            for loc in await region_location_ids(session, region_id):
+                out.setdefault(int(loc), DIST_REGION)
+    return out
+
+
+SQL_RUMOUR_CANDIDATES = """
+    SELECT q.id, q.npc_id, n.current_location_id, n.name, CASE WHEN h.quest_id IS NULL THEN 0 ELSE 1 END
+    FROM quests q
+    JOIN characters n ON n.id = q.npc_id AND n.is_npc = 1 AND n.npc_status = 'alive'
+    LEFT JOIN quest_leads h ON h.character_id = :c AND h.quest_id = q.id
+    WHERE q.source_type = 'npc' AND {prefilter} AND q.npc_id <> :speaker
+      AND n.current_location_id IN ({locations})
+      AND (h.quest_id IS NULL OR h.knowledge <> 'knows')
+      AND NOT EXISTS (SELECT 1 FROM character_quests cq WHERE cq.character_id = :c AND cq.quest_id = q.id
+                      AND cq.status IN ('active', 'completed'))
+"""
+
+
+async def rumour_candidates(session: AsyncSession, character_id: int, speaker: dict,
+                            limit: int = RUMOUR_MAX) -> List[Rumour]:
+    """The rumours `speaker` (a `characters` row: id, npc_role, current_location_id) may tell this character:
+    NPC quests of OTHER living NPCs within the radius that pass the lead predicate as READY (takeable now;
+    repeatables, «Скрыть, где берут», faction-secret for non-members, held / finished excluded by the shared
+    gates), the character does not `know` yet. Order: not yet heard first, then nearest, then quest id; one per
+    giver; at most `limit`. A prisoner hears none (nothing outside the prison is takeable). Read-only."""
+    if speaker.get("current_location_id") is None or not await _is_player(session, character_id):
+        return []
+    if await _is_jailed(session, character_id):
+        return []
+    radius = await _rumour_radius(session, speaker)
+    placeholders, params = crud._in_params("rl", sorted(radius))
+    rows = (await session.execute(
+        text(SQL_RUMOUR_CANDIDATES.format(prefilter=PREFILTER_SQL, locations=placeholders)),
+        {**params, "c": int(character_id), "speaker": int(speaker["id"])})).fetchall()
+    ordered = sorted(rows, key=lambda r: (int(r[4]), radius.get(int(r[2]), DIST_REGION), int(r[0])))
+    ordered = ordered[:RUMOUR_EVAL_MAX]
+    if not ordered:
+        return []
+    name_placeholders, name_params = crud._in_params("rn", sorted({int(r[2]) for r in ordered}))
+    names = {int(r[0]): r[1] for r in (await session.execute(
+        text(f"SELECT id, name FROM Locations WHERE id IN ({name_placeholders})"), name_params)).fetchall()}
+    out: List[Rumour] = []
+    givers: Set[int] = set()
+    for start in range(0, len(ordered), RUMOUR_EVAL_CHUNK):
+        chunk = [r for r in ordered[start:start + RUMOUR_EVAL_CHUNK] if int(r[1]) not in givers]
+        quests = {int(q.id): q for q in await load_lead_quests(session, [int(r[0]) for r in chunk])}
+        verdicts = await eligible_quests(session, character_id, list(quests.values()), include_early=False)
+        for r in chunk:
+            qid, giver = int(r[0]), int(r[1])
+            if giver in givers or qid not in verdicts or not verdicts[qid].ready:
+                continue  # one rumour per giver: the first ready quest in the order above
+            givers.add(giver)
+            q = quests[qid]
+            out.append(Rumour(qid, giver, r[3] or "", int(r[2]), names.get(int(r[2])) or "",
+                              radius.get(int(r[2]), DIST_REGION),
+                              rumour_gist(q.title, q.description, getattr(q, "lead_hint", None))))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+async def record_rumour(session: AsyncSession, character_id: int, rumour: Rumour, teller_npc_id: int) -> int:
+    """The NPC retold `rumour` ([зацепка N] validated against the list given for this reply): a `heard` /
+    `rumour` lead — giver, the giver's location, who told it. Never upgrades or downgrades an existing row (a
+    `knows` lead stays `knows`; a repeated rumour changes nothing). The quest is re-checked against the lead
+    prefilter (it may have been closed while the model was thinking). No commit. Returns rows written."""
+    if not await load_lead_quests(session, [rumour.quest_id]):
+        return 0
+    return await upsert_leads(session, character_id, [{
+        "quest_id": int(rumour.quest_id), "npc_id": int(rumour.npc_id), "location_id": int(rumour.location_id),
+        "source": SOURCE_RUMOUR, "knowledge": KNOWLEDGE_HEARD, "source_npc_id": int(teller_npc_id)}])
 
 
 # ------------------------------------------------------------------------------------------------ world close
@@ -739,7 +946,8 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
     # (a lead row exists for each: «Скрыть, где берут» of a source-7 quest does not hide it here)
     open_quests = await load_lead_quests(session, [l.quest_id for l, s, _v in selected if s is None],
                                          allow_hidden=True)
-    statuses = await gate_statuses(session, character_id, open_quests) if open_quests else {}
+    details = await gate_details(session, character_id, open_quests) if open_quests else {}
+    statuses = {qid: d.status for qid, d in details.items()}
     # an open quest the gates drop (faction-hidden after a rank / membership change) is not listed
     hidden_by_gates = {int(q.id) for q in open_quests} - set(statuses)
 
@@ -753,7 +961,8 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
         where_known = {q for q, hint in (await ctx.source_hints(hint_ids)).items() if hint}
     npcs = await _characters(session, [l.npc_id or l.giver_id for l, _s, _v in selected
                                        if l.kind == schemas.QUEST_SOURCE_NPC]
-                             + [l.source_npc_id for l, _s, _v in selected if l.source == SOURCE_HINT])
+                             + [l.source_npc_id for l, _s, _v in selected
+                                if l.source in (SOURCE_HINT, SOURCE_RUMOUR)])
 
     def _filed_at(l: _Lead) -> Optional[int]:
         """The location a record is filed under: source 7 variant A -> the real giver's place (the NPC's current
@@ -765,8 +974,12 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
                 return (boards.get(l.board_id) or {}).get("location_id") or l.location_id
         return l.location_id if l.location_id is not None else l.place_location_id
 
+    # a rumour names where its teller stands (the teller's current location)
+    teller_places = [(npcs.get(l.source_npc_id) or {}).get("location_id") for l, _s, _v in selected
+                     if l.source == SOURCE_RUMOUR and l.source_npc_id]
     places = await _location_info(session, [_filed_at(l) for l, _s, _v in selected]
-                                  + [l.location_id for l, _s, _v in selected if l.source == SOURCE_HINT])
+                                  + [l.location_id for l, _s, _v in selected if l.source == SOURCE_HINT]
+                                  + teller_places)
     out: dict = {"counts": counts}
     for v in views:
         out[v] = []
@@ -775,6 +988,7 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
             if l.quest_id in hidden_by_gates:
                 continue
             status = STATUS_READY if statuses.get(l.quest_id) == STATUS_READY else STATUS_EARLY
+        lock = (details.get(l.quest_id) or GateDetail(status)).lock if status == STATUS_EARLY else None
         npc_id = (l.npc_id or l.giver_id) if l.kind == schemas.QUEST_SOURCE_NPC else None
         npc = npcs.get(npc_id) if npc_id else None
         location_id = _filed_at(l)
@@ -797,16 +1011,21 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
                 # the NPC who showed the locked card gives the required quest too -> «у него же»
                 same_giver=bool(l.kind == schemas.QUEST_SOURCE_NPC and l.giver_id
                                 and l.source_npc_id == l.giver_id),
-                npc_sex=npc["sex"] if npc else None)
+                npc_sex=npc["sex"] if npc else None, lock_kind=lock)
             if hint == HINT_UNKNOWN:
                 npc_id, npc = None, None  # «где взять — не знаю»: the giver is not revealed
         else:
+            teller = npcs.get(l.source_npc_id) if l.source == SOURCE_RUMOUR and l.source_npc_id else None
+            teller_place = places.get(teller["location_id"]) if teller and teller.get("location_id") is not None \
+                else None
             text_ = lt.lead_text(source=l.source, status=status, kind=l.kind, character_sex=my_sex,
                                  npc_sex=npc["sex"] if npc else None, npc_name=npc["name"] if npc else None,
                                  location_name=place["name"] if place else None,
                                  board_name=board["name"] if board else None,
                                  npc_role=npc["npc_role"] if npc else None,
-                                 character_id=character_id, quest_id=l.quest_id)
+                                 character_id=character_id, quest_id=l.quest_id, lock_kind=lock,
+                                 teller_name=teller["name"] if teller else None,
+                                 teller_location=teller_place["name"] if teller_place else None)
         unread = _is_unread(l.changed_at, seen_at) and view != VIEW_HIDDEN
         entry = {
             "quest_id": l.quest_id, "kind": l.kind, "npc_id": npc_id,

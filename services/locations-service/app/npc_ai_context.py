@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import crud
 import fame_read
+import quest_leads
 import reputation_read
 from config import settings
 from npc_ai_prompts import (
@@ -128,11 +129,19 @@ class NpcAiContext:
     offerable: List[OfferableQuest] = field(default_factory=list)
     refused: bool = False            # the NPC's regional reputation gate refuses this character (§3.0-Q1)
     character_sex: Optional[str] = None  # 'male' / 'female' from the card; anything else = unknown
+    rumours: List["quest_leads.Rumour"] = field(default_factory=list)  # FEAT-249 stage 2: the <слухи> block
 
     def quest_id_for(self, number: Optional[int]) -> Optional[int]:
         for q in self.offerable:
             if q.number == number:
                 return q.quest_id
+        return None
+
+    def rumour_for(self, quest_id: Optional[int]) -> Optional["quest_leads.Rumour"]:
+        """The rumour of a ``[зацепка N]`` tag — only an id given in THIS reply's list (anything else: None)."""
+        for r in self.rumours:
+            if quest_id is not None and r.quest_id == quest_id:
+                return r
         return None
 
 
@@ -190,6 +199,37 @@ def format_quests(offerable: List[OfferableQuest], active: List[str], done: Opti
     return "<задания>\n" + head + "\n".join(lines) + "\n</задания>"
 
 
+RUMOUR_DISTANCE_LABELS = {
+    quest_leads.DIST_HERE: "здесь же",
+    quest_leads.DIST_NEIGHBOUR: "по соседству",
+    quest_leads.DIST_REGION: "в этом краю",
+}
+RUMOUR_DEFAULT_GIST = "подробностей ты не знаешь"
+
+
+def format_rumours(rumours: List["quest_leads.Rumour"]) -> str:
+    """FEAT-249 stage 2: the <слухи> block — who, where, a neutral hint; never a quest title (the gist has it
+    cut out). The tag number is the quest id."""
+    if not rumours:
+        return "<слухи>\nо чужой работе ты ничего не слышал — других работников и поручений не выдумывай\n</слухи>"
+    lines = [f"[зацепка {r.quest_id}] {neutralize(r.npc_name)} — {neutralize(r.location_name)} "
+             f"({RUMOUR_DISTANCE_LABELS.get(r.distance, 'в этом краю')}) ищет помощи. "
+             f"Суть, своими словами: {neutralize(r.gist or RUMOUR_DEFAULT_GIST)}"
+             for r in rumours]
+    return ("<слухи>\nЧто ты слышал о работе у других жителей (пересказывай своими словами, не больше одного "
+            "слуха за пост):\n" + "\n".join(lines) + "\n</слухи>")
+
+
+async def load_rumours(session: AsyncSession, character_id: int, npc: dict) -> List["quest_leads.Rumour"]:
+    """The rumours of this NPC for this character (read-only). Never raises: any failure → no rumours."""
+    try:
+        return await quest_leads.rumour_candidates(session, character_id, npc)
+    except Exception as exc:
+        logger.warning("npc_ai rumours failed (character %s, npc %s): %s", character_id, npc.get("id"),
+                       type(exc).__name__)
+        return []
+
+
 def format_reputation(rep: dict) -> str:
     lines = []
     if rep.get("region_tier"):
@@ -216,7 +256,7 @@ PLAYER_SEX_LABELS = {"male": "мужчина", "female": "женщина"}
 
 def format_user(*, character_name: str, location_name: str, npc_name: str, purpose: str, memory: Optional[str],
                 reputation: dict, quests_block: str, recent: List[dict], source_text: str,
-                character_sex: Optional[str] = None) -> str:
+                character_sex: Optional[str] = None, rumours_block: str = "") -> str:
     recent_lines = [f"— {neutralize(p['author'] or 'кто-то')}: {neutralize(p['text'])}" for p in reversed(recent)]
     parts = [
         f"<собеседник>\nСкиталец «{neutralize(character_name)}»"
@@ -227,12 +267,13 @@ def format_user(*, character_name: str, location_name: str, npc_name: str, purpo
         + "\n</память>",
         format_reputation(reputation),
         quests_block,
+        rumours_block,
         "<недавние_посты>\n" + ("\n".join(recent_lines) or "тихо, никто ничего не писал") + "\n</недавние_посты>",
         f"Пост скитальца «{neutralize(character_name)}» на локации «{neutralize(location_name)}»:\n"
         f"<пост>\n{neutralize(source_text)}\n</пост>",
         f"Ответь постом от лица {neutralize(npc_name)}.",
     ]
-    return "\n\n".join(parts)
+    return "\n\n".join(p for p in parts if p)
 
 
 # --------------------------------------------------------------------------------------------------- readers
@@ -384,6 +425,7 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
     reputation = await load_reputation(session, character_id, npc, region_id)
     refused = bool(reputation.get("refused"))
     offerable = [] if refused else await _offerable_quests(session, npc_id, character_id)
+    rumours = [] if refused else await load_rumours(session, character_id, npc)
     active = await _active_from_npc(session, npc_id, character_id)
     done = await _done_from_npc(session, npc_id, character_id)
     memory_row = (await session.execute(SQL_MEMORY, {"cid": character_id, "npc": npc_id})).first()
@@ -397,7 +439,9 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
         character_name=character_name, location_name=location["name"], npc_name=npc["name"], purpose=purpose,
         memory=memory_row[0] if memory_row else None, reputation=reputation,
         quests_block=format_quests(offerable, active, done), recent=recent,
+        rumours_block=format_rumours(rumours),
         source_text=clip(post_plain_text(source_post.get("content")), SOURCE_POST_MAX))
     return NpcAiContext(npc_id=npc_id, npc_name=npc["name"], location_id=location_id,
                         location_name=location["name"], character_name=character_name, purpose=purpose,
-                        character_sex=character_sex, static_text=static_text, user_text=user_text, offerable=offerable, refused=refused)
+                        character_sex=character_sex, static_text=static_text, user_text=user_text, offerable=offerable, refused=refused,
+                        rumours=rumours)

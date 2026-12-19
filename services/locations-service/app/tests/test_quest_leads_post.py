@@ -81,4 +81,7 @@ class TestPostHook:
     def test_npc_posts_and_ai_replies_create_no_leads(self):
         assert "_record_seen_lead" not in inspect.getsource(main.create_post_as_npc)
         assert "record_seen" not in inspect.getsource(crud.create_post)
-        assert "quest_leads" not in inspect.getsource(npc_ai)
+        # FEAT-249 stage 2: an AI reply writes only the rumour lead (`heard`), never a «seen» / «knows» one
+        src = inspect.getsource(npc_ai)
+        assert "record_seen" not in src and "record_hints" not in src and "record_notified" not in src
+        assert [m for m in __import__("re").findall(r"quest_leads\.(\w+)\(", src)] == ["record_rumour"]

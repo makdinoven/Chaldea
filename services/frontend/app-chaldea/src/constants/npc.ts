@@ -25,6 +25,7 @@ export const NPC_ROLES = [
   { value: 'captain', label: 'Капитан' },
   { value: 'customs', label: 'Таможенник' },
   { value: 'port_owner', label: 'Владелец порта' },
+  { value: 'innkeeper', label: 'Трактирщик' },
 ] as const;
 
 export const NPC_ROLE_LABELS: Record<string, string> = Object.fromEntries(
@@ -58,6 +59,7 @@ export const NPC_ROLE_ICONS: Record<string, string> = {
   captain: '⚓',
   customs: '🛃',
   port_owner: '⛵',
+  innkeeper: '🍺',
 };
 
 /** FEAT-246: «Отношение к романам» — goes into the AI reply context (tone only). '' = not set. */
