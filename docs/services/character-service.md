@@ -528,6 +528,18 @@ character-service (переходы locations-service идут через `PUT /
 моб диалога хранится как `manual` — обычный видимый моб локации (после проигрыша игрока остаётся, при смерти
 возрождается по правилам шаблона, как админский спавн). Тесты: `tests/test_quest_location_events.py`.
 
+**FEAT-250 — лента перемещений.** Тот же коммит отправляет перемещения игроков в
+`POST /locations/internal/movements/batch` (`_dispatch_moves` → пул потоков, пачки по 500, ошибки только в лог):
+`{character_id, from_location_id, to_location_id, kind, announced}` для каждого, чья итоговая локация изменилась.
+Вид задают места перемещения через `location_events.tag_move(db, cid, kind=…, hidden_reason=…, announced=…)`:
+`update_location` → `walk` (`announced` при `source="move"` — переход с постом), `execute_teleport` → `teleport`,
+`apply_admin_move` → по `event_type` (`jail`, `law_flee`→`flee`, `faction_eject`→`eject`, прочее → `teleport`),
+`sea_crud.put_ashore` → `ashore`; без тега → `appear`. **Скрытность — в одном месте:**
+`FEED_HIDDEN_REASONS` (сейчас `slipped_past_guards` из `law_crud.check_entry` и `caravan_escort` — слушатель по
+`escort_caravan_id` и `note_arrivals(..., hidden_reason=…)` в `move_escorts`); будущий режим скрытности — новая
+причина здесь и тег в своём месте. Откат транзакции сбрасывает и теги. Тесты: фикстура `location_moves`
+(conftest), `tests/test_location_movement_events.py`.
+
 ## Присутствие в доме (FEAT-180 этап 7, миграция 026)
 
 `characters.house_room_id` (BIGINT NULL, индекс `ix_characters_house_room_id`, без FK) — комната дома

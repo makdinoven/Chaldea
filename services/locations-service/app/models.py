@@ -157,6 +157,9 @@ class Location(Base):
     # FEAT-217: a pirate haven («Пиратская гавань») — ports only, never a customs post;
     # wanted captains are not refused here (character-service reads it by raw SQL).
     is_pirate_haven = Column(Boolean, nullable=False, default=False, server_default="0")
+    # FEAT-250: the genitive of the name («Холма Эха») for «со стороны …» / «в сторону …» in the movement feed;
+    # NULL = auto-inflected (location_cases) or the case-free «локации «X»» slot.
+    name_genitive = Column(String(255), nullable=True)
 
     __table_args__ = (
         Index('ix_locations_is_starting', 'is_starting'),
@@ -2181,3 +2184,25 @@ class NpcAiSpend(Base):
     usd = Column(Numeric(10, 6), nullable=False, default=0, server_default="0")
     calls = Column(Integer, nullable=False, default=0, server_default="0")
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), nullable=True)
+
+
+class LocationMovement(Base):
+    """FEAT-250 (migration 087): one line of the movement feed. A walk writes a ``leave`` row at the old location
+    (``other_location_id`` = where to) and an ``arrive`` row at the new one (= where from); exotic kinds have no
+    direction. Written only by ``movement_feed.record_batch`` (character-service reports moves after its commit);
+    rows older than ``movement_feed.RETENTION_DAYS`` are deleted on write."""
+    __tablename__ = "location_movements"
+
+    id = Column(BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True)
+    location_id = Column(BigInteger, ForeignKey("Locations.id", ondelete="CASCADE", name="fk_lm_location"),
+                         nullable=False)
+    character_id = Column(Integer, nullable=False)
+    direction = Column(String(8), nullable=False)    # 'arrive' | 'leave'
+    kind = Column(String(16), nullable=False)        # 'walk' | 'teleport' | 'jail' | 'flee' | 'eject' | 'ashore' | 'appear'
+    other_location_id = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime, nullable=False)
+
+    __table_args__ = (
+        Index('ix_lm_location_created', 'location_id', 'created_at'),
+        Index('ix_lm_created', 'created_at'),
+    )

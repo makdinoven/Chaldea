@@ -348,7 +348,9 @@ class TestCounter:
         assert await _seq(db) == 0 and await _count(db, "posts") == 1
 
     def test_auto_post_callers_keep_defaults(self):
-        for fn in (main.quick_move, main.create_post_as_npc):
+        # FEAT-250: quick_move creates no post at all any more
+        assert "create_post" not in inspect.getsource(main.quick_move)
+        for fn in (main.create_post_as_npc,):
             src = inspect.getsource(fn)
             assert "crud.create_post(session, post_in)" in src and "count_as_written" not in src, fn.__name__
         src = inspect.getsource(crud)

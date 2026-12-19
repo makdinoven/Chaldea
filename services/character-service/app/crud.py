@@ -25,6 +25,7 @@ from typing import NamedTuple, Optional
 from fastapi import HTTPException
 import econ_core
 import econ_ledger
+import location_events  # FEAT-250: move kinds for the movement feed
 import logging
 
 logger = logging.getLogger("character-service.crud")
@@ -4081,6 +4082,7 @@ def execute_teleport(db: Session, user_id: int, source_npc_id: int, link_id: int
     previous_location_id = character.current_location_id
 
     character.current_location_id = target.current_location_id
+    location_events.tag_move(db, character.id, kind=location_events.KIND_TELEPORT)  # FEAT-250
     character.house_room_id = None  # FEAT-180 stage 7: out of any house
     character.last_teleport_at = datetime.utcnow()
     db.flush()
@@ -4327,6 +4329,14 @@ def get_home_leaderboards(db: Session, limit: int = 3) -> dict:
 # ============================================================
 
 
+# FEAT-250: apply_admin_move event_type -> movement-feed kind (anything else is a teleport)
+ADMIN_MOVE_FEED_KINDS = {
+    "jail": location_events.KIND_JAIL,
+    "law_flee": location_events.KIND_FLEE,
+    "faction_eject": location_events.KIND_EJECT,
+}
+
+
 def apply_admin_move(
     db: Session,
     *,
@@ -4370,6 +4380,8 @@ def apply_admin_move(
         raise HTTPException(status_code=404, detail="Персонаж не найден")
 
     character.current_location_id = to_location_id
+    # FEAT-250: admin / home scroll / NPC teleports read as a teleport in the movement feed
+    location_events.tag_move(db, character.id, kind=ADMIN_MOVE_FEED_KINDS.get(event_type, location_events.KIND_TELEPORT))
     # FEAT-180 stage 7: out of any house; a home teleport puts it straight into the circle room.
     character.house_room_id = house_room_id
     # Перенос не должен наказывать игрока невозможностью ходить дальше.

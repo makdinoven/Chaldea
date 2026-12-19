@@ -539,6 +539,45 @@ character-service), ответ содержит `law_slipped: true` (иначе 
 
 ⚠️ Шаг 5 **коммитит пост до** шагов 6 и 7. Если они упадут (два пути с 500), пост уже записан, а персонаж остался в старой локации с несписанной стаминой — см. «Известные проблемы».
 
+**FEAT-250: быстрый переход (`POST /locations/{id}/quick_move`) больше не создаёт пост** (раньше —
+`<em>*Имя прибывает в локацию*</em>`) и не шлёт «Новый пост на локации…». Все проверки, ×2 стамины, кулдаун,
+`update_location(source="quick_move")`, выход из группы, БП `location_visit`, спавн мобов, гейты и статистика —
+как раньше. Ответ — `QuickMoveResponse {detail, character_id, location_id, law_encounter, law_slipped}`. Старые
+автопосты удалены миграцией 087 (необратимо). Следствие: быстрые переходы больше не идут в «написанные посты»
+БП и в `locations_visited` (считается по постам).
+
+## Лента «Кто приходил и уходил» (FEAT-250, миграция 087)
+
+- **Таблица `location_movements`**: `id`, `location_id` (FK `Locations` CASCADE, индекс `ix_lm_location_created
+  (location_id, created_at)` создаётся вместе с таблицей до FK), `character_id` (без FK), `direction`
+  `arrive|leave`, `kind` `walk|teleport|jail|flee|eject|ashore|appear` (VARCHAR), `other_location_id` (только
+  `walk`, без FK), `created_at` (naive UTC из Python). Хранение `RETENTION_DAYS=3` — удаляется при каждой записи
+  (до 1000 строк, `ix_lm_created`), показывается 24 ч. Колонка `Locations.name_genitive` (родительный падеж).
+- **Запись** — только character-service, после своего коммита: `POST /locations/internal/movements/batch`
+  (nginx 403 + `X-Internal-Token`), `{moves: [{character_id, from_location_id?, to_location_id?, kind?,
+  announced}]}` 1..500 → `{written}`. Переход `walk`: строка `leave` в старой (other = куда) и `arrive` в новой
+  (other = откуда); прочие виды без направления; несуществующие локации отбрасываются, `from == to` — ничего,
+  неизвестный `kind` → `appear`. Не идемпотентно (fire-and-forget). Скрытые перемещения (охрана каравана,
+  проскользнувшие мимо стражи) сюда не приходят — политика в character-service `location_events.FEED_HIDDEN_REASONS`.
+- **Чтение** — `GET /locations/{id}/movements?limit=30` (1..100, публично): последние 24 ч, новые сверху, с
+  готовым предложением `parts` (`character` / `text` / `location`). Неизвестная локация → `{items: []}`.
+  `GET /locations/{id}/posts/last-id` дополнительно отдаёт `last_movement_id` (страница опрашивает оба).
+- **Тексты** (`movement_text.py`, чистый модуль): только «со стороны X» (приход) и «в сторону X» (уход), по 4
+  сухих варианта, м/ж/нейтр. (нейтр. — настоящее время); экзотика — «появился» / «исчез» (по 3). Вариант —
+  `crc32("mv:{id}") % N`. Слот локации: `name_genitive` → `location_cases.genitive` → «локации «X»».
+- **Падежи** (`location_cases.py`): pymorphy3 (`pymorphy3`, `pymorphy3-dicts-ru` в requirements), ленивая
+  загрузка, `lru_cache(4096)`; эвристика «согласованные прилагательные + главное существительное, хвост как есть»;
+  `None` при незнакомом слове, кавычках, цифрах, латинице, дефисах, союзе в хвосте. Без pymorphy — всегда `None`.
+- **Админ-поле**: `name_genitive` в `LocationCreate` / `LocationUpdate` (≤255, обрезка, пусто → NULL),
+  возвращается в `/details` и `PUT /update`. Переименование без нового `name_genitive` сбрасывает его.
+- **Уведомления избранного** (`movement_notify.py`): подписчики локации получают «На локацию «X» прибыл(а) Имя» /
+  «прибыли N персонажей» (канал `general_notifications`, категория `world`, как прежний «Новый пост»). Только
+  приходы, кроме `appear` (первое появление персонажа, возврат после вайпа в данже) и кроме `announced`
+  (переход с постом — там уже уходит «Новый пост»); о своих персонажах не сообщается. Склейка: первый приход на
+  тихую локацию — сразу, следующие за 60 с — одним сообщением в конце окна (окна в памяти процесса, один воркер).
+- **Тесты**: `test_location_movements.py` (батч, лента, last-id, уведомления, поле, миграция),
+  `test_movement_text.py` (тексты, падежи, склейка уведомлений).
+
 ## Коммуникация
 
 ### HTTP (входящие, важные для межсервисных контрактов)

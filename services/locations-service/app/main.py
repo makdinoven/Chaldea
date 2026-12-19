@@ -35,6 +35,8 @@ import quest_assign
 import quest_riddles
 import quest_world
 import quest_leads  # FEAT-249
+import movement_feed  # FEAT-250
+import movement_notify  # FEAT-250
 import quest_pools  # FEAT-230
 import quest_attention  # FEAT-231
 import region_quests  # FEAT-231
@@ -461,6 +463,11 @@ def _law_encounter_from(resp) -> Optional[dict]:
     if isinstance(data, dict) and isinstance(data.get("law_encounter"), dict):
         return data["law_encounter"]
     return None
+
+
+def _text_or_none(value) -> Optional[str]:
+    """FEAT-250: an optional text column as a str (anything else — None)."""
+    return value if isinstance(value, str) else None
 
 
 def _law_slipped_from(resp) -> bool:
@@ -1085,6 +1092,7 @@ async def update_location_route(location_id: int, body: schemas.LocationUpdate, 
             "map_icon_url": db_location.map_icon_url,
             "map_x": db_location.map_x,
             "map_y": db_location.map_y,
+            "name_genitive": _text_or_none(getattr(db_location, 'name_genitive', None)),  # FEAT-250
         }
     except HTTPException:
         raise
@@ -2300,7 +2308,7 @@ async def move_and_post(
         mp_npc_purposes)
 
 
-@router.post("/{destination_location_id}/quick_move", response_model=schemas.PostResponse)
+@router.post("/{destination_location_id}/quick_move", response_model=schemas.QuickMoveResponse)
 async def quick_move(
         destination_location_id: int,
         body: schemas.QuickMoveRequest,
@@ -2311,7 +2319,8 @@ async def quick_move(
     """
     Быстрое перемещение в соседнюю локацию без написания поста.
     Стоимость — 2× обычной стоимости перехода.
-    Автоматически создаётся системный пост о прибытии.
+    FEAT-250: пост о прибытии больше не создаётся — уход и приход попадают в ленту перемещений
+    (character-service сообщает о переходе после коммита), там же уходит уведомление избранного.
     """
     # 0. Проверяем владение персонажем и отсутствие боя
     await verify_character_ownership(session, body.character_id, current_user.id)
@@ -2327,7 +2336,6 @@ async def quick_move(
             raise HTTPException(status_code=404, detail="Профиль персонажа не найден")
         profile_data = profile_resp.json()
     current_location = profile_data.get("current_location_id")
-    character_name = profile_data.get("character_name", "Неизвестный")
 
     # 1.5. Проверяем кулдаун перемещения
     travel_cooldown_until = profile_data.get("travel_cooldown_until")
@@ -2399,7 +2407,7 @@ async def quick_move(
         base_energy_cost = neighbor.energy_cost
         movement_cost = base_energy_cost * 2  # двойная стоимость
 
-    # FEAT-207: closed faction territory — refused BEFORE the auto post is created (character-service re-checks)
+    # FEAT-207: closed faction territory — refused before the move (character-service re-checks)
     if current_location is None or int(current_location) != destination_location_id:
         faction_refusal = await faction_read.location_access(session, body.character_id, destination_location_id)
         if faction_refusal:
@@ -2420,14 +2428,7 @@ async def quick_move(
         if current_stamina < movement_cost:
             raise HTTPException(status_code=400, detail="Недостаточно выносливости для быстрого перемещения")
 
-    # 5. Автоматический системный пост (без проверки MIN_POST_LENGTH)
-    auto_content = f"<em>*{character_name} прибывает в локацию*</em>"
-    post_in = schemas.PostCreate(
-        character_id=body.character_id,
-        location_id=destination_location_id,
-        content=auto_content,
-    )
-    new_post = await crud.create_post(session, post_in)
+    # 5. FEAT-250: no auto post any more — the move goes to the movement feed (character-service hook).
 
     # 6. Обновляем текущую локацию персонажа
     # FEAT-162 §3.4: internal-эндпоинт, требует X-Internal-Token.
@@ -2485,19 +2486,7 @@ async def quick_move(
         except Exception:
             pass
 
-    # 8. Уведомления для подписчиков локации
-    dest_result = await session.execute(
-        select(models.Location).where(models.Location.id == destination_location_id)
-    )
-    dest_loc = dest_result.scalars().first()
-    location_name = dest_loc.name if dest_loc else f"локация #{destination_location_id}"
-    if dest_loc:
-        fav_user_ids = await crud.get_favorite_user_ids(session, destination_location_id)
-        author_user_id = current_user.id
-        for uid in fav_user_ids:
-            if uid != author_user_id:
-                msg = f"Новый пост на локации «{location_name}»"
-                background_tasks.add_task(publish_notification_sync, uid, msg)
+    # 8. FEAT-250: the favourites «прибыл» notice is sent by the movement batch (movement_notify), not here.
 
     # 9. Fire-and-forget: mob spawn check
     background_tasks.add_task(
@@ -2532,7 +2521,13 @@ async def quick_move(
     # 11. Quest auto-progress: FEAT-218 R10 — `visit_location` comes from character-service's
     # location-change hook (one event per real arrival), not from here (NOT write_posts either).
 
-    return _post_response(new_post, law_arrival)
+    return {
+        "detail": "Перемещение выполнено",
+        "character_id": body.character_id,
+        "location_id": destination_location_id,
+        "law_encounter": law_arrival.encounter,
+        "law_slipped": True if law_arrival.slipped else None,
+    }
 
 
 @router.post("/posts/as-npc", response_model=schemas.PostResponse)
@@ -3566,10 +3561,41 @@ async def admin_delete_npc_ai_memory(
 
 @router.get("/{location_id}/posts/last-id", response_model=schemas.LastPostIdResponse)
 async def get_location_last_post_id(location_id: int, session: AsyncSession = Depends(get_db)):
-    """FEAT-246 §3.7: id of the newest post on the location (public, like the feed) — the page polls it."""
+    """FEAT-246 §3.7: id of the newest post on the location (public, like the feed) — the page polls it.
+    FEAT-250: + the newest movement-feed row (`last_movement_id`), so the page sees quick moves too."""
     last = (await session.execute(text("SELECT MAX(id) FROM posts WHERE location_id = :id"),
                                   {"id": location_id})).scalar()
-    return {"last_post_id": int(last) if last is not None else None}
+    return {"last_post_id": int(last) if last is not None else None,
+            "last_movement_id": await movement_feed.last_movement_id(session, location_id)}
+
+
+# ------------------------------------------------------------------------------------------- FEAT-250 movement feed
+
+@router.get("/{location_id}/movements", response_model=schemas.MovementFeedResponse)
+async def get_location_movements(
+    location_id: int,
+    limit: int = Query(movement_feed.FEED_LIMIT_DEFAULT, ge=1, le=movement_feed.FEED_LIMIT_MAX),
+    session: AsyncSession = Depends(get_db),
+):
+    """FEAT-250 §3.4-B: who came and went in the last 24 h (public, like the posts feed), newest first, with the
+    server-rendered sentence (`parts`). An unknown location → an empty list (the feed is decorative)."""
+    return {"items": await movement_feed.read_feed(session, location_id, limit)}
+
+
+@router.post(
+    "/internal/movements/batch",
+    response_model=schemas.MovementBatchResponse,
+    dependencies=[Depends(verify_internal_token)],
+)
+async def record_movements_batch_internal(
+    body: schemas.MovementBatchRequest,
+    session: AsyncSession = Depends(get_db),
+):
+    """FEAT-250 §3.4-A: character-service reports committed moves (1..500, `X-Internal-Token`, fire-and-forget,
+    not idempotent). Writes the leave / arrive rows, then — best-effort — the favourites «прибыл» notices."""
+    written, arrivals = await movement_feed.record_batch(session, body.moves)
+    await movement_notify.notify_arrivals(session, arrivals)
+    return {"written": written}
 
 
 @router.get("/npcs/{npc_id}/capabilities", response_model=schemas.NpcCapabilitiesResponse)

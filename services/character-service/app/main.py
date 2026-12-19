@@ -2585,6 +2585,9 @@ def update_location(
             db.rollback()
             raise HTTPException(status_code=409, detail=refusal)
         character.house_room_id = None  # FEAT-180 stage 7: leaving the location leaves any house
+        # FEAT-250: a walk in the movement feed; a move-and-post already announces the arrival by its post
+        location_events.tag_move(db, character.id, kind=location_events.KIND_WALK,
+                                 announced=source == law_core.SOURCE_MOVE)
     character.current_location_id = new_location_id
     encounter = None
     slipped = False

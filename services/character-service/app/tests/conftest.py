@@ -260,3 +260,12 @@ def location_arrivals(monkeypatch):
     sent = []
     monkeypatch.setattr(_location_events, "_dispatch", sent.append)
     return sent
+
+
+# FEAT-250: the movement-feed report never posts to locations-service from tests either.
+# `location_moves` is the list of move batches that would have been posted (one list per commit).
+@pytest.fixture(autouse=True)
+def location_moves(monkeypatch):
+    sent = []
+    monkeypatch.setattr(_location_events, "_dispatch_moves", sent.append)
+    return sent

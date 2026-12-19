@@ -33,6 +33,7 @@ import econ_core
 import econ_ledger
 import law_core as lc
 import law_facility
+import location_events  # FEAT-250
 import models
 import renown_crud
 import reputation_core as rc
@@ -556,8 +557,12 @@ def check_entry(db: Session, character: "models.Character", location_id, source:
     only on a successful detection roll; otherwise he slips past (a ``slipped`` law_log row, no encounter, no
     cooldown — every entry is a new roll). Runs inside the moving transaction (the character row is already locked);
     sets ``characters.law_encounter_id`` when detected. The exits before the roll are those of FEAT-198 (the flee
-    cooldown precedes the roll)."""
-    return _check(db, character, location_id, source, now, from_location_id=from_location_id)
+    cooldown precedes the roll). FEAT-250: a slip is tagged on the move (the feed policy lives in
+    ``location_events.FEED_HIDDEN_REASONS``)."""
+    result = _check(db, character, location_id, source, now, from_location_id=from_location_id)
+    if result.slipped:
+        location_events.tag_move(db, character.id, hidden_reason=location_events.HIDE_SLIPPED_PAST_GUARDS)
+    return result
 
 
 def check_patrol_arrival(db: Session, character: "models.Character", location_id, *, guard_id: int,

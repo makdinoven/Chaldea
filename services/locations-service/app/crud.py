@@ -1295,6 +1295,10 @@ async def update_location(session: AsyncSession, location_id: int, location_data
                 update_data.pop(flag)
         if update_data.get('port_sea_zone_id') == 0:
             update_data['port_sea_zone_id'] = None
+        # FEAT-250: a rename without a new genitive clears the old one (the auto / case-free form takes over)
+        if ('name_genitive' not in update_data and update_data.get('name') is not None
+                and update_data['name'] != location.name):
+            update_data['name_genitive'] = None
         await validate_sea_fields(session, location, update_data)
         await validate_customs_flag(session, location, update_data)
         validate_pirate_haven_flag(location, update_data)
@@ -1513,6 +1517,7 @@ async def get_location_details(session: AsyncSession, location_id: int) -> Optio
         "map_icon_url": loc.map_icon_url,
         "is_starting": bool(getattr(loc, 'is_starting', False)),
         "starting_blurb": getattr(loc, 'starting_blurb', None),
+        "name_genitive": getattr(loc, 'name_genitive', None),  # FEAT-250
         # is_auto_arrow lets the admin editor show arrow transitions read-only
         # instead of re-saving them as manual links (that created duplicates).
         "neighbors": [

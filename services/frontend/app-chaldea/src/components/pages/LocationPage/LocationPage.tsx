@@ -57,13 +57,15 @@ import { SEA_MOVED_EVENTS, fetchDeck, onSeaNotice } from '../../../api/sea';
 import ShipDeckHeader from './ShipDeckHeader';
 import DockedShips from './DockedShips';
 import NpcProfileModal from './NpcProfileModal';
-import { fetchLastPostId, onNpcAiReply } from '../../../api/npcAi';
+import { fetchLocationLastIds, onNpcAiReply } from '../../../api/npcAi';
+import type { QuickMoveResponse } from '../../../types/locationMovements';
+import MovementFeed from './MovementFeed';
 import type { NpcPurposeIn } from '../../../types/npcAi';
 import { fetchNpcMarkers } from '../../../api/questLeads';
 import type { NpcMarker } from '../../../types/questLeads';
 import { QUEST_UPDATED_EVENT } from '../../../types/quests';
 
-/** FEAT-198/203: the law outcome of an entry (move_and_post / quick_move PostResponse). */
+/** FEAT-198/203: the law outcome of an entry (move_and_post PostResponse; quick_move — QuickMoveResponse). */
 interface LawArrivalResponse {
   law_encounter?: unknown;
   law_slipped?: boolean | null;
@@ -81,6 +83,8 @@ const NPC_MARKERS_ERROR_TOAST = 'Не удалось загрузить метк
 
 /** FEAT-246: the feed checks for new posts (AI replies included) this often while the tab is visible. */
 const FEED_POLL_INTERVAL_MS = 20_000;
+/** FEAT-250: character-service reports a move after its commit — re-read the strip once more after this. */
+const OWN_MOVE_FEED_DELAY_MS = 1_500;
 const FEED_POLL_ERROR_TOAST = 'Не удалось проверить новые посты';
 /** FEAT-246: «… обдумывает ответ…» disappears silently after this (failures are invisible by design). */
 const AI_REPLY_WAIT_MS = 90_000;
@@ -379,6 +383,28 @@ const LocationPage = () => {
     [fetchLocationData, locationId],
   );
 
+  // FEAT-250: the movement strip. A quick move no longer creates a post, so the poll also
+  // watches the newest movement row: a change refreshes the strip and the players list.
+  const [movementRefreshKey, setMovementRefreshKey] = useState(0);
+  const lastMovementIdRef = useRef<number | null | undefined>(undefined);
+  const movementTimersRef = useRef<number[]>([]);
+  const bumpMovements = useCallback(() => setMovementRefreshKey((k) => k + 1), []);
+  /** after the player's own move: now and once more, since character-service reports it asynchronously */
+  const refreshMovementsAfterOwnMove = useCallback(() => {
+    bumpMovements();
+    movementTimersRef.current.push(window.setTimeout(bumpMovements, OWN_MOVE_FEED_DELAY_MS));
+  }, [bumpMovements]);
+  useEffect(() => {
+    lastMovementIdRef.current = undefined;
+  }, [locationId]);
+  useEffect(
+    () => () => {
+      movementTimersRef.current.forEach((t) => window.clearTimeout(t));
+      movementTimersRef.current = [];
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!locationId) return;
     let cancelled = false;
@@ -388,10 +414,15 @@ const LocationPage = () => {
       const known = newestPostIdRef.current;
       if (known === null) return; // details not loaded yet — nothing to compare with
       try {
-        const lastId = await fetchLastPostId(locationId);
+        const { lastPostId: lastId, lastMovementId } = await fetchLocationLastIds(locationId);
         if (cancelled) return;
         errorShown = false;
-        if ((lastId ?? 0) !== known) void fetchLocationData();
+        const seenMovement = lastMovementIdRef.current;
+        lastMovementIdRef.current = lastMovementId;
+        const movementsChanged = seenMovement !== undefined && seenMovement !== lastMovementId;
+        // the first poll only sets the baseline; a row written since the strip's own load still shows up
+        if (movementsChanged || (seenMovement === undefined && lastMovementId !== null)) bumpMovements();
+        if ((lastId ?? 0) !== known || movementsChanged) void fetchLocationData();
       } catch {
         if (cancelled || errorShown) return;
         errorShown = true;
@@ -408,7 +439,7 @@ const LocationPage = () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [locationId, fetchLocationData]);
+  }, [locationId, fetchLocationData, bumpMovements]);
 
   // «{Имя} обдумывает ответ…» after the player's post to NPCs that answer by themselves.
   const [awaitedReplies, setAwaitedReplies] = useState<AwaitedReply[]>([]);
@@ -964,6 +995,7 @@ const LocationPage = () => {
         }
         toast.success('Пост отправлен');
         await fetchLocationData();
+        refreshMovementsAfterOwnMove(); // FEAT-250
         refetchGates();
         refetchQuestOptions();
         refetchSkillOptions();
@@ -983,7 +1015,7 @@ const LocationPage = () => {
         throw err;
       }
     },
-    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions, refetchSkillOptions, loadNpcMarkers]
+    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions, refetchSkillOptions, loadNpcMarkers, refreshMovementsAfterOwnMove]
   );
 
   // --- NPC post submit (admin only) ---
@@ -1048,7 +1080,7 @@ const LocationPage = () => {
     if (!window.confirm(`Быстрое перемещение в "${location.name}" стоит ${cost} выносливости. Продолжить?`)) return;
     setQuickMoving(true);
     try {
-      const { data } = await axios.post<LawArrivalResponse>(
+      const { data } = await axios.post<QuickMoveResponse>(
         `${BASE_URL}/locations/${location.id}/quick_move`,
         { character_id: character.id },
       );
@@ -1063,6 +1095,7 @@ const LocationPage = () => {
       if (data?.law_encounter) toast('Стража остановила вас!', { icon: '🛡️' });
       if (data?.law_slipped === true) toast(LAW_SLIPPED_TOAST, { icon: '🕶️' });
       await fetchLocationData();
+      refreshMovementsAfterOwnMove(); // FEAT-250: the move goes to the strip, not the chronicle
     } catch (err) {
       const message =
         axios.isAxiosError(err) && err.response?.data?.detail
@@ -1072,7 +1105,7 @@ const LocationPage = () => {
     } finally {
       setQuickMoving(false);
     }
-  }, [character?.id, location, dispatch, fetchLocationData]);
+  }, [character?.id, location, dispatch, fetchLocationData, refreshMovementsAfterOwnMove]);
 
   const isCharacterHere = character?.current_location?.id === location?.id;
   // FEAT-198: a prisoner may still write posts in the jail location itself
@@ -1617,6 +1650,9 @@ const LocationPage = () => {
               })}
             </div>
           )}
+
+          {/* FEAT-250: who came and went (between the composer and the chronicle) */}
+          <MovementFeed locationId={location.id} refreshKey={movementRefreshKey} />
 
           {/* Posts feed */}
           {location.posts.length === 0 ? (

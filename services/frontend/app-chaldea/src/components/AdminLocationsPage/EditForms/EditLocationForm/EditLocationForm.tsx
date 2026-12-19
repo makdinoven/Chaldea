@@ -61,6 +61,8 @@ interface LocationFormData {
   is_customs: boolean;
   /** FEAT-217: pirate haven — ports only, never together with customs (the backend refuses both with 400). */
   is_pirate_haven: boolean;
+  /** FEAT-250: the genitive of the name («Холма Эха») for the movement feed; '' = auto-inflected. */
+  name_genitive: string;
   [key: string]: unknown;
 }
 
@@ -136,6 +138,7 @@ const EditLocationForm = ({
     port_sea_zone_id: initialData?.port_sea_zone_id ?? null,
     is_customs: initialData?.is_customs ?? false,
     is_pirate_haven: initialData?.is_pirate_haven ?? false,
+    name_genitive: '',
   });
   const [seaZones, setSeaZones] = useState<SeaZone[]>([]);
   const [seaZonesError, setSeaZonesError] = useState<string | null>(null);
@@ -219,6 +222,8 @@ const EditLocationForm = ({
         port_sea_zone_id: (currentLocation.port_sea_zone_id as number | null) ?? null,
         is_customs: Boolean(currentLocation.is_customs),
         is_pirate_haven: Boolean(currentLocation.is_pirate_haven),
+        // FEAT-250: only `/details` returns it
+        name_genitive: (currentLocation.name_genitive as string | null) ?? '',
       });
       if (currentLocation.map_icon_url && !iconFile) {
         setIconPreview(currentLocation.map_icon_url as string);
@@ -387,6 +392,8 @@ const EditLocationForm = ({
         is_customs: Boolean(formData.is_customs) && !formData.is_sea_zone && !formData.is_pirate_haven,
         is_pirate_haven:
           Boolean(formData.is_pirate_haven) && Boolean(formData.is_port) && !formData.is_sea_zone && !formData.is_customs,
+        // FEAT-250: empty → null (the backend clears it; the feed inflects the name itself)
+        name_genitive: formData.name_genitive?.trim() ? formData.name_genitive.trim() : null,
       };
 
       const action = locationId !== 'new' ? updateLocation : createLocation;
@@ -474,6 +481,27 @@ const EditLocationForm = ({
               required
               className="w-full p-2.5 bg-black/30 border border-white/10 rounded text-[#d4e6f3] transition-colors focus:border-site-blue/50 focus:outline-none"
             />
+          </div>
+
+          <div className="mb-4">
+            <label htmlFor="location-name-genitive" className="block mb-2 text-[#8ab3d5] font-medium">
+              НАЗВАНИЕ В РОДИТЕЛЬНОМ ПАДЕЖЕ (откуда? — «со стороны …»):
+            </label>
+            <input
+              id="location-name-genitive"
+              type="text"
+              name="name_genitive"
+              value={formData.name_genitive || ''}
+              onChange={handleChange}
+              maxLength={255}
+              placeholder="например: Холма Эха"
+              className="w-full p-2.5 bg-black/30 border border-white/10 rounded text-[#d4e6f3] transition-colors focus:border-site-blue/50 focus:outline-none"
+            />
+            <p className="mt-1 text-xs text-white/50 break-words">
+              Для ленты перемещений: «Шрам пришёл со стороны <i>Холма Эха</i>». Пусто — склоняется
+              автоматически, а если не получится — «со стороны локации «{formData.name || 'Название'}»».
+              При переименовании проверьте и это поле.
+            </p>
           </div>
 
           <div className="mb-4">

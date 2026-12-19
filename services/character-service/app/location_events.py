@@ -23,7 +23,16 @@ FEAT-219: the same after-commit plumbing carries other quest events. :func:`note
 the session; the commit sends arrivals **and** queued events in one batch (chunks of 500), a rollback drops both. These
 events carry a stable per-event ``source_key`` (see :func:`stamp`), so a replayed pass is a no-op in locations-service.
 
-Tests: ``tests/conftest.py`` replaces :data:`_dispatch` with a recorder (no HTTP from the test suite).
+FEAT-250: the same commit also reports the moves to the movement feed («Кто приходил и уходил»): one
+``{character_id, from_location_id, to_location_id, kind, announced}`` per player whose location really changed, POSTed
+to ``POST /locations/internal/movements/batch``. Move sites tag the kind with :func:`tag_move` (``walk``, ``teleport``,
+``jail``, ``flee``, ``eject``, ``ashore``; untagged → ``appear``). A move can also carry a *hide reason*; whether a
+reason keeps the move out of the feed (and out of the favourites notice) is decided in ONE place,
+:data:`FEED_HIDDEN_REASONS` — today a slip past the guards (FEAT-203) and caravan escorts (they ride inside the wagon,
+FEAT-212). A future stealth mode only needs a new reason here and a ``tag_move(..., hidden_reason=…)`` at its site.
+
+Tests: ``tests/conftest.py`` replaces :data:`_dispatch` and :data:`_dispatch_moves` with recorders (no HTTP from the
+test suite).
 """
 
 import logging
@@ -45,6 +54,26 @@ logger = logging.getLogger("character-service.location_events")
 SESSION_KEY = "feat218_quest_arrivals"
 # session.info key: [event dict, ...] queued by note_quest_event (FEAT-219)
 QUEST_EVENTS_KEY = "feat219_quest_events"
+# session.info key: {character_id: {"kind": str | None, "hidden": set of reasons, "announced": bool}} (FEAT-250)
+MOVES_TAG_KEY = "feat250_move_tags"
+
+# FEAT-250 move kinds (locations-service movement_text.KINDS; anything else is stored as "appear")
+KIND_WALK = "walk"
+KIND_TELEPORT = "teleport"
+KIND_JAIL = "jail"
+KIND_FLEE = "flee"
+KIND_EJECT = "eject"
+KIND_ASHORE = "ashore"
+KIND_APPEAR = "appear"
+
+# FEAT-250 hide reasons — facts recorded at the move sites ...
+HIDE_SLIPPED_PAST_GUARDS = "slipped_past_guards"   # FEAT-203: a wanted character the guards did not notice
+HIDE_CARAVAN_ESCORT = "caravan_escort"             # FEAT-212: an escort rides inside the wagon (masked publicly)
+# ... and THE policy: which of them keep a move out of the movement feed and the favourites notice.
+# (Owner, 19.12: temporary — a real stealth mode will be proposed later; change it here.)
+FEED_HIDDEN_REASONS = frozenset({HIDE_SLIPPED_PAST_GUARDS, HIDE_CARAVAN_ESCORT})
+
+MOVES_PATH = "/locations/internal/movements/batch"
 
 EVENT_TYPE = "visit_location"
 BATCH_PATH = "/locations/quests/internal/auto-progress/batch"
@@ -94,22 +123,60 @@ def _on_location_set(target, value, oldvalue, initiator):
             is_npc = target.is_npc  # loads the column inside the current transaction
         if is_npc:
             return
-        _record(session, int(state.identity[0]), _as_int(oldvalue), _as_int(value))
+        character_id = int(state.identity[0])
+        _record(session, character_id, _as_int(oldvalue), _as_int(value))
+        # FEAT-250: an escort moved with its caravan (hire at a fence, a ship's hold) — set before the location write
+        if "escort_caravan_id" in state.dict:
+            escort = state.dict.get("escort_caravan_id")
+        else:
+            escort = target.escort_caravan_id
+        if escort is not None:
+            tag_move(session, character_id, hidden_reason=HIDE_CARAVAN_ESCORT)
     except Exception:  # never break a move
         logger.exception("location_events: failed to record a location change")
 
 
-def note_arrivals(db: Session, character_ids: Iterable[int], location_id) -> None:
+def note_arrivals(db: Session, character_ids: Iterable[int], location_id, *,
+                  hidden_reason: Optional[str] = None) -> None:
     """Record arrivals written by raw SQL (the ORM listener does not see them). The caller passes **players only**
-    whose location actually changed; they are reported after the session commits, like ORM moves."""
+    whose location actually changed; they are reported after the session commits, like ORM moves. FEAT-250:
+    ``hidden_reason`` tags them all (see :data:`FEED_HIDDEN_REASONS`)."""
     try:
         loc = _as_int(location_id)
         if loc is None:
             return
         for cid in character_ids:
             _record(db, int(cid), None, loc)
+            if hidden_reason:
+                tag_move(db, int(cid), hidden_reason=hidden_reason)
     except Exception:
         logger.exception("location_events: failed to note raw arrivals")
+
+
+def tag_move(db: Session, character_id, *, kind: Optional[str] = None, hidden_reason: Optional[str] = None,
+             announced: Optional[bool] = None) -> None:
+    """FEAT-250: describe the pending move of ``character_id`` for the movement feed. The last non-None ``kind`` wins;
+    hide reasons accumulate; ``announced`` (a post announces the arrival — no favourites notice) is sticky. A tag
+    without a real location change is ignored at commit. Never raises."""
+    try:
+        cid = _as_int(character_id)
+        if cid is None or db is None:
+            return
+        tags = db.info.setdefault(MOVES_TAG_KEY, {})
+        tag = tags.setdefault(cid, {"kind": None, "hidden": set(), "announced": False})
+        if kind:
+            tag["kind"] = str(kind)
+        if hidden_reason:
+            tag["hidden"].add(str(hidden_reason))
+        if announced:
+            tag["announced"] = True
+    except Exception:
+        logger.exception("location_events: failed to tag a move")
+
+
+def is_hidden_from_feed(tag: Optional[Dict[str, Any]]) -> bool:
+    """THE FEAT-250 visibility rule: a move with any reason from :data:`FEED_HIDDEN_REASONS` is not reported."""
+    return bool(tag) and bool(set(tag.get("hidden") or ()) & FEED_HIDDEN_REASONS)
 
 
 def stamp(value: Any) -> str:
@@ -153,16 +220,21 @@ def _after_commit(session):
     try:
         pending = session.info.pop(SESSION_KEY, None)
         queued = session.info.pop(QUEST_EVENTS_KEY, None)
+        tags = session.info.pop(MOVES_TAG_KEY, None)
         events = (build_events(pending) if pending else []) + list(queued or [])
         if events:
             _dispatch(events)
+        moves = build_moves(pending, tags) if pending else []
+        if moves:
+            _dispatch_moves(moves)
     except Exception:
-        logger.exception("location_events: failed to hand off quest events")
+        logger.exception("location_events: failed to hand off quest events / moves")
 
 
 def _drop_pending(session) -> None:
     session.info.pop(SESSION_KEY, None)
     session.info.pop(QUEST_EVENTS_KEY, None)
+    session.info.pop(MOVES_TAG_KEY, None)
 
 
 @event.listens_for(Session, "after_soft_rollback")
@@ -189,6 +261,25 @@ def build_events(pending: Dict[int, Tuple[Optional[int], Optional[int]]]) -> Lis
     return events
 
 
+def build_moves(pending: Dict[int, Tuple[Optional[int], Optional[int]]],
+                tags: Optional[Dict[int, Dict[str, Any]]] = None) -> List[dict]:
+    """FEAT-250: the movement-feed items of the players whose final location differs from the first old one, minus
+    the hidden ones (:func:`is_hidden_from_feed`). Untagged → ``appear``."""
+    tags = tags or {}
+    moves = []
+    for cid in sorted(pending):
+        old, new = pending[cid]
+        if new == old:
+            continue
+        tag = tags.get(cid)
+        if is_hidden_from_feed(tag):
+            continue
+        moves.append({"character_id": int(cid), "from_location_id": old, "to_location_id": new,
+                      "kind": (tag or {}).get("kind") or KIND_APPEAR,
+                      "announced": bool((tag or {}).get("announced"))})
+    return moves
+
+
 # =====================================================================================================================
 # delivery (background thread, fire-and-forget)
 # =====================================================================================================================
@@ -213,5 +304,26 @@ def _submit(events: List[dict]) -> None:
     _executor.submit(_post_batch, events)
 
 
-# Replaced in tests (tests/conftest.py) by a recorder.
+def _post_moves(moves: List[dict]) -> None:
+    """FEAT-250: POST the moves to the movement feed (chunks of 500); failures are logged, never raised."""
+    url = f"{settings.LOCATIONS_SERVICE_URL.rstrip('/')}{MOVES_PATH}"
+    headers = {"X-Internal-Token": auth_http.INTERNAL_SERVICE_TOKEN}
+    for start in range(0, len(moves), MAX_EVENTS_PER_BATCH):
+        chunk = moves[start:start + MAX_EVENTS_PER_BATCH]
+        try:
+            response = httpx.post(url, json={"moves": chunk}, headers=headers, timeout=HTTP_TIMEOUT)
+            if response.status_code != 200:
+                logger.warning(f"location_events: movement batch answered {response.status_code} "
+                               f"({len(chunk)} feed rows lost)")
+        except Exception as e:
+            logger.warning(f"location_events: movement batch failed ({type(e).__name__}; "
+                           f"{len(chunk)} feed rows lost)")
+
+
+def _submit_moves(moves: List[dict]) -> None:
+    _executor.submit(_post_moves, moves)
+
+
+# Replaced in tests (tests/conftest.py) by recorders.
 _dispatch = _submit
+_dispatch_moves = _submit_moves

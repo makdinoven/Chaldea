@@ -7,6 +7,15 @@ from decimal import Decimal
 from npc_purposes import NPC_PURPOSES  # FEAT-246
 
 
+def _trim_or_none(value: Optional[str]) -> Optional[str]:
+    """FEAT-250: a trimmed optional text; blank → None."""
+    if value is None:
+        return None
+    value = " ".join(str(value).split())
+    return value or None
+
+
+
 # -------------------------------
 #   COUNTRY SCHEMAS
 # -------------------------------
@@ -129,6 +138,12 @@ class LocationCreate(BaseModel):
     is_customs: Optional[bool] = None
     # FEAT-217: a pirate haven; null = not a haven. Ports only, never with is_customs (400).
     is_pirate_haven: Optional[bool] = None
+    # FEAT-250: the genitive of the name («Холма Эха») for the movement feed; "" / null = none (auto-inflected).
+    name_genitive: Optional[str] = Field(None, max_length=255)
+
+    @validator("name_genitive")
+    def _trim_genitive_create(cls, v):
+        return _trim_or_none(v)
 
 class LocationCreateResponse(BaseModel):
     id: int
@@ -179,6 +194,12 @@ class LocationUpdate(BaseModel):
     is_customs: Optional[bool] = None
     # FEAT-217: pirate haven; null = leave as is. Ports only, never with is_customs (400).
     is_pirate_haven: Optional[bool] = None
+    # FEAT-250: the genitive of the name; "" / null in the body = clear. Renaming without it clears it too.
+    name_genitive: Optional[str] = Field(None, max_length=255)
+
+    @validator("name_genitive")
+    def _trim_genitive_update(cls, v):
+        return _trim_or_none(v)
 
 class LocationRead(BaseModel):
     id: int
@@ -200,6 +221,8 @@ class LocationRead(BaseModel):
     map_x: Optional[float] = None
     map_y: Optional[float] = None
     sort_order: int = 0
+    # FEAT-250
+    name_genitive: Optional[str] = None
 
     class Config:
         orm_mode = True
@@ -1059,6 +1082,15 @@ class MovementPostRequest(BaseModel):
 
 class QuickMoveRequest(BaseModel):
     character_id: int
+
+
+class QuickMoveResponse(BaseModel):
+    """FEAT-250: the quick move no longer creates a post. `law_*` as in the move-and-post response (FEAT-198/203)."""
+    detail: str
+    character_id: int
+    location_id: int
+    law_encounter: Optional[dict] = None
+    law_slipped: Optional[bool] = None
 
 class NpcPostCreate(BaseModel):
     npc_id: int
@@ -4879,6 +4911,55 @@ class QuestAdminNoteRead(BaseModel):
 
 class LastPostIdResponse(BaseModel):
     last_post_id: Optional[int] = None
+    # FEAT-250: the newest movement-feed row of the location (additive; the page polls both)
+    last_movement_id: Optional[int] = None
+
+
+# --------------------------------------------------------------------------------------------------- FEAT-250
+
+MOVEMENT_BATCH_MAX = 500
+MOVEMENT_KIND_MAX = 16
+
+
+class MovementBatchItem(BaseModel):
+    character_id: int = Field(..., ge=1)
+    from_location_id: Optional[int] = Field(None, ge=1)
+    to_location_id: Optional[int] = Field(None, ge=1)
+    # unknown values are stored as "appear"
+    kind: Optional[str] = Field(None, max_length=MOVEMENT_KIND_MAX)
+    # the arrival is already announced by a post (move-and-post) → no favourites arrival notice
+    announced: bool = False
+
+
+class MovementBatchRequest(BaseModel):
+    moves: conlist(MovementBatchItem, min_items=1, max_items=MOVEMENT_BATCH_MAX)
+
+
+class MovementBatchResponse(BaseModel):
+    written: int
+
+
+class MovementPart(BaseModel):
+    type: Literal["character", "text", "location"]
+    text: Optional[str] = None
+
+
+class MovementItem(BaseModel):
+    id: int
+    character_id: int
+    user_id: Optional[int] = None
+    character_name: str
+    character_avatar: Optional[str] = None
+    direction: Literal["arrive", "leave"]
+    kind: str
+    other_location_id: Optional[int] = None
+    other_location_name: Optional[str] = None
+    created_at: datetime
+    parts: List[MovementPart]
+
+
+class MovementFeedResponse(BaseModel):
+    items: List[MovementItem]
 
 
 class NpcAiKeys(BaseModel):

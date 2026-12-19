@@ -85,6 +85,8 @@ export interface NpcCapabilitiesResponse {
 /** `GET /locations/{location_id}/posts/last-id` */
 export interface LastPostIdResponse {
   last_post_id: number | null;
+  /** FEAT-250: the newest movement-feed row (older servers omit it) */
+  last_movement_id?: number | null;
 }
 
 /** WS `npc_ai_reply` payload (`ws_data`). */

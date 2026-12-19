@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import crud  # noqa: E402
 import main  # noqa: E402
+import models  # noqa: E402  (FEAT-250: the movement table)
 import npc_ai_state  # noqa: E402
 import npc_capabilities  # noqa: E402
 from auth_http import UserRead, get_current_user_via_http  # noqa: E402
@@ -295,12 +296,16 @@ class TestLastPostId:
     @pytest.mark.asyncio
     async def test_public_and_per_location(self, api):
         main.app.dependency_overrides.pop(get_current_user_via_http)   # public: no auth needed
-        assert api.client.get(f"/locations/{LOC_A}/posts/last-id").json() == {"last_post_id": None}
+        async with api.env.F() as s:   # FEAT-250: the endpoint also reads the movement feed
+            await (await s.connection()).run_sync(models.LocationMovement.__table__.create)
+            await s.commit()
+        none = {"last_post_id": None, "last_movement_id": None}
+        assert api.client.get(f"/locations/{LOC_A}/posts/last-id").json() == none
         a1 = await add_post(api.env.F, CHAR, LOC_A)
         b1 = await add_post(api.env.F, MINOR, LOC_B)
         a2 = await add_post(api.env.F, CHAR, LOC_A)
         assert a1 < b1 < a2
-        assert api.client.get(f"/locations/{LOC_A}/posts/last-id").json() == {"last_post_id": a2}
-        assert api.client.get(f"/locations/{LOC_B}/posts/last-id").json() == {"last_post_id": b1}
-        assert api.client.get("/locations/424242/posts/last-id").json() == {"last_post_id": None}
+        assert api.client.get(f"/locations/{LOC_A}/posts/last-id").json() == {"last_post_id": a2, "last_movement_id": None}
+        assert api.client.get(f"/locations/{LOC_B}/posts/last-id").json() == {"last_post_id": b1, "last_movement_id": None}
+        assert api.client.get("/locations/424242/posts/last-id").json() == none
         assert api.client.get("/locations/abc/posts/last-id").status_code == 422

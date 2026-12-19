@@ -746,7 +746,8 @@ def move_escorts(db: Session, caravan: "models.EconCaravan") -> int:
         f"UPDATE characters SET current_location_id = :loc, house_room_id = NULL WHERE id IN ({ph}) "
         "AND escort_caravan_id = :car"),
         {**params, "loc": loc, "car": car})
-    location_events.note_arrivals(db, arriving, loc)
+    # FEAT-250: escorts ride inside the wagon — hidden from the movement feed
+    location_events.note_arrivals(db, arriving, loc, hidden_reason=location_events.HIDE_CARAVAN_ESCORT)
     return int(result.rowcount or 0)
 
 

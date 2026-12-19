@@ -10,6 +10,7 @@ import type {
   NpcAiSettingsUpdate,
   NpcCapabilitiesResponse,
 } from '../types/npcAi';
+import type { LocationLastIds } from '../types/locationMovements';
 
 /**
  * FEAT-246 API (locations-service). Auth header comes from axiosSetup.
@@ -68,10 +69,17 @@ export const clearNpcCapabilitiesCache = (npcId?: number): void => {
 };
 
 /** Id of the newest post on the location (`null` = no posts) — the feed poll compares it. */
-export const fetchLastPostId = async (locationId: number | string): Promise<number | null> => {
+/** FEAT-250: the newest post and the newest movement-feed row of a location (one cheap poll). */
+export const fetchLocationLastIds = async (locationId: number | string): Promise<LocationLastIds> => {
   const { data } = await axios.get<LastPostIdResponse>(`${LOCATIONS}/${locationId}/posts/last-id`);
-  return typeof data?.last_post_id === 'number' ? data.last_post_id : null;
+  return {
+    lastPostId: typeof data?.last_post_id === 'number' ? data.last_post_id : null,
+    lastMovementId: typeof data?.last_movement_id === 'number' ? data.last_movement_id : null,
+  };
 };
+
+export const fetchLastPostId = async (locationId: number | string): Promise<number | null> =>
+  (await fetchLocationLastIds(locationId)).lastPostId;
 
 /* ── WS `npc_ai_reply` → the open location page ── */
 

@@ -37,6 +37,7 @@ import econ_core as core
 import econ_ledger
 import law_core
 import law_notify
+import location_events  # FEAT-250
 import models
 import sea_core
 import sea_owned_core
@@ -1096,6 +1097,7 @@ def put_ashore(db: Session, character: "models.Character", port_id: int, deck_id
     transaction. The caller publishes the encounter / slip notices and calls the LS «left the location» cleanup
     after the commit."""
     character.current_location_id = int(port_id)
+    location_events.tag_move(db, character.id, kind=location_events.KIND_ASHORE)  # FEAT-250
     character.house_room_id = None
     _log(db, character.id, reason, deck_location_id=_int_or_none(deck_id), port_location_id=int(port_id))
     db.flush()

@@ -365,7 +365,10 @@ class TestMovePreCheck:
     def test_allowed_move_goes_on(self, route):
         r, access, create_post, update = _drive(*route, _session(dest=DEST_LOC), refusal=None)
         assert r.status_code == 200, r.text
-        create_post.assert_awaited_once()
+        if route == QUICK:
+            create_post.assert_not_called()   # FEAT-250: the quick move writes no post
+        else:
+            create_post.assert_awaited_once()
         update.assert_awaited_once()
 
     @pytest.mark.parametrize("route", [MOVE, QUICK], ids=["move_and_post", "quick_move"])
