@@ -232,6 +232,13 @@ async def _event(session: AsyncSession, event_type: str, source_key: str, now: d
         values)
 
 
+async def _leads_missed(session: AsyncSession, quest_id: int, now: datetime) -> None:
+    """FEAT-249: the leads of a quest the world just closed become «опоздала» (a SAVEPOINT — never breaks the
+    close). Imported here, not at the top: quest_leads imports this module."""
+    import quest_leads
+    await quest_leads.mark_missed_best_effort(session, quest_id, now)
+
+
 async def close_turn_in(session: AsyncSession, *, quest_id: int, quest_title: Optional[str], character_id: int,
                         cq_id: int, run_id: Optional[int], ending: Optional[dict],
                         participant_ids: Sequence[int], now: Optional[datetime] = None) -> bool:
@@ -253,6 +260,7 @@ async def close_turn_in(session: AsyncSession, *, quest_id: int, quest_title: Op
         return False
     await session.execute(text("UPDATE quests SET world_closed_at = :now WHERE id = :q"),
                           {"now": now, "q": int(quest_id)})
+    await _leads_missed(session, int(quest_id), now)  # FEAT-249: «опоздала» in the others' notebooks
     name = (await _names(session, [character_id])).get(int(character_id))
     await _event(session, EVENT_QUEST_CLOSED, f"wq_close:{int(quest_id)}:{int(cq_id)}", now,
                  quest_id=int(quest_id), quest_title=_clip(quest_title, TITLE_MAX), character_id=int(character_id),
@@ -569,6 +577,7 @@ async def _close_target_gone(session: AsyncSession, template_id: int, death_id: 
             continue
         await session.execute(text("UPDATE quests SET world_closed_at = :now WHERE id = :q"),
                               {"now": now, "q": quest_id})
+        await _leads_missed(session, quest_id, now)  # FEAT-249
         title = (await session.execute(text("SELECT title FROM quests WHERE id = :q"), {"q": quest_id})).scalar()
         await _event(session, EVENT_QUEST_CLOSED, f"wq_close:{quest_id}:umd{int(death_id)}", now,
                      quest_id=quest_id, quest_title=_clip(title, TITLE_MAX), character_id=first,

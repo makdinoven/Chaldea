@@ -8,10 +8,13 @@ import NpcProfileModal from './NpcProfileModal';
 import PlayerActionsMenu from './PlayerActionsMenu';
 import QuestBoardModal, { BOARD_GATE_HINT } from './QuestBoardModal/QuestBoardModal';
 import type { LocationBoardBrief } from '../../../types/quests';
+import { npcBadge, type NpcBadge, type NpcMarker } from '../../../types/questLeads';
 
 interface PlayersSectionProps {
   players: Player[];
   npcs: NpcInLocation[];
+  /** FEAT-249: «!» / «?» per NPC id for the current character (only NPCs with a marker) */
+  npcMarkers?: Record<number, NpcMarker>;
   currentUserId?: number | null;
   currentCharacterId?: number | null;
   currentCharacterLevel?: number;
@@ -158,7 +161,42 @@ interface NpcCardProps {
   onClick: () => void;
   currentCharacterId?: number | null;
   isCharacterHere?: boolean;
+  /** FEAT-249: the one quest badge of this NPC */
+  badge?: NpcBadge | null;
 }
+
+/** FEAT-249: the quest badge (top-left of the avatar; the role icon sits bottom-right) */
+const NPC_BADGES: Record<NpcBadge, { symbol: string; label: string; className: string }> = {
+  turn_in_ready: {
+    symbol: '?',
+    label: 'Можно сдать задание',
+    className: 'border-gold text-gold shadow-[0_0_8px_rgba(240,217,92,0.6)]',
+  },
+  offer: {
+    symbol: '!',
+    label: 'Есть задание для вас',
+    className: 'border-gold text-gold shadow-[0_0_8px_rgba(240,217,92,0.6)]',
+  },
+  turn_in_pending: {
+    symbol: '?',
+    label: 'Здесь сдаётся ваше задание',
+    className: 'border-white/30 text-white/50',
+  },
+};
+
+const NpcQuestBadge = ({ badge }: { badge: NpcBadge }) => {
+  const look = NPC_BADGES[badge];
+  return (
+    <span
+      role="img"
+      title={look.label}
+      aria-label={look.label}
+      className={`absolute -top-1 -left-1 z-10 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-black/80 border flex items-center justify-center font-bold leading-none text-sm sm:text-base pointer-events-none ${look.className}`}
+    >
+      {look.symbol}
+    </span>
+  );
+};
 
 const NpcAttackButton = ({ npcId, npcName, currentCharacterId }: { npcId: number; npcName: string; currentCharacterId: number }) => {
   const { attacking, handleAttack, lockedHint } = useNpcAttack({
@@ -206,7 +244,7 @@ const PATROL_DEPARTURE_LABELS: Record<PatrolDeparture, string> = {
   long: 'задержится надолго',
 };
 
-const NpcCard = ({ npc, onClick, currentCharacterId, isCharacterHere = false }: NpcCardProps) => {
+const NpcCard = ({ npc, onClick, currentCharacterId, isCharacterHere = false, badge = null }: NpcCardProps) => {
   const roleLabel = npc.npc_role ? (NPC_ROLE_LABELS[npc.npc_role] || npc.npc_role) : null;
   const roleIcon = npc.npc_role ? (NPC_ROLE_ICONS[npc.npc_role] || null) : null;
 
@@ -228,6 +266,7 @@ const NpcCard = ({ npc, onClick, currentCharacterId, isCharacterHere = false }: 
               </div>
             )}
           </div>
+          {badge && <NpcQuestBadge badge={badge} />}
           {roleIcon && (
             <span className="absolute -bottom-1 -right-1 w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full bg-black/80 border border-gold-dark/50 text-sm sm:text-base leading-none">
               {roleIcon}
@@ -269,7 +308,7 @@ const NpcCard = ({ npc, onClick, currentCharacterId, isCharacterHere = false }: 
  * squad, plus a trailing «Вне отряда» frame. Squads arrive as props; the fetch
  * lives in LocationPage (which also supplies the retry handler).
  */
-const PlayersSection = ({ players, npcs, currentUserId, currentCharacterId, currentCharacterLevel = 0, locationId, locationMarkerType = 'safe', isCharacterHere = false, talkableNpcIds = [], npcGateStaff = false, parties, partiesError, onRetryParties, boards = [], boardGateOpen = false, onBoardGatesStale }: PlayersSectionProps) => {
+const PlayersSection = ({ players, npcs, npcMarkers = {}, currentUserId, currentCharacterId, currentCharacterLevel = 0, locationId, locationMarkerType = 'safe', isCharacterHere = false, talkableNpcIds = [], npcGateStaff = false, parties, partiesError, onRetryParties, boards = [], boardGateOpen = false, onBoardGatesStale }: PlayersSectionProps) => {
   const [selectedNpcId, setSelectedNpcId] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<WhoTab>('players');
   // FEAT-222: the board opened over the page
@@ -279,10 +318,19 @@ const PlayersSection = ({ players, npcs, currentUserId, currentCharacterId, curr
 
   const playerGroups = useMemo(() => buildPlayerGroups(players, parties), [players, parties]);
 
+  // FEAT-249: a gold badge somewhere on the «НПС» tab — a dot on the pill so it is seen from «Игроки»
+  const npcGoldBadge = useMemo(
+    () => npcs.some((npc) => {
+      const badge = npcBadge(npcMarkers[npc.id]);
+      return badge === 'offer' || badge === 'turn_in_ready';
+    }),
+    [npcs, npcMarkers],
+  );
+
   // The tab pill keeps the TOTAL player count, not a per-group count.
-  const tabs: { key: WhoTab; label: string; count: number }[] = [
+  const tabs: { key: WhoTab; label: string; count: number; dot?: boolean }[] = [
     { key: 'players', label: 'Игроки', count: players.length },
-    { key: 'npcs', label: 'НПС', count: npcs.length },
+    { key: 'npcs', label: 'НПС', count: npcs.length, dot: npcGoldBadge },
     ...(boards.length > 0 ? [{ key: 'board' as const, label: 'Доска', count: boards.length }] : []),
   ];
 
@@ -311,6 +359,13 @@ const PlayersSection = ({ players, npcs, currentUserId, currentCharacterId, curr
                 className={`chip-outline ${shownTab === tab.key ? 'chip-outline-active' : ''} rounded-full px-2.5 sm:px-3 py-1 text-[11px] font-medium flex items-center gap-1.5`}
               >
                 {tab.label}
+                {tab.dot && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-gold shadow-[0_0_6px_rgba(240,217,92,0.8)]"
+                    title="У жителей есть для вас задания"
+                    aria-label="У жителей есть для вас задания"
+                  />
+                )}
                 <span className={`text-[9px] font-bold px-1.5 py-px rounded-full ${
                   shownTab === tab.key ? 'bg-black/30' : 'bg-white/10'
                 }`}>
@@ -455,6 +510,7 @@ const PlayersSection = ({ players, npcs, currentUserId, currentCharacterId, curr
                 }}
                 currentCharacterId={currentCharacterId}
                 isCharacterHere={isCharacterHere}
+                badge={npcBadge(npcMarkers[npc.id])}
               />
             ))}
           </div>

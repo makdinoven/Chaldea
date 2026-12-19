@@ -3,10 +3,12 @@
 // Same locations-service API as the former QuestLogTab.
 // FEAT-166 — «Задания» / «Детали» panels, 392px journal column, shared primitives.
 // FEAT-221 — timers (re-fetch on expiry), «Проваленные» tab, abandon confirmation in a modal.
+// FEAT-249 — «Зацепки» tab (QuestLeadsPanel).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
+import { useSearchParams } from 'react-router-dom';
 import { AlertTriangle, BookOpen, CheckCircle2, Scroll, XCircle } from 'lucide-react';
 import { BASE_URL } from '../../../api/api';
 import { apiErrorMessage } from '../../../api/errors';
@@ -25,6 +27,8 @@ import PendingRewardsBanner from './PendingRewardsBanner';
 import QuestOffersPanel from './QuestOffersPanel';
 import QuestHistoryList from './QuestHistoryList';
 import QuestFailedList from './QuestFailedList';
+import QuestLeadsPanel from './QuestLeadsPanel';
+import { fetchQuestLeadsUnread } from '../../../api/questLeads';
 import useQuestTurnIn from './useQuestTurnIn';
 import {
   type ActiveQuestWithPlace,
@@ -47,12 +51,14 @@ interface QuestsTabProps {
   characterId: number;
 }
 
-type QuestsView = 'active' | 'done' | 'failed';
+type QuestsView = 'active' | 'done' | 'failed' | 'leads';
 
 const VIEWS: { key: QuestsView; label: string }[] = [
   { key: 'active', label: 'Активные' },
   { key: 'done', label: 'Выполненные' },
   { key: 'failed', label: 'Проваленные' },
+  // FEAT-249: the character's notebook of quest leads
+  { key: 'leads', label: 'Зацепки' },
 ];
 
 /** Two timers (row chip + detail) may hit zero together — one re-fetch is enough */
@@ -81,7 +87,19 @@ const readyText = (n: number): string => {
 };
 
 const QuestsTab = ({ characterId }: QuestsTabProps) => {
-  const [view, setView] = useState<QuestsView>('active');
+  // FEAT-249: `?view=leads` (a «Зацепки» notification click) opens the notebook
+  const [searchParams] = useSearchParams();
+  const viewParam = searchParams.get('view');
+  const [view, setView] = useState<QuestsView>(() =>
+    VIEWS.some((v) => v.key === viewParam) ? (viewParam as QuestsView) : 'active',
+  );
+  // a bell click while the profile is already open changes only the query string
+  useEffect(() => {
+    if (VIEWS.some((v) => v.key === viewParam)) setView(viewParam as QuestsView);
+  }, [viewParam]);
+  // FEAT-249: «Зацепки (N)» — records changed since the notebook was last read
+  const [leadsUnread, setLeadsUnread] = useState(0);
+  const leadsUnreadErrorShown = useRef(false);
   const [quests, setQuests] = useState<ActiveQuestWithPlace[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -141,6 +159,30 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
   useEffect(() => {
     fetchPendingRewards();
   }, [fetchPendingRewards]);
+
+  // FEAT-249: the «Зацепки (N)» counter — on load and on every quest push (the batched leads one included).
+  // A failed read keeps the last number and is reported once (pushes re-read it often).
+  const fetchLeadsUnread = useCallback(async () => {
+    try {
+      setLeadsUnread(await fetchQuestLeadsUnread(characterId));
+      leadsUnreadErrorShown.current = false;
+    } catch (err) {
+      if (leadsUnreadErrorShown.current) return;
+      leadsUnreadErrorShown.current = true;
+      toast.error(apiErrorMessage(err, 'Не удалось проверить новые зацепки'));
+    }
+  }, [characterId]);
+
+  useEffect(() => {
+    void fetchLeadsUnread();
+    const onQuestUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<QuestUpdateEventDetail>).detail;
+      if (detail?.character_id != null && detail.character_id !== characterId) return;
+      void fetchLeadsUnread();
+    };
+    window.addEventListener(QUEST_UPDATED_EVENT, onQuestUpdated);
+    return () => window.removeEventListener(QUEST_UPDATED_EVENT, onQuestUpdated);
+  }, [characterId, fetchLeadsUnread]);
 
   // FEAT-219: a `quest_update` push (objective done / ready / unlocked) refreshes the open journal
   useEffect(() => {
@@ -340,12 +382,22 @@ const QuestsTab = ({ characterId }: QuestsTabProps) => {
               }`}
             >
               {v.label}
+              {v.key === 'leads' && leadsUnread > 0 && view !== 'leads' && (
+                <span
+                  className="ml-1.5 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1 rounded-full bg-gold text-[11px] font-semibold text-black tabular-nums"
+                  aria-label={`непрочитанных: ${leadsUnread}`}
+                >
+                  {leadsUnread}
+                </span>
+              )}
             </button>
           );
         })}
       </div>
 
-      {view === 'failed' ? (
+      {view === 'leads' ? (
+        <QuestLeadsPanel characterId={characterId} onUnreadChange={setLeadsUnread} />
+      ) : view === 'failed' ? (
         <PanelShell
           title="Проваленные"
           icon={<XCircle size={18} strokeWidth={1.8} className="text-gold shrink-0" />}

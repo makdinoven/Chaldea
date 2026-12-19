@@ -53,6 +53,7 @@ import { getMe } from '../redux/slices/userSlice';
 import { getAccessToken, refreshAccessToken } from '../api/authToken';
 import toast from 'react-hot-toast';
 import { QUEST_UPDATED_EVENT } from '../types/quests';
+import { QUEST_LEADS_URL, QUEST_LEADS_WS_KIND } from '../types/questLeads';
 import { alertPlayer } from '../utils/alertPlayer';
 import { battlePath } from '../utils/battlePath';
 import { showBattleLinkToast } from '../utils/battleLinkToast';
@@ -153,8 +154,10 @@ const bellLink = (type: string, data: BellEventData): string | undefined => {
     // FEAT-219: objective done / quest ready / new quest unlocked — the journal
     // FEAT-223: «В локации «…» вы что-то заметили» — the «Вы замечаете…» block waits in that location
     // FEAT-224: «Летописец предлагает / выдал…» (kind offered / assigned) — the journal («Предложенные задания»)
+    // FEAT-249: «В записной книжке новая запись» (kind 'leads') — the «Зацепки» tab
     case 'quest_update':
       if (data.kind === 'discovered' && typeof data.location_id === 'number') return `/location/${data.location_id}`;
+      if (data.kind === QUEST_LEADS_WS_KIND) return QUEST_LEADS_URL;
       return '/profile?tab=quests';
     // FEAT-231: staff alert «край: закрыто «…» / убит уникальный «…»» — that region's quest page
     // FEAT-246: «Житель X отвечает вам в «…»» — the location with the reply

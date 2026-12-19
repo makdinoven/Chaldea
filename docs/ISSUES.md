@@ -925,6 +925,11 @@ UPDATE `users`, обнуление `characters.user_id`) объединены в
 
 ## LOW
 
+### Флейки-тест `test_quest_branches.py::TestBranchEffect::test_injection_like_answer_text_is_stored_verbatim` (обнаружено в FEAT-249)
+- **Приоритет:** LOW · **Сервис:** locations-service (тесты) · **Файл:** `app/tests/stage220_helpers.py` (`history`) · **Найдено:** полный прогон FEAT-249 (2026-12-19)
+- В полном прогоне (~40 мин, контейнер под нагрузкой) упал один раз: последняя запись истории оказалась не ответом из диалога (`None` вместо текста). Отдельно и в составе своего файла проходит стабильно (6 прогонов подряд). Вероятная причина: `history` сортирует по `entered_at, id`, а `entered_at` — с точностью до секунды; при переходе через границу секунды порядок записей одного действия может отличаться от ожидаемого. С зацепками FEAT-249 не связан (диалог не вызывает их код, уведомления в тестах выключены).
+- **Что сделать:** проверять в тесте запись по `via='dialogue'`, а не последнюю, или сортировать только по `id`.
+
 ### `require_private_access` пропускает любой запрос, если `character_id` — НПС (обнаружено на ревью FEAT-246)
 - **Приоритет:** LOW · **Сервис:** locations-service · **Найдено:** QA и ревью FEAT-246 (2026-12-18)
 - **Где:** `services/locations-service/app/visibility.py` — `can_view_private` (`owner_id is None` → `True`, правило Q6 из FEAT-171) и все эндпоинты с `require_private_access`, в том числе новый `GET /locations/npcs/{npc_id}/capabilities?character_id=`.

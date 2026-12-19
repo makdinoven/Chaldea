@@ -4956,3 +4956,125 @@ class NpcAiMemoryRead(BaseModel):
 
 class NpcAiMemoryUpdate(BaseModel):
     note: constr(strip_whitespace=True, min_length=1, max_length=1500)
+
+
+# -------------------------------------------------------------------------------------------------------------
+# FEAT-249: quest leads («Зацепки») and the NPC markers «!» / «?»
+# -------------------------------------------------------------------------------------------------------------
+QUEST_LEAD_VIEWS = ("active", "archive", "hidden")
+
+
+class NpcMarker(BaseModel):
+    npc_id: int
+    offer: bool = False                                  # «!»: a known quest takeable now
+    turn_in: Optional[Literal["ready", "pending"]] = None  # «?»: a quest of the character is handed in here
+
+
+class NpcMarkersResponse(BaseModel):
+    location_id: int
+    markers: List[NpcMarker] = []
+
+
+class QuestLeadEntry(BaseModel):
+    """One record of the notebook. Never the quest title (only `quest_id`, the row key of pin / hide)."""
+    quest_id: int
+    kind: Literal["npc", "board", "place"]
+    npc_id: Optional[int] = None
+    npc_name: Optional[str] = None
+    npc_avatar: Optional[str] = None
+    source: str
+    knowledge: Literal["heard", "knows"]
+    status: Literal["ready", "early", "taken", "missed"]
+    # source 7 only: 'where' = the giver is known (filed there), 'unknown' = «где взять — не знаю» (the title is in
+    # `text`, the giver is not revealed)
+    hint: Optional[Literal["where", "unknown"]] = None
+    text: str
+    status_note: Optional[str] = None
+    pinned: bool = False
+    hidden: bool = False
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+    unread: bool = False                                                       # changed since the last read
+    change_kind: Optional[Literal["new", "knows", "where", "ready", "missed"]] = None  # unread only
+    change_note: Optional[str] = None                                          # «узнала, где взять» …
+
+
+class QuestLeadLocation(BaseModel):
+    location_id: Optional[int] = None
+    location_name: Optional[str] = None
+    unread: int = 0
+    entries: List[QuestLeadEntry] = []
+
+
+class QuestLeadRegion(BaseModel):
+    region_id: Optional[int] = None
+    region_name: str
+    unread: int = 0
+    locations: List[QuestLeadLocation] = []
+
+
+class QuestLeadCounts(BaseModel):
+    active: int = 0
+    archive: int = 0
+    hidden: int = 0
+    unread: int = 0   # unread records outside «Скрытые»
+
+
+class QuestLeadsResponse(BaseModel):
+    character_id: int
+    view: Literal["active", "archive", "hidden"]
+    counts: QuestLeadCounts
+    regions: List[QuestLeadRegion] = []
+
+
+class QuestLeadUpdate(BaseModel):
+    """PATCH /locations/quest-leads/{quest_id}: at least one of `pinned` / `hidden` (else 422 «Нечего менять»)."""
+    character_id: int
+    pinned: Optional[bool] = None
+    hidden: Optional[bool] = None
+
+
+class QuestLeadUpdateResponse(BaseModel):
+    quest_id: int
+    pinned: bool
+    hidden: bool
+
+
+class QuestLeadReadRequest(BaseModel):
+    """POST /locations/quest-leads/read."""
+    character_id: int
+
+
+class QuestLeadReadResponse(BaseModel):
+    character_id: int
+    seen_at: datetime
+    unread: int = 0
+
+
+class QuestLeadUnreadResponse(BaseModel):
+    character_id: int
+    unread: int = 0
+
+
+class AdminQuestLeadEntry(QuestLeadEntry):
+    quest_title: Optional[str] = None
+
+
+class AdminQuestLeadLocation(QuestLeadLocation):
+    entries: List[AdminQuestLeadEntry] = []
+
+
+class AdminQuestLeadRegion(QuestLeadRegion):
+    locations: List[AdminQuestLeadLocation] = []
+
+
+class AdminQuestLeadViews(BaseModel):
+    active: List[AdminQuestLeadRegion] = []
+    archive: List[AdminQuestLeadRegion] = []
+    hidden: List[AdminQuestLeadRegion] = []
+
+
+class AdminQuestLeadsResponse(BaseModel):
+    character_id: int
+    counts: QuestLeadCounts
+    views: AdminQuestLeadViews

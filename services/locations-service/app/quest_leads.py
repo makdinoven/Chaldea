@@ -1,0 +1,904 @@
+"""FEAT-249 — quest leads («Зацепки») and the NPC markers «!» / «?».
+
+Knowledge model per (character, quest): unknown (no row) -> **heard** (a journal entry) -> **knows** (a journal
+entry + «!» on the giver while the quest is takeable now) -> taken (derived from ``character_quests``).
+Only the knowledge level, the memory (where / from whom) and the player's flags are stored in ``quest_leads``;
+taken / missed / early / archived are derived at read time from live data (§3.1), so an NPC that comes back
+revives its lead and no accept / world-close / NPC-death code needs a hook.
+
+* ``eligible_quests`` — the single lead predicate (§3.2). It CALLS the existing gates (``crud._quest_cards``,
+  ``quest_sources.requirements_met``, ``reputation_read.npc_gate_failure``) and adds only the lead SQL prefilter:
+  non-repeatable (``standard``) NPC / board / place quests, active, not closed for the world, no «Скрыть, где
+  берут».
+* Sources (stage 1): ``record_seen`` (a player post, own session, the caller caps the time), ``record_find``
+  («Пройти мимо», the caller's transaction), ``record_notified`` (the «Доступно новое задание» / «вы что-то
+  заметили» pushes), ``record_hints_viewed`` (source 7: a locked card's «Нужно: задание «X»» line, own session —
+  the lead is written for the REQUIRED quest X, `heard`).
+* Unread state: every write that is worth telling stamps ``changed_at`` + ``change_kind`` (new / knows / where /
+  ready / missed); ``quest_lead_reads.seen_at`` is when the notebook was last read. The account notification is
+  batched per character by ``quest_lead_notify`` (it reads the stamps, so a rolled-back write tells nothing).
+* Reads: ``npc_markers`` (§3.3), ``journal`` (§3.7, text from ``quest_leads_text``), ``update_lead`` (pin / hide).
+
+No function here commits except ``record_seen`` (own session) and ``update_lead``.
+"""
+
+import logging
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import Dict, Iterable, List, NamedTuple, Optional, Set
+
+from fastapi import HTTPException
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+from sqlalchemy.orm import selectinload
+
+import crud
+import faction_read
+import models
+import quest_lead_notify
+import quest_leads_text as lt
+import quest_requirements
+import quest_sources
+import quest_world
+import reputation_read
+import schemas
+from database import async_session
+
+logger = logging.getLogger(__name__)
+
+# ------------------------------------------------------------------------------------------------ constants
+SOURCE_SEEN = lt.SOURCE_SEEN
+SOURCE_FIND = lt.SOURCE_FIND
+SOURCE_UNLOCK = lt.SOURCE_UNLOCK
+SOURCE_RUMOUR = lt.SOURCE_RUMOUR            # stage 2
+SOURCE_LETTER = lt.SOURCE_LETTER            # stage 3
+SOURCE_AFTER_QUEST = lt.SOURCE_AFTER_QUEST  # stage 3
+SOURCE_HINT = lt.SOURCE_HINT                # source 7
+LEAD_SOURCES = (SOURCE_SEEN, SOURCE_FIND, SOURCE_UNLOCK, SOURCE_RUMOUR, SOURCE_LETTER, SOURCE_AFTER_QUEST,
+                SOURCE_HINT)
+
+# unread state: what changed last (`quest_leads.change_kind`)
+CHANGE_NEW = "new"        # a new record
+CHANGE_KNOWS = "knows"    # heard -> knows (first-hand now)
+CHANGE_WHERE = "where"    # a source-7 record learned where the quest is given (heard «hint» -> knows)
+CHANGE_READY = "ready"    # «рано» -> takeable now (the «Доступно новое задание» push)
+CHANGE_MISSED = "missed"  # the world closed the quest before the character took it
+CHANGE_KINDS = (CHANGE_NEW, CHANGE_KNOWS, CHANGE_WHERE, CHANGE_READY, CHANGE_MISSED)
+
+# source 7: the required quest's own source. Place quests are skipped (a «находка» must not be pointed at — its
+# spot is the whole point); item / personal quests are given nowhere in particular.
+HINT_SOURCE_TYPES = (schemas.QUEST_SOURCE_NPC, schemas.QUEST_SOURCE_BOARD)
+HINT_WHERE = "where"      # variant A: the FEAT-245 «Где взять» is visible -> filed at the real giver
+HINT_UNKNOWN = "unknown"  # variant B: no visible «Где взять» -> the title, filed where the locked card was seen
+
+KNOWLEDGE_HEARD = "heard"
+KNOWLEDGE_KNOWS = "knows"
+
+ARCHIVE_OPEN_DAYS = 14    # an untaken lead not refreshed for this long goes to the archive
+ARCHIVE_CLOSED_DAYS = 7   # a taken / missed lead goes to the archive this long after it was taken / missed
+LEADS_MAX_ROWS = 300      # gate evaluation cap per journal view (newest rows)
+LEAD_HOOK_TIMEOUT_S = 1.5  # the inline post hook never holds a post longer than this
+
+QUEST_TYPE_STANDARD = "standard"
+LEAD_SOURCE_TYPES = (schemas.QUEST_SOURCE_NPC, schemas.QUEST_SOURCE_BOARD, schemas.QUEST_SOURCE_PLACE)
+
+STATUS_READY = lt.STATUS_READY
+STATUS_EARLY = lt.STATUS_EARLY
+STATUS_TAKEN = lt.STATUS_TAKEN
+STATUS_MISSED = lt.STATUS_MISSED
+
+VIEW_ACTIVE = "active"
+VIEW_ARCHIVE = "archive"
+VIEW_HIDDEN = "hidden"
+VIEWS = (VIEW_ACTIVE, VIEW_ARCHIVE, VIEW_HIDDEN)
+
+PLAYER_STATUS_AVAILABLE = "available"
+NPC_STATUS_ALIVE = "alive"
+# Q1: a lock made ONLY of these (previous links of a chain) gives no «рано» lead — it would expose the chain length
+CHAIN_REQUIREMENT_KINDS = (quest_requirements.REQ_QUEST_COMPLETED, quest_requirements.REQ_QUEST_ACTIVE,
+                           quest_requirements.REQ_QUEST_STAGE, quest_requirements.REQ_QUEST_ENDING)
+
+OTHER_REGION_NAME = "Прочие места"
+MSG_LEAD_NOT_FOUND = "Зацепка не найдена"
+MSG_NOTHING_TO_CHANGE = "Нечего менять"
+
+# §3.2 step 1: the lead SQL prefilter (alias `q`; literals only — no user input). The «Скрыть, где берут» part
+# is separate: a quest with an existing lead row (source 7 named it) may be upgraded / marked even when hidden.
+PREFILTER_BASE_SQL = (
+    "q.is_active = 1 AND q.quest_type = 'standard' AND q.world_closed_at IS NULL "
+    "AND q.source_type IN ('npc', 'board', 'place')"
+)
+PREFILTER_SQL = PREFILTER_BASE_SQL + " AND q.hide_source_hint = 0"
+
+
+class LeadVerdict(NamedTuple):
+    ready: bool
+    early: bool
+
+
+# ------------------------------------------------------------------------------------------------ storage
+def _insert_ignore(session: AsyncSession) -> str:
+    return "INSERT IGNORE" if session.bind.dialect.name == "mysql" else "INSERT OR IGNORE"
+
+
+async def upsert_leads(session: AsyncSession, character_id: int, rows: Iterable[dict]) -> int:
+    """§3.1 upsert, no commit. `rows` = [{quest_id, npc_id, location_id, source, knowledge[, source_npc_id,
+    source_quest_id]}]. A new row is inserted (change `new`); an existing `heard` row is upgraded to `knows` (the
+    memory is replaced by the first-hand one; change `where` for a source-7 row, else `knows`). Knowledge never
+    goes down; a repeated `heard` write changes nothing. Returns the number of rows written."""
+    now = crud._utcnow()
+    insert = _insert_ignore(session)
+    written = 0
+    for row in rows:
+        if row["source"] not in LEAD_SOURCES or row["knowledge"] not in (KNOWLEDGE_HEARD, KNOWLEDGE_KNOWS):
+            raise ValueError("unknown lead source / knowledge")
+        params = {
+            "c": int(character_id), "q": int(row["quest_id"]),
+            "npc": int(row["npc_id"]) if row.get("npc_id") is not None else None,
+            "loc": int(row["location_id"]) if row.get("location_id") is not None else None,
+            "src": row["source"], "k": row["knowledge"],
+            "snpc": row.get("source_npc_id"), "sq": row.get("source_quest_id"), "now": now,
+        }
+        result = await session.execute(text(
+            f"{insert} INTO quest_leads (character_id, quest_id, npc_id, location_id, source, knowledge, "
+            f"source_npc_id, source_quest_id, pinned, created_at, updated_at, changed_at, change_kind) "
+            f"VALUES (:c, :q, :npc, :loc, :src, :k, :snpc, :sq, 0, :now, :now, :now, '{CHANGE_NEW}')"), params)
+        if result.rowcount == 1:
+            written += 1
+            continue
+        if row["knowledge"] == KNOWLEDGE_KNOWS:
+            # `change_kind` first: MySQL evaluates SET left to right, so the CASE must still see the old source
+            result = await session.execute(text(
+                f"UPDATE quest_leads SET change_kind = CASE WHEN source = '{SOURCE_HINT}' THEN '{CHANGE_WHERE}' "
+                f"ELSE '{CHANGE_KNOWS}' END, changed_at = :now, "
+                "knowledge = :k, source = :src, npc_id = :npc, location_id = :loc, "
+                "source_npc_id = :snpc, source_quest_id = :sq, updated_at = :now "
+                "WHERE character_id = :c AND quest_id = :q AND knowledge = 'heard'"), params)
+            written += int(result.rowcount == 1)
+    return written
+
+
+# ------------------------------------------------------------------------------------------------ predicate
+async def _is_player(session: AsyncSession, character_id: int) -> bool:
+    row = (await session.execute(
+        text("SELECT user_id, is_npc FROM characters WHERE id = :c"), {"c": int(character_id)})).first()
+    return row is not None and row[0] is not None and not row[1]
+
+
+async def load_lead_quests(session: AsyncSession, quest_ids: Iterable[int], *,
+                           allow_hidden: bool = False) -> List["models.Quest"]:
+    """The quests of the ids that pass the §3.2 SQL prefilter (objectives loaded, ordered by id).
+    `allow_hidden`: keep «Скрыть, где берут» quests (callers that only touch quests a lead row already names)."""
+    ids = sorted({int(q) for q in quest_ids})
+    if not ids:
+        return []
+    conditions = [models.Quest.id.in_(ids), models.Quest.is_active == True,  # noqa: E712
+                  models.Quest.quest_type == QUEST_TYPE_STANDARD,
+                  models.Quest.source_type.in_(LEAD_SOURCE_TYPES),
+                  quest_world.gone_filter()]
+    if not allow_hidden:
+        conditions.append(models.Quest.hide_source_hint == False)  # noqa: E712
+    return list((await session.execute(
+        select(models.Quest).options(selectinload(models.Quest.objectives))
+        .where(*conditions).order_by(models.Quest.id.asc()))).scalars().all())
+
+
+async def _held_or_finished(session: AsyncSession, character_id: int, quest_ids: Iterable[int]) -> Set[int]:
+    ids = sorted({int(q) for q in quest_ids})
+    if not ids:
+        return set()
+    placeholders, params = crud._in_params("lh", ids)
+    return {int(r[0]) for r in (await session.execute(
+        text(f"SELECT DISTINCT quest_id FROM character_quests WHERE character_id = :c "
+             f"AND status IN ('active', 'completed') AND quest_id IN ({placeholders})"),
+        {**params, "c": int(character_id)})).fetchall()}
+
+
+def _lock_is_chain_only(card: dict) -> bool:
+    """Q1: the card is locked only by unmet previous links of a chain (no level / reputation / fame / condition /
+    faction lock). The party-leader requirement is ignored, as in `requirements_met`."""
+    unmet = [r for r in card.get("requirements") or []
+             if not r.get("met") and r.get("kind") != quest_requirements.REQ_PARTY_LEADER]
+    if not unmet or any(r.get("kind") not in CHAIN_REQUIREMENT_KINDS for r in unmet):
+        return False
+    every_unmet = [SimpleNamespace(text=r.get("text"), met=False)
+                   for r in card.get("requirements") or [] if not r.get("met")]
+    # the lock text is exactly the requirements' («Нужно: …»), i.e. no faction gate in front of it
+    return card.get("locked_reason") == quest_requirements.locked_reason(every_unmet)
+
+
+async def gate_statuses(session: AsyncSession, character_id: int, quests) -> Dict[int, str]:
+    """{quest_id: 'ready' | 'early' | 'chain'} of the quests whose card is `available` — the NPC list's own gates
+    (`crud._quest_cards`, `requirements_met`, the NPC reputation gate). A quest missing from the result is
+    faction-hidden, gone, or not available (held, completed, cooldown, final failure)."""
+    quests = list(quests)
+    if not quests:
+        return {}
+    cards = await crud._quest_cards(session, quests, character_id, crud._utcnow(), apply_pools=False)
+    by_id = {int(q.id): q for q in quests}
+    available = [c for c in cards if c.get("player_status") == PLAYER_STATUS_AVAILABLE]
+    npc_ids = sorted({int(by_id[int(c["id"])].npc_id) for c in available
+                      if by_id[int(c["id"])].source_type == schemas.QUEST_SOURCE_NPC and by_id[int(c["id"])].npc_id})
+    npc_gates = {npc: await reputation_read.npc_gate_failure(session, int(character_id), npc) for npc in npc_ids}
+    out: Dict[int, str] = {}
+    for card in available:
+        quest = by_id[int(card["id"])]
+        npc_gate = npc_gates.get(int(quest.npc_id)) if quest.source_type == schemas.QUEST_SOURCE_NPC \
+            and quest.npc_id else None
+        if npc_gate is None and quest_sources.requirements_met(card):
+            out[int(quest.id)] = STATUS_READY
+        elif npc_gate is None and _lock_is_chain_only(card):
+            out[int(quest.id)] = "chain"
+        else:
+            out[int(quest.id)] = STATUS_EARLY
+    return out
+
+
+async def eligible_quests(session: AsyncSession, character_id: int, quests, *,
+                          include_early: bool, allow_hidden: bool = False) -> Dict[int, LeadVerdict]:
+    """§3.2: {quest_id: LeadVerdict(ready, early)} of the quests a lead may be written for. `quests` = ORM quests
+    with objectives (use `load_lead_quests`, which applies the SQL prefilter). Player characters only; never a
+    quest the character holds or finished; a chain-only lock is never eligible (Q1); early ones only with
+    `include_early`. `allow_hidden`: «Скрыть, где берут» quests pass (see `load_lead_quests`)."""
+    quests = [q for q in quests if q.quest_type == QUEST_TYPE_STANDARD and q.source_type in LEAD_SOURCE_TYPES
+              and (allow_hidden or not q.hide_source_hint) and q.is_active]
+    if not quests or not await _is_player(session, character_id):
+        return {}
+    held = await _held_or_finished(session, character_id, [q.id for q in quests])
+    quests = [q for q in quests if int(q.id) not in held]
+    statuses = await gate_statuses(session, character_id, quests)
+    out: Dict[int, LeadVerdict] = {}
+    for qid, status in statuses.items():
+        if status == STATUS_READY:
+            out[qid] = LeadVerdict(True, False)
+        elif status == STATUS_EARLY and include_early:
+            out[qid] = LeadVerdict(False, True)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ sources
+SQL_SEEN_CANDIDATES = f"""
+    SELECT q.id FROM characters c
+    JOIN characters n ON n.is_npc = 1 AND n.npc_status = 'alive' AND n.current_location_id = c.current_location_id
+    JOIN quests q ON q.npc_id = n.id
+    LEFT JOIN quest_leads l ON l.character_id = c.id AND l.quest_id = q.id AND l.knowledge = 'knows'
+    WHERE c.id = :cid AND c.current_location_id = :loc AND c.is_npc = 0 AND c.user_id IS NOT NULL
+      AND l.quest_id IS NULL AND q.source_type = 'npc' AND {PREFILTER_BASE_SQL}
+      AND (q.hide_source_hint = 0
+           OR EXISTS (SELECT 1 FROM quest_leads h WHERE h.character_id = c.id AND h.quest_id = q.id))
+      AND NOT EXISTS (SELECT 1 FROM character_quests cq WHERE cq.character_id = c.id AND cq.quest_id = q.id
+                      AND cq.status IN ('active', 'completed'))
+    ORDER BY q.id
+"""
+
+
+async def record_seen_in(session: AsyncSession, character_id: int, location_id: int) -> List[int]:
+    """Source 1 (§3.6): the character stands in L and posted — every eligible (ready or early) NPC quest of the
+    NPCs here that the character does not know yet becomes `knows` / `seen`. Commits only when something was
+    written. Returns the quest ids written. The cheap pre-check returns nothing in the steady state."""
+    candidate_ids = [int(r[0]) for r in (await session.execute(
+        text(SQL_SEEN_CANDIDATES), {"cid": int(character_id), "loc": int(location_id)})).fetchall()]
+    if not candidate_ids:
+        return []
+    # a hidden-source quest is a candidate only when a lead row already names it (source 7 -> upgrade here)
+    quests = await load_lead_quests(session, candidate_ids, allow_hidden=True)
+    verdicts = await eligible_quests(session, character_id, quests, include_early=True, allow_hidden=True)
+    rows = [{"quest_id": int(q.id), "npc_id": q.npc_id, "location_id": int(location_id),
+             "source": SOURCE_SEEN, "knowledge": KNOWLEDGE_KNOWS} for q in quests if int(q.id) in verdicts]
+    if not rows:
+        return []
+    written = await upsert_leads(session, character_id, rows)
+    await session.commit()
+    if written:
+        quest_lead_notify.schedule([character_id])
+    return [r["quest_id"] for r in rows]
+
+
+async def record_seen(character_id: int, location_id: int) -> List[int]:
+    """Source 1 entry: own session (it can never roll back the post). The caller caps the time and swallows
+    errors (`main._record_seen_lead`)."""
+    async with async_session() as session:
+        return await record_seen_in(session, character_id, location_id)
+
+
+async def record_find(session: AsyncSession, character_id: int, location_id: int, quest_id: int) -> int:
+    """Source 5 («Пройти мимо»): a `find` / `knows` lead of the place quest in L. No commit (the caller's
+    transaction). The quest already passed the D9 predicate; only the lead prefilter is applied here."""
+    if not await load_lead_quests(session, [quest_id]):
+        return 0
+    return await upsert_leads(session, character_id, [{
+        "quest_id": int(quest_id), "npc_id": None, "location_id": int(location_id),
+        "source": SOURCE_FIND, "knowledge": KNOWLEDGE_KNOWS}])
+
+
+async def _lead_rows(session: AsyncSession, character_id: int, quest_ids: Iterable[int]) -> Set[int]:
+    """The quest ids (of `quest_ids`) the character already has a lead row of."""
+    ids = sorted({int(q) for q in quest_ids})
+    if not ids:
+        return set()
+    placeholders, params = crud._in_params("lr", ids)
+    return {int(r[0]) for r in (await session.execute(
+        text(f"SELECT quest_id FROM quest_leads WHERE character_id = :c AND quest_id IN ({placeholders})"),
+        {**params, "c": int(character_id)})).fetchall()}
+
+
+async def _npc_locations(session: AsyncSession, npc_ids: Iterable) -> Dict[int, Optional[int]]:
+    ids = sorted({int(n) for n in npc_ids if n})
+    if not ids:
+        return {}
+    placeholders, params = crud._in_params("nl", ids)
+    return {int(r[0]): (int(r[1]) if r[1] is not None else None) for r in (await session.execute(
+        text(f"SELECT id, current_location_id FROM characters WHERE id IN ({placeholders})"), params)).fetchall()}
+
+
+async def record_notified(session: AsyncSession, character_id: int, unlocked_ids: Iterable[int] = (),
+                          found: Optional[Dict[int, int]] = None) -> int:
+    """Source 6: the quests of a «Доступно новое задание» push -> `unlock` / `knows` (npc_id = the giver, location
+    = the giver's / board's location); the quests of a «вы что-то заметили» push (`found` = {quest_id:
+    location_id}) -> `find` / `knows`. The pushes already checked the gates; only the lead prefilter is applied.
+    No commit."""
+    found = found or {}
+    ids = [int(q) for q in list(unlocked_ids) + list(found)]
+    known = await _lead_rows(session, character_id, ids)
+    # a hidden-source quest only when a lead row already names it (source 7)
+    quests = [q for q in await load_lead_quests(session, ids, allow_hidden=True)
+              if not q.hide_source_hint or int(q.id) in known]
+    if not quests:
+        return 0
+    unlocked = {int(q) for q in unlocked_ids}
+    npc_locs = await _npc_locations(session, [q.npc_id for q in quests
+                                              if q.source_type == schemas.QUEST_SOURCE_NPC])
+    boards = await crud.board_rows(session, [q.board_id for q in quests
+                                             if q.source_type == schemas.QUEST_SOURCE_BOARD and q.board_id])
+    rows = []
+    for q in quests:
+        qid = int(q.id)
+        if qid in found:
+            rows.append({"quest_id": qid, "npc_id": None, "location_id": found[qid],
+                         "source": SOURCE_FIND, "knowledge": KNOWLEDGE_KNOWS})
+        elif qid in unlocked:
+            if q.source_type == schemas.QUEST_SOURCE_BOARD:
+                location = (boards.get(int(q.board_id)) or {}).get("location_id") if q.board_id else None
+                npc = None
+            elif q.source_type == schemas.QUEST_SOURCE_PLACE:
+                location, npc = q.place_location_id, None
+            else:
+                location, npc = npc_locs.get(int(q.npc_id)) if q.npc_id else None, q.npc_id
+            rows.append({"quest_id": qid, "npc_id": npc, "location_id": location,
+                         "source": SOURCE_UNLOCK, "knowledge": KNOWLEDGE_KNOWS})
+    if not rows:
+        return 0
+    now = crud._utcnow()
+    written = await upsert_leads(session, character_id, rows)
+    # an already-known quest the push says is takeable now: «рано» -> `ready` (rows written above keep their kind)
+    ready_ids = sorted(int(q.id) for q in quests if int(q.id) in unlocked and int(q.id) in known)
+    if ready_ids:
+        placeholders, params = crud._in_params("rr", ready_ids)
+        result = await session.execute(text(
+            f"UPDATE quest_leads SET change_kind = '{CHANGE_READY}', changed_at = :now "
+            f"WHERE character_id = :c AND knowledge = 'knows' AND quest_id IN ({placeholders}) "
+            f"AND (changed_at IS NULL OR changed_at < :now)"), {**params, "c": int(character_id), "now": now})
+        written += max(int(result.rowcount or 0), 0)
+    return written
+
+
+# ------------------------------------------------------------------------------------------------ source 7
+def locked_card_ids(cards: Iterable[dict]) -> List[int]:
+    """The ids of the cards (as the NPC list / board shows them) locked by an unmet «задание «X»» line. Pure — the
+    cheap pre-check of source 7 (no DB when nothing is locked that way)."""
+    out = []
+    for card in cards or []:
+        if card.get("player_status") != PLAYER_STATUS_AVAILABLE or card.get("id") is None:
+            continue
+        if any(r.get("kind") == quest_requirements.REQ_QUEST_COMPLETED and not r.get("met")
+               for r in card.get("requirements") or []):
+            out.append(int(card["id"]))
+    return out
+
+
+def locked_board_ids(boards: Iterable[dict]) -> List[int]:
+    """Board summaries locked by an unmet «задание «X»» access condition (pure pre-check)."""
+    return [int(b["id"]) for b in boards or [] if b.get("locked") and b.get("id") is not None and any(
+        r.get("kind") == quest_requirements.REQ_QUEST_COMPLETED and not r.get("met")
+        for r in b.get("requirements") or [])]
+
+
+async def _required_by(session: AsyncSession, card_ids: List[int], board_ids: List[int]) -> Dict[int, Optional[int]]:
+    """{required_quest_id: the locked quest that named it (None for a board's access condition)} — the quests'
+    prerequisites + their non-negated «задание выполнено» take conditions, the boards' conditions (the same lists
+    the FEAT-245 «Где взять» reads: `hint_quest_ids`)."""
+    out: Dict[int, Optional[int]] = {}
+    if card_ids:
+        quests = (await session.execute(select(models.Quest).where(models.Quest.id.in_(card_ids))
+                                        .order_by(models.Quest.id.asc()))).scalars().all()
+        prereqs = await crud.quest_prerequisite_map(session, card_ids)
+        for q in quests:
+            named = list(prereqs.get(int(q.id), [])) + [
+                r for r in quest_requirements.hint_quest_ids(quest_requirements.take_requirements(q)) if r]
+            for required in named:
+                out.setdefault(int(required), int(q.id))
+    if board_ids:
+        boards = (await session.execute(select(models.QuestBoard).where(models.QuestBoard.id.in_(board_ids)))
+                  ).scalars().all()
+        for board in boards:
+            for required in quest_requirements.hint_quest_ids(crud.board_conditions(board)):
+                if required:
+                    out.setdefault(int(required), None)
+    return out
+
+
+async def record_hints(session: AsyncSession, character_id: int, location_id: Optional[int],
+                       seen_npc_id: Optional[int], required: Dict[int, Optional[int]]) -> List[int]:
+    """Source 7, no commit: a `heard` / `hint` lead for each REQUIRED quest the character may be told about —
+    an NPC / board quest (no place, item, personal), no faction (its title is masked in the requirement line and it
+    has no «Где взять»), passing the lead predicate (held / finished / chain-only / faction-hidden excluded; «рано»
+    allowed). A quest the character already has a row of is left alone (no duplicate, no downgrade). The memory:
+    `location_id` = where the locked card was seen, `source_npc_id` = who showed it, `source_quest_id` = the
+    locked quest. Returns the quest ids written."""
+    ids = sorted({int(q) for q in required if q})
+    if not ids or not await _is_player(session, character_id):
+        return []
+    ids = [q for q in ids if q not in await _lead_rows(session, character_id, ids)]
+    if not ids:
+        return []
+    quests = [q for q in await load_lead_quests(session, ids, allow_hidden=True)
+              if q.source_type in HINT_SOURCE_TYPES and q.faction_id is None]
+    verdicts = await eligible_quests(session, character_id, quests, include_early=True, allow_hidden=True)
+    rows = [{"quest_id": int(q.id),
+             "npc_id": q.npc_id if q.source_type == schemas.QUEST_SOURCE_NPC else None,
+             "location_id": location_id, "source": SOURCE_HINT, "knowledge": KNOWLEDGE_HEARD,
+             "source_npc_id": seen_npc_id, "source_quest_id": required.get(int(q.id))}
+            for q in quests if int(q.id) in verdicts]
+    if not rows:
+        return []
+    await upsert_leads(session, character_id, rows)
+    return [r["quest_id"] for r in rows]
+
+
+async def record_hints_viewed(owner_user_id: int, character_id: int, *, npc_id: Optional[int] = None,
+                              location_id: Optional[int] = None, cards: Iterable[dict] = (),
+                              boards: Iterable[dict] = ()) -> List[int]:
+    """Source 7 entry, after a real view of quest cards (the NPC list, a board, the location's boards): own
+    session, commits. Only for the viewer's OWN character (`owner_user_id` = the requester; staff looking at
+    someone else's character writes nothing). The caller caps the time and swallows errors."""
+    card_ids = locked_card_ids(cards)
+    board_ids = locked_board_ids(boards)
+    if not card_ids and not board_ids:
+        return []
+    async with async_session() as session:
+        owner = (await session.execute(
+            text("SELECT user_id, is_npc FROM characters WHERE id = :c"), {"c": int(character_id)})).first()
+        if owner is None or owner[1] or owner[0] is None or int(owner[0]) != int(owner_user_id):
+            return []
+        if npc_id is not None and location_id is None:
+            location_id = (await _npc_locations(session, [npc_id])).get(int(npc_id))
+        required = await _required_by(session, card_ids, board_ids)
+        written = await record_hints(session, character_id, location_id, npc_id, required)
+        if written:
+            await session.commit()
+            quest_lead_notify.schedule([character_id])
+        return written
+
+
+# ------------------------------------------------------------------------------------------------ world close
+async def mark_missed(session: AsyncSession, quest_id: int, now: Optional[datetime] = None) -> List[int]:
+    """The world closed the quest (a turn-in or a gone target): every lead of it the character never took gets
+    change `missed`. No commit (the closing transaction). Returns the character ids (the caller schedules the
+    batched notification — it reads the stamps, so a rolled-back close tells nothing)."""
+    now = now or crud._utcnow()
+    not_taken = ("NOT EXISTS (SELECT 1 FROM character_quests cq WHERE cq.character_id = quest_leads.character_id "
+                 "AND cq.quest_id = quest_leads.quest_id)")
+    character_ids = [int(r[0]) for r in (await session.execute(
+        text(f"SELECT character_id FROM quest_leads WHERE quest_id = :q AND {not_taken}"),
+        {"q": int(quest_id)})).fetchall()]
+    if character_ids:
+        await session.execute(text(
+            f"UPDATE quest_leads SET change_kind = '{CHANGE_MISSED}', changed_at = :now "
+            f"WHERE quest_id = :q AND {not_taken}"), {"q": int(quest_id), "now": now})
+    return character_ids
+
+
+async def mark_missed_best_effort(session: AsyncSession, quest_id: int, now: Optional[datetime] = None) -> None:
+    """`mark_missed` inside a SAVEPOINT: a failure never breaks the world close; schedules the notifications."""
+    try:
+        async with session.begin_nested():
+            character_ids = await mark_missed(session, quest_id, now)
+        if character_ids:
+            quest_lead_notify.schedule(character_ids)
+    except Exception as exc:
+        logger.warning("Отметка «опоздала» в зацепках не удалась (quest %s): %s", quest_id, exc)
+
+
+# ------------------------------------------------------------------------------------------------ unread
+SQL_UNREAD = """
+    SELECT COUNT(*) FROM quest_leads l
+    LEFT JOIN quest_lead_reads r ON r.character_id = l.character_id
+    WHERE l.character_id = :c AND l.hidden_at IS NULL AND l.changed_at IS NOT NULL
+      AND (r.seen_at IS NULL OR l.changed_at > r.seen_at)
+"""
+
+
+async def _seen_at(session: AsyncSession, character_id: int) -> Optional[datetime]:
+    row = (await session.execute(text("SELECT seen_at FROM quest_lead_reads WHERE character_id = :c"),
+                                 {"c": int(character_id)})).first()
+    return crud._as_datetime(row[0]) if row else None
+
+
+def _is_unread(changed_at: Optional[datetime], seen_at: Optional[datetime]) -> bool:
+    return changed_at is not None and (seen_at is None or changed_at > seen_at)
+
+
+async def unread_count(session: AsyncSession, character_id: int) -> dict:
+    """`GET /locations/quest-leads/unread`: the notebook tab counter (hidden records do not count)."""
+    count = (await session.execute(text(SQL_UNREAD), {"c": int(character_id)})).scalar() or 0
+    return {"character_id": int(character_id), "unread": int(count)}
+
+
+async def mark_read(session: AsyncSession, character_id: int) -> dict:
+    """`POST /locations/quest-leads/read`: everything changed until now is read. Commits."""
+    now = crud._utcnow()
+    result = await session.execute(text("UPDATE quest_lead_reads SET seen_at = :now WHERE character_id = :c"),
+                                   {"c": int(character_id), "now": now})
+    if not result.rowcount:
+        await session.execute(text(f"{_insert_ignore(session)} INTO quest_lead_reads (character_id, seen_at) "
+                                   f"VALUES (:c, :now)"), {"c": int(character_id), "now": now})
+    await session.commit()
+    return {"character_id": int(character_id), "seen_at": now, "unread": 0}
+
+
+# ------------------------------------------------------------------------------------------------ markers
+async def npc_markers(session: AsyncSession, character_id: int, location_id: int,
+                      prison: Optional[Set[int]] = None) -> List[dict]:
+    """§3.3: [{npc_id, offer, turn_in}] of the NPCs standing in L that carry a marker for this character.
+    `offer` = «!» (a known quest takeable now); `turn_in` = «?» 'ready' | 'pending' | None (every quest type).
+    `prison` (FEAT-248, the character is jailed): outside the prison -> []."""
+    if prison is not None and int(location_id) not in prison:
+        return []
+    npc_ids = [int(r[0]) for r in (await session.execute(
+        text("SELECT id FROM characters WHERE is_npc = 1 AND npc_status = 'alive' AND current_location_id = :loc"),
+        {"loc": int(location_id)})).fetchall()]
+    if not npc_ids:
+        return []
+    placeholders, params = crud._in_params("mn", npc_ids)
+    known = [int(r[0]) for r in (await session.execute(
+        text(f"SELECT q.id FROM quest_leads l JOIN quests q ON q.id = l.quest_id "
+             f"WHERE l.character_id = :c AND l.knowledge = 'knows' AND q.source_type = 'npc' "
+             f"AND q.npc_id IN ({placeholders}) AND {PREFILTER_BASE_SQL}"),
+        {**params, "c": int(character_id)})).fetchall()]
+    offers: Set[int] = set()
+    if known:  # a lead row exists for each: «Скрыть, где берут» does not hide what the character already knows
+        quests = await load_lead_quests(session, known, allow_hidden=True)
+        verdicts = await eligible_quests(session, character_id, quests, include_early=False, allow_hidden=True)
+        offers = {int(q.npc_id) for q in quests if int(q.id) in verdicts and verdicts[int(q.id)].ready}
+    turn_ins = await crud.npc_turn_in_marks(session, character_id, npc_ids)
+    return [{"npc_id": npc, "offer": npc in offers, "turn_in": turn_ins.get(npc)}
+            for npc in npc_ids if npc in offers or npc in turn_ins]
+
+
+# ------------------------------------------------------------------------------------------------ journal
+SQL_LEADS = """
+    SELECT l.quest_id, l.npc_id, l.location_id, l.source, l.knowledge, l.pinned, l.hidden_at,
+           l.created_at, l.updated_at,
+           q.is_active, q.world_closed_at, q.source_type, q.npc_id, q.board_id, q.title,
+           q.faction_id, q.min_faction_rank_id, q.place_location_id,
+           l.source_npc_id, l.source_quest_id, l.changed_at, l.change_kind
+    FROM quest_leads l JOIN quests q ON q.id = l.quest_id
+    WHERE l.character_id = :c
+    ORDER BY l.updated_at DESC, l.quest_id DESC
+"""
+
+
+class _Lead(NamedTuple):
+    quest_id: int
+    npc_id: Optional[int]
+    location_id: Optional[int]
+    source: str
+    knowledge: str
+    pinned: bool
+    hidden_at: Optional[datetime]
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
+    quest_active: bool
+    world_closed_at: Optional[datetime]
+    kind: str
+    giver_id: Optional[int]
+    board_id: Optional[int]
+    title: str
+    faction_id: Optional[int]
+    min_faction_rank_id: Optional[int]
+    place_location_id: Optional[int]
+    source_npc_id: Optional[int]
+    source_quest_id: Optional[int]
+    changed_at: Optional[datetime]
+    change_kind: Optional[str]
+
+
+def _lead(row) -> _Lead:
+    return _Lead(
+        int(row[0]), int(row[1]) if row[1] is not None else None, int(row[2]) if row[2] is not None else None,
+        row[3], row[4], bool(row[5]), crud._as_datetime(row[6]), crud._as_datetime(row[7]),
+        crud._as_datetime(row[8]), bool(row[9]), crud._as_datetime(row[10]), row[11] or schemas.QUEST_SOURCE_NPC,
+        int(row[12]) if row[12] is not None else None, int(row[13]) if row[13] is not None else None, row[14],
+        row[15], row[16], int(row[17]) if row[17] is not None else None,
+        int(row[18]) if row[18] is not None else None, int(row[19]) if row[19] is not None else None,
+        crud._as_datetime(row[20]), row[21])
+
+
+async def _characters(session: AsyncSession, ids: Iterable) -> Dict[int, dict]:
+    ids = sorted({int(i) for i in ids if i})
+    if not ids:
+        return {}
+    placeholders, params = crud._in_params("lc", ids)
+    rows = (await session.execute(
+        text(f"SELECT id, name, sex, avatar, is_npc, npc_status, current_location_id, npc_role FROM characters "
+             f"WHERE id IN ({placeholders})"), params)).fetchall()
+    return {int(r[0]): {"name": r[1], "sex": r[2], "avatar": r[3], "is_npc": bool(r[4]), "npc_status": r[5],
+                        "location_id": r[6], "npc_role": r[7]} for r in rows}
+
+
+async def _taken_at(session: AsyncSession, character_id: int, quest_ids: List[int]) -> Dict[int, Optional[datetime]]:
+    """{quest_id: MAX(accepted_at)} of the quests the character has ANY row of (taken)."""
+    if not quest_ids:
+        return {}
+    placeholders, params = crud._in_params("lt", quest_ids)
+    return {int(r[0]): crud._as_datetime(r[1]) for r in (await session.execute(
+        text(f"SELECT quest_id, MAX(accepted_at) FROM character_quests WHERE character_id = :c "
+             f"AND quest_id IN ({placeholders}) GROUP BY quest_id"),
+        {**params, "c": int(character_id)})).fetchall()}
+
+
+def _npc_gone(state: Optional[dict]) -> bool:
+    return state is None or not state["is_npc"] or state["npc_status"] != NPC_STATUS_ALIVE \
+        or state["location_id"] is None
+
+
+def _older(stamp: Optional[datetime], now: datetime, days: int) -> bool:
+    return stamp is not None and stamp < now - timedelta(days=days)
+
+
+async def _location_info(session: AsyncSession, location_ids: Iterable) -> Dict[int, dict]:
+    """{location_id: {name, region_id, region_name}} (region via `reputation_read.location_region`)."""
+    ids = sorted({int(i) for i in location_ids if i is not None})
+    if not ids:
+        return {}
+    placeholders, params = crud._in_params("ll", ids)
+    names = {int(r[0]): r[1] for r in (await session.execute(
+        text(f"SELECT id, name FROM Locations WHERE id IN ({placeholders})"), params)).fetchall()}
+    regions = {i: await reputation_read.location_region(session, i) for i in ids if i in names}
+    region_ids = sorted({r for r in regions.values() if r is not None})
+    region_names: Dict[int, str] = {}
+    if region_ids:
+        r_placeholders, r_params = crud._in_params("lr", region_ids)
+        region_names = {int(r[0]): r[1] for r in (await session.execute(
+            text(f"SELECT id, name FROM Regions WHERE id IN ({r_placeholders})"), r_params)).fetchall()}
+    return {i: {"name": names.get(i), "region_id": regions.get(i),
+                "region_name": region_names.get(regions.get(i)) if regions.get(i) is not None else None}
+            for i in ids}
+
+
+async def _journal_views(session: AsyncSession, character_id: int, views: Iterable[str], *,
+                         with_titles: bool = False) -> dict:
+    """The derived journal (§3.1 / §3.7): {"counts": {...}, view: [entries]} for each requested view."""
+    views = set(views)
+    now = crud._utcnow()
+    leads = [_lead(r) for r in (await session.execute(text(SQL_LEADS), {"c": int(character_id)})).fetchall()]
+    if not leads:
+        return {"counts": {**{v: 0 for v in VIEWS}, "unread": 0}, **{v: [] for v in views}}
+    seen_at = await _seen_at(session, character_id)
+
+    # --- cheap pass: taken / missed / faction-hidden / archive / hidden (no gate evaluation) ---
+    taken_at = await _taken_at(session, character_id, [l.quest_id for l in leads])
+    open_ids = [l.quest_id for l in leads if l.quest_id not in taken_at]
+    dead_target = await quest_world.dead_target_quest_ids(session, open_ids) if open_ids else set()
+    givers = await _characters(session, [l.giver_id for l in leads if l.kind == schemas.QUEST_SOURCE_NPC])
+    boards = await crud.board_rows(session, [l.board_id for l in leads
+                                             if l.kind == schemas.QUEST_SOURCE_BOARD and l.board_id])
+    faction_gates = await faction_read.quest_faction_gates(
+        session, int(character_id), [(l.faction_id, l.min_faction_rank_id) for l in leads])
+
+    classified = []  # (lead, status or None = open, view)
+    for l in leads:
+        if l.quest_id in taken_at:
+            status: Optional[str] = STATUS_TAKEN
+        else:
+            missed = (not l.quest_active or l.world_closed_at is not None or l.quest_id in dead_target
+                      or (l.kind == schemas.QUEST_SOURCE_NPC and _npc_gone(givers.get(l.giver_id)
+                                                                           if l.giver_id else None))
+                      or (l.kind == schemas.QUEST_SOURCE_BOARD
+                          and not (l.board_id and (boards.get(l.board_id) or {}).get("is_active"))))
+            status = STATUS_MISSED if missed else None
+            if status is None and faction_gates.gate(l.faction_id, l.min_faction_rank_id).hidden:
+                continue  # a secret faction's quest the character no longer may see: not listed at all
+        if l.hidden_at is not None:
+            view = VIEW_HIDDEN
+        elif l.pinned:
+            view = VIEW_ACTIVE
+        elif status == STATUS_TAKEN:
+            view = VIEW_ARCHIVE if _older(taken_at.get(l.quest_id) or l.updated_at, now, ARCHIVE_CLOSED_DAYS) \
+                else VIEW_ACTIVE
+        elif status == STATUS_MISSED:
+            view = VIEW_ARCHIVE if _older(l.world_closed_at or l.updated_at, now, ARCHIVE_CLOSED_DAYS) \
+                else VIEW_ACTIVE
+        else:
+            view = VIEW_ARCHIVE if _older(l.updated_at, now, ARCHIVE_OPEN_DAYS) else VIEW_ACTIVE
+        classified.append((l, status, view))
+
+    counts = {v: sum(1 for _l, _s, view in classified if view == v) for v in VIEWS}
+    counts["unread"] = sum(1 for l, _s, view in classified
+                           if view != VIEW_HIDDEN and _is_unread(l.changed_at, seen_at))
+    wanted = [(l, s, v) for l, s, v in classified if v in views]
+    # newest first per view, capped
+    per_view: Dict[str, list] = {v: [] for v in views}
+    for item in wanted:
+        if len(per_view[item[2]]) < LEADS_MAX_ROWS:
+            per_view[item[2]].append(item)
+    selected = [item for v in views for item in per_view[v]]
+
+    # --- gates for the open entries of the selected views: ONE `_quest_cards` batch ---
+    # (a lead row exists for each: «Скрыть, где берут» of a source-7 quest does not hide it here)
+    open_quests = await load_lead_quests(session, [l.quest_id for l, s, _v in selected if s is None],
+                                         allow_hidden=True)
+    statuses = await gate_statuses(session, character_id, open_quests) if open_quests else {}
+    # an open quest the gates drop (faction-hidden after a rank / membership change) is not listed
+    hidden_by_gates = {int(q.id) for q in open_quests} - set(statuses)
+
+    me = (await session.execute(text("SELECT sex FROM characters WHERE id = :c"), {"c": int(character_id)})).first()
+    my_sex = me[0] if me else None
+    # source 7: variant A (the FEAT-245 «Где взять» is visible — the SAME read the requirement line uses) or B
+    hint_ids = [l.quest_id for l, _s, _v in selected if l.source == SOURCE_HINT]
+    where_known: Set[int] = set()
+    if hint_ids:
+        ctx = quest_requirements.RequirementContext(session, int(character_id))
+        where_known = {q for q, hint in (await ctx.source_hints(hint_ids)).items() if hint}
+    npcs = await _characters(session, [l.npc_id or l.giver_id for l, _s, _v in selected
+                                       if l.kind == schemas.QUEST_SOURCE_NPC]
+                             + [l.source_npc_id for l, _s, _v in selected if l.source == SOURCE_HINT])
+
+    def _filed_at(l: _Lead) -> Optional[int]:
+        """The location a record is filed under: source 7 variant A -> the real giver's place (the NPC's current
+        location / the board's location), variant B -> where the locked card was seen; else the stored one."""
+        if l.source == SOURCE_HINT and l.quest_id in where_known:
+            if l.kind == schemas.QUEST_SOURCE_NPC and l.giver_id:
+                return (npcs.get(l.giver_id) or {}).get("location_id") or l.location_id
+            if l.kind == schemas.QUEST_SOURCE_BOARD and l.board_id:
+                return (boards.get(l.board_id) or {}).get("location_id") or l.location_id
+        return l.location_id if l.location_id is not None else l.place_location_id
+
+    places = await _location_info(session, [_filed_at(l) for l, _s, _v in selected]
+                                  + [l.location_id for l, _s, _v in selected if l.source == SOURCE_HINT])
+    out: dict = {"counts": counts}
+    for v in views:
+        out[v] = []
+    for l, status, view in selected:
+        if status is None:
+            if l.quest_id in hidden_by_gates:
+                continue
+            status = STATUS_READY if statuses.get(l.quest_id) == STATUS_READY else STATUS_EARLY
+        npc_id = (l.npc_id or l.giver_id) if l.kind == schemas.QUEST_SOURCE_NPC else None
+        npc = npcs.get(npc_id) if npc_id else None
+        location_id = _filed_at(l)
+        place = places.get(location_id) if location_id is not None else None
+        board = boards.get(l.board_id) if l.board_id else None
+        hint = None
+        if l.source == SOURCE_HINT:
+            hint = HINT_WHERE if l.quest_id in where_known else HINT_UNKNOWN
+            seen_place = places.get(l.location_id) if l.location_id is not None else None
+            seen_npc = npcs.get(l.source_npc_id) if l.source_npc_id else None
+            text_ = lt.hint_text(
+                where_known=hint == HINT_WHERE, status=status, character_sex=my_sex,
+                seen_location=seen_place["name"] if seen_place else None,
+                seen_npc=seen_npc["name"] if seen_npc else None,
+                target=lt.hint_target(npc_name=npc["name"] if npc else None,
+                                      board_name=board["name"] if board else None,
+                                      location_name=place["name"] if place else None),
+                title=l.title if hint == HINT_UNKNOWN else None,
+                character_id=character_id, quest_id=l.quest_id,
+                # the NPC who showed the locked card gives the required quest too -> «у него же»
+                same_giver=bool(l.kind == schemas.QUEST_SOURCE_NPC and l.giver_id
+                                and l.source_npc_id == l.giver_id),
+                npc_sex=npc["sex"] if npc else None)
+            if hint == HINT_UNKNOWN:
+                npc_id, npc = None, None  # «где взять — не знаю»: the giver is not revealed
+        else:
+            text_ = lt.lead_text(source=l.source, status=status, kind=l.kind, character_sex=my_sex,
+                                 npc_sex=npc["sex"] if npc else None, npc_name=npc["name"] if npc else None,
+                                 location_name=place["name"] if place else None,
+                                 board_name=board["name"] if board else None,
+                                 npc_role=npc["npc_role"] if npc else None,
+                                 character_id=character_id, quest_id=l.quest_id)
+        unread = _is_unread(l.changed_at, seen_at) and view != VIEW_HIDDEN
+        entry = {
+            "quest_id": l.quest_id, "kind": l.kind, "npc_id": npc_id,
+            "npc_name": npc["name"] if npc else None, "npc_avatar": npc["avatar"] if npc else None,
+            "source": l.source, "knowledge": l.knowledge, "status": status, "hint": hint,
+            "text": text_,
+            "status_note": lt.status_note(status, my_sex, character_id=character_id, quest_id=l.quest_id),
+            "pinned": l.pinned, "hidden": l.hidden_at is not None,
+            "created_at": l.created_at, "updated_at": l.updated_at,
+            "unread": unread, "change_kind": l.change_kind if unread else None,
+            "change_note": lt.change_note(l.change_kind, my_sex, character_id=character_id, quest_id=l.quest_id)
+            if unread else None,
+            "_location_id": location_id, "_place": place,
+        }
+        if with_titles:
+            entry["quest_title"] = l.title
+        out[view].append(entry)
+    for v in views:
+        out[v] = _group(out[v])
+    return out
+
+
+def _group(entries: List[dict]) -> List[dict]:
+    """Region -> location groups. Region order: the newest lead first; locations likewise; inside a location
+    pinned first, then `updated_at` desc. Leads without a region -> «Прочие места» (region_id None)."""
+    regions: Dict[Optional[int], dict] = {}
+    epoch = datetime.min
+    for e in entries:
+        place = e.pop("_place") or {}
+        location_id = e.pop("_location_id")
+        region_id = place.get("region_id")
+        region = regions.setdefault(region_id, {
+            "region_id": region_id, "region_name": place.get("region_name") if region_id is not None
+            else OTHER_REGION_NAME, "locations": {}, "_newest": epoch, "unread": 0})
+        if region_id is not None and not region["region_name"]:
+            region["region_name"] = OTHER_REGION_NAME
+        loc = region["locations"].setdefault(location_id, {
+            "location_id": location_id, "location_name": place.get("name"), "entries": [], "_newest": epoch,
+            "unread": 0})
+        loc["entries"].append(e)
+        if e.get("unread"):
+            loc["unread"] += 1
+            region["unread"] += 1
+        stamp = e["updated_at"] or epoch
+        loc["_newest"] = max(loc["_newest"], stamp)
+        region["_newest"] = max(region["_newest"], stamp)
+    out = []
+    for region in sorted(regions.values(), key=lambda r: r["_newest"], reverse=True):
+        locations = []
+        for loc in sorted(region["locations"].values(), key=lambda x: x["_newest"], reverse=True):
+            loc["entries"].sort(key=lambda e: (e["updated_at"] or epoch), reverse=True)
+            loc["entries"].sort(key=lambda e: not e["pinned"])  # stable: pinned first, newest inside each part
+            locations.append({k: v for k, v in loc.items() if k != "_newest"})
+        out.append({"region_id": region["region_id"], "region_name": region["region_name"],
+                    "unread": region["unread"], "locations": locations})
+    return out
+
+
+async def journal(session: AsyncSession, character_id: int, view: str) -> dict:
+    """`GET /locations/quest-leads`: {character_id, view, counts, regions}."""
+    data = await _journal_views(session, character_id, [view])
+    return {"character_id": int(character_id), "view": view, "counts": data["counts"], "regions": data[view]}
+
+
+async def admin_journal(session: AsyncSession, character_id: int) -> dict:
+    """Admin: all three views at once, every entry with `quest_title`."""
+    data = await _journal_views(session, character_id, VIEWS, with_titles=True)
+    return {"character_id": int(character_id), "counts": data["counts"],
+            "views": {v: data[v] for v in VIEWS}}
+
+
+async def update_lead(session: AsyncSession, character_id: int, quest_id: int, *,
+                      pinned: Optional[bool] = None, hidden: Optional[bool] = None) -> dict:
+    """PATCH pin / hide. Pinning also restores a hidden lead. 404 «Зацепка не найдена» when the character has no
+    such lead (the same answer for any foreign / unknown quest). Commits."""
+    if pinned is None and hidden is None:
+        raise HTTPException(status_code=422, detail=MSG_NOTHING_TO_CHANGE)
+    row = (await session.execute(
+        text("SELECT pinned, hidden_at FROM quest_leads WHERE character_id = :c AND quest_id = :q"),
+        {"c": int(character_id), "q": int(quest_id)})).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail=MSG_LEAD_NOT_FOUND)
+    new_pinned = bool(row[0]) if pinned is None else bool(pinned)
+    hidden_at = crud._as_datetime(row[1])
+    if hidden is True:
+        hidden_at = hidden_at or crud._utcnow()
+    elif hidden is False:
+        hidden_at = None
+    if pinned is True:
+        hidden_at = None
+    await session.execute(
+        text("UPDATE quest_leads SET pinned = :p, hidden_at = :h WHERE character_id = :c AND quest_id = :q"),
+        {"p": int(new_pinned), "h": hidden_at, "c": int(character_id), "q": int(quest_id)})
+    await session.commit()
+    return {"quest_id": int(quest_id), "pinned": new_pinned, "hidden": hidden_at is not None}

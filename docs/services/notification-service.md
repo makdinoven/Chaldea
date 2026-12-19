@@ -33,7 +33,7 @@ notification-service/app/
 | GET | `/notifications/{user_id}/full` | Все уведомления | Нет |
 | PUT | `/notifications/{user_id}/mark-as-read` | Отметить как прочитанные | Нет |
 | PUT | `/notifications/{user_id}/mark-all-as-read` | Отметить все как прочитанные | Нет |
-| GET | `/notifications/me/preferences` | Настройки уведомлений текущего пользователя: `{"preferences": {"messages","social","trade","party","world","progress": "all"|"bell"|"off"}}`. Отсутствующие ключи → `all`, неизвестные сохранённые ключи игнорируются | Да |
+| GET | `/notifications/me/preferences` | Настройки уведомлений текущего пользователя: `{"preferences": {"messages","social","trade","party","world","progress","leads": "all"|"bell"|"off"}}`. Отсутствующие ключи → `all`, неизвестные сохранённые ключи игнорируются | Да |
 | PUT | `/notifications/me/preferences` | Частичное обновление: тело `{"preferences": {...}}`, ответ — полная форма. Неизвестная категория, недопустимый режим или обязательная категория (`battle`, `system`) → **422** «Недопустимое значение настройки уведомлений», ничего не сохраняется | Да |
 | GET | `/notifications/messenger/presence/{user_id}` | `{user_id, online}` — есть ли у пользователя активное WS-подключение. Если пользователь скрыл онлайн-статус (`show_online = false` в user-service), другим всегда отдаётся `online: false`; сам пользователь видит свой статус. Флаг читается из user-service `GET /users/{id}/presence-visibility` (`messenger_routes._get_show_online`); при ошибке или не-200 — `online: false` (fail closed) | Да |
 | POST | `/notifications/internal/sessions/revoked` | Вызывает user-service после отзыва сессий (logout, завершение сессии, «завершить остальные», смена пароля). Body `{user_id, session_ids?: [..], all_except?: sid}`: `session_ids` — закрыть сокеты этих сессий; `all_except` — все сокеты пользователя, кроме этой сессии (сокеты legacy-токенов без `sid` тоже); ни одного поля — все сокеты пользователя; оба сразу → 422. Сокеты закрываются кодом **4001**. Ответ `{"closed": N}`. Fail-closed `X-Internal-Token` (`auth_http.verify_internal_token`: пустой env → 503, нет/чужой токен → 401); nginx отдаёт 403 на `/notifications/internal/` снаружи | `X-Internal-Token` |
@@ -60,7 +60,7 @@ notification-service/app/
 
 ## Категории уведомлений (`notification_categories.py`)
 
-- Настраиваемые: `messages`, `social`, `trade`, `party`, `world`, `progress`. Обязательные (никогда не фильтруются): `battle`, `system`.
+- Настраиваемые: `messages`, `social`, `trade`, `party`, `world`, `progress`, `leads` (FEAT-249, «Зацепки» — записная книжка персонажа; JSON, без миграции). Обязательные (никогда не фильтруются): `battle`, `system`.
 - Режимы: `all` — колокольчик + всплывашка; `bell` — только колокольчик (WS-пуш с `silent: true`); `off` — не сохраняется и не пушится.
 - `messages` бэкенд не фильтрует — мессенджер идёт своим WS-каналом, настройку применяет фронтенд.
 - Категория сообщения = `payload.category`, если валидна; иначе по `ws_type` (`WS_TYPE_CATEGORY_MAP`); иначе `system`.
@@ -86,7 +86,7 @@ notification-service/app/
 - Payload: `{target_type: "user"|"all"|"admins", target_value: int, message: str, category?: str, ws_type?: str, ws_data?: dict}`
 - Логика в `handle_notification()`: для `user` применяется режим из `notification_preferences` (`off` → пропуск, `bell` → `silent: true`); `all`/`admins` не фильтруются (категория `system`, если не указана).
 - Каждый WS-пуш содержит в `data` поля `category` и `silent` (и для `{type: ws_type}`, и для `{type: "notification"}`).
-- Производители и категории: character-service → `progress`; battle-service → `battle` (события боевых групп `party_*`, кроме `party_started`, → `party`); party-service → `party`; inventory-service (обмен, аукцион) → `trade`; locations-service → `world`; user-service (`friend_request`, `friend_accepted`, `wall_post`) → `social`; тикеты, админская рассылка `/create`, приветствие при регистрации → `system`.
+- Производители и категории: character-service → `progress`; battle-service → `battle` (события боевых групп `party_*`, кроме `party_started`, → `party`); party-service → `party`; inventory-service (обмен, аукцион) → `trade`; locations-service → `world` (пакетное «В записной книжке …» — `leads`); user-service (`friend_request`, `friend_accepted`, `wall_post`) → `social`; тикеты, админская рассылка `/create`, приветствие при регистрации → `system`.
 - Роутинг:
   - `user`: уведомление одному пользователю
   - `all`: HTTP -> user-service `/users/all`, уведомление каждому

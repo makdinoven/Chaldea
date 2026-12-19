@@ -45,6 +45,7 @@ import crud
 import faction_read
 import quest_courier
 import quest_failure
+import quest_leads  # FEAT-249
 import quest_requirements
 import quest_sources
 import quest_stages
@@ -334,6 +335,7 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
     # FEAT-224 D2: personal quests come only from a GM — never announced either
     candidates = [d for d in dependents if int(d[0]) not in taken and (len(d) <= 8 or d[8] not in NEVER_ANNOUNCED)]
     messages: List[dict] = []
+    found_leads: Dict[int, int] = {}
     places_now = [d for d in candidates if len(d) > 8 and d[8] == "place"]
     candidates = [d for d in candidates if not (len(d) > 8 and d[8] == "place")]
     if places_now:
@@ -342,6 +344,7 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
         if found:
             claimed = await quest_sources.takeable_discovery_claims(session, int(character_id), here, found)
             await session.commit()
+            found_leads = {int(q): int(here) for q in claimed}  # FEAT-249 (Q6): a pushed find is a lead
             if claimed:
                 name = (await session.execute(
                     text("SELECT name FROM Locations WHERE id = :id"), {"id": here})).scalar()
@@ -352,6 +355,7 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
     rotated = await _rotated_out(session, candidates)
     candidates = [d for d in candidates if int(d[0]) not in rotated]
     if not candidates:
+        await _record_leads(session, character_id, [], found_leads)
         return messages
     faction_gates = await faction_read.quest_faction_gates(
         session, int(character_id), [(d[6], d[7]) for d in candidates])
@@ -385,7 +389,27 @@ async def build_unlock_messages(session: AsyncSession, character_id: int, quest_
                                   places.get(int(d[2])) if d[2] else None, MSG_UNLOCKED_NPC)
         messages.append({"user_id": int(owner[0]), "message": message, "character_id": int(character_id),
                          "quest_id": int(d[0]), "kind": KIND_UNLOCKED})
+    await _record_leads(session, character_id, [m["quest_id"] for m in messages if m["kind"] == KIND_UNLOCKED],
+                        found_leads)
     return messages
+
+
+async def _record_leads(session: AsyncSession, character_id: int, unlocked_ids: List[int],
+                        found: Dict[int, int]) -> None:
+    """FEAT-249 source 6: the announced quests become leads (unlock / find) — one commit; a failure is logged and
+    the notifications still go out."""
+    if not unlocked_ids and not found:
+        return
+    try:
+        if await quest_leads.record_notified(session, int(character_id), unlocked_ids, found):
+            await session.commit()
+            quest_leads.quest_lead_notify.schedule([int(character_id)])  # the batched «В записной книжке…»
+    except Exception as exc:
+        logger.warning("Quest leads of character %s (notifications) failed: %s", character_id, exc)
+        try:
+            await session.rollback()
+        except Exception:
+            pass
 
 
 async def _rotated_out(session: AsyncSession, rows) -> set:
@@ -424,6 +448,7 @@ async def build_discovery_messages(session: AsyncSession, arrivals: Iterable) ->
         await session.commit()
         if not claimed:
             continue
+        await _record_leads(session, character_id, [], {int(q): int(location_id) for q in claimed})  # FEAT-249
         name = (await session.execute(
             text("SELECT name FROM Locations WHERE id = :id"), {"id": int(location_id)})).scalar()
         messages.append({"user_id": int(owner[0]), "message": MSG_DISCOVERED.format(location=name or ""),

@@ -59,6 +59,9 @@ import DockedShips from './DockedShips';
 import NpcProfileModal from './NpcProfileModal';
 import { fetchLastPostId, onNpcAiReply } from '../../../api/npcAi';
 import type { NpcPurposeIn } from '../../../types/npcAi';
+import { fetchNpcMarkers } from '../../../api/questLeads';
+import type { NpcMarker } from '../../../types/questLeads';
+import { QUEST_UPDATED_EVENT } from '../../../types/quests';
 
 /** FEAT-198/203: the law outcome of an entry (move_and_post / quick_move PostResponse). */
 interface LawArrivalResponse {
@@ -71,6 +74,10 @@ const LAW_SLIPPED_TOAST = 'Вы проскользнули мимо стражи
 /** FEAT-204: how often the «НПС» list is re-read so patrolling guards come and go without a reload. */
 const NPC_POLL_INTERVAL_MS = 60_000;
 const NPC_POLL_ERROR_TOAST = 'Не удалось обновить список НПС';
+
+/** FEAT-249: quest pushes come in bursts — one marker re-read per burst. */
+const NPC_MARKERS_DEBOUNCE_MS = 500;
+const NPC_MARKERS_ERROR_TOAST = 'Не удалось загрузить метки заданий';
 
 /** FEAT-246: the feed checks for new posts (AI replies included) this often while the tab is visible. */
 const FEED_POLL_INTERVAL_MS = 20_000;
@@ -308,6 +315,47 @@ const LocationPage = () => {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [locationId]);
+
+  // --- FEAT-249: quest markers «!» / «?» on the NPC cards (per character) ---
+  // Read on load, after the player's own post and on every `quest_update` push (debounced).
+  // A failure shows one toast per location visit; the page keeps working without markers.
+  const markerCharacterId = character?.id ?? null;
+  const [npcMarkers, setNpcMarkers] = useState<Record<number, NpcMarker>>({});
+  const markersErrorShownRef = useRef(false);
+  const loadNpcMarkers = useCallback(async () => {
+    if (!locationId || markerCharacterId == null) {
+      setNpcMarkers({});
+      return;
+    }
+    try {
+      const markers = await fetchNpcMarkers(Number(locationId), markerCharacterId);
+      setNpcMarkers(Object.fromEntries(markers.map((m) => [m.npc_id, m])));
+      markersErrorShownRef.current = false;
+    } catch (err) {
+      if (markersErrorShownRef.current) return;
+      markersErrorShownRef.current = true;
+      toast.error(apiErrorMessage(err, NPC_MARKERS_ERROR_TOAST));
+    }
+  }, [locationId, markerCharacterId]);
+
+  useEffect(() => {
+    markersErrorShownRef.current = false;
+    setNpcMarkers({});
+    void loadNpcMarkers();
+  }, [loadNpcMarkers]);
+
+  useEffect(() => {
+    let timer: number | undefined;
+    const onQuestUpdated = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void loadNpcMarkers(), NPC_MARKERS_DEBOUNCE_MS);
+    };
+    window.addEventListener(QUEST_UPDATED_EVENT, onQuestUpdated);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener(QUEST_UPDATED_EVENT, onQuestUpdated);
+    };
+  }, [loadNpcMarkers]);
 
   // --- FEAT-246: live feed — AI replies (and ordinary posts) without a reload ---
   // The author is pushed over WS (`npc_ai_reply`); everyone on the page polls the cheap
@@ -919,6 +967,7 @@ const LocationPage = () => {
         refetchGates();
         refetchQuestOptions();
         refetchSkillOptions();
+        void loadNpcMarkers(); // FEAT-249: the post may have made a giver «known» here
       } catch (err) {
         const message =
           axios.isAxiosError(err) && err.response?.data?.detail
@@ -934,7 +983,7 @@ const LocationPage = () => {
         throw err;
       }
     },
-    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions, refetchSkillOptions]
+    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions, refetchSkillOptions, loadNpcMarkers]
   );
 
   // --- NPC post submit (admin only) ---
@@ -1263,6 +1312,7 @@ const LocationPage = () => {
           <PlayersSection
             players={location.players}
             npcs={location.npcs ?? []}
+            npcMarkers={npcMarkers}
             currentUserId={userId}
             currentCharacterId={character?.id ?? null}
             currentCharacterLevel={Number(character?.level) || 0}

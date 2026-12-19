@@ -946,6 +946,41 @@ class CharacterQuestDiscovery(Base):
     dismissed_at = Column(DateTime, nullable=True)
 
 
+class QuestLead(Base):
+    """FEAT-249: what a character knows about a quest («Зацепки») — one row per (character, quest). Only the
+    knowledge level (heard | knows), the memory (where / from whom) and the player's flags are stored; taken /
+    missed / early / archived are derived at read time (`quest_leads`). No FK to characters (like
+    `character_quest_discoveries`); a deleted quest cascades."""
+    __tablename__ = 'quest_leads'
+    __table_args__ = (
+        Index('ix_quest_leads_quest', 'quest_id'),
+    )
+
+    character_id = Column(Integer, primary_key=True, autoincrement=False)
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_quest_leads_quest'),
+                      primary_key=True, autoincrement=False)
+    npc_id = Column(Integer, nullable=True)
+    location_id = Column(BigInteger, nullable=True)
+    source = Column(String(16), nullable=False)
+    knowledge = Column(String(8), nullable=False)
+    source_npc_id = Column(Integer, nullable=True)
+    source_quest_id = Column(BigInteger, nullable=True)
+    pinned = Column(Boolean, nullable=False, default=False, server_default=text('0'))
+    hidden_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+    changed_at = Column(DateTime, nullable=True)       # the last change worth telling (unread = > seen_at)
+    change_kind = Column(String(16), nullable=True)    # new | knows | where | ready | missed
+
+
+class QuestLeadRead(Base):
+    """FEAT-249: when the character last read the notebook (one row per character; unread = changed_at > seen_at)."""
+    __tablename__ = 'quest_lead_reads'
+
+    character_id = Column(Integer, primary_key=True, autoincrement=False)
+    seen_at = Column(DateTime, nullable=False)
+
+
 class QuestItemTake(Base):
     """FEAT-223 D7: item-loss safety ledger of «take the note, then accept». status taking | not_taken |
     accepted | refunded | refund_failed. The inventory keys are `quest_item_take:{op_key}` /

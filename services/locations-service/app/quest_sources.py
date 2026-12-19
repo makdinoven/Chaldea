@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import crud
 import models
+import quest_leads  # FEAT-249
 import quest_requirements
 import quest_riddles
 import quest_world
@@ -417,7 +418,17 @@ async def dismiss_discovery(session: AsyncSession, character_id: int, location_i
     await session.execute(
         text("UPDATE character_quest_discoveries SET dismissed_at = :now WHERE character_id = :c AND quest_id = :q"),
         {"now": crud._utcnow(), "c": int(character_id), "q": int(quest_id)})
+    # FEAT-249 source 5: the find becomes a lead («мне там что-то показалось») in the same commit; a SAVEPOINT
+    # keeps a failed lead write from breaking the dismiss
+    lead_written = 0
+    try:
+        async with session.begin_nested():
+            lead_written = await quest_leads.record_find(session, character_id, location_id, quest_id)
+    except Exception as exc:
+        logger.warning("Quest lead (find) of character %s, quest %s failed: %s", character_id, quest_id, exc)
     await session.commit()
+    if lead_written:
+        quest_leads.quest_lead_notify.schedule([character_id])  # the batched «В записной книжке…»
     return {"detail": MSG_DISMISSED}
 
 

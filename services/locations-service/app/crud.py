@@ -9279,6 +9279,47 @@ async def get_npc_turn_in_offers(session: AsyncSession, character_id: int, npc_i
     return await _turn_in_offers(session, character_id, rows)
 
 
+TURN_IN_MARK_READY = "ready"
+TURN_IN_MARK_PENDING = "pending"
+
+
+async def npc_turn_in_marks(session: AsyncSession, character_id: int, npc_ids) -> Dict[int, str]:
+    """FEAT-249 §3.3 «?»: {npc_id: 'ready' | 'pending'} — the batched twin of `get_npc_turn_in_offers` (same SQL
+    with `IN`, same effective-NPC-mode filter, same readiness from `_turn_in_offers`) for several NPCs at once.
+    Every quest type (the character's own taken quest). NPCs with nothing to hand in are left out."""
+    ids = sorted({int(n) for n in npc_ids})
+    if not ids:
+        return {}
+    placeholders, params = _in_params("tm", ids)
+    rows = (await session.execute(
+        text(f"""
+            SELECT cq.id, q.id, q.title, q.turn_in_mode, q.turn_in_npc_id, q.npc_id,
+                   q.reward_currency, q.reward_exp, q.reward_items, cq.current_stage_id
+            FROM character_quests cq JOIN quests q ON q.id = cq.quest_id
+            WHERE cq.character_id = :cid AND cq.status = 'active' AND q.turn_in_mode = :mode
+              AND COALESCE(q.turn_in_npc_id, q.npc_id) IN ({placeholders})
+              AND {quest_stages.NOT_OVERDUE_SQL}
+            ORDER BY cq.accepted_at ASC, cq.id ASC
+        """),
+        {"cid": character_id, "mode": schemas.QUEST_TURN_IN_NPC, **params,
+         quest_stages.DEADLINE_NOW_PARAM: _utcnow()},
+    )).fetchall()
+    if not rows:
+        return {}
+    turn_ins = await resolve_turn_ins(session, [_TurnInRef(r[1], r[3], r[4], r[5]) for r in rows])
+    rows = [r for r in rows if turn_ins[int(r[1])]["mode"] == schemas.QUEST_TURN_IN_NPC
+            and turn_ins[int(r[1])]["npc_id"] in ids]
+    offers = await _turn_in_offers(session, character_id, rows)
+    out: Dict[int, str] = {}
+    for r, offer in zip(rows, offers):
+        npc = int(turn_ins[int(r[1])]["npc_id"])
+        if offer["ready"]:
+            out[npc] = TURN_IN_MARK_READY
+        else:
+            out.setdefault(npc, TURN_IN_MARK_PENDING)
+    return out
+
+
 async def _turn_in_offers(session: AsyncSession, character_id: int, rows, boards: Optional[Dict[int, dict]] = None
                           ) -> List[dict]:
     """`TurnInOffer`s of already filtered rows (cq.id, q.id, q.title, q.turn_in_mode, q.turn_in_npc_id, q.npc_id,

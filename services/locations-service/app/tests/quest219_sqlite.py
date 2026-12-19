@@ -60,7 +60,7 @@ _DDL = (
     "CREATE TABLE characters (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', user_id INTEGER, "
     "level INTEGER NOT NULL DEFAULT 1, currency_balance BIGINT NOT NULL DEFAULT 0, "
     "current_location_id INTEGER, is_npc INTEGER NOT NULL DEFAULT 0, npc_status TEXT NOT NULL DEFAULT 'alive', "
-    "jailed_until DATETIME, avatar TEXT)",  # FEAT-221: `jailed` fail condition, party block avatars
+    "jailed_until DATETIME, avatar TEXT, sex TEXT DEFAULT 'genderless')",  # FEAT-221: `jailed`, avatars; FEAT-249: sex
     "CREATE TABLE character_attributes (character_id INTEGER PRIMARY KEY, "
     "passive_experience INTEGER NOT NULL DEFAULT 0, active_experience INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, "
@@ -85,7 +85,9 @@ _MODELS = (models.Quest, models.QuestSourcePool, models.QuestObjective, models.C
            # FEAT-223: item links, per-character discoveries, the note-take ledger
            models.QuestSourceItem, models.CharacterQuestDiscovery, models.QuestItemTake,
            # FEAT-224: GM assignments (offers + audit)
-           models.QuestAssignment)
+           models.QuestAssignment,
+           # FEAT-249: quest leads + the notebook's read mark
+           models.QuestLead, models.QuestLeadRead)
 
 
 @pytest.fixture()

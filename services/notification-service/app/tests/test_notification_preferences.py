@@ -156,6 +156,27 @@ class TestConsumerFiltering:
         assert msg["data"]["category"] == "social"
         assert msg["data"]["silent"] is True
 
+    # FEAT-249: «Зацепки» is its own category — muting it keeps «Прогресс» (quest pushes) and vice versa
+    def test_leads_off_saves_and_pushes_nothing(self, db_session):
+        _set_prefs(db_session, 1, {"leads": "off"})
+        self._handle(db_session, _payload(category="leads", ws_type="quest_update",
+                                          ws_data={"character_id": 5, "kind": "leads"}))
+        assert db_session.query(Notification).count() == 0
+        self.send.assert_not_called()
+
+    def test_leads_mute_leaves_progress_alone(self, db_session):
+        _set_prefs(db_session, 1, {"leads": "off", "progress": "all"})
+        self._handle(db_session, _payload(category="progress", ws_type="quest_update",
+                                          ws_data={"character_id": 5, "kind": "ready"}))
+        assert db_session.query(Notification).one().category == "progress"
+        row = db_session.query(NotificationPreference).filter(NotificationPreference.user_id == 1).one()
+        row.settings = json.dumps({"leads": "bell", "progress": "off"})
+        db_session.commit()
+        self._handle(db_session, _payload(category="leads", ws_type="quest_update",
+                                          ws_data={"character_id": 5, "kind": "leads"}))
+        assert db_session.query(Notification).filter(Notification.category == "leads").count() == 1
+        assert self.send.call_args[0][1]["data"]["silent"] is True
+
     def test_off_only_affects_that_user(self, db_session):
         _set_prefs(db_session, 2, {"trade": "off"})
         self._handle(db_session, _payload(category="trade"))

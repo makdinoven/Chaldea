@@ -3,7 +3,7 @@ import math
 import uuid
 import logging
 from datetime import date, datetime, timezone
-from typing import Awaitable, Callable, List, NamedTuple, Optional, Set
+from typing import Awaitable, Callable, List, Literal, NamedTuple, Optional, Set
 from fastapi import FastAPI, Depends, HTTPException, APIRouter, Request, BackgroundTasks, Query, Header, Response
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +34,7 @@ import quest_sources
 import quest_assign
 import quest_riddles
 import quest_world
+import quest_leads  # FEAT-249
 import quest_pools  # FEAT-230
 import quest_attention  # FEAT-231
 import region_quests  # FEAT-231
@@ -596,6 +597,112 @@ async def countries_lookup(session: AsyncSession = Depends(get_db)):
     data = await crud.get_countries_lookup(session)
     return data
 
+
+
+# --------------------------------------------------------------------
+# FEAT-249: quest leads («Зацепки») and the NPC markers «!» / «?»
+# (declared before the `/{location_id}/…` routes so `/quest-leads` never matches a location pattern)
+# --------------------------------------------------------------------
+@router.get("/quest-leads", response_model=schemas.QuestLeadsResponse)
+async def get_quest_leads(
+    character_id: int,
+    view: Literal["active", "archive", "hidden"] = "active",
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-249 §3.7: the character's notebook — region -> location -> entries with the derived status
+    (ready / early / taken / missed) and the first-person text. Never the quest title. Owner only."""
+    await verify_character_ownership(session, character_id, current_user.id)
+    return await quest_leads.journal(session, character_id, view)
+
+
+@router.patch("/quest-leads/{quest_id}", response_model=schemas.QuestLeadUpdateResponse)
+async def update_quest_lead(
+    quest_id: int,
+    body: schemas.QuestLeadUpdate,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-249 §3.7: pin / hide / restore a lead. 422 «Нечего менять» without a field; 404 «Зацепка не найдена»
+    for a lead the character does not have."""
+    await verify_character_ownership(session, body.character_id, current_user.id)
+    return await quest_leads.update_lead(session, body.character_id, quest_id,
+                                         pinned=body.pinned, hidden=body.hidden)
+
+
+@router.get("/quest-leads/unread", response_model=schemas.QuestLeadUnreadResponse)
+async def get_quest_leads_unread(
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-249: the «Зацепки (N)» counter — records changed since the notebook was last read. Owner only."""
+    await verify_character_ownership(session, character_id, current_user.id)
+    return await quest_leads.unread_count(session, character_id)
+
+
+@router.post("/quest-leads/read", response_model=schemas.QuestLeadReadResponse)
+async def mark_quest_leads_read(
+    body: schemas.QuestLeadReadRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-249: everything in the notebook is read (opening the tab / «Отметить всё прочитанным»). Owner only."""
+    await verify_character_ownership(session, body.character_id, current_user.id)
+    return await quest_leads.mark_read(session, body.character_id)
+
+
+@router.get("/admin/quest-leads/{character_id}", response_model=schemas.AdminQuestLeadsResponse)
+async def admin_get_quest_leads(
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user=Depends(require_permission("quests:progress")),
+):
+    """FEAT-249: a character's leads in all three views, with quest titles (moderators' debugging)."""
+    return await quest_leads.admin_journal(session, character_id)
+
+
+@router.get("/{location_id}/npc-markers", response_model=schemas.NpcMarkersResponse)
+async def get_npc_markers(
+    location_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-249 §3.3: «!» / «?» of the NPCs in the location for this character. 404 «Локация не найдена»; a
+    prisoner outside their prison gets no markers (FEAT-248). Owner only."""
+    await verify_character_ownership(session, character_id, current_user.id)
+    await quest_sources.location_name(session, location_id)  # 404 «Локация не найдена»
+    prison = None
+    lock = await activity_lock.get_activity_lock(session, character_id)
+    if lock.get("reason") == activity_lock.REASON_JAIL:
+        prison = await _prison_locations(session, character_id)
+    markers = await quest_leads.npc_markers(session, character_id, location_id, prison)
+    return {"location_id": location_id, "markers": markers}
+
+
+async def _record_hint_leads(current_user: Optional[UserRead], character_id: int, **view) -> None:
+    """FEAT-249 source 7: after a real view of quest cards — only the viewer's own character (staff looking at
+    another's writes nothing); capped at LEAD_HOOK_TIMEOUT_S, own session, every error logged and swallowed. The
+    pure pre-check returns at once when no card is locked by «задание «X»»."""
+    if current_user is None:
+        return
+    try:
+        await asyncio.wait_for(quest_leads.record_hints_viewed(current_user.id, character_id, **view),
+                               timeout=quest_leads.LEAD_HOOK_TIMEOUT_S)
+    except Exception as exc:
+        logger.warning("Quest lead (hint) of character %s skipped: %s", character_id, type(exc).__name__)
+
+
+async def _record_seen_lead(character_id: int, location_id: int) -> None:
+    """FEAT-249 source 1: after the post's commits — capped at LEAD_HOOK_TIMEOUT_S, own session, every error
+    (timeout included) logged and swallowed. A lead never fails or holds a post."""
+    try:
+        await asyncio.wait_for(quest_leads.record_seen(character_id, location_id),
+                               timeout=quest_leads.LEAD_HOOK_TIMEOUT_S)
+    except Exception as exc:
+        logger.warning("Quest lead (seen) of character %s in location %s skipped: %s",
+                       character_id, location_id, type(exc).__name__)
 
 
 # --------------------------------------------------------------------
@@ -1566,6 +1673,9 @@ async def create_new_post(
                      user_id=current_user.id, location_id=post_data.location_id, gate_list=gate_list,
                      npc_purposes=npc_purposes, authorization=authorization)
 
+    # FEAT-249 source 1: inline (the frontend refetches the markers right after this response), capped, own session
+    await _record_seen_lead(post_data.character_id, post_data.location_id)
+
     return _with_npc_purposes(
         _with_skill_marks(_with_quest_marks(result, quest_selected, quest_recorded), skill_plan), npc_purposes)
 
@@ -2181,6 +2291,9 @@ async def move_and_post(
     _schedule_npc_ai(background_tasks, post_id=new_post_id, character_id=movement.character_id,
                      user_id=current_user.id, location_id=destination_location_id, gate_list=mp_gates,
                      npc_purposes=mp_npc_purposes, authorization=authorization)
+
+    # FEAT-249 source 1: the location page writes every post through this route — same inline, capped hook
+    await _record_seen_lead(movement.character_id, destination_location_id)
 
     return _with_npc_purposes(_with_skill_marks(
         _with_quest_marks(_post_response(new_post, law_arrival), mp_quests, mp_quests_recorded), mp_skill_plan),
@@ -5085,7 +5198,9 @@ async def get_npc_quests(
     """
     await visibility.require_private_access(session, character_id, current_user)
     await _refresh_quests(session, character_id)  # FEAT-221: overdue / doomed rows fail first
-    return await crud.get_available_quests_for_npc(session, npc_id, character_id)
+    cards = await crud.get_available_quests_for_npc(session, npc_id, character_id)
+    await _record_hint_leads(current_user, character_id, npc_id=npc_id, cards=cards)  # FEAT-249 source 7
+    return cards
 
 
 @router.post("/quests/{quest_id}/accept")
@@ -5456,7 +5571,10 @@ async def get_location_quest_boards(
     ready_turn_ins}]}. Private (owner / staff), like `/npcs/{id}/quests`. 404 «Локация не найдена»."""
     await visibility.require_private_access(session, character_id, current_user)
     await _refresh_quests(session, character_id)
-    return await crud.get_location_boards(session, location_id, character_id)
+    result = await crud.get_location_boards(session, location_id, character_id)
+    await _record_hint_leads(current_user, character_id, location_id=location_id,
+                             boards=result.get("boards") or [])  # FEAT-249 source 7: locked boards' conditions
+    return result
 
 
 @router.get("/boards/{board_id}/quests")
@@ -5471,7 +5589,11 @@ async def get_board_quests(
     `quests` = [] without the «Изучить доску» gate or on a locked board. 404 «Доска не найдена»."""
     await visibility.require_private_access(session, character_id, current_user)
     await _refresh_quests(session, character_id)
-    return await crud.get_board_quests(session, board_id, character_id)
+    result = await crud.get_board_quests(session, board_id, character_id)
+    # FEAT-249 source 7: the shown notes + a locked board's own conditions (the «Нужно: …» the player read)
+    await _record_hint_leads(current_user, character_id, location_id=result.get("location_id"),
+                             cards=result.get("quests") or [], boards=[result.get("board") or {}])
+    return result
 
 
 @router.get("/boards/{board_id}/turn-ins", response_model=List[schemas.TurnInOffer])

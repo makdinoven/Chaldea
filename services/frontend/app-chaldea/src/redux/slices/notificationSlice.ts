@@ -22,6 +22,7 @@ export type NotificationCategory =
   | 'party'
   | 'world'
   | 'progress'
+  | 'leads'
   | 'battle'
   | 'system';
 
@@ -39,6 +40,7 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
   party: 'all',
   world: 'all',
   progress: 'all',
+  leads: 'all',
 };
 
 export interface PaginatedResponse<T> {

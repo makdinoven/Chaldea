@@ -86,6 +86,12 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "real_quest_emit: run the real FEAT-219 in-process quest events of the post routes",
     )
+    config.addinivalue_line(
+        "markers", "real_quest_leads: run the real FEAT-249 view hooks (quest leads, sources 1 and 7)",
+    )
+    config.addinivalue_line(
+        "markers", "real_lead_notify: run the real FEAT-249 batched notification scheduler (quest_lead_notify)",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +170,16 @@ def _quest_side_effects_off(request, monkeypatch):
     main_module = _sys.modules.get("main")
     if main_module is not None and not request.node.get_closest_marker("real_quest_emit"):
         monkeypatch.setattr(main_module, "_emit_quest_events", _noop)
+    # FEAT-249: the inline post hook opens its OWN session (the container's MySQL) — off unless a test opts in
+    if main_module is not None and not request.node.get_closest_marker("real_quest_leads"):
+        monkeypatch.setattr(main_module, "_record_seen_lead", _noop)
+        monkeypatch.setattr(main_module, "_record_hint_leads", _noop)  # source 7 (NPC list / boards)
+    # FEAT-249: the batched «В записной книжке…» opens a minute-long task and its OWN session — recorded, not run
+    if not request.node.get_closest_marker("real_lead_notify"):
+        import quest_lead_notify as _lead_notify
+        scheduled = []
+        monkeypatch.setattr(_lead_notify, "schedule", lambda ids: scheduled.extend(int(i) for i in ids))
+        request.node.lead_notify_scheduled = scheduled
 
 
 # ---------------------------------------------------------------------------
