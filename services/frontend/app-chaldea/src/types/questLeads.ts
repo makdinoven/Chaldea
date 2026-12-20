@@ -54,6 +54,15 @@ export interface QuestLeadEntry {
   change_kind?: QuestLeadChangeKind | null;
   /** «узнала, где взять», «теперь можно взяться», «опоздала» … */
   change_note?: string | null;
+  /** FEAT-249 stage 3: the quest's short hint («Намёк»), never while the letter is sealed */
+  gist?: string | null;
+  /** FEAT-249 stage 3: the lead came by letter — sealed until a post with «Вскрыть письмо» */
+  letter?: QuestLeadLetterInfo | null;
+}
+
+export interface QuestLeadLetterInfo {
+  sealed: boolean;
+  seal_name: string;
 }
 
 export interface QuestLeadLocation {
@@ -113,3 +122,39 @@ export const npcBadge = (marker: NpcMarker | undefined): NpcBadge | null => {
   if (marker.turn_in === 'pending') return 'turn_in_pending';
   return null;
 };
+
+/** FEAT-249 stage 3 — letters («письмо-зазывалка»). The text is never sent while the letter is sealed. */
+export interface QuestLetterSummary {
+  quest_id: number;
+  seal_name: string;
+  sealed: boolean;
+  sent_at: string | null;
+  opened_at: string | null;
+}
+
+export interface QuestLettersResponse {
+  character_id: number;
+  letters: QuestLetterSummary[];
+}
+
+export interface QuestLetterView {
+  quest_id: number;
+  seal_name: string;
+  sender_avatar: string | null;
+  sealed: boolean;
+  sent_at: string | null;
+  opened_at: string | null;
+  /** null while sealed */
+  text: string | null;
+}
+
+/** «вскрыла письмо с печатью «…»» under the post that opened a letter */
+export interface LetterMark {
+  seal_name: string;
+  text: string;
+}
+
+/** The ws `quest_update` kind of «Вам письмо от …» */
+export const QUEST_LETTER_WS_KIND = 'letter';
+/** Symbols a post spends on «Вскрыть письмо» (locations-service LETTER_OPEN_SYMBOL_COST) */
+export const LETTER_OPEN_SYMBOL_COST = 300;

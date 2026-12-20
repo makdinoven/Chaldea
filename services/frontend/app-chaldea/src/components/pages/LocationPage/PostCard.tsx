@@ -581,6 +581,22 @@ const PostCard = ({
         </div>
       )}
 
+      {/* FEAT-249 stage 3: letters opened in this post — the seal only, the text stays with the reader. */}
+      {(post.letter_marks?.length ?? 0) > 0 && (
+        <div className="flex flex-wrap gap-1.5 min-w-0">
+          {(post.letter_marks ?? []).map((m, i) => (
+            <span
+              key={`letter-${i}-${m.seal_name}`}
+              title="Письмо вскрыто в посте — его текст видит только получатель"
+              className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-full border border-gold/30 bg-gold/[0.06] text-[11px] text-gold/90 break-words"
+            >
+              <span aria-hidden="true">✉</span>
+              <span className="min-w-0 break-words">{m.text}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
       {/* FEAT-246: what the addressed character can do with this AI reply. */}
       {showAiActions && aiReply && currentCharacterId !== null && (
         <AiReplyPanel

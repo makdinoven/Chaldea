@@ -715,6 +715,11 @@ class Quest(Base):
     # FEAT-252: «судьба жителя» rules fired on ANY completion of the quest ([{npc_id, die, move_location_id, hide,
     # set_role, bio_append, deactivate_content, mode}], <= 5; see `npc_fates.py`); NULL = none
     npc_fates = Column(JSON(none_as_null=True), nullable=True)
+    # FEAT-249 stage 3: «намёк» (rumours / the notebook; never the title), «письмо-зазывалка» + when it goes out
+    # ({kind: enter_region|reach_level|complete_quest, region_id|level|quest_id}; see `quest_letters.py`)
+    lead_hint = Column(Text, nullable=True)
+    lead_letter = Column(Text, nullable=True)
+    lead_letter_trigger = Column(JSON(none_as_null=True), nullable=True)
 
     objectives = relationship("QuestObjective", back_populates="quest", cascade="all, delete-orphan")
     # FEAT-219: 0 or 2..6 reward variants, the player picks one at turn-in
@@ -988,6 +993,37 @@ class QuestLeadRead(Base):
 
     character_id = Column(Integer, primary_key=True, autoincrement=False)
     seen_at = Column(DateTime, nullable=False)
+
+
+class QuestAfterLead(Base):
+    """FEAT-249 stage 3: «после сдачи даёт зацепки» — completing `quest_id` writes a lead of `lead_quest_id`."""
+    __tablename__ = 'quest_after_leads'
+    __table_args__ = (
+        Index('ix_qal_lead', 'lead_quest_id'),
+    )
+
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_qal_quest'),
+                      primary_key=True, autoincrement=False)
+    lead_quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_qal_lead'),
+                           primary_key=True, autoincrement=False)
+
+
+class QuestLetterSent(Base):
+    """FEAT-249 stage 3: a letter sent to a character (the exactly-once claim). It arrives sealed (`seal_name` = the
+    sender at sending time) and is opened by a post with the «Вскрыть письмо» action (`opened_post_id`)."""
+    __tablename__ = 'quest_letters_sent'
+    __table_args__ = (
+        Index('ix_qls_quest', 'quest_id'),
+        Index('ix_qls_post', 'opened_post_id'),
+    )
+
+    character_id = Column(Integer, primary_key=True, autoincrement=False)
+    quest_id = Column(BigInteger, ForeignKey('quests.id', ondelete='CASCADE', name='fk_qls_quest'),
+                      primary_key=True, autoincrement=False)
+    seal_name = Column(String(255), nullable=True)
+    sent_at = Column(DateTime, nullable=False)
+    opened_at = Column(DateTime, nullable=True)
+    opened_post_id = Column(BigInteger, nullable=True)
 
 
 class QuestItemTake(Base):

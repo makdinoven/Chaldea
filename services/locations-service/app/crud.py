@@ -1550,7 +1550,7 @@ async def get_location_details(session: AsyncSession, location_id: int) -> Optio
 #   POSTS
 # -------------------------------
 async def create_post(session: AsyncSession, post_data: PostCreate, *, count_as_written: bool = False,
-                      skill_plan=None) -> Post:
+                      skill_plan=None, before_commit=None) -> Post:
     """Insert a post (one commit). FEAT-238: ``count_as_written`` — a post WRITTEN by the player (location
     composer), bumps the author's ``character_post_counters.post_seq`` in the same commit and adds the
     ``post_skill_uses`` rows of ``skill_plan`` (``post_skills.SkillPlan``). Auto-posts (gathering start,
@@ -1567,6 +1567,10 @@ async def create_post(session: AsyncSession, post_data: PostCreate, *, count_as_
         post_seq = await post_skills.bump_post_counter(session, post_data.character_id)
         if skill_plan is not None and not skill_plan.empty:
             session.add_all(post_skills.use_models(skill_plan, new_post.id, post_seq))
+    if before_commit is not None:
+        # FEAT-249 stage 3: an action that must succeed or fail with the post («Вскрыть письмо»)
+        await session.flush()
+        await before_commit(session, new_post.id)
     await session.commit()
     await session.refresh(new_post)
     return new_post
@@ -2421,6 +2425,8 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
     pending_gates_map = await pending_gates_for_posts(session, post_ids)
     quest_marks_map = await quest_marks_for_posts(session, post_ids)  # FEAT-237
     skill_marks_map = await post_skills.skill_marks_for_posts(session, post_ids)  # FEAT-238
+    import quest_letters  # FEAT-249 stage 3 (local: quest_letters imports crud)
+    letter_marks_map = await quest_letters.letter_marks_for_posts(session, post_ids)
     npc_purposes_map = await npc_purpose_marks_for_posts(session, post_ids)  # FEAT-246
     ai_reply_map = await ai_reply_marks_for_posts(session, post_ids)  # FEAT-246
 
@@ -2432,6 +2438,7 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
         detailed["pending_gates"] = pending_gates_map.get(post.id, {})
         detailed["quest_marks"] = quest_marks_map.get(post.id, [])
         detailed["skill_marks"] = skill_marks_map.get(post.id, [])
+        detailed["letter_marks"] = letter_marks_map.get(post.id, [])
         detailed["npc_purposes"] = npc_purposes_map.get(post.id, [])
         detailed["ai_reply"] = ai_reply_map.get(post.id)
 
@@ -3064,6 +3071,8 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
     pending_gates_map = await pending_gates_for_posts(session, post_ids)
     quest_marks_map = await quest_marks_for_posts(session, post_ids)  # FEAT-237: one batch too
     skill_marks_map = await post_skills.skill_marks_for_posts(session, post_ids)  # FEAT-238: one batch too
+    import quest_letters  # FEAT-249 stage 3 (local: quest_letters imports crud)
+    letter_marks_map = await quest_letters.letter_marks_for_posts(session, post_ids)
     npc_purposes_map = await npc_purpose_marks_for_posts(session, post_ids)  # FEAT-246: one batch
     ai_reply_map = await ai_reply_marks_for_posts(session, post_ids)  # FEAT-246: one batch
     for post_dict in detailed_posts:
@@ -3074,6 +3083,7 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
         post_dict["pending_gates"] = pending_gates_map.get(pid, {})
         post_dict["quest_marks"] = quest_marks_map.get(pid, [])
         post_dict["skill_marks"] = skill_marks_map.get(pid, [])
+        post_dict["letter_marks"] = letter_marks_map.get(pid, [])
         post_dict["npc_purposes"] = npc_purposes_map.get(pid, [])
         post_dict["ai_reply"] = ai_reply_map.get(pid)
 
@@ -8272,7 +8282,10 @@ async def quest_admin_view(session: AsyncSession, quest: Quest) -> dict:
     turn_in_board = boards.get(int(quest.turn_in_board_id)) if getattr(quest, "turn_in_board_id", None) else None
     offers_count, assigned_count = (await assignment_counts(session, [quest.id])).get(int(quest.id), (0, 0))
     stages_view = await quest_stages_view(session, quest.id)
+    import quest_letters  # FEAT-249 stage 3 (local: quest_letters imports crud)
     data.update(
+        lead_letter_trigger=quest_letters.parse_trigger(getattr(quest, "lead_letter_trigger", None)),
+        after_lead_quest_ids=(await quest_letters.after_lead_ids(session, [quest.id])).get(int(quest.id), []),
         # FEAT-252: quest-level fates (normalised) + editor hints of every fate rule
         npc_fates=npc_fates.normalize_rules(getattr(quest, "npc_fates", None)) or None,
         npc_fate_warnings=await npc_fates.rule_warnings(session, quest, stages_view),
@@ -8455,6 +8468,8 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
     await session.flush()
     if quest.is_world:
         await quest_world.ensure_state(session, quest.id)
+    import quest_letters  # FEAT-249 stage 3 (local: quest_letters imports crud)
+    await quest_letters.apply_lead_content(session, quest, data)
 
     # FEAT-220: stages first (ids), then every objective gets the id of its stage
     stage_rows = await sync_quest_stages(session, quest.id, [], stages_payload) if stages_payload else []
@@ -8939,6 +8954,9 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         quest.pool_pinned = bool(data["pool_pinned"])
     if data.get("hide_source_hint") is not None:  # FEAT-245
         quest.hide_source_hint = bool(data["hide_source_hint"])
+    # FEAT-249 stage 3: «намёк», the letter + trigger, «после сдачи даёт зацепки» (validated on the merged state)
+    import quest_letters  # local: quest_letters imports crud
+    await quest_letters.apply_lead_content(session, quest, data)
 
     # FEAT-220: stages first (new ones need ids), objectives get the id of their stage
     stage_rows: List[models.QuestStage] = []

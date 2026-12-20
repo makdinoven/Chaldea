@@ -2920,6 +2920,43 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
 - **Роль «Трактирщик»** (`innkeeper`): `ROLE_LABELS`, фронтенд `constants/npc.ts` (🍺), ролевые фразы «увидел жителя». В character-service списка допустимых ролей нет (`npc_role` — String(50)), миграция не нужна; вес убийства — общий запасной (как у мирных ролей).
 - **Тесты**: `test_quest_leads_rumours.py` (кандидаты, радиус, кап и порядок, «суть», запись, журнал, `lock_kind`, тексты, RULES, теги, блок), `test_npc_ai_rumours.py` (конвейер на фейковом LLM: блок в промпте, тег, чужой id, запись и уведомление, отказ, сбои).
 
+### Этап 3: письма и подсказки после задания (миграция 090)
+
+- **Таблицы** (`090_quest_lead_letters`):
+  - `quests.lead_hint` TEXT — «намёк»: суть для слухов и записи;
+  - `quests.lead_letter` TEXT — «письмо-зазывалка»;
+  - `quests.lead_letter_trigger` JSON — `{kind: enter_region|reach_level|complete_quest, region_id|level|quest_id}`;
+  - `quest_after_leads(quest_id, lead_quest_id)` — PK оба, `ix_qal_lead`, FK на quests CASCADE;
+  - `quest_letters_sent(character_id, quest_id)` — PK, `seal_name`, `sent_at`, `opened_at`, `opened_post_id`, `ix_qls_quest`, `ix_qls_post`, FK на quests CASCADE.
+- **Модуль `quest_letters.py`.**
+- **Отправка.** Письма и подсказки — только для заданий жителя или доски, `standard`, без «Скрыть, где берут»; проверяется и при сохранении (422), и при отправке.
+  - Предикат — `eligible_quests(include_early=True)`: замок по полу/классу/расе = никогда, только цепочка = нет, «рано» = да. Взятое задание письма не получает.
+  - Условия проверяются лениво: при прибытии (`quest_notify.notify_discoveries` → `on_arrivals`), после сдачи (`notify_unlocks` → `after_completion`) и при открытии `GET /quest-leads` (`on_journal_open`, уведомления — в фоне).
+  - Письмо, ещё не подходящее персонажу, не «тратится».
+  - Ровно один раз — `INSERT IGNORE` в `quest_letters_sent` (rowcount = захват).
+  - Печать — снимок: имя жителя или заказчик / имя доски.
+  - Зацепка `heard` / `letter`, уведомление `kind=letter` «Вам письмо от X».
+- **Запечатанное письмо.** В журнале запись «Запечатанное письмо от X» без жителя, места, сути и заметки, в группе «Письма» → «Запечатанные», у записи `letter: {sealed, seal_name}`. Текст API не отдаёт.
+- **Вскрытие постом.** Поле `open_letter_quest_id` в теле `POST /posts/` и `POST /{id}/move_and_post`.
+  - `check_sealed` проверяет до любых трат: 400 «Запечатанное письмо не найдено», 409 «Это письмо уже вскрыто».
+  - К минимуму символов +300 (`LETTER_OPEN_SYMBOL_COST`, как навык).
+  - Внутри транзакции поста (`crud.create_post(before_commit=…)`): `UPDATE … WHERE opened_at IS NULL`; проигранная гонка → 409 и откат поста.
+  - Зацепка → `knows` в SAVEPOINT; сбой здесь пост не роняет.
+  - В ответе и обеих лентах — `letter_marks: [{seal_name, text}]`, например «вскрыла письмо с печатью «X»» (род по полу автора). Текста письма там нет.
+  - Посты в домах не поддерживаются.
+- **Подсказки после сдачи.** `record_after_quest` пишет `knows` / `after_quest` / `source_quest_id` для каждого из `quest_after_leads` (≤10), в том числе «рано», и ставит пакетное уведомление.
+- **Тексты.** Пулы `letter_npc|letter_board|after_npc|after_board` (+ `_early`), по 8 вариантов; `sealed_letter_text`, `letter_opened_plate`.
+- **Эндпоинты.**
+  - `GET /locations/quest-letters?character_id=` → `{character_id, letters: [{quest_id, seal_name, sealed, sent_at, opened_at}]}`.
+  - `GET /locations/quest-leads/{quest_id}/letter?character_id=` → `{quest_id, seal_name, sender_avatar, sealed, sent_at, opened_at, text}`; `text=null`, пока письмо запечатано; 404 «Письмо не найдено».
+  - Оба маршрута: JWT + владелец (401 / 403).
+  - `PUT /locations/admin/quests/lead-content` (`get_admin_user`) body `{items: [{quest_id, lead_hint?, lead_letter?, lead_letter_trigger?, after_lead_quest_ids?}]}` (1–200, id без повторов) → `{updated, quest_ids}`.
+    - Отсутствующее поле — без изменений, `null` / `[]` — очистить.
+    - Одна транзакция: «всё или ничего», ошибки вида «Задание #N: …».
+    - Для массовой заливки агентами.
+  - Те же четыре поля — в `POST/PUT /locations/admin/quests…` и в чтении задания.
+- **Тесты**: `test_quest_letters.py`, `test_quest_letters_routes.py` (HTTP, админка, миграция 090), `test_quest_letters_post.py` (вскрытие через маршруты постов).
+
 ## Судьба жителя на концовках заданий (FEAT-252, миграция 088)
 
 Последствия заданий для жителей (смерть, переезд, роль, строка в био, уход из мира) вместо ручных Р-шагов.

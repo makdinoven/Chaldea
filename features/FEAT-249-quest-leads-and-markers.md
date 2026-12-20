@@ -41,6 +41,11 @@ Statuses: `OPEN` → `IN_PROGRESS` → `REVIEW` → `DONE`
 1. **Сам увидел** — любой пост персонажа в локации, где у жителя есть подходящее задание → «видел(а) Y», «!» загорается (для доступных).
 2. **Слух от ИИ-жителя** — житель получает список настоящих зацепок: своя и соседние локации; трактирщики и стража — весь край. Упоминает своими словами, скрытый тег создаёт зацепку. Отсылать только к настоящим зацепкам, не выдумывать.
 3. **Письмо** — зазывалки к первым заданиям линий (впервые вошёл в край / достиг уровня линии / закрыл другую линию). Уведомление + запись с конвертом.
+   - **Решение владельца 20.12 — письма отыгрываются.** Письмо приходит **запечатанным**: уведомление «Вам письмо от <отправитель>» без текста; в записной книжке конверт «Запечатанное письмо от <отправитель>» — только печать, без текста, места и сути; текст сервер не отдаёт, пока письмо не вскрыто; зацепка остаётся «слышал» (без «!»).
+   - Чтобы прочесть, игрок пишет пост с новым действием «Вскрыть письмо» (тот же выбор «+ Добавить действие», проверка на сервере). Можно в любой локации, где персонаж может писать пост (в домах — нет: там нет выбора действий). Минимум поста — 300 символов (как у навыка). Один пост — одно письмо (если писем несколько, выбрать в списке).
+   - Другие игроки видят под постом плашку «вскрыл(а) письмо с печатью <отправитель>» (по полу персонажа), текст письма — никогда.
+   - После поста письмо отмечено вскрытым, полный текст доступен в записной книжке (конверт открывает его), зацепка становится «знает», «!» загорается по правилам этапа 1.
+   - На сервере: вскрыть можно только своё невскрытое письмо; повтор безопасен; пост и вскрытие проходят или откатываются вместе.
 4. **Подсказка после задания** — поле задания «после сдачи даёт зацепки».
 5. **Находка** — «Пройти мимо» сохраняет запись «В локации X мне что-то показалось».
 6. **«Доступно новое задание»** — существующее оповещение тоже создаёт зацепку.
@@ -569,6 +574,26 @@ No new cross-service HTTP calls. RabbitMQ payloads are unchanged.
 - **Innkeeper.** There is no allow-list anywhere (character-service `npc_role` is `String(50)`, and the admin forms take free strings). The role was added to `ROLE_LABELS` («трактирщик»), to frontend `NPC_ROLES` / `NPC_ROLE_ICONS` (🍺), to `RUMOUR_REGION_ROLES` and to the «seen» role flavour in the lead texts. The reputation kill weight falls back to `*` (−150, like the peaceful roles); no seed row is needed.
 - **Not done (by design):** the §3.10 idea «`[задание N]` writes seen/knows». The player's own post in that location already wrote `knows` through source 1.
 
+### 3.17 Stage 3 as built (letters and after-quest hints, migration 090)
+
+- **Migration `090_quest_lead_letters`** (down `089_quest_escorts`): `quests.lead_hint` TEXT, `lead_letter` TEXT, `lead_letter_trigger` JSON (all NULL); `quest_after_leads(quest_id, lead_quest_id)` PK both, `ix_qal_lead`, FKs `fk_qal_quest` / `fk_qal_lead` CASCADE; `quest_letters_sent(character_id, quest_id)` PK, `seal_name`, `sent_at`, `opened_at`, `opened_post_id`, `ix_qls_quest`, `ix_qls_post`, `fk_qls_quest` CASCADE. Schema-checked and idempotent; indexes are declared with the tables (before the FKs).
+- **Module `quest_letters.py`.** Content validation and storage; sending; reading; opening.
+- **Who gets a letter.** Only NPC / board, standard, source not hidden; `eligible_quests(include_early=True)` (identity locks = never, chain-only excluded, «рано» allowed); not held.
+- **Triggers.** `enter_region` / `reach_level` / `complete_quest`. They are checked lazily on arrival (`notify_discoveries`), after a turn-in (`notify_unlocks`) and when the notebook opens (`GET /quest-leads`). A letter that is not eligible yet is not claimed and may go out later.
+- **Exactly once.** `INSERT IGNORE` into `quest_letters_sent` with rowcount as the claim. The seal (NPC name, or the board customer / name) is a snapshot at sending.
+- **Sealed.** The lead is `heard` / `letter`; the journal entry is «Запечатанное письмо от X» with no NPC, place, gist or note, grouped as «Письма» → «Запечатанные». Notification kind `letter`, «Вам письмо от X».
+- **Opening.** Post body field `open_letter_quest_id` on `/posts/` and `/{loc}/move_and_post`.
+  - `check_sealed`: 400 «Запечатанное письмо не найдено» / 409 «Это письмо уже вскрыто», before anything is spent.
+  - It adds 300 to the post's symbol budget (the same rule as a skill).
+  - `crud.create_post(before_commit=…)` runs `UPDATE … WHERE opened_at IS NULL` inside the post's transaction (lost race = 409, the post is rolled back).
+  - The lead upgrade to `knows` runs in a SAVEPOINT (its failure never fails the post).
+  - `letter_marks` are added on the post response and both feeds.
+- **After-quest hints.** `quest_after_leads` writes `knows` / `after_quest` / `source_quest_id` after the turn-in (include_early), then schedules the batched notice.
+- **Routes.**
+  - `GET /locations/quest-letters`, `GET /locations/quest-leads/{id}/letter` (owner-only; text null while sealed).
+  - `PUT /locations/admin/quests/lead-content` (staff, ≤200 items, one transaction, errors «Задание #N: …»).
+  - The quest create/update/read gain `lead_hint`, `lead_letter`, `lead_letter_trigger`, `after_lead_quest_ids`.
+
 ## 4. Tasks (filled by Architect — in English)
 
 Stage 1 only. Stages 2–3 get their own task breakdown when they start (the design is in §3.10). **No task may commit or push** (the user commits at the end).
@@ -681,6 +706,36 @@ No code changes were needed on review. One unrelated flaky test was added to `do
 - Console errors on `/location/197`: none.
 - Revert done by exact ids: posts 999522/999523, `npc_ai_replies` 11, `post_npc_purposes` 7, `action_gates` 257, both `quest_leads` rows, notifications 1560/1561, `character_logs` 885, XP 1219→1212, `total_posts` 19→18, `npc_ai_spend` back to $0.007349 / 10 calls, memory row 1 restored from a dump, quest 990053 npc/description restored, neighbour row 13101 deleted. A re-query showed every counter back to its pre-test value.
 
+### Review #3 (stage 3 «письма и подсказки после сдачи») — 2026-12-20 — verdict: PASS
+
+**Scope read:** the whole uncommitted diff: migration `090_quest_lead_letters`, `quest_letters.py` (new), hooks in `main.py` (`/posts/`, `/{loc}/move_and_post`, `GET /quest-leads`, new routes), `crud.create_post(before_commit=…)`, feeds `letter_marks`, `quest_notify` (`notify_unlocks` / `notify_discoveries` / `publish_messages`), `quest_leads` journal (sealed group, gist, letter info), `quest_leads_text`, schemas, test re-pins; frontend `QuestLetterModal`, `QuestLeadContentSection`, `QuestEditor`, `QuestLeadsPanel`, `PostActionsPicker`, `PostCreateForm`, `PostCard`, `LocationPage`, `useWebSocket`, `types/api questLeads`.
+
+**Findings**
+- Migration: revision 22 chars, down `089_quest_escorts`, single head (`alembic heads` = `090_quest_lead_letters`, live DB at head). Backing indexes are declared with the tables before the FKs (`ix_qal_lead`, `ix_qls_quest`), schema-checked steps, downgrade drops both tables and the three columns. Every head-pinned test moved to 090; `test_quest_escort` keeps its own revision assert and its head assert moved to 090.
+- Exactly-once: `INSERT IGNORE` claim + `rowcount == 1`, lead + notification only for the winner, one commit per check. Triggers: arrivals (`notify_discoveries`), turn-in (`notify_unlocks` → `after_completion`), notebook open (lazy `reach_level` / current region). Eligibility reuses `eligible_quests(include_early=True)` — identity locks are `never` (no letter), chain-only / held / faction-hidden excluded, «рано» allowed. An ineligible letter is not claimed.
+- Sealed text never leaves the server before opening: `letters_of` has no text, `letter_view` returns `text: null` while sealed, the journal entry of a sealed letter has no NPC / place / gist / status note and sits in «Письма → Запечатанные», the notification is «Вам письмо от X», `letter_marks` carry only the seal + plate, `lead_letter` is read nowhere else (rumour context uses `lead_hint` only); `QuestRead` with `lead_letter` is served only by staff routes. Owner-only via `verify_character_ownership`; a letter the character has not got → 404.
+- Opening: `check_sealed` (400 / 409) before anything is spent; `open_in_post` runs `UPDATE … WHERE opened_at IS NULL` inside the post transaction (lost race → 409, post rolled back, skill cost refunded); lead upgrade in a SAVEPOINT. Same on `move_and_post`. Note for the owner: the +300 is counted inside the general 300 minimum (`max(300, Σ)`), exactly like a skill — a post with only «Вскрыть письмо» needs 300 characters, letter + skill 600.
+- Bulk `PUT /locations/admin/quests/lead-content`: `get_admin_user` (admin + moderator), the same dependency as `POST/PUT /admin/quests`; ≤ 200 items, unique ids, length limits (hint 300 / letter 4000 / after ≤ 10), one transaction (`get_db` never commits on error). Verified live: an invalid 2nd item → 422 «Задание #990069: …», the 1st item unchanged.
+- XSS: the letter text is stored as is and rendered by React as a text node (`whitespace-pre-line`), no `dangerouslySetInnerHTML` in the new code. Live: a `<script>` / `<img onerror>` letter displayed as plain text, no dialog.
+- Frontend: Tailwind only, no `React.FC`, `.tsx`, design-system classes (`book-page`, `lore-*`, `chip-outline`, `input-underline`), wrapping chips / `break-words` / `max-w-full` for 360 px (the Chrome window could not be resized in this session — mobile checked by code only). Errors: letters fetch → toast, modal → `ErrorState` with retry, editor validation toasts — all Russian. Bell click on kind `letter` → «Зацепки».
+- **Fixed by reviewer (small):** after opening, the unread note of the letter entry was drawn from the `knows` pool and could say «увидела своими глазами». Added a `letter` change-note pool («прочитала письмо» / «вскрыла печать» / «письмо прочитано», gendered) used by the journal for an opened letter's `knows` change (`quest_leads.py`, `quest_leads_text.py`); tests: the pool joins the change-note variety test, `test_open_in_a_post` asserts the note, the verb list of the mirror test gained «прочитал / вскрыл».
+- Minor, not fixed: the sealed-letter JSON still carries `status` (ready / early) — the UI does not show it; the fallback seal reads «печатью «неизвестного отправителя»». Acceptable.
+
+**Checks**
+- `py_compile` of every changed backend file — OK.
+- Full locations-service suite (`--asyncio-mode=auto`, in the container): 7109 passed, 9 skipped, 0 failed (35 min; run on the developer's code, the reviewer fix was then re-checked by the affected files).
+- After the reviewer fix: `test_quest_leads_text.py`, `test_quest_letters*.py`, `test_quest_leads.py`, `test_quest_leads_hints.py` — all green (261 + 427 incl. the fixed ones).
+- Frontend (container): `npx tsc --noEmit` — 0 errors; `vite build` to a temp outDir — built OK (dist untouched).
+
+#### Live Verification Results (localhost, Аэлис 761, admin user)
+- Temporary quest 999957 (Дастин Дурлэ 63, Лагерь Теней 453) created through `POST /admin/quests` with a letter + `reach_level 1`.
+- Opening «Зацепки» sent the letter: `quest_letters_sent` row, lead `heard/letter`, notification «Вам письмо от Дастин Дурлэ»; the notebook showed «Письма → Запечатанные — Запечатанное письмо от Дастин Дурлэ» + «запечатано»; the modal showed only the seal and how to open it; `GET …/letter` → `text: null`.
+- Post at Холм Эха 197 with the «Вскрыть письмо — печать «Дастин Дурлэ»» chip (300 симв.) → `opened_post_id` set, lead `knows/letter`; under the post the plate «вскрыла письмо с печатью «Дастин Дурлэ»». Anonymous `GET /locations/197/client/details` and `/posts/latest` contain the plate, never the letter text.
+- The letter then read in the notebook modal (text shown as plain text); `GET /locations/453/npc-markers` → «!» on NPC 63.
+- After-quest: temporary quest 999958 set as «после сдачи даёт зацепки» of the completed 990093 (bulk endpoint); `quest_notify.notify_unlocks(761, 990093)` (the turn-in hook) wrote `knows / after_quest / source_quest_id 990093`.
+- Console errors: none.
+- Cleanup: quests 999957 / 999958 deleted via the admin API (cascade removed letters, after-leads, their leads), post 999526 deleted, the `seen` lead 9116 it created removed, `post_seq` back to 11, notifications 1645 / 1646 deleted. Not reverted: the post's regular XP award (Аэлис went 5 → 6, normal post XP, not part of this feature). Tab closed.
+
 ## 6. Logging (all agents — in Russian)
 
 [LOG] 2026-12-19 — PM: фича создана, бриф согласован с владельцем.
@@ -708,6 +763,11 @@ No code changes were needed on review. One unrelated flaky test was added to `do
 [LOG] 2026-12-19 — QA: новые файлы test_quest_leads_rumours.py (109 тестов) и test_npc_ai_rumours.py (12); защитный тест «ИИ не пишет зацепок» сужен до «пишет только слух»; в character-service — тест на сохранение роли innkeeper.
 [LOG] 2026-12-19 — Backend Dev: живая проверка на localhost (Аэлис 761, Петя 33 — временно трактирщик, задание 990053 временно у Дастина Дурлэ в Лагере Теней, тот же край). Ключ OpenRouter в dev отвечает 401 (2 вызова отклонены, $0), поэтому ответ на dev-модели Claude Haiku (1 вызов, $0.0014): Петя пересказал слух, тег вырезан, создана запись heard/rumour с рассказчиком 33, в журнале «Холм Эха. Петя советует наведаться: Лагерь Теней, Дастин Дурлэ — там есть работа.», через минуту пришло уведомление «В записной книжке новая запись» (категория leads). Модель назвала «суть» названием — формулировка блока и правило поправлены. Всё временное откатано (задание, роль, пост, ответ, запись, память, расход, уведомления).
 [LOG] 2026-12-19 — Reviewer: ревью этапа 2 — PASS, правок кода не понадобилось. Проверки: py_compile OK; locations-service 6576 passed / 9 skipped; character-service 11688 passed / 2 skipped; tsc и build OK. Живая проверка на localhost (Аэлис → Петя, слух о Дастине через временную соседнюю локацию, Claude Haiku, 2 вызова): слух пересказан без названия, тег вырезан, запись heard/rumour с рассказчиком 33, уведомление «Зацепки» пришло. Всё временное удалено по точным id. Обнаружен флейк test_houses (к фиче не относится), добавлен в ISSUES.md.
+[LOG] 2026-12-20 — Backend Dev: этап 3. Миграция 090 (поля задания «намёк», «письмо», условие письма; таблицы «после сдачи даёт зацепки» и «отправленные письма»). Письмо уходит один раз (INSERT IGNORE), только к заданиям жителей и досок, стандартным, с открытым источником; не уходит при замке по полу/классу/расе; при «рано» уходит. Проверка условий — при входе в локацию, после сдачи задания и при открытии записной книжки. По решению владельца письмо приходит запечатанным и вскрывается постом с действием «Вскрыть письмо» (300 символов, атомарно с постом, плашка под постом без текста). Подсказки после сдачи пишут «знает». Админ: поля в задании + пакетный PUT /locations/admin/quests/lead-content для прогона агентов. Головы миграций в тестах перепривязаны на 090.
+[LOG] 2026-12-20 — Frontend Dev: в записной книжке — кнопка-конверт и окно письма (запечатанное: печать и как вскрыть; вскрытое: текст), строка «намёк» под записью; уведомление «Вам письмо» ведёт в «Зацепки»; в выборе действий поста — раздел «Письма» (одно письмо за пост); плашка «вскрыла письмо с печатью …» под постом; в редакторе задания — блок «Зацепки» (намёк, письмо, когда придёт, после сдачи даёт зацепки) с проверкой на русском. Tailwind, TS, 360 px.
+[LOG] 2026-12-20 — QA: новые файлы test_quest_letters.py (61), test_quest_letters_routes.py (17), test_quest_letters_post.py (10): условия, ровно один раз (в т. ч. две сессии одновременно), замки «никогда»/«рано», запечатанное письмо, вскрытие (400/409, откат поста, плашка по полу), подсказки после сдачи, валидация, пакетный PUT (403/401, всё или ничего), владелец 401/403/404, SQLi/XSS, миграция 090 (вверх/вниз/вверх). Тест вариантов текста дополнен новыми глаголами.
+[LOG] 2026-12-20 — Backend/Frontend Dev: живая проверка на localhost (Аэлис 761). В редакторе задания 9116 (Петя) заданы намёк, письмо и «достиг уровня 1» → при открытии книжки пришло «Вам письмо от Петя», конверт запечатан, API текста не отдаёт; пост с «Вскрыть письмо» → плашка «вскрыла письмо с печатью «Петя»», зацепка «знает», «!» у Пети, окно показывает текст. Подсказка 990038 → 990053 через пакетный PUT, сдача «Раненый путник (тест)» → запись «При расчёте подсказали…». Ошибок в консоли нет. Временные данные убраны; задание 990038 осталось сданным (награды выданы тестовому персонажу).
+[LOG] 2026-12-20 — Reviewer: ревью этапа 3 — PASS. Полный прогон locations-service: 7109 passed, 9 skipped; tsc и сборка фронтенда чистые. Живая проверка: письмо пришло запечатанным, вскрыто постом, под постом плашка без текста, текст читается в записной книжке, «!» загорелся, подсказка после сдачи записалась; ошибок в консоли нет, тестовые данные убраны. Мелкая правка: у вскрытого письма заметка «увидела своими глазами» заменена на «прочитала письмо» (+ тесты).
 
 ## 7. Completion Summary (filled by PM — in Russian)
 

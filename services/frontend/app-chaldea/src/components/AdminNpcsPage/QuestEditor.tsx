@@ -70,6 +70,13 @@ import BoardPicker from '../AdminLocationsPage/EditForms/EditLocationForm/QuestB
 import QuestSourceItemsField from './QuestSourceItemsField';
 import NpcFateEditor, { fatesFromRead, fatesPayload, type NpcFateForm } from './NpcFateEditor';
 import QuestPoolPanel from './QuestPoolPanel';
+import QuestLeadContentSection, {
+  EMPTY_LEAD_CONTENT,
+  leadContentAllowed,
+  leadContentFromRead,
+  leadContentPayload,
+  type LeadContentForm,
+} from './QuestLeadContentSection';
 import {
   DIALOGUE_CONDITION_KIND_LABELS,
   QUEST_TAKE_CONDITIONS_MAX,
@@ -195,6 +202,8 @@ interface QuestFormData {
   hide_source_hint: boolean;
   /** FEAT-252: «судьба жителя» on any completion of the quest */
   npc_fates: NpcFateForm[];
+  /** FEAT-249 stage 3: «Намёк», «Письмо-зазывалка» + trigger, «После сдачи даёт зацепки» */
+  lead_content: LeadContentForm;
 }
 
 interface QuestListItem {
@@ -350,6 +359,7 @@ const BASE_FORM: QuestFormData = {
   pool_pinned: false,
   hide_source_hint: false,
   npc_fates: [],
+  lead_content: EMPTY_LEAD_CONTENT,
 };
 
 /** FEAT-222: an empty form of a new quest of this source */
@@ -644,7 +654,12 @@ const describeQuestLoc = (stages: StageForm[]) => (loc: (string | number)[]): st
   describeListLoc('objectives', 'Задача')(loc) ??
   describeListLoc('reward_options', 'Вариант награды')(loc) ??
   (loc.includes('reward_options') ? 'Награда на выбор' : null) ??
-  (loc.includes('prerequisite_quest_ids') ? 'Предыдущие квесты' : null);
+  (loc.includes('prerequisite_quest_ids') ? 'Предыдущие квесты' : null) ??
+  // FEAT-249 stage 3
+  (loc.includes('lead_hint') ? 'Намёк' : null) ??
+  (loc.includes('lead_letter_trigger') ? 'Когда придёт письмо' : null) ??
+  (loc.includes('lead_letter') ? 'Письмо-зазывалка' : null) ??
+  (loc.includes('after_lead_quest_ids') ? 'После сдачи даёт зацепки' : null);
 
 /* ── Component ── */
 
@@ -882,6 +897,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
         pool_pinned: !!q.pool_pinned, // FEAT-230
         hide_source_hint: !!q.hide_source_hint, // FEAT-245
         npc_fates: fatesFromRead(q.npc_fates), // FEAT-252
+        lead_content: leadContentFromRead(q), // FEAT-249 stage 3
       });
       setWorldState(q.world_state ?? null);
       setSourceItemsInfo(Array.isArray(q.source_items) ? q.source_items : []);
@@ -1260,6 +1276,15 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
       toast.error(`Предыдущих квестов — не больше ${QUEST_PREREQUISITES_MAX}`);
       return;
     }
+    // FEAT-249 stage 3: hint / letter / after-quest hints (sent every time; null / [] clear)
+    const leadContent = leadContentPayload(form.lead_content, {
+      editingId,
+      allowed: leadContentAllowed(form.source_type, form.quest_type, form.hide_source_hint),
+    });
+    if (typeof leadContent === 'string') {
+      toast.error(leadContent);
+      return;
+    }
     const rewardOptions = buildRewardOptionsPayload(form.reward_options);
     if (typeof rewardOptions === 'string') {
       toast.error(rewardOptions);
@@ -1365,6 +1390,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
       pool_pinned: form.pool_pinned, // FEAT-230
       hide_source_hint: form.hide_source_hint, // FEAT-245
       npc_fates: questFates, // FEAT-252
+      ...leadContent, // FEAT-249 stage 3
     };
 
     setSaving(true);
@@ -2251,6 +2277,14 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
               </span>
             </span>
           </label>
+
+          {/* FEAT-249 stage 3: «Намёк», «Письмо-зазывалка», «После сдачи даёт зацепки» */}
+          <QuestLeadContentSection
+            value={form.lead_content}
+            onChange={(lead_content) => setForm((prev) => ({ ...prev, lead_content }))}
+            editingId={editingId}
+            letterAllowed={leadContentAllowed(form.source_type, form.quest_type, form.hide_source_hint)}
+          />
 
           {/* FEAT-252: what any completion of the quest does to NPCs (endings have their own) */}
           <div className="bg-white/[0.03] rounded-card p-3 sm:p-4">

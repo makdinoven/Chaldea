@@ -21,6 +21,8 @@ Three kinds, all to the character's own user via RabbitMQ ``general_notification
                        once per (character, quest) ever (``character_quest_discoveries.notified_at`` claim); one
                        message per arrival; ``ws_data.location_id`` lets the client open the location. Item quests
                        are never announced (found by reading); a place quest never gets «Доступно новое задание».
+* ``letter``         — FEAT-249 stage 3 «Вам письмо от <печать>» — a sealed letter («письмо-зазывалка») arrived
+                       (``quest_letters``: arrival, completion, notebook open; exactly once per character + quest).
 * ``offered`` / ``assigned`` — FEAT-224 «Летописец предлагает вам задание «X»» / «Летописец выдал вам задание
                        «X»» (+ «: «message»» of the GM) to the target character's user; ``ws_data.assignment_id``.
                        Personal quests are never announced by ``unlocked``.
@@ -46,6 +48,7 @@ import faction_read
 import quest_courier
 import quest_failure
 import quest_leads  # FEAT-249
+import quest_letters  # FEAT-249 stage 3
 import quest_requirements
 import quest_sources
 import quest_stages
@@ -426,6 +429,8 @@ async def notify_unlocks(character_id: int, quest_id: int) -> None:
     try:
         async with async_session() as session:
             messages = await build_unlock_messages(session, character_id, quest_id)
+            # FEAT-249 stage 3: after-quest hints + letters (a `complete_quest` trigger); errors swallowed inside
+            messages += await quest_letters.after_completion(session, character_id, quest_id)
         for m in messages:
             await _publish(m["user_id"], m["message"], m["character_id"], m["quest_id"], m["kind"], m.get("extra"))
     except Exception as exc:
@@ -464,10 +469,20 @@ async def notify_discoveries(arrivals: Optional[List]) -> None:
     try:
         async with async_session() as session:
             messages = await build_discovery_messages(session, arrivals)
+            messages += await quest_letters.on_arrivals(session, arrivals)  # FEAT-249 stage 3: letters
         for m in messages:
             await _publish(m["user_id"], m["message"], m["character_id"], m["quest_id"], m["kind"], m.get("extra"))
     except Exception as exc:
         logger.warning("Quest discovery notifications failed: %s", exc)
+
+
+async def publish_messages(messages: Optional[List[dict]]) -> None:
+    """Publish prepared quest notifications (e.g. the letters of a notebook open); errors logged."""
+    for m in messages or []:
+        try:
+            await _publish(m["user_id"], m["message"], m["character_id"], m["quest_id"], m["kind"], m.get("extra"))
+        except Exception as exc:
+            logger.warning("Quest notification failed: %s", exc)
 
 
 async def build_failure_messages(session: AsyncSession, failures: List[dict]) -> List[dict]:

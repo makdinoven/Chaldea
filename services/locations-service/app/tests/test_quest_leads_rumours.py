@@ -499,7 +499,10 @@ _NEW_VARIANTS = list(lt.ALL_POOLS["rumour"]) + list(lt.ALL_POOLS["rumour_early"]
     [v for pool in lt.EARLY_HEADS.values() for v in pool] + [v for pool in lt.EARLY_WHY.values() for v in pool] + \
     list(lt._SEEN_NPC_ROLE["innkeeper"])
 _GENDERED = {"услышал": "услышала", "Запомнил": "Запомнила", "Узнал": "Узнала", "Отложил": "Отложила",
-             "Получил": "Получила"}
+             "Получил": "Получила",
+             # FEAT-249 stage 3: the letter / after-quest «рано» heads share EARLY_HEADS
+             "Распечатал": "Распечатала", "Закончил": "Закончила", "Сдал": "Сдала", "получил": "получила",
+             "узнал": "узнала"}
 
 
 def _r(**kw):

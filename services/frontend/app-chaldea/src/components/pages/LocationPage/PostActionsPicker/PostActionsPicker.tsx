@@ -32,6 +32,7 @@ import {
 import { skillChipLabel, skillCostText, skillEffectHint, targetsForSkill } from './skillChips';
 import type { NpcCapabilitiesResponse } from '../../../../types/npcAi';
 import { NPC_PURPOSE_CHAT } from '../../../../types/npcAi';
+import { LETTER_OPEN_SYMBOL_COST, type QuestLetterSummary } from '../../../../types/questLeads';
 
 /** FEAT-246: the capabilities of one addressed NPC, as the composer loaded them. */
 export type NpcPurposeState =
@@ -89,6 +90,10 @@ export interface PostActionsPickerProps {
   skillSumHint?: string | null;
   /** FEAT-238, edit mode: skills used at publication — read-only chips. */
   lockedSkillMarks?: SkillMark[];
+  /** FEAT-249 stage 3: the character's sealed letters — «Вскрыть письмо» (one per post). */
+  sealedLetters?: QuestLetterSummary[];
+  selectedLetterId?: number | null;
+  onSelectLetter?: (questId: number | null) => void;
   /**
    * FEAT-246, create mode only: capabilities of each selected «Диалог с НПС» target.
    * Omitted → no «Цель обращения» select (edit mode: the purpose cannot change after publication).
@@ -155,6 +160,9 @@ const PostActionsPicker = ({
   onRetrySkillOptions,
   skillSumHint = null,
   lockedSkillMarks = [],
+  sealedLetters = [],
+  selectedLetterId = null,
+  onSelectLetter,
   npcPurposeStates,
   npcPurposes = {},
   onSetNpcPurpose,
@@ -182,7 +190,9 @@ const PostActionsPicker = ({
   const skillMode = onToggleSkill !== undefined;
   const skills = skillOptions ?? [];
   const hasSkillSection = skillMode && skills.length > 0;
-  const canPick = types.length > 0 || hasQuestSection || hasSkillSection;
+  const letterMode = onSelectLetter !== undefined;
+  const hasLetterSection = letterMode && sealedLetters.length > 0;
+  const canPick = types.length > 0 || hasQuestSection || hasSkillSection || hasLetterSection;
 
   // A lone gate type needs no extra click to reach its targets.
   useEffect(() => {
@@ -289,7 +299,9 @@ const PostActionsPicker = ({
   const selectedSkillChips = selectedSkills
     .map((u) => ({ use: u, opt: skills.find((o) => o.skill_id === u.skill_id) }))
     .filter((x): x is { use: PostSkillUse; opt: PostSkillOption } => x.opt !== undefined);
+  const selectedLetter = sealedLetters.find((l) => l.quest_id === selectedLetterId) ?? null;
   const nothingChosen =
+    selectedLetter === null &&
     selectedGateChips.length === 0 &&
     selectedQuests.length === 0 &&
     selectedSkillChips.length === 0 &&
@@ -383,6 +395,12 @@ const PostActionsPicker = ({
             </span>
           );
         })}
+        {selectedLetter && (
+          <span className={`${CHIP_BASE} pr-0.5 chip-outline chip-outline-active`}>
+            ✉ Вскрыть письмо — {selectedLetter.seal_name}
+            {onSelectLetter && removeBtn(`письмо от ${selectedLetter.seal_name}`, () => onSelectLetter(null))}
+          </span>
+        )}
         {selectedGateChips.map(({ at, id }) => {
           const name = targetName(at, id);
           const purpose = at === NPC_DIALOGUE_GATE ? purposeLabel(id) : null;
@@ -581,10 +599,41 @@ const PostActionsPicker = ({
             </div>
           )}
 
+          {/* FEAT-249 stage 3: «Письма» — open one sealed letter in this post (its text stays private). */}
+          {hasLetterSection && (
+            <div className="flex flex-col gap-2 min-w-0">
+              <span className="text-[11.5px] font-medium text-white/70 break-words">
+                Письма{' '}
+                <span className="text-white/40 font-normal">
+                  — {LETTER_OPEN_SYMBOL_COST} симв.; одно письмо за пост, текст увидите только вы
+                </span>
+              </span>
+              <div className="flex flex-wrap gap-2 min-w-0">
+                {sealedLetters.map((l) => {
+                  const on = l.quest_id === selectedLetterId;
+                  return (
+                    <button
+                      key={l.quest_id}
+                      type="button"
+                      aria-pressed={on}
+                      onClick={() => onSelectLetter?.(on ? null : l.quest_id)}
+                      disabled={disabled}
+                      className={`chip-outline rounded-card px-3 py-1.5 min-h-[32px] max-w-full text-left text-[11.5px] font-medium break-words disabled:opacity-40 disabled:cursor-not-allowed ${
+                        on ? 'chip-outline-active' : ''
+                      }`}
+                    >
+                      {on ? '✓ ' : ''}✉ Вскрыть письмо — печать «{l.seal_name}» — {LETTER_OPEN_SYMBOL_COST} симв.
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* One collapsed accordion row per gate type; targets inside. */}
           {types.length > 0 && (
             <div className="flex flex-col gap-1.5 min-w-0">
-              {((questMode && quests.length > 0) || hasSkillSection) && (
+              {((questMode && quests.length > 0) || hasSkillSection || hasLetterSection) && (
                 <span className="text-[11.5px] font-medium text-white/70">
                   Действия{' '}
                   <span className="text-white/40 font-normal">— по желанию, увеличивают минимум символов</span>

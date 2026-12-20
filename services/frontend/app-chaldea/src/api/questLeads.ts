@@ -8,6 +8,9 @@ import type {
   QuestLeadUpdateResponse,
   QuestLeadView,
   QuestLeadsResponse,
+  QuestLetterSummary,
+  QuestLetterView,
+  QuestLettersResponse,
 } from '../types/questLeads';
 
 /**
@@ -52,3 +55,17 @@ export const fetchQuestLeadsUnread = async (characterId: number): Promise<number
 /** Everything in the notebook is read (opening the tab / «Отметить всё прочитанным») */
 export const markQuestLeadsRead = async (characterId: number): Promise<QuestLeadReadResponse> =>
   (await axios.post<QuestLeadReadResponse>(`${LOCATIONS}/quest-leads/read`, { character_id: characterId })).data;
+
+/** FEAT-249 stage 3: the character's letters (seal, sealed / opened) — the «Вскрыть письмо» picker */
+export const fetchQuestLetters = async (characterId: number): Promise<QuestLetterSummary[]> => {
+  const res = await axios.get<QuestLettersResponse>(`${LOCATIONS}/quest-letters`, {
+    params: { character_id: characterId },
+  });
+  return Array.isArray(res.data?.letters) ? res.data.letters : [];
+};
+
+/** One letter; `text` is null while sealed. 404 «Письмо не найдено» */
+export const fetchQuestLetter = async (questId: number, characterId: number): Promise<QuestLetterView> =>
+  (await axios.get<QuestLetterView>(`${LOCATIONS}/quest-leads/${questId}/letter`, {
+    params: { character_id: characterId },
+  })).data;

@@ -61,8 +61,8 @@ import { fetchLocationLastIds, onNpcAiReply } from '../../../api/npcAi';
 import type { QuickMoveResponse } from '../../../types/locationMovements';
 import MovementFeed from './MovementFeed';
 import type { NpcPurposeIn } from '../../../types/npcAi';
-import { fetchNpcMarkers } from '../../../api/questLeads';
-import type { NpcMarker } from '../../../types/questLeads';
+import { fetchNpcMarkers, fetchQuestLetters } from '../../../api/questLeads';
+import type { NpcMarker, QuestLetterSummary } from '../../../types/questLeads';
 import { QUEST_UPDATED_EVENT } from '../../../types/quests';
 
 /** FEAT-198/203: the law outcome of an entry (move_and_post PostResponse; quick_move — QuickMoveResponse). */
@@ -824,6 +824,30 @@ const LocationPage = () => {
     refetchSkillOptions();
   }, [refetchSkillOptions]);
 
+  // FEAT-249 stage 3: sealed letters for «Вскрыть письмо» in the composer.
+  const [sealedLetters, setSealedLetters] = useState<QuestLetterSummary[]>([]);
+  const refetchLetters = useCallback(() => {
+    if (!character?.id) {
+      setSealedLetters([]);
+      return;
+    }
+    fetchQuestLetters(character.id)
+      .then((letters) => setSealedLetters(letters.filter((l) => l.sealed)))
+      .catch((err) => {
+        setSealedLetters([]);
+        toast.error(`Не удалось загрузить письма: ${apiErrorMessage(err, 'ошибка сервера')}`);
+      });
+  }, [character?.id]);
+  useEffect(() => {
+    refetchLetters();
+  }, [refetchLetters]);
+  // a letter may arrive while the page is open («Вам письмо от …» is a quest push)
+  useEffect(() => {
+    const onQuestUpdated = () => refetchLetters();
+    window.addEventListener(QUEST_UPDATED_EVENT, onQuestUpdated);
+    return () => window.removeEventListener(QUEST_UPDATED_EVENT, onQuestUpdated);
+  }, [refetchLetters]);
+
   // --- Post edit (FEAT-159) ---
 
   /**
@@ -960,6 +984,7 @@ const LocationPage = () => {
       questObjectiveIds: number[] = [],
       skillUses: PostSkillUse[] = [],
       npcPurposes: NpcPurposeIn[] = [],
+      openLetterQuestId: number | null = null,
     ) => {
       try {
         const { data } = await axios.post<LawArrivalResponse>(
@@ -973,6 +998,8 @@ const LocationPage = () => {
             skill_uses: skillUses,
             // FEAT-246: «Цель обращения» per addressed NPC
             npc_purposes: npcPurposes,
+            // FEAT-249 stage 3: «Вскрыть письмо»
+            ...(openLetterQuestId !== null ? { open_letter_quest_id: openLetterQuestId } : {}),
           },
         );
         // FEAT-198: the guards met the character on arrival — the refreshed
@@ -999,6 +1026,7 @@ const LocationPage = () => {
         refetchGates();
         refetchQuestOptions();
         refetchSkillOptions();
+        if (openLetterQuestId !== null) refetchLetters();
         void loadNpcMarkers(); // FEAT-249: the post may have made a giver «known» here
       } catch (err) {
         const message =
@@ -1011,11 +1039,12 @@ const LocationPage = () => {
         if (questObjectiveIds.length > 0) refetchQuestOptions();
         // FEAT-238: mana / cooldown / targets may have changed — refresh the skill chips.
         if (skillUses.length > 0) refetchSkillOptions();
+        if (openLetterQuestId !== null) refetchLetters();
         // Rethrow so PostCreateForm can tell failure from success and keep the text.
         throw err;
       }
     },
-    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions, refetchSkillOptions, loadNpcMarkers, refreshMovementsAfterOwnMove]
+    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions, refetchSkillOptions, refetchLetters, loadNpcMarkers, refreshMovementsAfterOwnMove]
   );
 
   // --- NPC post submit (admin only) ---
@@ -1624,6 +1653,7 @@ const LocationPage = () => {
                   currentEnergy={skillOptions?.current_energy ?? null}
                   skillOptionsError={skillOptionsError}
                   onRetrySkillOptions={refetchSkillOptions}
+                  sealedLetters={sealedLetters}
                   onAwaitNpcReplies={handleAwaitNpcReplies}
                   disabled={
                     (actionsLocked && !jailPostingAllowed) ||

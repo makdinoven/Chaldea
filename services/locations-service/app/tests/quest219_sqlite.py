@@ -87,7 +87,9 @@ _MODELS = (models.Quest, models.QuestSourcePool, models.QuestObjective, models.C
            # FEAT-224: GM assignments (offers + audit)
            models.QuestAssignment,
            # FEAT-249: quest leads + the notebook's read mark
-           models.QuestLead, models.QuestLeadRead)
+           models.QuestLead, models.QuestLeadRead,
+           # FEAT-249 stage 3: after-quest hints, letters
+           models.QuestAfterLead, models.QuestLetterSent)
 
 
 @pytest.fixture()

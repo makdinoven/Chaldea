@@ -80,7 +80,7 @@ DDL = (
     "objective_id INTEGER, current_count INTEGER NOT NULL DEFAULT 0, is_completed INTEGER NOT NULL DEFAULT 0)",
 )
 MODELS = (models.Location, models.LocationNeighbor, models.Post, models.ActionGate, models.PostQuestObjective,
-          models.CharacterPostCounter, models.PostSkillUse, models.PostNpcPurpose, models.NpcAiReply,
+          models.CharacterPostCounter, models.PostSkillUse, models.QuestLetterSent, models.PostNpcPurpose, models.NpcAiReply,
           models.NpcAiMemory, models.NpcAiSettings, models.NpcAiSpend)
 
 # (id, name, user_id, location, is_npc, role, sex, age, ai, romance, status)

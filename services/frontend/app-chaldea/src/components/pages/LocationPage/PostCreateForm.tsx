@@ -36,6 +36,7 @@ import {
 // Re-exported here because they were part of this module's public surface.
 export type { GateOption, GateOptions, PostGate } from './gateConstants';
 import type { GateOptions, PostGate } from './gateConstants';
+import { LETTER_OPEN_SYMBOL_COST, type QuestLetterSummary } from '../../../types/questLeads';
 
 interface PostCreateFormProps {
   onSubmit: (
@@ -44,6 +45,7 @@ interface PostCreateFormProps {
     questObjectiveIds?: number[],
     skillUses?: PostSkillUse[],
     npcPurposes?: NpcPurposeIn[],
+    openLetterQuestId?: number | null,
   ) => Promise<void>;
   /**
    * FEAT-246: called after a successful post with the addressed NPCs that answer
@@ -72,6 +74,8 @@ interface PostCreateFormProps {
   currentEnergy?: number | null;
   skillOptionsError?: string | null;
   onRetrySkillOptions?: () => void;
+  /** FEAT-249 stage 3: the character's sealed letters («Вскрыть письмо», one per post). */
+  sealedLetters?: QuestLetterSummary[];
 }
 
 /** «Черновик сохранён · 14:30» — time only, the draft is always recent. */
@@ -99,6 +103,7 @@ const PostCreateForm = ({
   skillOptionsError = null,
   onRetrySkillOptions,
   onAwaitNpcReplies,
+  sealedLetters = [],
 }: PostCreateFormProps) => {
   const [content, setContent] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -112,6 +117,8 @@ const PostCreateForm = ({
   const [selectedQuestIds, setSelectedQuestIds] = useState<number[]>([]);
   // FEAT-238: skills used in this post (each once), with an optional peaceful target.
   const [selectedSkills, setSelectedSkills] = useState<PostSkillUse[]>([]);
+  // FEAT-249 stage 3: the sealed letter this post opens (one per post).
+  const [selectedLetterId, setSelectedLetterId] = useState<number | null>(null);
   // FEAT-246: purpose of each addressed NPC («Цель обращения») and what each NPC offers.
   const [npcPurposes, setNpcPurposes] = useState<Record<number, string>>({});
   const [npcPurposeStates, setNpcPurposeStates] = useState<Record<number, NpcPurposeState>>({});
@@ -213,10 +220,16 @@ const PostCreateForm = ({
   const selectedQuests = questOptions.filter((o) => selectedQuestIds.includes(o.objective_id));
   // Only skills still offered count — a refetch may have dropped one.
   const activeSkills = selectedSkills.filter((u) => skillOptions.some((o) => o.skill_id === u.skill_id));
+  // Only a letter still sealed counts — a refetch may have dropped it.
+  const activeLetterId = sealedLetters.some((l) => l.quest_id === selectedLetterId) ? selectedLetterId : null;
   // FEAT-244: a gate a selected chip requires is inside that chip's minimum (not added on top).
   const requiredSymbols = requiredSymbolsForPost(
     activeGates,
-    [...selectedQuests.map((o) => o.min_chars), ...activeSkills.map(() => SKILL_GATE_COST)],
+    [
+      ...selectedQuests.map((o) => o.min_chars),
+      ...activeSkills.map(() => SKILL_GATE_COST),
+      ...(activeLetterId !== null ? [LETTER_OPEN_SYMBOL_COST] : []),
+    ],
     selectedQuests,
   );
   const skillSumHint = skillSumBlocker(activeSkills, skillOptions, currentMana, currentEnergy);
@@ -437,6 +450,7 @@ const PostCreateForm = ({
         selectedQuests.map((o) => o.objective_id),
         activeSkills,
         buildNpcPurposes(),
+        activeLetterId,
       );
       if (awaitIds.length > 0) onAwaitNpcReplies?.(awaitIds);
       // Reset only after a genuine success — see the catch below.
@@ -449,6 +463,7 @@ const PostCreateForm = ({
       setSelectedGates({});
       setSelectedQuestIds([]);
       setSelectedSkills([]);
+      setSelectedLetterId(null);
       setNpcPurposes({});
       setActiveTab('post');
     } catch {
@@ -500,6 +515,7 @@ const PostCreateForm = ({
     setSelectedGates({});
     setSelectedQuestIds([]);
     setSelectedSkills([]);
+    setSelectedLetterId(null);
     setNpcPurposes({});
     setActiveTab('post');
     spellCheck.reset();
@@ -754,6 +770,9 @@ const PostCreateForm = ({
                 skillOptionsError={skillOptionsError}
                 onRetrySkillOptions={onRetrySkillOptions}
                 skillSumHint={skillSumHint}
+                sealedLetters={sealedLetters}
+                selectedLetterId={activeLetterId}
+                onSelectLetter={setSelectedLetterId}
                 npcPurposeStates={characterId !== null ? npcPurposeStates : undefined}
                 npcPurposes={npcPurposes}
                 onSetNpcPurpose={setNpcPurpose}

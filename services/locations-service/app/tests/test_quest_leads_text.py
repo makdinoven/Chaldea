@@ -149,6 +149,7 @@ _COMBOS = [
 ]
 # gendered first-person past-tense verbs used by the pools (male form -> female form)
 _GENDERED = {
+    "прочитал": "прочитала", "вскрыл": "вскрыла",  # stage 3 letter change notes
     "Заглянул": "Заглянула", "приметил": "приметила", "разговорился": "разговорилась", "стоял": "стояла",
     "заметил": "заметила", "Запомнил": "Запомнила", "услышал": "услышала", "Приметил": "Приметила",
     "Задержался": "Задержалась", "нашёл": "нашла", "Заметил": "Заметила", "Прочёл": "Прочла",
@@ -159,6 +160,8 @@ _GENDERED = {
     "прозевал": "прозевала",
     # source 7 / change notes
     "видел": "видела", "Спросил": "Спросила", "Услышал": "Услышала", "увидел": "увидела", "дорос": "доросла", "узнал": "узнала",
+    # stage 3: letters / after-quest hints
+    "Распечатал": "Распечатала", "Закончил": "Закончила", "Сдал": "Сдала", "получил": "получила",
 }
 
 
@@ -383,7 +386,7 @@ class TestHintText:
 
 class TestChangeNotes:
 
-    @pytest.mark.parametrize("kind", ["knows", "where", "ready", "missed"])
+    @pytest.mark.parametrize("kind", ["knows", "where", "ready", "missed", lt.CHANGE_NOTE_LETTER])
     def test_every_change_kind_has_gendered_variants(self, kind):
         pool = lt.CHANGE_NOTES[kind]
         assert len(pool) >= 3

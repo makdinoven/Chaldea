@@ -71,6 +71,8 @@ export interface Post {
   quest_marks?: QuestMark[];
   /** FEAT-238: skills used in this post (snapshot at publication; read-only). */
   skill_marks?: SkillMark[];
+  /** FEAT-249 stage 3: «вскрыла письмо с печатью «…»» — the letters this post opened (never their text). */
+  letter_marks?: LetterMark[];
   /** FEAT-246: purpose of each addressed NPC («Торговля», «Запрос на задания»…), on the source post. */
   npc_purposes?: NpcPurposeMark[];
   /** FEAT-246: set on an NPC post written by the AI in reply to a player's post. */
@@ -309,6 +311,12 @@ export interface PostSkillOptionsResponse {
 export interface PostSkillUse {
   skill_id: number;
   target_character_id: number | null;
+}
+
+/** FEAT-249 stage 3: a letter opened in a post. */
+export interface LetterMark {
+  seal_name: string;
+  text: string;
 }
 
 /** FEAT-238: a skill used in a post (`PostResponse.skill_marks`). */

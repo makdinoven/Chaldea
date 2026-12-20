@@ -15,6 +15,7 @@ import {
   EyeOff,
   FileQuestion,
   Mail,
+  MailOpen,
   NotebookPen,
   Pin,
   PinOff,
@@ -25,6 +26,7 @@ import {
 import { apiErrorMessage } from '../../../api/errors';
 import { fetchQuestLeads, markQuestLeadsRead, updateQuestLead } from '../../../api/questLeads';
 import PanelShell, { PANEL_DESKTOP_HEIGHT_CLASS } from '../PanelShell';
+import QuestLetterModal from './QuestLetterModal';
 import FilterChips, { type FilterChipItem } from '../shared/FilterChips';
 import EmptyState from '../shared/EmptyState';
 import ErrorState from '../shared/ErrorState';
@@ -111,10 +113,13 @@ interface EntryRowProps {
   placeName?: string | null;
   busy: boolean;
   onChange: (entry: QuestLeadEntry, change: { pinned?: boolean; hidden?: boolean }) => void;
+  /** FEAT-249 stage 3: open the letter (sealed = how to open it; opened = its text) */
+  onOpenLetter: (entry: QuestLeadEntry) => void;
 }
 
-const EntryRow = ({ entry, highlight, placeName, busy, onChange }: EntryRowProps) => {
+const EntryRow = ({ entry, highlight, placeName, busy, onChange, onOpenLetter }: EntryRowProps) => {
   const source = sourceIcon(entry);
+  const letter = entry.letter ?? null;
   const taken = entry.status === 'taken';
   const missed = entry.status === 'missed';
   return (
@@ -141,20 +146,35 @@ const EntryRow = ({ entry, highlight, placeName, busy, onChange }: EntryRowProps
           >
             {entry.text}
           </p>
+          {entry.gist && <p className="font-lore italic text-ink-muted text-sm mt-0.5 break-words">{entry.gist}</p>}
           {highlight?.note && <p className="font-lore italic text-ink-muted text-sm mt-0.5">— {highlight.note}</p>}
           <div className="flex flex-wrap gap-1.5 mt-1 empty:hidden">
-            {entry.status === 'early' && <span className="lore-badge lore-badge-warn">рано</span>}
+            {letter?.sealed && <span className="lore-badge">запечатано</span>}
+            {entry.status === 'early' && !letter?.sealed && <span className="lore-badge lore-badge-warn">рано</span>}
             {taken && entry.status_note && <span className="lore-badge lore-badge-ok">{entry.status_note}</span>}
             {missed && entry.status_note && (
               <span className="lore-badge lore-badge-danger">{entry.status_note}</span>
             )}
             {entry.source === 'hint' && entry.hint === 'unknown' && <span className="lore-badge">не знаю где</span>}
-            {entry.knowledge === 'heard' && entry.source !== 'hint' && <span className="lore-badge">слух</span>}
+            {entry.knowledge === 'heard' && entry.source !== 'hint' && !letter && (
+              <span className="lore-badge">слух</span>
+            )}
             {entry.pinned && <span className="lore-badge">закреплено</span>}
           </div>
         </div>
       </div>
       <div className="flex gap-1 shrink-0 ml-auto">
+        {letter && (
+          <button
+            type="button"
+            className={ACTION_BUTTON}
+            onClick={() => onOpenLetter(entry)}
+            aria-label={letter.sealed ? `Запечатанное письмо от ${letter.seal_name}` : `Прочесть письмо от ${letter.seal_name}`}
+            title={letter.sealed ? 'Запечатанное письмо' : 'Прочесть письмо'}
+          >
+            {letter.sealed ? <Mail size={17} strokeWidth={1.8} /> : <MailOpen size={17} strokeWidth={1.8} />}
+          </button>
+        )}
         <button
           type="button"
           className={ACTION_BUTTON}
@@ -195,6 +215,7 @@ const QuestLeadsPanel = ({ characterId, onUnreadChange }: QuestLeadsPanelProps) 
   const [onlyNew, setOnlyNew] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [marking, setMarking] = useState(false);
+  const [letterOf, setLetterOf] = useState<QuestLeadEntry | null>(null);
   const markErrorShown = useRef(false);
   const markTimer = useRef<number | null>(null);
 
@@ -354,6 +375,7 @@ const QuestLeadsPanel = ({ characterId, onUnreadChange }: QuestLeadsPanelProps) 
           highlight={highlights.get(entry.quest_id)}
           busy={busyId === entry.quest_id}
           onChange={(e, c) => void handleChange(e, c)}
+          onOpenLetter={setLetterOf}
         />
       ))}
     </ul>
@@ -398,6 +420,7 @@ const QuestLeadsPanel = ({ characterId, onUnreadChange }: QuestLeadsPanelProps) 
                   placeName={place}
                   busy={busyId === entry.quest_id}
                   onChange={(e, c) => void handleChange(e, c)}
+                  onOpenLetter={setLetterOf}
                 />
               ))}
             </ul>
@@ -490,6 +513,12 @@ const QuestLeadsPanel = ({ characterId, onUnreadChange }: QuestLeadsPanelProps) 
         </div>
       </PanelToolbar>
       <PanelScrollArea>{renderBody()}</PanelScrollArea>
+      <QuestLetterModal
+        characterId={characterId}
+        questId={letterOf?.quest_id ?? null}
+        sealName={letterOf?.letter?.seal_name}
+        onClose={() => setLetterOf(null)}
+      />
     </PanelShell>
   );
 };

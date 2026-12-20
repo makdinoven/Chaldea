@@ -36,6 +36,7 @@ import quest_riddles
 import quest_escort  # FEAT-253
 import quest_world
 import quest_leads  # FEAT-249
+import quest_letters  # FEAT-249 stage 3
 import movement_feed  # FEAT-250
 import movement_notify  # FEAT-250
 import quest_pools  # FEAT-230
@@ -616,6 +617,7 @@ async def countries_lookup(session: AsyncSession = Depends(get_db)):
 @router.get("/quest-leads", response_model=schemas.QuestLeadsResponse)
 async def get_quest_leads(
     character_id: int,
+    background_tasks: BackgroundTasks,
     view: Literal["active", "archive", "hidden"] = "active",
     session: AsyncSession = Depends(get_db),
     current_user: UserRead = Depends(get_current_user_via_http),
@@ -623,6 +625,10 @@ async def get_quest_leads(
     """FEAT-249 §3.7: the character's notebook — region -> location -> entries with the derived status
     (ready / early / taken / missed) and the first-person text. Never the quest title. Owner only."""
     await verify_character_ownership(session, character_id, current_user.id)
+    # FEAT-249 stage 3: the lazy letter check (reach_level, current region, completed quests); errors swallowed
+    letters = await quest_letters.on_journal_open(session, character_id)
+    if letters:
+        background_tasks.add_task(quest_notify.publish_messages, letters)
     return await quest_leads.journal(session, character_id, view)
 
 
@@ -660,6 +666,43 @@ async def mark_quest_leads_read(
     """FEAT-249: everything in the notebook is read (opening the tab / «Отметить всё прочитанным»). Owner only."""
     await verify_character_ownership(session, body.character_id, current_user.id)
     return await quest_leads.mark_read(session, body.character_id)
+
+
+@router.get("/quest-letters", response_model=schemas.QuestLettersResponse)
+async def get_quest_letters(
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-249 stage 3: the character's letters (the seal, sealed / opened) — the «Вскрыть письмо» picker of the
+    post composer. Never the text. Owner only."""
+    await verify_character_ownership(session, character_id, current_user.id)
+    return {"character_id": character_id, "letters": await quest_letters.letters_of(session, character_id)}
+
+
+@router.get("/quest-leads/{quest_id}/letter", response_model=schemas.QuestLetterView)
+async def get_quest_letter(
+    quest_id: int,
+    character_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-249 stage 3: one letter of the character. While sealed `text` is null (a letter is opened only by a
+    post with «Вскрыть письмо»). 404 «Письмо не найдено» for a letter the character has not got. Owner only."""
+    await verify_character_ownership(session, character_id, current_user.id)
+    return await quest_letters.letter_view(session, character_id, quest_id)
+
+
+@router.put("/admin/quests/lead-content", response_model=schemas.QuestLeadContentBulkResponse)
+async def bulk_quest_lead_content(
+    body: schemas.QuestLeadContentBulk,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(get_admin_user),
+):
+    """FEAT-249 stage 3: «намёк» / «письмо-зазывалка» + trigger / «после сдачи даёт зацепки» of up to 200 quests in
+    one transaction (content runs). Per item: absent = unchanged, null / '' clears (as in the quest PUT). All or
+    nothing: the first invalid item answers 404 / 422 «Задание #N: …». Staff only (as the quest editor)."""
+    return await quest_letters.bulk_apply(session, [i.dict(exclude_unset=True) for i in body.items])
 
 
 @router.get("/admin/quest-leads/{character_id}", response_model=schemas.AdminQuestLeadsResponse)
@@ -1312,7 +1355,7 @@ async def update_location_neighbors(
 # POSTS
 # --------------------------------------------------------------------
 def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int = 0, skill_count: int = 0,
-                          quest_chips: Optional[list] = None) -> None:
+                          quest_chips: Optional[list] = None, letter_open: bool = False) -> None:
     """FEAT-145 v2: every gate needs at least one target, and the post must be
     long enough for the summed per-target cost (floored at the 300 minimum).
 
@@ -1325,7 +1368,8 @@ def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int
     that chip's minimum (`crud.quest_gate_overlap`)."""
     crud.validate_gate_shape(gate_list)
     required = crud.required_symbols_for_post(
-        gate_list, quest_min_chars + post_skills.SKILL_GATE_SYMBOL_COST * max(0, int(skill_count or 0)),
+        gate_list, quest_min_chars + post_skills.SKILL_GATE_SYMBOL_COST * max(0, int(skill_count or 0))
+        + (quest_letters.LETTER_OPEN_SYMBOL_COST if letter_open else 0),  # FEAT-249 stage 3 «Вскрыть письмо»
         quest_chips)
     if char_count < required:
         if quest_min_chars:
@@ -1373,11 +1417,14 @@ def _check_skill_uses_shape(skill_uses) -> None:
         raise HTTPException(status_code=400, detail=post_skills.MSG_DUPLICATE)
 
 
-async def _create_written_post(session: AsyncSession, post_in, plan) -> "models.Post":
+async def _create_written_post(session: AsyncSession, post_in, plan, before_commit=None) -> "models.Post":
     """FEAT-238 §3.4 step 5: post + post counter + skill uses in ONE commit. If that commit fails after a cast,
-    the spent mana / energy are refunded (heals on targets are not reverted — logged) and 500 is raised."""
+    the spent mana / energy are refunded (heals on targets are not reverted — logged) and 500 is raised.
+    FEAT-249 stage 3: `before_commit` (the «Вскрыть письмо» opener) runs inside that commit; its HTTP error (a
+    letter opened concurrently) is answered as is, after the refund."""
     try:
-        return await crud.create_post(session, post_in, count_as_written=True, skill_plan=plan)
+        return await crud.create_post(session, post_in, count_as_written=True, skill_plan=plan,
+                                      before_commit=before_commit)
     except Exception as exc:
         try:
             await session.rollback()
@@ -1387,10 +1434,25 @@ async def _create_written_post(session: AsyncSession, post_in, plan) -> "models.
             raise
         logger.error("post commit failed after a skill cast of %s: %s", plan.character_id, type(exc).__name__)
         await post_skills.refund(plan.character_id, plan.cost_mana, plan.cost_energy)
+        if isinstance(exc, HTTPException):
+            raise
         if plan.restores:
             logger.error("skill restores of %s were applied but the post was not created: %s",
                          plan.character_id, plan.restores)
         raise HTTPException(status_code=500, detail=post_skills.MSG_POST_FAILED)
+
+
+async def _with_letter_marks(session: AsyncSession, response, letter_quest_id: Optional[int]):
+    """FEAT-249 stage 3: `letter_marks` of a just-created post that opened a letter."""
+    if letter_quest_id is None:
+        return response
+    post_id = response["id"] if isinstance(response, dict) else response.id
+    marks = (await quest_letters.letter_marks_for_posts(session, [post_id])).get(int(post_id), [])
+    if not marks:
+        return response
+    data = response if isinstance(response, dict) else schemas.PostResponse.from_orm(response).dict()
+    data["letter_marks"] = marks
+    return data
 
 
 def _with_skill_marks(response, plan):
@@ -1610,8 +1672,11 @@ async def create_new_post(
     _check_skill_uses_shape(skill_uses)  # FEAT-238
     npc_purposes = getattr(post_data, "npc_purposes", None) or []
     _check_npc_purposes(npc_purposes, gate_list)  # FEAT-246
+    # FEAT-249 stage 3: «Вскрыть письмо» — the character's own sealed letter (checked before anything is spent)
+    letter_quest_id = await quest_letters.check_sealed(
+        session, post_data.character_id, getattr(post_data, "open_letter_quest_id", None))
     _validate_intent_post(char_count, gate_list, _quest_min_chars(quest_selected), len(skill_uses),
-                          quest_selected)
+                          quest_selected, letter_open=letter_quest_id is not None)
     # FEAT-211 3.12: caravan targets must stand in this location right now.
     await crud.validate_caravan_targets(session, gate_list, post_data.location_id)
     # FEAT-237 3.3.1: player / NPC interaction targets must stand on this location.
@@ -1622,7 +1687,8 @@ async def create_new_post(
         session, post_data.character_id, post_data.location_id, skill_uses)
     await post_skills.execute_plan(session, skill_plan)
 
-    result = await _create_written_post(session, post_data, skill_plan)
+    result = await _create_written_post(session, post_data, skill_plan,
+                                        quest_letters.opener(post_data.character_id, letter_quest_id))
 
     # Grant the action gates this intent post unlocks (FEAT-145).
     if gate_list:
@@ -1687,8 +1753,8 @@ async def create_new_post(
     # FEAT-249 source 1: inline (the frontend refetches the markers right after this response), capped, own session
     await _record_seen_lead(post_data.character_id, post_data.location_id)
 
-    return _with_npc_purposes(
-        _with_skill_marks(_with_quest_marks(result, quest_selected, quest_recorded), skill_plan), npc_purposes)
+    return _with_npc_purposes(await _with_letter_marks(session, _with_skill_marks(
+        _with_quest_marks(result, quest_selected, quest_recorded), skill_plan), letter_quest_id), npc_purposes)
 
 @router.get("/posts/latest", response_model=List[schemas.LatestPostResponse])
 async def get_latest_posts(
@@ -2118,8 +2184,11 @@ async def move_and_post(
     _check_skill_uses_shape(mp_skill_uses)  # FEAT-238
     mp_npc_purposes = getattr(movement, "npc_purposes", None) or []
     _check_npc_purposes(mp_npc_purposes, mp_gates)  # FEAT-246
+    # FEAT-249 stage 3: «Вскрыть письмо» (checked before anything is spent)
+    mp_letter_quest_id = await quest_letters.check_sealed(
+        session, movement.character_id, getattr(movement, "open_letter_quest_id", None))
     _validate_intent_post(plain_char_count, mp_gates, _quest_min_chars(mp_quests), len(mp_skill_uses),
-                          mp_quests)
+                          mp_quests, letter_open=mp_letter_quest_id is not None)
     # FEAT-211 3.12: a caravan target must stand in the destination location.
     await crud.validate_caravan_targets(session, mp_gates, destination_location_id)
     # FEAT-237 3.3.1: player / NPC interaction targets must stand in the destination location.
@@ -2138,7 +2207,8 @@ async def move_and_post(
         "post_type": "gated" if mp_gates else "regular",
     }
     post_in = schemas.PostCreate(**payload)
-    new_post = await _create_written_post(session, post_in, mp_skill_plan)
+    new_post = await _create_written_post(session, post_in, mp_skill_plan,
+                                          quest_letters.opener(movement.character_id, mp_letter_quest_id))
 
     # 5.1. Пост отправлен — живой черновик локации уходит в архив «дописанным»
     # (FEAT-156). `create_post` уже закоммитил строку, поэтому бухгалтерия
@@ -2306,9 +2376,9 @@ async def move_and_post(
     # FEAT-249 source 1: the location page writes every post through this route — same inline, capped hook
     await _record_seen_lead(movement.character_id, destination_location_id)
 
-    return _with_npc_purposes(_with_skill_marks(
+    return _with_npc_purposes(await _with_letter_marks(session, _with_skill_marks(
         _with_quest_marks(_post_response(new_post, law_arrival), mp_quests, mp_quests_recorded), mp_skill_plan),
-        mp_npc_purposes)
+        mp_letter_quest_id), mp_npc_purposes)
 
 
 @router.post("/{destination_location_id}/quick_move", response_model=schemas.QuickMoveResponse)

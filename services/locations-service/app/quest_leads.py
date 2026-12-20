@@ -111,6 +111,9 @@ CHAIN_REQUIREMENT_KINDS = (quest_requirements.REQ_QUEST_COMPLETED, quest_require
                            quest_requirements.REQ_QUEST_STAGE, quest_requirements.REQ_QUEST_ENDING)
 
 OTHER_REGION_NAME = "Прочие места"
+SEALED_REGION_NAME = "Письма"                 # stage 3: the group of sealed letters
+SEALED_LOCATION_NAME = "Запечатанные"
+SEALED_GROUP_KEY = "sealed"
 MSG_LEAD_NOT_FOUND = "Зацепка не найдена"
 MSG_NOTHING_TO_CHANGE = "Нечего менять"
 
@@ -805,7 +808,7 @@ SQL_LEADS = """
            l.created_at, l.updated_at,
            q.is_active, q.world_closed_at, q.source_type, q.npc_id, q.board_id, q.title,
            q.faction_id, q.min_faction_rank_id, q.place_location_id,
-           l.source_npc_id, l.source_quest_id, l.changed_at, l.change_kind
+           l.source_npc_id, l.source_quest_id, l.changed_at, l.change_kind, q.lead_hint
     FROM quest_leads l JOIN quests q ON q.id = l.quest_id
     WHERE l.character_id = :c
     ORDER BY l.updated_at DESC, l.quest_id DESC
@@ -835,6 +838,7 @@ class _Lead(NamedTuple):
     source_quest_id: Optional[int]
     changed_at: Optional[datetime]
     change_kind: Optional[str]
+    lead_hint: Optional[str] = None   # stage 3 «намёк»
 
 
 def _lead(row) -> _Lead:
@@ -845,7 +849,7 @@ def _lead(row) -> _Lead:
         int(row[12]) if row[12] is not None else None, int(row[13]) if row[13] is not None else None, row[14],
         row[15], row[16], int(row[17]) if row[17] is not None else None,
         int(row[18]) if row[18] is not None else None, int(row[19]) if row[19] is not None else None,
-        crud._as_datetime(row[20]), row[21])
+        crud._as_datetime(row[20]), row[21], row[22] if len(row) > 22 else None)
 
 
 async def _characters(session: AsyncSession, ids: Iterable) -> Dict[int, dict]:
@@ -969,6 +973,8 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
 
     me = (await session.execute(text("SELECT sex FROM characters WHERE id = :c"), {"c": int(character_id)})).first()
     my_sex = me[0] if me else None
+    # stage 3: the letters of the selected entries ({quest_id: (seal, sealed)})
+    letters = await _letters(session, character_id, [l.quest_id for l, _s, _v in selected])
     # source 7: variant A (the FEAT-245 «Где взять» is visible — the SAME read the requirement line uses) or B
     hint_ids = [l.quest_id for l, _s, _v in selected if l.source == SOURCE_HINT]
     where_known: Set[int] = set()
@@ -1042,6 +1048,12 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
                                  character_id=character_id, quest_id=l.quest_id, lock_kind=lock,
                                  teller_name=teller["name"] if teller else None,
                                  teller_location=teller_place["name"] if teller_place else None)
+        letter = letters.get(l.quest_id)
+        # stage 3: a sealed letter tells only its seal — no text, no place, no «рано», no hint (owner 2026-12-20)
+        sealed = bool(letter and letter[1] and l.source == SOURCE_LETTER)
+        if sealed:
+            text_ = lt.sealed_letter_text(letter[0])
+            npc_id, npc, location_id, place = None, None, None, None
         unread = _is_unread(l.changed_at, seen_at) and view != VIEW_HIDDEN
         entry = {
             "quest_id": l.quest_id, "kind": l.kind, "npc_id": npc_id,
@@ -1052,16 +1064,35 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
             "pinned": l.pinned, "hidden": l.hidden_at is not None,
             "created_at": l.created_at, "updated_at": l.updated_at,
             "unread": unread, "change_kind": l.change_kind if unread else None,
-            "change_note": lt.change_note(l.change_kind, my_sex, character_id=character_id, quest_id=l.quest_id)
+            # stage 3: an opened letter is «read», not «seen with my own eyes»
+            "change_note": lt.change_note(
+                lt.CHANGE_NOTE_LETTER if (letter and not letter[1] and l.source == SOURCE_LETTER
+                                          and l.change_kind == CHANGE_KNOWS) else l.change_kind,
+                my_sex, character_id=character_id, quest_id=l.quest_id)
             if unread else None,
-            "_location_id": location_id, "_place": place,
+            "gist": (rumour_gist(l.title, None, l.lead_hint) or None) if l.lead_hint and not sealed else None,
+            "letter": {"sealed": bool(letter[1]), "seal_name": letter[0]} if letter else None,
+            "_location_id": location_id, "_place": place, "_sealed": sealed,
         }
+        if sealed:
+            entry["status_note"] = None
         if with_titles:
             entry["quest_title"] = l.title
         out[view].append(entry)
     for v in views:
         out[v] = _group(out[v])
     return out
+
+
+async def _letters(session: AsyncSession, character_id: int, quest_ids: Iterable[int]) -> Dict[int, tuple]:
+    """Stage 3: {quest_id: (seal_name, sealed)} of the letters the character got for these quests."""
+    ids = sorted({int(q) for q in quest_ids})
+    if not ids:
+        return {}
+    placeholders, params = crud._in_params("lq", ids)
+    return {int(r[0]): (r[1] or lt.FALLBACK_SEAL, r[2] is None) for r in (await session.execute(
+        text(f"SELECT quest_id, seal_name, opened_at FROM quest_letters_sent WHERE character_id = :c "
+             f"AND quest_id IN ({placeholders})"), {**params, "c": int(character_id)})).fetchall()}
 
 
 def _group(entries: List[dict]) -> List[dict]:
@@ -1072,10 +1103,16 @@ def _group(entries: List[dict]) -> List[dict]:
     for e in entries:
         place = e.pop("_place") or {}
         location_id = e.pop("_location_id")
+        sealed = e.pop("_sealed", False)
         region_id = place.get("region_id")
-        region = regions.setdefault(region_id, {
-            "region_id": region_id, "region_name": place.get("region_name") if region_id is not None
-            else OTHER_REGION_NAME, "locations": {}, "_newest": epoch, "unread": 0})
+        if sealed:  # stage 3: sealed letters are kept apart — where they lead is unknown until opened
+            region = regions.setdefault(SEALED_GROUP_KEY, {
+                "region_id": None, "region_name": SEALED_REGION_NAME, "locations": {}, "_newest": epoch, "unread": 0})
+            place = {"name": SEALED_LOCATION_NAME}
+        else:
+            region = regions.setdefault(region_id, {
+                "region_id": region_id, "region_name": place.get("region_name") if region_id is not None
+                else OTHER_REGION_NAME, "locations": {}, "_newest": epoch, "unread": 0})
         if region_id is not None and not region["region_name"]:
             region["region_name"] = OTHER_REGION_NAME
         loc = region["locations"].setdefault(location_id, {

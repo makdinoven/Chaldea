@@ -450,6 +450,12 @@ class SkillMark(BaseModel):
     applied: List[SkillMarkApplied] = []
 
 
+class LetterMark(BaseModel):
+    """FEAT-249 stage 3: «вскрыла письмо с печатью «…»» under the post that opened a letter (never its text)."""
+    seal_name: str
+    text: str
+
+
 class PostSkillPeacefulAmount(BaseModel):
     resource: str
     amount: int
@@ -567,6 +573,8 @@ class PostCreate(BaseModel):
     skill_uses: conlist(PostSkillUseIn, max_items=POST_SKILLS_MAX) = []
     # FEAT-246: «цель обращения» per NPC target of the `npc_dialogue` gate (ignored by the edit path)
     npc_purposes: conlist(NpcPurposeIn, max_items=NPC_PURPOSES_MAX) = []
+    # FEAT-249 stage 3: «Вскрыть письмо» — the character's own sealed letter (by its quest id) this post opens
+    open_letter_quest_id: Optional[conint(gt=0)] = None
 
 
 class QuestMark(BaseModel):
@@ -620,11 +628,13 @@ class PostResponse(BaseModel):
     quest_marks: List[QuestMark] = []
     # FEAT-238: skills used in this post
     skill_marks: List[SkillMark] = []
+    # FEAT-249 stage 3: the letter this post opened (the plate)
+    letter_marks: List[LetterMark] = []
     # FEAT-246: purposes chosen for addressed NPCs / the AI-reply mark of an NPC reply post
     npc_purposes: List[NpcPurposeMark] = []
     ai_reply: Optional[AiReplyMark] = None
 
-    @validator("quest_marks", "skill_marks", "npc_purposes", pre=True)
+    @validator("quest_marks", "skill_marks", "letter_marks", "npc_purposes", pre=True)
     def _quest_marks_list(cls, value):
         # an ORM `Post` has no such attribute — whatever orm_mode reads that is not a list means «none»
         return value if isinstance(value, list) else []
@@ -974,6 +984,8 @@ class ClientPost(BaseModel):
     quest_marks: List[QuestMark] = []
     # FEAT-238: skills used in this post ([SkillMark])
     skill_marks: List[SkillMark] = []
+    # FEAT-249 stage 3: the letter this post opened ([LetterMark])
+    letter_marks: List[LetterMark] = []
     # FEAT-246: purposes chosen for addressed NPCs ([NpcPurposeMark]) / AI-reply mark (NPC reply posts only)
     npc_purposes: List[NpcPurposeMark] = []
     ai_reply: Optional[AiReplyMark] = None
@@ -1079,6 +1091,8 @@ class MovementPostRequest(BaseModel):
     skill_uses: conlist(PostSkillUseIn, max_items=POST_SKILLS_MAX) = []
     # FEAT-246: same as PostCreate (NPC targets of the `npc_dialogue` gate on the DESTINATION location)
     npc_purposes: conlist(NpcPurposeIn, max_items=NPC_PURPOSES_MAX) = []
+    # FEAT-249 stage 3: same as PostCreate
+    open_letter_quest_id: Optional[conint(gt=0)] = None
 
 class QuickMoveRequest(BaseModel):
     character_id: int
@@ -2714,6 +2728,45 @@ def validate_reward_options(value):
     return value
 
 
+# FEAT-249 stage 3: «намёк», «письмо-зазывалка» (+ when it goes out), «после сдачи даёт зацепки»
+LEAD_HINT_MAX = 300
+LEAD_LETTER_MAX = 4000
+AFTER_LEADS_MAX = 10
+LEAD_TRIGGER_ENTER_REGION = "enter_region"
+LEAD_TRIGGER_REACH_LEVEL = "reach_level"
+LEAD_TRIGGER_COMPLETE_QUEST = "complete_quest"
+LEAD_TRIGGER_FIELD = {LEAD_TRIGGER_ENTER_REGION: "region_id", LEAD_TRIGGER_REACH_LEVEL: "level",
+                      LEAD_TRIGGER_COMPLETE_QUEST: "quest_id"}
+_LEAD_TRIGGER_MISSING = {LEAD_TRIGGER_ENTER_REGION: "Выберите край, при входе в который придёт письмо",
+                         LEAD_TRIGGER_REACH_LEVEL: "Укажите уровень, на котором придёт письмо",
+                         LEAD_TRIGGER_COMPLETE_QUEST: "Выберите задание, после которого придёт письмо"}
+
+
+class LeadLetterTrigger(BaseModel):
+    """When a letter goes out: entering a region / reaching a level / completing a quest (one per quest)."""
+    kind: str
+    region_id: Optional[conint(ge=1)] = None
+    level: Optional[conint(ge=1, le=DIALOGUE_CONDITION_LEVEL_MAX)] = None
+    quest_id: Optional[conint(ge=1)] = None
+
+    @root_validator(skip_on_failure=True)
+    def _one_field_of_its_kind(cls, values):
+        kind = values.get("kind")
+        field = LEAD_TRIGGER_FIELD.get(kind)
+        if field is None:
+            raise ValueError("Неизвестное условие отправки письма")
+        if values.get(field) is None:
+            raise ValueError(_LEAD_TRIGGER_MISSING[kind])
+        return {"kind": kind, **{f: (values.get(f) if f == field else None) for f in LEAD_TRIGGER_FIELD.values()}}
+
+
+def _strip_lead_text(value):
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value or None
+
+
 class QuestCreate(BaseModel):
     # FEAT-222: required for an NPC quest (source_type 'npc'), must be empty for a board quest (checked in crud)
     npc_id: Optional[int] = None
@@ -2779,7 +2832,13 @@ class QuestCreate(BaseModel):
     hide_source_hint: Optional[bool] = None
     # FEAT-252: «судьба жителя» on ANY completion of the quest (<= 5, one per NPC; null on PUT = unchanged)
     npc_fates: Optional[List[NpcFateRule]] = None
+    # FEAT-249 stage 3 (PUT: absent = unchanged, null / '' clears; `after_lead_quest_ids` null = unchanged, [] clears)
+    lead_hint: Optional[constr(max_length=LEAD_HINT_MAX)] = None
+    lead_letter: Optional[constr(max_length=LEAD_LETTER_MAX)] = None
+    lead_letter_trigger: Optional[LeadLetterTrigger] = None
+    after_lead_quest_ids: Optional[conlist(conint(ge=1), max_items=AFTER_LEADS_MAX)] = None
 
+    _lead_text = validator("lead_hint", "lead_letter", allow_reuse=True)(_strip_lead_text)
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
     _npc_fates = validator("npc_fates", allow_reuse=True)(validate_npc_fates)  # FEAT-252
     _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
@@ -2875,7 +2934,13 @@ class QuestUpdate(BaseModel):
     hide_source_hint: Optional[bool] = None
     # FEAT-252: «судьба жителя» on ANY completion of the quest (<= 5, one per NPC; null on PUT = unchanged)
     npc_fates: Optional[List[NpcFateRule]] = None
+    # FEAT-249 stage 3 (PUT: absent = unchanged, null / '' clears; `after_lead_quest_ids` null = unchanged, [] clears)
+    lead_hint: Optional[constr(max_length=LEAD_HINT_MAX)] = None
+    lead_letter: Optional[constr(max_length=LEAD_LETTER_MAX)] = None
+    lead_letter_trigger: Optional[LeadLetterTrigger] = None
+    after_lead_quest_ids: Optional[conlist(conint(ge=1), max_items=AFTER_LEADS_MAX)] = None
 
+    _lead_text = validator("lead_hint", "lead_letter", allow_reuse=True)(_strip_lead_text)
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
     _npc_fates = validator("npc_fates", allow_reuse=True)(validate_npc_fates)  # FEAT-252
     _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
@@ -2993,6 +3058,11 @@ class QuestRead(BaseModel):
     # FEAT-252: quest-level «судьба жителя» rules + the editor hints of every rule (quest and endings)
     npc_fates: Optional[List[dict]] = None
     npc_fate_warnings: List[str] = []
+    # FEAT-249 stage 3
+    lead_hint: Optional[str] = None
+    lead_letter: Optional[str] = None
+    lead_letter_trigger: Optional[dict] = None
+    after_lead_quest_ids: List[int] = []
 
     @validator("source_type", pre=True, always=True)
     def _default_source(cls, value):
@@ -5299,6 +5369,15 @@ class QuestLeadEntry(BaseModel):
     unread: bool = False                                                       # changed since the last read
     change_kind: Optional[Literal["new", "knows", "where", "ready", "missed"]] = None  # unread only
     change_note: Optional[str] = None                                          # «узнала, где взять» …
+    # stage 3: the quest's «намёк» (never the title; hidden while the letter is sealed) and the letter of this
+    # quest, if one was sent: {sealed, seal_name} (its text: GET …/quest-leads/{quest_id}/letter, once opened)
+    gist: Optional[str] = None
+    letter: Optional["QuestLeadLetterInfo"] = None
+
+
+class QuestLeadLetterInfo(BaseModel):
+    sealed: bool
+    seal_name: str
 
 
 class QuestLeadLocation(BaseModel):
@@ -5407,3 +5486,62 @@ class NpcAiPinnedFactCreate(BaseModel):
     npc_id: conint(ge=1)
     character_id: conint(ge=1)
     fact: constr(strip_whitespace=True, min_length=1, max_length=NPC_PINNED_FACT_MAX)
+
+
+# ------------------------------------------------------------------------------------------------ FEAT-249 stage 3
+class QuestLetterSummary(BaseModel):
+    """One letter of the character (the «Вскрыть письмо» picker): the seal, sealed / opened — never the text."""
+    quest_id: int
+    seal_name: str
+    sealed: bool
+    sent_at: Optional[datetime] = None
+    opened_at: Optional[datetime] = None
+
+
+class QuestLettersResponse(BaseModel):
+    character_id: int
+    letters: List[QuestLetterSummary] = []
+
+
+class QuestLetterView(BaseModel):
+    """`GET /locations/quest-leads/{quest_id}/letter`: `text` is null while the letter is sealed."""
+    quest_id: int
+    seal_name: str
+    sender_avatar: Optional[str] = None
+    sealed: bool
+    sent_at: Optional[datetime] = None
+    opened_at: Optional[datetime] = None
+    text: Optional[str] = None
+
+
+class QuestLeadContentItem(BaseModel):
+    """Bulk content (`PUT /locations/admin/quests/lead-content`): absent = unchanged, as in the quest PUT."""
+    quest_id: conint(ge=1)
+    lead_hint: Optional[constr(max_length=LEAD_HINT_MAX)] = None
+    lead_letter: Optional[constr(max_length=LEAD_LETTER_MAX)] = None
+    lead_letter_trigger: Optional[LeadLetterTrigger] = None
+    after_lead_quest_ids: Optional[conlist(conint(ge=1), max_items=AFTER_LEADS_MAX)] = None
+
+    _lead_text = validator("lead_hint", "lead_letter", allow_reuse=True)(_strip_lead_text)
+
+
+LEAD_CONTENT_BULK_MAX = 200
+
+
+class QuestLeadContentBulk(BaseModel):
+    items: conlist(QuestLeadContentItem, min_items=1, max_items=LEAD_CONTENT_BULK_MAX)
+
+    @validator("items")
+    def _unique_quests(cls, items):
+        ids = [int(i.quest_id) for i in items]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Задание указано в списке дважды")
+        return items
+
+
+class QuestLeadContentBulkResponse(BaseModel):
+    updated: int
+    quest_ids: List[int] = []
+
+
+QuestLeadEntry.update_forward_refs()
