@@ -30,6 +30,8 @@ import quest_stages
 import quest_failure
 import quest_anchor
 import quest_courier
+import npc_fates  # FEAT-252
+import quest_escort  # FEAT-253
 import quest_party
 import quest_world
 import quest_pools  # FEAT-230
@@ -271,6 +273,7 @@ CARAVAN_NOT_HERE_MESSAGE = "Каравана нет в этой локации"
 PLAYER_NOT_HERE_MESSAGE = "Игрок не находится на этой локации"
 GATE_SELF_TARGET_MESSAGE = "Нельзя выбрать себя"
 NPC_NOT_HERE_MESSAGE = "НПС нет на этой локации"
+ESCORTED_NPC_MESSAGE = "Житель сейчас в пути под охраной"  # FEAT-253 (same text as battle-service)
 
 
 async def validate_character_gate_targets(
@@ -278,7 +281,8 @@ async def validate_character_gate_targets(
 ) -> None:
     """FEAT-237 3.3.1: targets of player-interaction gates (trade / duel / pvp / party_invite) must be
     PLAYER characters standing on the post's location, not the author; targets of ``npc_attack`` must be
-    non-mob NPCs on that location. One query for all targets; no query when the list has none."""
+    non-mob NPCs on that location. One query for all targets (+ the FEAT-253 escort lookup when there are
+    ``npc_attack`` targets); no query when the list has none."""
     player_ids, npc_ids = set(), set()
     for g in (gate_list or []):
         at = g.get("action_type")
@@ -324,6 +328,9 @@ async def validate_character_gate_targets(
         if (r is None or not bool(r[1]) or (r[2] or "") == "mob"
                 or r[3] is None or int(r[3]) != loc):
             raise HTTPException(status_code=400, detail=NPC_NOT_HERE_MESSAGE)
+    # FEAT-253: an NPC on a quest escort cannot be attacked
+    if npc_ids and await quest_escort.escorted_npc_ids(session, npc_ids):
+        raise HTTPException(status_code=409, detail=ESCORTED_NPC_MESSAGE)
 
 
 async def validate_caravan_targets(session: AsyncSession, gate_list, location_id) -> None:
@@ -5316,6 +5323,30 @@ MSG_COND_STAGE_NOT_ENDING = "Этап «{stage}» — не концовка"
 MSG_COND_ITEM_NOT_FOUND = "Предмет не найден"
 MSG_COND_REGION_NOT_FOUND = "Регион не найден"
 MSG_COND_MOB_NOT_FOUND = "Моб не найден"  # FEAT-227
+# FEAT-251: character identity / title conditions
+MSG_COND_CLASS_NOT_FOUND = "Класс не найден"
+MSG_COND_RACE_NOT_FOUND = "Раса не найдена"
+MSG_COND_SUBRACE_NOT_FOUND = "Подраса не найдена"
+MSG_COND_TITLE_NOT_FOUND = "Титул не найден"
+# (record key, existence query, message) — the ids are bound parameters, the SQL is constant
+_CHARACTER_COND_REFS = (
+    ("class_ids", "SELECT id_class FROM classes WHERE id_class = :id", MSG_COND_CLASS_NOT_FOUND),
+    ("race_ids", "SELECT id_race FROM races WHERE id_race = :id", MSG_COND_RACE_NOT_FOUND),
+    ("subrace_ids", "SELECT id_subrace FROM subraces WHERE id_subrace = :id", MSG_COND_SUBRACE_NOT_FOUND),
+    ("title_id", "SELECT id_title FROM titles WHERE id_title = :id", MSG_COND_TITLE_NOT_FOUND),
+)
+
+
+async def _character_condition_ref_error(session: AsyncSession, cond: dict) -> Optional[str]:
+    """FEAT-251: the message for the first class / race / subrace / title id of a condition that does not exist
+    (None when all exist). Shape is checked by the schema."""
+    for key, sql, message in _CHARACTER_COND_REFS:
+        value = cond.get(key)
+        ids = value if isinstance(value, list) else ([] if value is None else [value])
+        for ref_id in ids:
+            if not await _row_exists(session, sql, {"id": ref_id}):
+                return message
+    return None
 MSG_QUEST_IN_TAKE_CONDITIONS = "Квест используется в условиях взятия задания «{quest}»"  # FEAT-227
 MSG_STAGE_IN_TAKE_CONDITIONS = "Этап «{stage}» используется в условиях взятия задания «{quest}»"
 MSG_EFFECT_TO_NOT_OF_QUEST = "Этап, на который переводит ответ, не относится к этому заданию"
@@ -5345,6 +5376,9 @@ async def _validate_option_logic(session: AsyncSession, node_idx: int, opt_idx: 
         if cond.get("mob_template_id") is not None and not await _row_exists(  # FEAT-227
                 session, "SELECT id FROM mob_templates WHERE id = :id", {"id": cond["mob_template_id"]}):
             raise _option_422(node_idx, opt_idx, tail, MSG_COND_MOB_NOT_FOUND)
+        character_error = await _character_condition_ref_error(session, cond)  # FEAT-251
+        if character_error:
+            raise _option_422(node_idx, opt_idx, tail, character_error)
     effect = opt.get("quest_effect")
     if effect:
         tail = ["quest_effect"]
@@ -6613,7 +6647,8 @@ LIVE_OBJECTIVE_TYPES = frozenset({"collect"})
 HELD_OBJECTIVE_TYPES = frozenset({"collect", "deliver"})
 # FEAT-218 R5/R7/R8: events of these types never advance anything (collect is live, deliver is
 # handed over at the NPC, custom is ticked by a moderator; FEAT-225: a riddle is answered by the player)
-QUEST_EVENTS_IGNORED = frozenset({"collect", "deliver", "custom", "riddle"})
+QUEST_EVENTS_IGNORED = frozenset({"collect", "deliver", "custom", "riddle",
+                                  "escort_npc"})  # FEAT-253: completed by the escort arrival hook only
 # events that advance exactly their own objective type
 QUEST_DIRECT_EVENTS = frozenset({
     "visit_location", "write_posts", "write_post_in_location", "write_chars",
@@ -6832,7 +6867,8 @@ async def validate_quest_objective_targets(
             elif otype == "complete_dungeon":
                 if not await _row_exists(session, "SELECT id FROM dungeons WHERE id = :id", {"id": target}):
                     raise _objective_422(idx, "target_id", "Подземелье не найдено")
-            elif otype in ("visit_location", "write_post_in_location", "write_chars_in_location", "rp_post"):
+            elif otype in ("visit_location", "write_post_in_location", "write_chars_in_location", "rp_post",
+                           schemas.QUEST_OBJECTIVE_ESCORT):
                 if not await _row_exists(session, "SELECT id FROM Locations WHERE id = :id", {"id": target}):
                     raise _objective_422(idx, "target_id", "Локация не найдена")
             elif otype == "complete_quest":
@@ -6841,7 +6877,9 @@ async def validate_quest_objective_targets(
                 if not await _row_exists(session, "SELECT id FROM quests WHERE id = :id", {"id": target}):
                     raise _objective_422(idx, "target_id", "Квест не найден")
         npc = obj.get("target_npc_id")
-        if npc is not None and not await _row_exists(
+        if otype == schemas.QUEST_OBJECTIVE_ESCORT:
+            await quest_escort.validate_objective(session, idx, obj, objectives)  # FEAT-253
+        elif npc is not None and not await _row_exists(
                 session, "SELECT id FROM characters WHERE id = :id AND is_npc = 1", {"id": npc}):
             raise _objective_422(idx, "target_npc_id", "НПС-получатель не найден")
         await _validate_objective_param_refs(session, idx, obj.get("params") or {})
@@ -7216,6 +7254,7 @@ def _stages_as_payload(stages: List["models.QuestStage"]) -> List[dict]:
         "reward_reputation": s.reward_reputation, "reward_fame": s.reward_fame,  # FEAT-227
         "reward_shadow": s.reward_shadow,  # FEAT-228
         "reward_title_id": s.reward_title_id,  # FEAT-233
+        "npc_fates": npc_fates.normalize_rules(getattr(s, "npc_fates", None)) or None,  # FEAT-252
     } for i, s in enumerate(stages)]
 
 
@@ -7257,6 +7296,8 @@ async def sync_quest_stages(session: AsyncSession, quest_id: int, existing: List
         stage.reward_fame = p.get("reward_fame") if p.get("is_ending") else None
         stage.reward_shadow = p.get("reward_shadow") if p.get("is_ending") else None  # FEAT-228
         stage.reward_title_id = p.get("reward_title_id") if p.get("is_ending") else None  # FEAT-233
+        # FEAT-252: ending only (the schema refuses them elsewhere)
+        stage.npc_fates = npc_fates.rules_for_storage(p.get("npc_fates")) if p.get("is_ending") else None
         rows.append(stage)
     await session.flush()
     for idx, p in enumerate(payload):
@@ -7388,6 +7429,9 @@ async def _validate_condition_refs(session: AsyncSession, cond: dict, loc: list)
     if cond.get("mob_template_id") is not None and not await _row_exists(  # FEAT-227
             session, "SELECT id FROM mob_templates WHERE id = :id", {"id": cond["mob_template_id"]}):
         raise _fail_422(loc, MSG_COND_MOB_NOT_FOUND)
+    character_error = await _character_condition_ref_error(session, cond)  # FEAT-251
+    if character_error:
+        raise _fail_422(loc, character_error)
 
 
 async def validate_take_conditions(session: AsyncSession, conditions: Optional[List[dict]]) -> None:
@@ -7623,6 +7667,7 @@ async def quest_stages_view(session: AsyncSession, quest_id: int) -> List[dict]:
         "reward_reputation": s.reward_reputation, "reward_fame": s.reward_fame,  # FEAT-227
         "reward_shadow": s.reward_shadow,  # FEAT-228
         "reward_title_id": s.reward_title_id,  # FEAT-233
+        "npc_fates": npc_fates.normalize_rules(s.npc_fates) or None,  # FEAT-252
     } for s in stages]
 
 
@@ -8164,6 +8209,9 @@ async def quest_admin_warnings(session: AsyncSession, quests, prereqs: Dict[int,
     # FEAT-229: issued items without a stolen version / gone
     for qid, issue_warnings in (await quest_courier.issue_warnings(session, quests)).items():
         out.setdefault(int(qid), []).extend(issue_warnings)
+    # FEAT-253: escorted NPC dead / already at the destination / a functional role that travels with him
+    for qid, escort_warnings in (await quest_escort.admin_warnings(session, [q.id for q in quests])).items():
+        out.setdefault(int(qid), []).extend(escort_warnings)
     return out
 
 
@@ -8223,7 +8271,11 @@ async def quest_admin_view(session: AsyncSession, quest: Quest) -> dict:
     place_id = getattr(quest, "place_location_id", None)
     turn_in_board = boards.get(int(quest.turn_in_board_id)) if getattr(quest, "turn_in_board_id", None) else None
     offers_count, assigned_count = (await assignment_counts(session, [quest.id])).get(int(quest.id), (0, 0))
+    stages_view = await quest_stages_view(session, quest.id)
     data.update(
+        # FEAT-252: quest-level fates (normalised) + editor hints of every fate rule
+        npc_fates=npc_fates.normalize_rules(getattr(quest, "npc_fates", None)) or None,
+        npc_fate_warnings=await npc_fates.rule_warnings(session, quest, stages_view),
         open_offers_count=offers_count,  # FEAT-224
         assignments_count=assigned_count,
         source_items=source_items,
@@ -8236,7 +8288,7 @@ async def quest_admin_view(session: AsyncSession, quest: Quest) -> dict:
         objectives=list(quest.objectives),
         prerequisite_quest_ids=prereqs.get(int(quest.id), []),
         reward_options=options.get(int(quest.id), []),
-        stages=await quest_stages_view(session, quest.id),
+        stages=stages_view,
         fail_conditions=_fail_list(quest.fail_conditions),
         warnings=warnings.get(int(quest.id), []) + stage_warnings.get(int(quest.id), []),
         # FEAT-227
@@ -8313,6 +8365,7 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         validate_stage_plan(stages_payload, objectives_data)
         await validate_stage_reward_items(session, stages_payload)
     await validate_quest_titles(session, data.get("reward_title_id"), stages_payload)  # FEAT-233
+    await npc_fates.validate_rules(session, data.get("npc_fates"), stages_payload)  # FEAT-252
     # FEAT-221: final failure vs cooldown, no `collect` in a party quest, fail-condition references
     validate_fail_settings(bool(data.get("fail_is_final")), data.get("retry_cooldown_minutes"))
     validate_party_objectives(bool(data.get("is_party")), objectives_data)
@@ -8396,6 +8449,7 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         take_conditions=data.get("take_conditions") or None,
         pool_pinned=bool(data.get("pool_pinned")),  # FEAT-230
         hide_source_hint=bool(data.get("hide_source_hint")),  # FEAT-245
+        npc_fates=npc_fates.rules_for_storage(data.get("npc_fates")),  # FEAT-252
     )
     session.add(quest)
     await session.flush()
@@ -8768,6 +8822,8 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         await validate_quest_titles(session, data.get("reward_title_id"), stages_payload, known=stored_titles)
     await guard_stage_deletion(session, quest_id, removed_stages)
     await guard_take_condition_references(session, quest_id, removed_stages)  # FEAT-227
+    # FEAT-252: the sent fate rules (quest level / ending stages) reference live NPCs and locations
+    await npc_fates.validate_rules(session, data.get("npc_fates"), stages_payload)
     # FEAT-221: as the quest will end up (absent = stored; an explicit null flag = unchanged)
     fail_is_final = quest.fail_is_final if data.get("fail_is_final") is None else data["fail_is_final"]
     retry_cooldown = data["retry_cooldown_minutes"] if "retry_cooldown_minutes" in data \
@@ -8818,6 +8874,8 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         quest.shadow_reward = data["shadow_reward"]
     if "reward_title_id" in data:  # FEAT-233: null clears
         quest.reward_title_id = data["reward_title_id"]
+    if data.get("npc_fates") is not None:  # FEAT-252: null = unchanged, [] clears
+        quest.npc_fates = npc_fates.rules_for_storage(data["npc_fates"])
     # FEAT-229: issued items (validated above; a new list applies to new accepts) + the failure penalty (null clears)
     if "issue_items" in data:
         quest.issue_items = issue_items
@@ -10301,6 +10359,7 @@ def _objective_state(row, held: Dict[int, int]) -> dict:
         # FEAT-219: UI hints — whitelisted per type (FEAT-225: riddle -> None)
         "params": schemas.public_objective_params(otype, _parse_json(row[10])) if len(row) > 10 else None,
         "riddle": _riddle_state_of(row, done) if otype == schemas.QUEST_OBJECTIVE_RIDDLE else None,
+        "escort": None,  # FEAT-253: filled by quest_escort.journal_blocks (journal only)
     }
 
 
@@ -10402,6 +10461,8 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
         state = _objective_state(r, held)
         state.pop("progress_id")
         by_cq.setdefault(r[0], []).append(state)
+    # FEAT-253: the «Сопроводить жителя» block of every escort objective
+    await quest_escort.journal_blocks(session, character_id, rows, by_cq)
 
     reward_lists = {row[0]: parse_reward_items(row[10]) for row in rows}
     courier_refs = {row[0]: _CourierRef(row[30], row[31], row[32]) for row in rows}  # FEAT-229

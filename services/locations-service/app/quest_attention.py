@@ -25,6 +25,7 @@ rule                   severity  fires when
 ``fence``              yellow    a region with live courier quests that have stolen versions has no fence, or its
                                  fence is dead / switched off / out of cash
 ``treasury_negative``  yellow    the region treasury balance is below zero
+``npc_fate``           red       FEAT-252: a «судьба жителя» waits for the admin's confirmation or failed to apply
 =====================  ========  ===========================================================================
 
 «Live quest» = switched on, not closed for the world, not gone. A read of a table another service owns that fails
@@ -65,6 +66,7 @@ RULE_BLOCKED = "blocked"
 RULE_POOL = "pool_pointless"
 RULE_FENCE = "fence"
 RULE_TREASURY = "treasury_negative"
+RULE_NPC_FATE = "npc_fate"  # FEAT-252
 
 STATE_NEW = "new"
 STATE_ACCEPTED = "accepted"
@@ -626,6 +628,22 @@ async def rule_treasury(session: AsyncSession, snap: rq.Snapshot) -> List[dict]:
     return out
 
 
+async def rule_npc_fates(session: AsyncSession, regions_of: Dict[int, Optional[int]]) -> List[dict]:
+    """FEAT-252: one red item per pending / failed «судьба жителя» (region = the quest's)."""
+    import npc_fates  # lazy: npc_fates -> crud at call time
+    out = []
+    for row in await npc_fates.attention_rows(session):
+        npc = row["npc_name"] or f"#{row['npc_id']}"
+        if row["status"] == npc_fates.STATUS_FAILED:
+            message = f"Судьба «{npc}» не применилась: {row['last_error'] or 'ошибка'}"
+        else:
+            message = f"Судьба «{npc}» ждёт подтверждения"
+        out.append(_item(RULE_NPC_FATE, SEV_RED, f"npc_fate:{row['id']}:{row['status']}", message,
+                         regions_of.get(row["quest_id"]) if row["quest_id"] is not None else None,
+                         row["quest_id"], row["quest_title"]))
+    return out
+
+
 # --------------------------------------------------------------------------------------------- compute
 
 async def compute(session: AsyncSession, snap: rq.Snapshot,
@@ -666,7 +684,8 @@ async def compute(session: AsyncSession, snap: rq.Snapshot,
              + rule_blocked(snap, regions_of, existing_items, option_items, placement, tree_npcs, existing_titles)
              + await rule_pools(session, snap)
              + await rule_fences(session, snap, regions_of)
-             + await rule_treasury(session, snap))
+             + await rule_treasury(session, snap)
+             + await rule_npc_fates(session, regions_of))
     seen, unique = set(), []
     for it in items:
         if it["key"] not in seen:

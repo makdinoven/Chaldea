@@ -51,8 +51,12 @@ REASON_PARTY_DISBANDED = "party_disbanded"
 # FEAT-227: a world quest closed by someone else / its unique target killed by others — never penalising
 REASON_WORLD_CLOSED = "world_closed"
 REASON_TARGET_GONE = "target_gone"
+# FEAT-253: the escorted NPC died / vanished — the only hard failure of an escort; never penalising (an escorted
+# NPC cannot be attacked, so only an admin / a fate can kill him — not the player's fault)
+REASON_ESCORT = "escort"
 FAIL_REASONS = (REASON_TIMEOUT, REASON_CONDITION, REASON_DIALOGUE, REASON_ADMIN, REASON_ABANDONED,
-                REASON_PARTY_LEFT, REASON_PARTY_DISBANDED, REASON_WORLD_CLOSED, REASON_TARGET_GONE)
+                REASON_PARTY_LEFT, REASON_PARTY_DISBANDED, REASON_WORLD_CLOSED, REASON_TARGET_GONE,
+                REASON_ESCORT)
 # §3.1.2 / decision 9: leaving / losing the party never starts a cooldown or closes the quest for good
 PENALISING_REASONS = (REASON_TIMEOUT, REASON_CONDITION, REASON_DIALOGUE, REASON_ADMIN, REASON_ABANDONED)
 
@@ -570,6 +574,18 @@ async def sweep_once(session_factory=None, now: Optional[datetime] = None) -> Li
         await world_alerts.sweep_step(session_factory, now=now)
     except Exception:
         logger.exception("Quest sweep step 'world alerts' failed")
+    # FEAT-252: «судьба жителя» — queued / stale fates applied, pending ones alerted (own sessions; never raises)
+    try:
+        import npc_fates  # lazy: npc_fates -> crud (at call time) -> this module
+        await npc_fates.sweep_step(session_factory, now=now)
+    except Exception:
+        logger.exception("Quest sweep step 'npc fates' failed")
+    # FEAT-253: escorts — end rules (time, jail, death, leader), lost arrivals, owed stops, orphan pointers
+    try:
+        import quest_escort  # lazy: quest_escort -> crud (at call time) -> this module
+        await quest_escort.sweep_step(session_factory, now=now)
+    except Exception:
+        logger.exception("Quest sweep step 'escorts' failed")
     return all_failures
 
 

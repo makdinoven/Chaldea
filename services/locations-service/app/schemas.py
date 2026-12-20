@@ -1328,7 +1328,14 @@ DIALOGUE_CONDITION_KINDS = (
     "quest_active", "quest_stage", "quest_ending", "has_item",
     # FEAT-227: world memory — a world quest closed (any way) / closed with that ending, a unique mob dead
     "world_quest_closed", "world_quest_ending", "unique_mob_dead",
+    # FEAT-251: character sex / class / race-or-subrace, a held title. NOT fail-condition kinds.
+    # Keep equal to quest_requirements.DIALOGUE_CONDITION_KINDS (a kind missing there saves but never evaluates).
+    "char_sex", "char_class", "char_race", "has_title",
 )
+CHARACTER_SEXES = ("male", "female", "genderless")  # = characters.sex ENUM
+CHARACTER_CLASS_IDS_MAX = 5     # = quest_requirements.CLASS_IDS_MAX
+CHARACTER_RACE_IDS_MAX = 10     # = quest_requirements.RACE_IDS_MAX
+CHARACTER_SUBRACE_IDS_MAX = 20  # = quest_requirements.SUBRACE_IDS_MAX
 WORLD_CONDITION_KINDS = ("world_quest_closed", "world_quest_ending", "unique_mob_dead")
 DIALOGUE_CONDITIONS_MAX = 10
 DIALOGUE_CONDITION_LEVEL_MAX = 1000
@@ -1390,8 +1397,44 @@ def normalize_dialogue_condition(raw, allowed=DIALOGUE_CONDITION_KINDS) -> dict:
                                       f"Количество — от 1 до {DIALOGUE_CONDITION_QUANTITY_MAX}", default=1)
     if kind == "npc_dead":  # FEAT-221 (`jailed` has no params)
         out["npc_id"] = _action_int(raw, "npc_id", 1, _ID_MAX, "Выберите НПС")
+    if kind == "char_sex":  # FEAT-251
+        sex = raw.get("sex")
+        if not isinstance(sex, str) or sex not in CHARACTER_SEXES:
+            raise ValueError("Выберите пол")
+        out["sex"] = sex
+    if kind == "char_class":
+        class_ids = _condition_id_list(raw, "class_ids", CHARACTER_CLASS_IDS_MAX, "Неверный класс",
+                                       f"Не больше {CHARACTER_CLASS_IDS_MAX} классов")
+        if not class_ids:
+            raise ValueError("Выберите хотя бы один класс")
+        out["class_ids"] = class_ids
+    if kind == "char_race":
+        race_ids = _condition_id_list(raw, "race_ids", CHARACTER_RACE_IDS_MAX, "Неверная раса",
+                                      f"Не больше {CHARACTER_RACE_IDS_MAX} рас")
+        subrace_ids = _condition_id_list(raw, "subrace_ids", CHARACTER_SUBRACE_IDS_MAX, "Неверная подраса",
+                                         f"Не больше {CHARACTER_SUBRACE_IDS_MAX} подрас")
+        if not race_ids and not subrace_ids:
+            raise ValueError("Выберите расу или подрасу")
+        out["race_ids"] = race_ids
+        out["subrace_ids"] = subrace_ids
+    if kind == "has_title":
+        out["title_id"] = _action_int(raw, "title_id", 1, _ID_MAX, "Выберите титул")
     out["not"] = negate
     return out
+
+
+def _condition_id_list(raw: dict, key: str, max_len: int, bad_message: str, too_many_message: str) -> List[int]:
+    """FEAT-251: an optional id list of a condition record — de-duplicated and sorted (canonical form, so exact
+    duplicates of a record collapse), each id in 1.._ID_MAX, at most `max_len` ids."""
+    value = raw.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(bad_message)
+    ids = sorted({_action_int({"v": v}, "v", 1, _ID_MAX, bad_message) for v in value})
+    if len(ids) > max_len:
+        raise ValueError(too_many_message)
+    return ids
 
 
 def normalize_fail_condition(raw) -> dict:
@@ -2064,11 +2107,14 @@ QUEST_OBJECTIVE_TYPES = (
     "rp_post", "craft_item", "gather_resource", "complete_dungeon", "escort_caravan", "deliver_cargo",
     # FEAT-225 D5: «Ответить на загадку» — the player types an answer (never advanced by events)
     "riddle",
+    # FEAT-253: «Сопроводить жителя» — the NPC (target_npc_id) follows the player to a location (target_id)
+    "escort_npc",
 )
 # target_id is required for these ...
 QUEST_OBJECTIVE_TARGET_REQUIRED = frozenset({
     "kill_mob", "kill_mob_tier", "collect", "deliver", "talk_to", "complete_quest",
     "write_post_in_location", "write_chars_in_location",
+    "escort_npc",  # FEAT-253: the destination location
 })
 # ... optional (NULL = any) for these, and must be NULL for every other type
 QUEST_OBJECTIVE_TARGET_OPTIONAL = frozenset({
@@ -2096,7 +2142,16 @@ QUEST_OBJECTIVE_PARAM_KEYS = {
     "deliver_cargo": frozenset({"to_region_id"}),
     # FEAT-225 D5 (validated in the riddle branch of `validate_objective_params`)
     "riddle": frozenset({"question", "answers", "max_attempts", "cooldown_minutes", "fail_on_exhaust"}),
+    # FEAT-253 (validated in the escort branch of `validate_objective_params`)
+    "escort_npc": frozenset({"time_limit_minutes", "on_success"}),
 }
+# FEAT-253: «Сопроводить жителя»
+QUEST_OBJECTIVE_ESCORT = "escort_npc"
+ESCORT_TIME_MIN = 10                 # minutes
+ESCORT_TIME_MAX = 7 * 24 * 60        # 7 days
+ESCORT_ON_SUCCESS_STAY = "stay"      # the NPC stays at the destination
+ESCORT_ON_SUCCESS_RETURN = "return"  # the NPC goes back home
+ESCORT_ON_SUCCESS = (ESCORT_ON_SUCCESS_STAY, ESCORT_ON_SUCCESS_RETURN)
 QUEST_RP_POST_MIN_CHARS = 300        # the general post minimum
 QUEST_RP_POST_MAX_CHARS = 20000
 # mirrors crud.GATED_POST_TYPES (post intents); kept here so the schema has no crud import
@@ -2249,6 +2304,15 @@ def validate_objective_params(objective_type: Optional[str], params) -> Optional
             raise ValueError("У этого намерения нет цели")
     if objective_type == QUEST_OBJECTIVE_RIDDLE:
         out.update(_riddle_params(params))
+    if objective_type == QUEST_OBJECTIVE_ESCORT:
+        if "time_limit_minutes" not in params:
+            raise ValueError("Для сопровождения нужен лимит времени")
+        out["time_limit_minutes"] = _param_int("time_limit_minutes", params["time_limit_minutes"],
+                                               ESCORT_TIME_MIN, ESCORT_TIME_MAX)
+        on_success = params.get("on_success", ESCORT_ON_SUCCESS_STAY)
+        if on_success not in ESCORT_ON_SUCCESS:
+            raise ValueError("После прибытия житель либо остаётся, либо возвращается домой")
+        out["on_success"] = on_success
     if objective_type == "gather_resource" and "skill_slug" in params:
         if params["skill_slug"] not in QUEST_GATHER_SKILL_SLUGS:
             raise ValueError("Неизвестная профессия добычи")
@@ -2262,7 +2326,8 @@ class QuestObjectiveCreate(BaseModel):
     description: str
     objective_type: str
     target_id: Optional[int] = None
-    # FEAT-218 R7: `deliver` only — NPC who takes the item (NULL = the quest giver)
+    # FEAT-218 R7: `deliver` — NPC who takes the item (NULL = the quest giver); FEAT-253: `escort_npc` — the
+    # escorted NPC (required)
     target_npc_id: Optional[int] = None
     target_count: conint(ge=1, le=QUEST_OBJECTIVE_COUNT_MAX) = 1
     sort_order: int = 0
@@ -2289,7 +2354,11 @@ class QuestObjectiveCreate(BaseModel):
             raise ValueError("Для этого типа задачи цель не указывается")
         if otype == "kill_mob_tier" and not (QUEST_OBJECTIVE_TIER_MIN <= target_id <= QUEST_OBJECTIVE_TIER_MAX):
             raise ValueError("Тир моба: 1 — обычный, 2 — элитный, 3 — босс")
-        if values.get("target_npc_id") is not None and otype != "deliver":
+        if otype == QUEST_OBJECTIVE_ESCORT:
+            if values.get("target_npc_id") is None:
+                raise ValueError("Укажите жителя, которого нужно сопроводить")
+            values["target_count"] = 1
+        elif values.get("target_npc_id") is not None and otype != "deliver":
             raise ValueError("НПС-получатель задаётся только для задачи «Доставить»")
         values["params"] = validate_objective_params(otype, values.get("params"))
         if otype == QUEST_OBJECTIVE_RIDDLE:
@@ -2389,6 +2458,105 @@ MSG_ENDING_REP_ONLY = "Репутация/слава/тень концовки �
 QUEST_STAGE_ENDING_TITLE_MAX = 100
 
 
+# FEAT-252: «судьба жителя» — what a quest ending does to an NPC (rules on `quests` / ending `quest_stages`)
+NPC_FATES_MAX = 5
+NPC_FATE_BIO_MAX = 500
+NPC_PINNED_FACT_MAX = 300           # a pinned line of the NPC's AI memory about a character
+NPC_PINNED_FACTS_PER_PAIR_MAX = 10  # lines per (character, NPC) given to the AI
+NPC_FATE_MODE_CONFIRM = "confirm"   # waits for an admin («Применить» in «Квесты краёв» -> «Судьбы жителей»)
+NPC_FATE_MODE_AUTO = "auto"         # applied right after the turn-in
+NPC_FATE_MODES = (NPC_FATE_MODE_CONFIRM, NPC_FATE_MODE_AUTO)
+# the roles a fate may set (frontend `constants/npc.ts` NPC_ROLES); `mob` is never allowed
+NPC_FATE_ROLES = {
+    "merchant": "Торговец", "guard": "Стражник", "hero": "Народный герой", "king": "Король", "ruler": "Правитель",
+    "sage": "Мудрец", "blacksmith": "Кузнец", "alchemist": "Алхимик", "mercenary": "Наёмник", "priest": "Жрец",
+    "bandit": "Преступник", "wanderer": "Странник", "healer": "Целитель", "bard": "Бард", "hunter": "Охотник",
+    "auctioneer": "Аукционист", "teleport_master": "Мастер Телепорта", "banker": "Банкир", "minter": "Монетчик",
+    "guild": "Гильдия торговцев", "quartermaster": "Интендант", "fence": "Скупщик", "caravaneer": "Караванщик",
+    "captain": "Капитан", "customs": "Таможенник", "port_owner": "Владелец порта", "innkeeper": "Трактирщик",
+}
+MSG_NPC_FATE_ONLY_ENDING = "Судьба жителя задаётся только у этапа-концовки"
+
+
+class NpcFateRule(BaseModel):
+    """FEAT-252: one NPC's fate. At least one effect; death excludes a move / hiding; a move excludes hiding."""
+    npc_id: conint(ge=1)
+    die: bool = False
+    move_location_id: Optional[conint(ge=1)] = None
+    hide: bool = False
+    set_role: Optional[str] = None      # null = keep; "" = clear the role
+    bio_append: Optional[str] = None
+    deactivate_content: bool = False    # the NPC's daily / weekly / repeatable quests + dialogue trees -> off
+    mode: str = NPC_FATE_MODE_CONFIRM
+    # a line pinned in the NPC's AI memory about the character who turned the quest in — PER PLAYER, every
+    # completion, right away (not once per world, no confirmation); null = none
+    pin_memory: Optional[str] = None
+
+    @validator("die", "hide", "deactivate_content", pre=True)
+    def _flag(cls, value):
+        return bool(value) if value is not None else False
+
+    @validator("set_role")
+    def _role(cls, value):
+        if value is None:
+            return None
+        value = value.strip()
+        if value and value not in NPC_FATE_ROLES:
+            raise ValueError("Недопустимая роль жителя")
+        return value
+
+    @validator("bio_append")
+    def _bio(cls, value):
+        value = (value or "").strip()
+        if not value:
+            return None
+        if len(value) > NPC_FATE_BIO_MAX:
+            raise ValueError(f"Строка биографии — не длиннее {NPC_FATE_BIO_MAX} символов")
+        return value
+
+    @validator("pin_memory")
+    def _pin(cls, value):
+        value = (value or "").strip()
+        if not value:
+            return None
+        if len(value) > NPC_PINNED_FACT_MAX:
+            raise ValueError(f"Строка памяти жителя — не длиннее {NPC_PINNED_FACT_MAX} символов")
+        return value
+
+    @validator("mode", pre=True)
+    def _mode(cls, value):
+        value = value or NPC_FATE_MODE_CONFIRM
+        if value not in NPC_FATE_MODES:
+            raise ValueError("Режим судьбы: confirm (с подтверждением) или auto (сразу)")
+        return value
+
+    @root_validator(skip_on_failure=True)
+    def _effects(cls, values):
+        die, move, hide = values.get("die"), values.get("move_location_id"), values.get("hide")
+        if die and (move or hide):
+            raise ValueError("Умерший житель не может переселиться или быть убран из мира")
+        if move and hide:
+            raise ValueError("Нельзя одновременно переселить жителя и убрать его из мира")
+        if not (die or move or hide or values.get("set_role") is not None or values.get("bio_append")
+                or values.get("deactivate_content") or values.get("pin_memory")):
+            raise ValueError("В судьбе жителя не выбрано ни одного последствия")
+        return values
+
+
+def validate_npc_fates(value):
+    """FEAT-252: None stays None (PUT: unchanged); [] clears; <= 5 rules, one rule per NPC."""
+    if value is None:
+        return None
+    if len(value) > NPC_FATES_MAX:
+        raise ValueError(f"Не больше {NPC_FATES_MAX} судеб жителей")
+    seen = set()
+    for rule in value:
+        if rule.npc_id in seen:
+            raise ValueError("У одного жителя может быть только одна судьба в списке")
+        seen.add(rule.npc_id)
+    return value
+
+
 class QuestStageWrite(BaseModel):
     # the id of an existing stage of this quest — updated in place; unknown / missing id = a new stage
     id: Optional[int] = None
@@ -2410,9 +2578,12 @@ class QuestStageWrite(BaseModel):
     # FEAT-233: ending only — a title (character-service `titles`) for reaching this ending, IN ADDITION to the
     # quest's title; existence is checked on save (422)
     reward_title_id: Optional[conint(ge=1)] = None
+    # FEAT-252: ending only — «судьба жителя» of this ending (<= 5, one per NPC)
+    npc_fates: Optional[List[NpcFateRule]] = None
 
     _fail_count = validator("fail_conditions", pre=True, allow_reuse=True)(_fail_conditions_count)
     _fail_plain = validator("fail_conditions", allow_reuse=True)(_fail_conditions_plain)
+    _npc_fates = validator("npc_fates", allow_reuse=True)(validate_npc_fates)  # FEAT-252
 
     @validator("title")
     def _title_required(cls, value):
@@ -2444,6 +2615,8 @@ class QuestStageWrite(BaseModel):
             if values.get("reward_reputation") is not None or values.get("reward_fame") is not None \
                     or values.get("reward_shadow") is not None:  # FEAT-228
                 raise ValueError(MSG_ENDING_REP_ONLY)  # FEAT-227
+            if values.get("npc_fates"):
+                raise ValueError(MSG_NPC_FATE_ONLY_ENDING)  # FEAT-252
             values["ending_title"] = None  # fork / normal (decided by the objectives) is checked on save
         elif values.get("next_stage_index") is not None:
             raise ValueError("У концовки не бывает следующего этапа")
@@ -2604,8 +2777,11 @@ class QuestCreate(BaseModel):
     pool_pinned: Optional[bool] = None
     # FEAT-245: «Скрыть, где берут это задание» (no source hint in other quests' requirement lines)
     hide_source_hint: Optional[bool] = None
+    # FEAT-252: «судьба жителя» on ANY completion of the quest (<= 5, one per NPC; null on PUT = unchanged)
+    npc_fates: Optional[List[NpcFateRule]] = None
 
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
+    _npc_fates = validator("npc_fates", allow_reuse=True)(validate_npc_fates)  # FEAT-252
     _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
     _take_plain = validator("take_conditions", allow_reuse=True)(_fail_conditions_plain)
     _source_items = validator("source_item_ids", allow_reuse=True)(validate_source_item_ids)
@@ -2697,8 +2873,11 @@ class QuestUpdate(BaseModel):
     pool_pinned: Optional[bool] = None
     # FEAT-245: «Скрыть, где берут это задание» (no source hint in other quests' requirement lines)
     hide_source_hint: Optional[bool] = None
+    # FEAT-252: «судьба жителя» on ANY completion of the quest (<= 5, one per NPC; null on PUT = unchanged)
+    npc_fates: Optional[List[NpcFateRule]] = None
 
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
+    _npc_fates = validator("npc_fates", allow_reuse=True)(validate_npc_fates)  # FEAT-252
     _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
     _take_plain = validator("take_conditions", allow_reuse=True)(_fail_conditions_plain)
     _source_items = validator("source_item_ids", allow_reuse=True)(validate_source_item_ids)
@@ -2811,6 +2990,9 @@ class QuestRead(BaseModel):
     hide_source_hint: bool = False  # FEAT-245
     # admin hints: dead / deleted / unplaced turn-in NPC, inactive previous quest, stage / dialogue hints
     warnings: List[str] = []
+    # FEAT-252: quest-level «судьба жителя» rules + the editor hints of every rule (quest and endings)
+    npc_fates: Optional[List[dict]] = None
+    npc_fate_warnings: List[str] = []
 
     @validator("source_type", pre=True, always=True)
     def _default_source(cls, value):
@@ -3136,6 +3318,43 @@ class QuestProgressBatchResponse(BaseModel):
     skipped: int = 0  # FEAT-219: events skipped because their own source_key was seen before
 
 
+class EscortStateRead(BaseModel):
+    """FEAT-253: the journal block of an `escort_npc` objective. state: waiting (not started / an attempt ended
+    softly — may start again) | active (the NPC walks with the leader) | arrived. `deadline_at` (UTC) of the
+    running attempt; `can_start` + `start_hint` tell whether «Взять с собой» works now and why not;
+    `last_attempt_text` = how the previous attempt ended («Время вышло — житель вернулся домой»)."""
+    state: str
+    npc_id: int
+    npc_name: Optional[str] = None
+    npc_avatar: Optional[str] = None
+    npc_location_id: Optional[int] = None
+    npc_location_name: Optional[str] = None
+    destination_location_id: Optional[int] = None
+    destination_location_name: Optional[str] = None
+    time_limit_minutes: Optional[int] = None
+    on_success: str = "stay"
+    escort_id: Optional[int] = None
+    leader_character_id: Optional[int] = None
+    leader_name: Optional[str] = None
+    started_at: Optional[datetime] = None
+    deadline_at: Optional[datetime] = None
+    can_start: bool = False
+    start_hint: Optional[str] = None
+    last_attempt_text: Optional[str] = None
+
+
+class EscortStartRequest(BaseModel):
+    """FEAT-253: «Взять с собой» — the journal entry (`character_quest_id` = the journal `id`) and its objective."""
+    character_id: int = Field(..., ge=1)
+    character_quest_id: int = Field(..., ge=1)
+    objective_id: int = Field(..., ge=1)
+
+
+class EscortStartResponse(BaseModel):
+    detail: str
+    escort: EscortStateRead
+
+
 class ObjectiveProgressRead(BaseModel):
     objective_id: int
     description: str
@@ -3149,6 +3368,7 @@ class ObjectiveProgressRead(BaseModel):
     held: Optional[int] = None
     params: Optional[dict] = None  # FEAT-219: per-type parameters (UI hints); FEAT-225: None for riddles
     riddle: Optional[RiddleStateRead] = None  # FEAT-225 D12: riddle objectives only
+    escort: Optional[EscortStateRead] = None  # FEAT-253: escort_npc objectives only
 
 
 class QuestRewardItemRead(BaseModel):
@@ -3192,6 +3412,7 @@ class QuestStageRead(BaseModel):
     reward_fame: Optional[int] = None
     reward_shadow: Optional[int] = None  # FEAT-228
     reward_title_id: Optional[int] = None  # FEAT-233 (ending only; granted in addition to the quest's title)
+    npc_fates: Optional[List[dict]] = None  # FEAT-252 (ending only)
 
 
 QuestRead.update_forward_refs(RewardOptionRead=RewardOptionRead, QuestStageRead=QuestStageRead,
@@ -5159,3 +5380,30 @@ class AdminQuestLeadsResponse(BaseModel):
     character_id: int
     counts: QuestLeadCounts
     views: AdminQuestLeadViews
+
+
+# ============================================================
+# FEAT-252: «Судьбы жителей» — admin queue
+# ============================================================
+
+class NpcFateRejectRequest(BaseModel):
+    note: Optional[constr(max_length=500)] = None
+
+
+class NpcAiPinnedFactRead(BaseModel):
+    id: int
+    character_id: int
+    character_name: Optional[str] = None
+    npc_id: int
+    fact: str
+    source: str                       # 'quest' | 'admin'
+    quest_id: Optional[int] = None
+    quest_title: Optional[str] = None
+    created_by_user_id: Optional[int] = None
+    created_at: Optional[datetime] = None
+
+
+class NpcAiPinnedFactCreate(BaseModel):
+    npc_id: conint(ge=1)
+    character_id: conint(ge=1)
+    fact: constr(strip_whitespace=True, min_length=1, max_length=NPC_PINNED_FACT_MAX)

@@ -28,6 +28,16 @@ Kinds (params):
     world_quest_ending {quest_id, stage_id}              — closed by a turn-in that reached that ending
     unique_mob_dead    {mob_template_id}                 — the unique mob has an un-reset death
                                                           (character-service ``unique_mob_deaths``)
+  character identity / titles (FEAT-251 — dialogue options, board access, quest take conditions; NOT fail
+  conditions: these never change during a quest):
+    char_sex         {sex}                              — ``characters.sex`` == sex ('male' | 'female' | 'genderless')
+    char_class       {class_ids}                        — ``characters.id_class`` in class_ids («Воин или Плут»)
+    char_race        {race_ids, subrace_ids}            — ``id_race`` in race_ids OR ``id_subrace`` in subrace_ids
+    has_title        {title_id}                         — a ``character_titles`` row (held, equipped or not; a
+                                                          switched-off title still counts)
+    A referenced class / race / subrace / title that no longer exists is broken (unmet); a character without a
+    class / subrace value is simply unmet. The identity kinds (``IDENTITY_KINDS``) can never become true for a
+    character who fails them — FEAT-249 leads skip such quests (``quest_leads.gate_details`` -> «never»).
   virtual (FEAT-221 §3.4.2, never stored — shown on the NPC board of a party quest):
     party_leader     {}                                 — the character leads a party of >= 2 accepted members
   every record may carry ``not: true`` — the result is flipped and the negative text is used.
@@ -76,8 +86,16 @@ REQ_WORLD_QUEST_CLOSED = "world_quest_closed"
 REQ_WORLD_QUEST_ENDING = "world_quest_ending"
 REQ_UNIQUE_MOB_DEAD = "unique_mob_dead"
 WORLD_KINDS = (REQ_WORLD_QUEST_CLOSED, REQ_WORLD_QUEST_ENDING, REQ_UNIQUE_MOB_DEAD)
+# FEAT-251: character identity (never changes) + held titles
+REQ_CHAR_SEX = "char_sex"
+REQ_CHAR_CLASS = "char_class"
+REQ_CHAR_RACE = "char_race"
+REQ_HAS_TITLE = "has_title"
+IDENTITY_KINDS = (REQ_CHAR_SEX, REQ_CHAR_CLASS, REQ_CHAR_RACE)
+CHARACTER_KINDS = IDENTITY_KINDS + (REQ_HAS_TITLE,)
+# keep equal to schemas.DIALOGUE_CONDITION_KINDS (a kind missing on one side saves but never evaluates)
 DIALOGUE_CONDITION_KINDS = REQUIREMENT_KINDS + (REQ_QUEST_ACTIVE, REQ_QUEST_STAGE, REQ_QUEST_ENDING, REQ_HAS_ITEM) \
-    + WORLD_KINDS
+    + WORLD_KINDS + CHARACTER_KINDS
 QUEST_KINDS = (REQ_QUEST_COMPLETED, REQ_QUEST_ACTIVE, REQ_QUEST_STAGE, REQ_QUEST_ENDING,
                REQ_WORLD_QUEST_CLOSED, REQ_WORLD_QUEST_ENDING)
 STAGE_KINDS = (REQ_QUEST_STAGE, REQ_QUEST_ENDING, REQ_WORLD_QUEST_ENDING)
@@ -146,6 +164,25 @@ TEXT_WORLD_ENDING_SECRET = "{event} завершилось нужным обра
 TEXT_MOB_DEAD = "повержен «{name}»"
 TEXT_MOB_ALIVE = "«{name}» ещё жив"
 WORLD_STATUS_CLOSED = "closed"
+# FEAT-251: character identity / titles
+SEX_TEXT = {"male": "мужской", "female": "женский", "genderless": "бесполый"}
+CLASS_IDS_MAX = 5
+RACE_IDS_MAX = 10
+SUBRACE_IDS_MAX = 20
+TEXT_SEX = "пол: {sex}"
+TEXT_NOT_SEX = "пол не {sex}"
+TEXT_CLASS = "класс: {names}"
+TEXT_NOT_CLASS = "класс не {names}"
+TEXT_RACE = "раса: {names}"
+TEXT_NOT_RACE = "раса не {names}"
+TEXT_SUBRACE = "подраса: {names}"
+TEXT_NOT_SUBRACE = "подраса не {names}"
+TEXT_ANY_OF_JOIN = " или "        # «Воин или Плут»
+TEXT_NONE_OF_JOIN = " и не "      # «не Воин и не Плут»
+TEXT_RACE_PART_JOIN = " или "     # «раса: Эльф или подраса: Лесной эльф»
+TEXT_NOT_RACE_PART_JOIN = " и "   # «раса не Эльф и подраса не Лесной эльф»
+TEXT_TITLE = "титул «{name}»"
+TEXT_NO_TITLE = "нет титула «{name}»"
 WORLD_CLOSED_BY_TURN_IN = "turn_in"
 
 MIN_LEVEL_FLOOR = 1  # every character has level >= 1: «уровень 1» is not a requirement worth listing
@@ -240,6 +277,74 @@ class RequirementContext:
         self._mobs: Dict[int, Optional[Tuple[str, bool]]] = {}
         # FEAT-245: «Где взять: …» per required quest (None = no hint)
         self._source_hints: Dict[int, Optional[str]] = {}
+        # FEAT-251: identity (sex, id_class, id_race, id_subrace), reference names, held titles
+        self._identity: Optional[Tuple[Optional[str], Optional[int], Optional[int], Optional[int]]] = None
+        self._class_names: Dict[int, Optional[str]] = {}
+        self._race_names: Dict[int, Optional[str]] = {}
+        self._subrace_names: Dict[int, Optional[str]] = {}
+        self._title_names: Dict[int, Optional[str]] = {}
+        self._held_titles: Optional[set] = None
+
+    async def identity(self) -> Tuple[Optional[str], Optional[int], Optional[int], Optional[int]]:
+        """FEAT-251: (sex, id_class, id_race, id_subrace) of the character, read once. Deliberately NOT wrapped
+        in a blanket except: a failing read is a bug, never an «open» condition."""
+        if self._identity is None:
+            row = (await self.session.execute(
+                text("SELECT sex, id_class, id_race, id_subrace FROM characters WHERE id = :cid"),
+                {"cid": self.character_id})).first()
+            if row is None:
+                self._identity = (None, None, None, None)
+            else:
+                self._identity = (row[0], _int(row[1]), _int(row[2]), _int(row[3]))
+        return self._identity
+
+    async def _names(self, cache: Dict[int, Optional[str]], table: str, id_column: str, prefix: str,
+                     ids: Iterable[int]) -> Dict[int, Optional[str]]:
+        """{id: name | None (row gone)} of a reference table — missing ids fetched in one query. `table` /
+        `id_column` are module constants, never user input."""
+        missing = sorted({int(i) for i in ids} - set(cache))
+        if missing:
+            placeholders, params = _in(prefix, missing)
+            rows = (await self.session.execute(
+                text(f"SELECT {id_column}, name FROM {table} WHERE {id_column} IN ({placeholders})"),
+                params)).fetchall()
+            found = {int(r[0]): (r[1] or "") for r in rows}
+            for i in missing:
+                cache[i] = found.get(i)
+        return cache
+
+    async def class_names(self, ids: Iterable[int]) -> Dict[int, Optional[str]]:
+        return await self._names(self._class_names, "classes", "id_class", "rcl", ids)
+
+    async def race_names(self, ids: Iterable[int]) -> Dict[int, Optional[str]]:
+        return await self._names(self._race_names, "races", "id_race", "rra", ids)
+
+    async def subrace_names(self, ids: Iterable[int]) -> Dict[int, Optional[str]]:
+        return await self._names(self._subrace_names, "subraces", "id_subrace", "rsr", ids)
+
+    async def title_names(self, ids: Iterable[int]) -> Dict[int, Optional[str]]:
+        """Title names; an unreadable `titles` table (logged) reads as «every title gone» = broken = unmet."""
+        try:
+            return await self._names(self._title_names, "titles", "id_title", "rti", ids)
+        except SQLAlchemyError as exc:
+            logger.warning("titles недоступна: %s", exc)
+            for i in ids:
+                self._title_names.setdefault(int(i), None)
+            return self._title_names
+
+    async def held_titles(self) -> set:
+        """FEAT-251: ids of every title the character holds (equipped or not), read once. An unreadable table
+        (logged) reads as «no titles» — unmet, never a false «met»."""
+        if self._held_titles is None:
+            try:
+                rows = (await self.session.execute(
+                    text("SELECT title_id FROM character_titles WHERE character_id = :cid"),
+                    {"cid": self.character_id})).fetchall()
+                self._held_titles = {int(r[0]) for r in rows}
+            except SQLAlchemyError as exc:
+                logger.warning("character_titles недоступна: %s", exc)
+                self._held_titles = set()
+        return self._held_titles
 
     async def level(self) -> int:
         if self._level is None:
@@ -750,6 +855,76 @@ async def _eval_unique_mob_dead(ctx: RequirementContext, params: dict, dialogue:
     return _Outcome(dead, TEXT_MOB_DEAD.format(name=name), TEXT_MOB_ALIVE.format(name=name))
 
 
+def _int_list(value) -> Optional[List[int]]:
+    """FEAT-251: a stored id list -> unique positive ints in order; None when not a list or an element is
+    malformed (a malformed record is broken, never «met»)."""
+    if not isinstance(value, list):
+        return None if value is not None else []
+    out: List[int] = []
+    for raw in value:
+        number = _int(raw)
+        if number is None:
+            return None
+        if number not in out:
+            out.append(number)
+    return out
+
+
+async def _eval_char_sex(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    sex = params.get("sex")
+    if not isinstance(sex, str) or sex not in SEX_TEXT:
+        return _broken()
+    current = (await ctx.identity())[0]
+    return _Outcome(current == sex, TEXT_SEX.format(sex=SEX_TEXT[sex]), TEXT_NOT_SEX.format(sex=SEX_TEXT[sex]))
+
+
+async def _eval_char_class(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    class_ids = _int_list(params.get("class_ids"))
+    if not class_ids:
+        return _broken()
+    names = await ctx.class_names(class_ids)
+    if any(names.get(c) is None for c in class_ids):
+        return _broken()
+    labels = [names[c] for c in class_ids]
+    current = (await ctx.identity())[1]
+    return _Outcome(current is not None and current in class_ids,
+                    TEXT_CLASS.format(names=TEXT_ANY_OF_JOIN.join(labels)),
+                    TEXT_NOT_CLASS.format(names=TEXT_NONE_OF_JOIN.join(labels)))
+
+
+async def _eval_char_race(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    race_ids, subrace_ids = _int_list(params.get("race_ids")), _int_list(params.get("subrace_ids"))
+    if race_ids is None or subrace_ids is None or not (race_ids or subrace_ids):
+        return _broken()
+    races = await ctx.race_names(race_ids) if race_ids else {}
+    subraces = await ctx.subrace_names(subrace_ids) if subrace_ids else {}
+    if any(races.get(r) is None for r in race_ids) or any(subraces.get(s) is None for s in subrace_ids):
+        return _broken()
+    positive, negative = [], []
+    if race_ids:
+        labels = [races[r] for r in race_ids]
+        positive.append(TEXT_RACE.format(names=TEXT_ANY_OF_JOIN.join(labels)))
+        negative.append(TEXT_NOT_RACE.format(names=TEXT_NONE_OF_JOIN.join(labels)))
+    if subrace_ids:
+        labels = [subraces[s] for s in subrace_ids]
+        positive.append(TEXT_SUBRACE.format(names=TEXT_ANY_OF_JOIN.join(labels)))
+        negative.append(TEXT_NOT_SUBRACE.format(names=TEXT_NONE_OF_JOIN.join(labels)))
+    _sex, _class, race, subrace = await ctx.identity()
+    met = (race is not None and race in race_ids) or (subrace is not None and subrace in subrace_ids)
+    return _Outcome(met, TEXT_RACE_PART_JOIN.join(positive), TEXT_NOT_RACE_PART_JOIN.join(negative))
+
+
+async def _eval_has_title(ctx: RequirementContext, params: dict, dialogue: bool) -> Optional[_Outcome]:
+    title_id = _int(params.get("title_id"))
+    if title_id is None:
+        return _broken()
+    name = (await ctx.title_names([title_id]))[title_id]
+    if name is None:
+        return _broken()
+    met = title_id in await ctx.held_titles()
+    return _Outcome(met, TEXT_TITLE.format(name=name), TEXT_NO_TITLE.format(name=name))
+
+
 _EVALUATORS = {
     REQ_QUEST_COMPLETED: _eval_quest_completed,
     REQ_MIN_LEVEL: _eval_min_level,
@@ -765,6 +940,10 @@ _EVALUATORS = {
     REQ_WORLD_QUEST_CLOSED: _eval_world_quest_closed,    # FEAT-227
     REQ_WORLD_QUEST_ENDING: _eval_world_quest_ending,    # FEAT-227
     REQ_UNIQUE_MOB_DEAD: _eval_unique_mob_dead,          # FEAT-227
+    REQ_CHAR_SEX: _eval_char_sex,        # FEAT-251
+    REQ_CHAR_CLASS: _eval_char_class,    # FEAT-251
+    REQ_CHAR_RACE: _eval_char_race,      # FEAT-251
+    REQ_HAS_TITLE: _eval_has_title,      # FEAT-251
 }
 
 
@@ -773,7 +952,15 @@ async def prefetch(ctx: RequirementContext, requirements: Iterable[Requirement])
     read (quest titles, stages, item names, bag counts)."""
     quest_ids, stage_ids, item_ids, npc_ids = set(), set(), set(), set()
     world_ids, mob_ids = set(), set()
+    class_ids, race_ids, subrace_ids, title_ids = set(), set(), set(), set()  # FEAT-251
     for r in requirements:
+        if r.kind == REQ_CHAR_CLASS:
+            class_ids.update(_int_list(r.params.get("class_ids")) or [])
+        if r.kind == REQ_CHAR_RACE:
+            race_ids.update(_int_list(r.params.get("race_ids")) or [])
+            subrace_ids.update(_int_list(r.params.get("subrace_ids")) or [])
+        if r.kind == REQ_HAS_TITLE and _int(r.params.get("title_id")) is not None:
+            title_ids.add(_int(r.params.get("title_id")))
         if r.kind in (REQ_WORLD_QUEST_CLOSED, REQ_WORLD_QUEST_ENDING) and _int(r.params.get("quest_id")) is not None:
             world_ids.add(_int(r.params.get("quest_id")))
         if r.kind == REQ_UNIQUE_MOB_DEAD and _int(r.params.get("mob_template_id")) is not None:
@@ -799,6 +986,14 @@ async def prefetch(ctx: RequirementContext, requirements: Iterable[Requirement])
         await ctx.world_states(world_ids)
     if mob_ids:
         await ctx.mob_states(mob_ids)
+    if class_ids:
+        await ctx.class_names(class_ids)
+    if race_ids:
+        await ctx.race_names(race_ids)
+    if subrace_ids:
+        await ctx.subrace_names(subrace_ids)
+    if title_ids:
+        await ctx.title_names(title_ids)
 
 
 def hint_quest_ids(requirements: Iterable[Requirement]) -> List[Optional[int]]:

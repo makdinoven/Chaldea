@@ -17,6 +17,7 @@ import LoadingState from '../shared/LoadingState';
 import ProgressBar from '../shared/ProgressBar';
 import QuestTimer from './QuestTimer';
 import RiddleAnswerForm from './RiddleAnswerForm';
+import EscortObjectiveRow from './EscortObjectiveRow';
 import {
   type ActiveQuestWithPlace,
   type QuestObjective,
@@ -464,6 +465,18 @@ const QuestDetail = ({
                         characterQuestId={quest.id}
                         objectiveId={obj.objective_id}
                         state={obj.riddle}
+                      />
+                    </div>
+                  )}
+                  {/* FEAT-253: «Сопроводить жителя» — the NPC, the countdown, «Взять с собой» */}
+                  {obj.objective_type === 'escort_npc' && !done && obj.escort && characterId != null && (
+                    <div className="pl-[21px] min-w-0">
+                      <EscortObjectiveRow
+                        characterId={characterId}
+                        characterQuestId={quest.id}
+                        objectiveId={obj.objective_id}
+                        escort={obj.escort}
+                        onExpire={onExpire}
                       />
                     </div>
                   )}

@@ -913,6 +913,11 @@ class NpcReadyResponse(BaseModel):
     npc_ready_by: Optional[str] = None
 
 
+class NpcEscortedBy(BaseModel):
+    id: int
+    name: str
+
+
 class NpcInLocation(BaseModel):
     id: int
     name: str
@@ -923,6 +928,8 @@ class NpcInLocation(BaseModel):
     npc_role: Optional[str] = None
     # FEAT-204: a patrolling guard's departure bucket ('soon' | 'short' | 'long'); None = not patrolling
     patrol_departure: Optional[str] = None
+    # FEAT-253: the player this NPC currently travels with («В пути с …»); None = not escorted
+    escorted_by: Optional[NpcEscortedBy] = None
 
 
 # ========== Mob Template Schemas ==========
@@ -5082,3 +5089,83 @@ class FactionDonateItemIn(BaseModel):
 class FactionDonateItemsIn(BaseModel):
     items: List[FactionDonateItemIn] = Field(..., min_items=1, max_items=20)
     request_id: _FACTION_REQ_ID
+
+
+# ============================================================
+# FEAT-252: «судьба жителя» — internal apply request from locations-service
+# ============================================================
+
+# the NPC roles a fate may set (frontend `constants/npc.ts` NPC_ROLES); `mob` is never allowed
+NPC_FATE_ROLES = (
+    "merchant", "guard", "hero", "king", "ruler", "sage", "blacksmith", "alchemist", "mercenary", "priest",
+    "bandit", "wanderer", "healer", "bard", "hunter", "auctioneer", "teleport_master", "banker", "minter", "guild",
+    "quartermaster", "fence", "caravaneer", "captain", "customs", "port_owner", "innkeeper",
+)
+NPC_FATE_BIO_MAX = 500
+
+
+class NpcFateApplyRequest(BaseModel):
+    npc_id: conint(ge=1)
+    op_key: Optional[str] = Field(None, max_length=64)  # logged only (idempotency is by value)
+    die: bool = False
+    move_location_id: Optional[conint(ge=1)] = None
+    hide: bool = False
+    set_role: Optional[str] = None  # None = keep; "" = clear the role
+    bio_append: Optional[str] = None
+
+    @validator("set_role")
+    def _role(cls, v):
+        if v is None:
+            return v
+        v = v.strip()
+        if v and v not in NPC_FATE_ROLES:
+            raise ValueError("Недопустимая роль жителя")
+        return v
+
+    @validator("bio_append")
+    def _bio(cls, v):
+        if v is None:
+            return v
+        v = v.strip()
+        if not v:
+            return None
+        if len(v) > NPC_FATE_BIO_MAX:
+            raise ValueError(f"Строка биографии длиннее {NPC_FATE_BIO_MAX} символов")
+        return v
+
+    @root_validator(skip_on_failure=True)
+    def _combo(cls, values):
+        die, move, hide = values.get("die"), values.get("move_location_id"), values.get("hide")
+        if die and (move or hide):
+            raise ValueError("Умерший житель не может переселиться или быть убран")
+        if move and hide:
+            raise ValueError("Нельзя одновременно переселить и убрать жителя")
+        if not (die or move or hide or values.get("set_role") is not None or values.get("bio_append")):
+            raise ValueError("Судьба без последствий")
+        return values
+
+
+# ========== FEAT-253: «Сопроводить жителя» (internal, locations-service) ==========
+
+class NpcEscortStartRequest(BaseModel):
+    npc_id: conint(ge=1)
+    character_id: conint(ge=1)
+
+
+class NpcEscortStartResponse(BaseModel):
+    npc_id: int
+    npc_name: Optional[str] = None
+    home_location_id: Optional[int] = None
+    already: bool = False
+
+
+class NpcEscortStopRequest(BaseModel):
+    npc_id: conint(ge=1)
+    character_id: conint(ge=1)
+    return_location_id: Optional[conint(ge=1)] = None
+
+
+class NpcEscortStopResponse(BaseModel):
+    stopped: bool
+    returned: bool = False
+    reason: Optional[str] = None

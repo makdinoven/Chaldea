@@ -22,7 +22,9 @@ import caravan_escort_crud
 import caravan_escort_public
 import sea_crud
 import unique_mobs
+import npc_fate
 import location_events  # noqa: F401  FEAT-218 R10: registers the visit_location hook
+import npc_follow  # FEAT-253: registers the follow-on-move hook (escorted NPCs)
 from database import SessionLocal, engine
 from config import settings
 from producer import (
@@ -3502,24 +3504,20 @@ async def admin_update_npc(
     else:
         target_balance = None
 
+    old_location_id = npc.current_location_id
     for field, value in update_data.items():
         setattr(npc, field, value)
+
+    # FEAT-253: an admin move or status change of an escorted NPC ends the follow (the escort sweep closes it)
+    if npc.current_location_id != old_location_id or npc.npc_status != old_status:
+        npc_follow.clear_pointer(npc)
 
     if update_data.get("npc_status") == "alive" and old_status == "dead":
         _restore_revived_npc(db, npc.id)  # FEAT-200 (fix 1): an admin revival restores health too
 
-    # FEAT-123: when an NPC stops being a teleport master, purge its teleport links
-    role_changed_away_from_teleport = (
-        "npc_role" in update_data
-        and old_role == "teleport_master"
-        and npc.npc_role != "teleport_master"
-    )
-    if role_changed_away_from_teleport:
-        crud.purge_teleport_links_for_npc(db, npc.id)
-
-    # FEAT-204: an NPC that stops being a guard goes back to a fixed post (its route / zone points are kept)
-    if "npc_role" in update_data and old_role == law_core.GUARD_ROLE and npc.npc_role != law_core.GUARD_ROLE:
-        patrol_crud.disable_patrol(db, npc.id)
+    # FEAT-123 / FEAT-204 (shared with the FEAT-252 fate): teleport-link purge, a guard back to a fixed post
+    if "npc_role" in update_data:
+        npc_fate.apply_role_change(db, npc, old_role)
 
     try:
         if target_balance is not None:
@@ -3648,6 +3646,9 @@ def get_npcs_by_location(location_id: int, db: Session = Depends(get_db)):
     # FEAT-204: a patrolling guard shows only a coarse departure bucket (soon / short / long), never minutes
     hints = patrol_crud.departure_hints(
         db, [npc.id for npc in npcs if npc.npc_role == law_core.GUARD_ROLE], now) if npcs else {}
+    # FEAT-253: an escorted NPC is listed where its leader stands, marked «В пути с …»
+    escorts = npc_follow.escorted_by(
+        db, [npc.id for npc in npcs if getattr(npc, "npc_follow_character_id", None)]) if npcs else {}
 
     result = []
     for npc in npcs:
@@ -3662,6 +3663,7 @@ def get_npcs_by_location(location_id: int, db: Session = Depends(get_db)):
             "race_name": race.name if race else None,
             "npc_role": npc.npc_role,
             "patrol_departure": hints.get(npc.id),
+            "escorted_by": escorts.get(npc.id),
         })
     return result
 
@@ -4575,6 +4577,8 @@ def update_npc_status(
                     models.Character.id == character_id,
                     models.Character.npc_status == "alive",
                 ).update({models.Character.npc_status: "dead"}, synchronize_session=False) == 1
+                if killed:
+                    npc_follow.clear_pointer(npc)  # FEAT-253: a dead NPC follows nobody
             if killed and data.killer_character_ids:
                 # FEAT-199: one orchestrator — the witness roll sits BEFORE both the kill reputation and the
                 # crime (FEAT-197/198); unseen / masked kills are deferred (same transaction, same keys)
@@ -4601,6 +4605,76 @@ def update_npc_status(
         "killed": killed,
         "knocked_out_until": knocked_out_until.isoformat() if knocked_out_until else None,
     }
+
+
+# ============================================================
+# Internal: FEAT-252 «судьба жителя» (used by locations-service)
+# ============================================================
+
+@router.post("/internal/npc-fate/apply")
+def apply_npc_fate(
+    req: schemas.NpcFateApplyRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+):
+    """Apply a quest-ending fate to an NPC in one transaction: death «за кадром» (no reputation / crime), move or
+    hide, role (same side effects as the admin form), biography line. Idempotent by value.
+    404 — no such NPC (or a mob); 409 — the NPC is in an active battle; 422 — the location does not exist."""
+    try:
+        return npc_fate.apply_fate(db, req)
+    except npc_fate.FateError as e:
+        db.rollback()
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error(f"FEAT-252: fate {req.op_key} for NPC {req.npc_id} failed: {e}")
+        raise HTTPException(status_code=500, detail="Не удалось применить судьбу жителя")
+
+
+# ============================================================
+# Internal: FEAT-253 «Сопроводить жителя» (used by locations-service)
+# ============================================================
+
+@router.post("/internal/npc-escort/start", response_model=schemas.NpcEscortStartResponse)
+def start_npc_escort(
+    req: schemas.NpcEscortStartRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+):
+    """The NPC starts following the player. 404 — no such NPC / player; 409 — dead, a guard, following someone
+    else, in battle, in another location, or the player is activity-locked. The same player again → 200."""
+    try:
+        result = npc_follow.start(db, req.npc_id, req.character_id)
+        db.commit()
+        return result
+    except npc_follow.EscortError as e:
+        db.rollback()
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error(f"FEAT-253: escort start NPC {req.npc_id} / character {req.character_id} failed: {e}")
+        raise HTTPException(status_code=500, detail="Не удалось взять жителя с собой")
+
+
+@router.post("/internal/npc-escort/stop", response_model=schemas.NpcEscortStopResponse)
+def stop_npc_escort(
+    req: schemas.NpcEscortStopRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+):
+    """The NPC stops following the player and, when ``return_location_id`` is given, goes there (home).
+    Idempotent: a pointer that is not this player's → 200 ``stopped: false``. 409 — the NPC is in battle."""
+    try:
+        result = npc_follow.stop(db, req.npc_id, req.character_id, req.return_location_id)
+        db.commit()
+        return result
+    except npc_follow.EscortError as e:
+        db.rollback()
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error(f"FEAT-253: escort stop NPC {req.npc_id} / character {req.character_id} failed: {e}")
+        raise HTTPException(status_code=500, detail="Не удалось отпустить жителя")
 
 
 # ============================================================

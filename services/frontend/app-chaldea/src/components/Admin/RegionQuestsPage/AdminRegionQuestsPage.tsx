@@ -4,7 +4,10 @@ import toast from 'react-hot-toast';
 import { ArrowLeft, Search } from 'lucide-react';
 import { apiErrorMessage } from '../../../api/errors';
 import { useAppSelector } from '../../../redux/store';
-import { selectRole } from '../../../redux/slices/userSlice';
+import { selectPermissions, selectRole } from '../../../redux/slices/userSlice';
+import { hasPermission } from '../../../utils/permissions';
+import { NPC_FATE_DECIDE_PERMISSION, fetchNpcFateCounts } from '../../../api/npcFates';
+import type { NpcFateCounts } from '../../../types/quests';
 import {
   GROUP_LABELS,
   GROUP_ORDER,
@@ -22,6 +25,7 @@ import {
   type RegionTree,
 } from '../../../api/regionQuests';
 import AttentionList from './AttentionList';
+import NpcFateQueue from './NpcFateQueue';
 import QuestEditorModal, { editorSource } from './QuestEditorModal';
 import RegionQuestTable from './RegionQuestTable';
 import { CHIP_BTN, CountPill, ErrorLine, LABEL, Spinner } from './shared';
@@ -41,7 +45,7 @@ const EDITOR_ROLES = ['admin', 'moderator'];
 
 const STATE_FILTERS: (RegionQuestState | '')[] = ['', 'open', 'closed', 'waiting', 'off', 'gone'];
 
-type Tab = 'quests' | 'attention';
+type Tab = 'quests' | 'attention' | 'fates';
 
 const AdminRegionQuestsPage = () => {
   const [params, setParams] = useSearchParams();
@@ -49,7 +53,12 @@ const AdminRegionQuestsPage = () => {
   const canEdit = typeof role === 'string' && EDITOR_ROLES.includes(role);
   const rawRegion = params.get('region') ?? REGION_ALL;
   const region = REGION_RE.test(rawRegion) ? rawRegion : REGION_ALL;
-  const tab: Tab = params.get('tab') === 'attention' ? 'attention' : 'quests';
+  const rawTab = params.get('tab');
+  const tab: Tab = rawTab === 'attention' || rawTab === 'fates' ? rawTab : 'quests';
+  // FEAT-252: «Судьбы жителей» — deciding needs `npcs:update`
+  const permissions = useAppSelector(selectPermissions);
+  const canDecideFates = hasPermission(permissions, NPC_FATE_DECIDE_PERMISSION);
+  const [fateCounts, setFateCounts] = useState<NpcFateCounts | null>(null);
 
   const [tree, setTree] = useState<RegionTree | null>(null);
   const [treeError, setTreeError] = useState<string | null>(null);
@@ -74,7 +83,7 @@ const AdminRegionQuestsPage = () => {
     const p = new URLSearchParams(params);
     if (next.region !== undefined) p.set('region', next.region);
     if (next.tab !== undefined) {
-      if (next.tab === 'attention') p.set('tab', 'attention');
+      if (next.tab === 'attention' || next.tab === 'fates') p.set('tab', next.tab);
       else p.delete('tab');
     }
     setParams(p, { replace: true });
@@ -131,9 +140,21 @@ const AdminRegionQuestsPage = () => {
     }
   }, [region]);
 
+  const loadFateCounts = useCallback(async () => {
+    try {
+      setFateCounts(await fetchNpcFateCounts());
+    } catch (e) {
+      toast.error(apiErrorMessage(e, 'Не удалось загрузить число судеб жителей'));
+    }
+  }, []);
+
   useEffect(() => {
     void loadTree();
   }, [loadTree]);
+
+  useEffect(() => {
+    void loadFateCounts();
+  }, [loadFateCounts]);
 
   useEffect(() => {
     void loadQuests();
@@ -252,10 +273,31 @@ const AdminRegionQuestsPage = () => {
           <CountPill value={attention?.new ?? 0} title="Новые пункты" />
           {attentionOpen > 0 && attention?.new === 0 ? <span className="text-white/50">· {attentionOpen}</span> : null}
         </button>
+        <button
+          type="button"
+          onClick={() => setQuery({ tab: 'fates' })}
+          className={`${CHIP_BTN} ${tab === 'fates' ? 'chip-outline-active' : ''} flex items-center gap-1.5`}
+        >
+          Судьбы жителей
+          <CountPill
+            value={(fateCounts?.pending ?? 0) + (fateCounts?.failed ?? 0)}
+            title="Ждут подтверждения или не применились"
+          />
+        </button>
       </div>
 
       <div className="gray-bg p-3 sm:p-5 min-w-0">
-        {tab === 'attention' ? (
+        {tab === 'fates' ? (
+          <NpcFateQueue
+            canDecide={canDecideFates}
+            pendingCount={fateCounts?.pending ?? 0}
+            failedCount={fateCounts?.failed ?? 0}
+            onCountsChanged={() => {
+              void loadFateCounts();
+              void loadAttention();
+            }}
+          />
+        ) : tab === 'attention' ? (
           <AttentionList
             page={attention}
             loading={attLoading}

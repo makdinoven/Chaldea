@@ -286,8 +286,14 @@ const NpcCard = ({ npc, onClick, currentCharacterId, isCharacterHere = false, ba
             {PATROL_DEPARTURE_LABELS[npc.patrol_departure]}
           </span>
         )}
+        {/* FEAT-253: an escorted NPC walks with a player — talk is fine, an attack is refused */}
+        {npc.escorted_by && (
+          <span className="px-2 py-0.5 rounded-full bg-stat-energy/15 text-stat-energy text-[10px] sm:text-xs text-center leading-tight break-words max-w-full">
+            В пути с {npc.escorted_by.name}
+          </span>
+        )}
       </button>
-      {currentCharacterId != null && isCharacterHere && (
+      {currentCharacterId != null && isCharacterHere && !npc.escorted_by && (
         <NpcAttackButton
           npcId={npc.id}
           npcName={npc.name}

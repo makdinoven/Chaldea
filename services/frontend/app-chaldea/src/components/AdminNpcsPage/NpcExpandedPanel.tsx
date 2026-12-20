@@ -13,6 +13,7 @@ import TeleportLinksPanel from './TeleportLinksPanel';
 import GuardPatrolPanel from './GuardPatrolPanel';
 import FenceSettingsPanel from './FenceSettingsPanel';
 import NpcAiMemoryPanel from './NpcAiMemoryPanel';
+import NpcDeactivateContentButton from './NpcDeactivateContentButton';
 import { NPC_TAB_LABELS, type NpcTabKey } from './npcTabKeys';
 import type { NpcListItem } from './NpcRow';
 
@@ -125,6 +126,8 @@ const NpcExpandedPanel = ({
                 {resurrecting ? 'Воскрешение...' : 'Воскресить'}
               </button>
             )}
+            {/* FEAT-252: switch off the NPC's repeatable quests and dialogue trees (e.g. after his death) */}
+            <NpcDeactivateContentButton npcId={npc.id} npcName={npc.name} dead={npc.npc_status === 'dead'} />
             <button
               type="button"
               onClick={onDeleteRequest}

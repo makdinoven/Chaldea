@@ -712,6 +712,9 @@ class Quest(Base):
     # FEAT-245: «Скрыть, где берут это задание» — when another quest requires this one, its requirement line
     # does NOT show where this quest is given (secret chain starts stay a riddle)
     hide_source_hint = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    # FEAT-252: «судьба жителя» rules fired on ANY completion of the quest ([{npc_id, die, move_location_id, hide,
+    # set_role, bio_append, deactivate_content, mode}], <= 5; see `npc_fates.py`); NULL = none
+    npc_fates = Column(JSON(none_as_null=True), nullable=True)
 
     objectives = relationship("QuestObjective", back_populates="quest", cascade="all, delete-orphan")
     # FEAT-219: 0 or 2..6 reward variants, the player picks one at turn-in
@@ -753,6 +756,9 @@ class QuestStage(Base):
     reward_fame = Column(Integer, nullable=True)
     reward_shadow = Column(Integer, nullable=True)  # FEAT-228: same override rule (0 = no shadow for this ending)
     reward_title_id = Column(Integer, nullable=True)  # FEAT-233: ending only — a title IN ADDITION to the quest's
+    # FEAT-252: ending only — «судьба жителя» rules of this ending (same records as `Quest.npc_fates`; a rule here
+    # wins over the quest-level rule of the same NPC)
+    npc_fates = Column(JSON(none_as_null=True), nullable=True)
 
     quest = relationship("Quest", back_populates="stages")
 
@@ -2205,4 +2211,110 @@ class LocationMovement(Base):
     __table_args__ = (
         Index('ix_lm_location_created', 'location_id', 'created_at'),
         Index('ix_lm_created', 'created_at'),
+    )
+
+
+class NpcFateEvent(Base):
+    """FEAT-252 (migration 088): one fired «судьба жителя» — outbox, admin queue and audit in one row.
+
+    Recorded in the turn-in transaction (``INSERT IGNORE`` on ``fate_key`` = ``q{quest_id}:n{npc_id}``: once per
+    world, the first completion wins). status: pending (waits for the admin) -> queued -> applying -> applied |
+    failed; pending / failed -> rejected. ``rule`` is the rule snapshot at turn-in, ``before_state`` the NPC state
+    character-service returned before the change (manual undo). No FKs: the audit outlives quests and NPCs."""
+    __tablename__ = "npc_fate_events"
+    __table_args__ = (
+        UniqueConstraint('fate_key', name='uq_npc_fate_events_key'),
+        Index('ix_nfe_status', 'status', 'created_at'),
+        Index('ix_nfe_npc', 'npc_id'),
+        Index('ix_nfe_staff', 'staff_notified_at'),
+    )
+
+    id = Column(BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True)
+    fate_key = Column(String(64), nullable=False)
+    quest_id = Column(BigInteger, nullable=True)
+    quest_title = Column(String(255), nullable=False)
+    stage_id = Column(BigInteger, nullable=True)
+    ending_title = Column(String(100), nullable=True)
+    character_quest_id = Column(BigInteger, nullable=True)
+    character_id = Column(Integer, nullable=True)
+    character_name = Column(String(255), nullable=True)
+    npc_id = Column(Integer, nullable=False)
+    npc_name = Column(String(255), nullable=True)
+    rule = Column(JSON, nullable=False)
+    mode = Column(String(8), nullable=False)          # 'confirm' | 'auto'
+    status = Column(String(12), nullable=False)       # pending | queued | applying | applied | rejected | failed
+    attempts = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    last_error = Column(String(255), nullable=True)
+    before_state = Column(JSON, nullable=True)
+    decided_by_user_id = Column(Integer, nullable=True)
+    decision_note = Column(String(500), nullable=True)
+    created_at = Column(DateTime, nullable=False)
+    decided_at = Column(DateTime, nullable=True)
+    applied_at = Column(DateTime, nullable=True)
+    claimed_at = Column(DateTime, nullable=True)
+    staff_notified_at = Column(DateTime, nullable=True)
+
+
+class NpcAiPinnedFact(Base):
+    """FEAT-252 (migration 088): a durable line of the NPC's memory about one character («Теперь он мой супруг»).
+    The AI's note rewrite (``npc_ai_memories``) never touches it; it goes into the reply context as a fact about the
+    player. Written by a quest fate (``source`` 'quest', every completion of that character — not once per world;
+    the same line twice is one row via ``fact_hash``) or by an admin (``source`` 'admin'). No FKs."""
+    __tablename__ = "npc_ai_pinned_facts"
+    __table_args__ = (
+        UniqueConstraint('character_id', 'npc_id', 'fact_hash', name='uq_naipf_char_npc_hash'),
+        Index('ix_naipf_npc', 'npc_id'),
+    )
+
+    id = Column(BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True)
+    character_id = Column(Integer, nullable=False)
+    npc_id = Column(Integer, nullable=False)
+    fact = Column(String(300), nullable=False)
+    fact_hash = Column(CHAR(40), nullable=False)     # sha1 of the fact text (dedup)
+    source = Column(String(8), nullable=False)       # 'quest' | 'admin'
+    quest_id = Column(BigInteger, nullable=True)
+    stage_id = Column(BigInteger, nullable=True)
+    created_by_user_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False)
+
+
+class QuestEscort(Base):
+    """FEAT-253 (migration 089): one attempt of an ``escort_npc`` objective («Сопроводить жителя»).
+
+    ``leader_character_id`` leads (party: the party's leader at start), the NPC follows him through
+    ``characters.npc_follow_character_id`` (character-service). status: starting -> active -> arrived | failed |
+    released. ``active_slot`` (1 while starting / active) + the two unique keys = one leader per NPC and one attempt
+    per (character quest, objective) at a time. ``stop_pending`` = the character-service stop call is still owed
+    (the sweep retries it). Failures are soft (owner, 20.12): the attempt ends, the NPC goes home, the objective
+    may be started again — only the NPC's death fails the quest. No FKs (history)."""
+    __tablename__ = "quest_escorts"
+    __table_args__ = (
+        UniqueConstraint('npc_id', 'active_slot', name='uq_qe_npc_active'),
+        UniqueConstraint('character_quest_id', 'objective_id', 'active_slot', name='uq_qe_cq_obj_active'),
+        Index('ix_qe_status_deadline', 'status', 'deadline_at'),
+        Index('ix_qe_leader', 'leader_character_id', 'status'),
+        Index('ix_qe_stop_pending', 'stop_pending'),
+        Index('ix_qe_cq', 'character_quest_id'),
+    )
+
+    id = Column(BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True)
+    character_quest_id = Column(BigInteger, nullable=False)
+    objective_id = Column(BigInteger, nullable=False)
+    quest_id = Column(BigInteger, nullable=False)
+    party_run_id = Column(BigInteger, nullable=True)
+    npc_id = Column(Integer, nullable=False)
+    leader_character_id = Column(Integer, nullable=False)
+    home_location_id = Column(BigInteger, nullable=True)
+    destination_location_id = Column(BigInteger, nullable=False)
+    status = Column(String(12), nullable=False)       # starting | active | arrived | failed | released
+    end_reason = Column(String(20), nullable=True)
+    started_at = Column(DateTime, nullable=False)
+    deadline_at = Column(DateTime, nullable=True)
+    ended_at = Column(DateTime, nullable=True)
+    returned_home = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    stop_pending = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    active_slot = Column(
+        SmallInteger().with_variant(TINYINT(), "mysql"),
+        Computed("CASE WHEN status IN ('starting', 'active') THEN 1 ELSE NULL END", persisted=True),
+        nullable=True,
     )

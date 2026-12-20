@@ -33,6 +33,7 @@ import quest_anchor
 import quest_sources
 import quest_assign
 import quest_riddles
+import quest_escort  # FEAT-253
 import quest_world
 import quest_leads  # FEAT-249
 import movement_feed  # FEAT-250
@@ -48,6 +49,7 @@ import npc_ai_state  # FEAT-246
 from npc_purposes import purpose_label  # FEAT-246
 import account_links  # FEAT-239
 import world_alerts  # FEAT-231
+import npc_fates  # FEAT-252
 from database import get_db, async_session
 from fastapi.middleware.cors import CORSMiddleware
 from auth_http import (
@@ -268,6 +270,7 @@ async def _refresh_quests(session: AsyncSession, character_id: int) -> list:
     failures = await quest_failure.refresh_character(session, character_id, crud._utcnow())
     if failures:
         await quest_notify.notify_failures(failures)
+    await quest_escort.reconcile_character(session, character_id)  # FEAT-253: escorts he leads (never raises)
     return failures
 
 
@@ -3559,6 +3562,37 @@ async def admin_delete_npc_ai_memory(
     return Response(status_code=204)
 
 
+@router.get("/admin/npc-ai/pinned", response_model=List[schemas.NpcAiPinnedFactRead])
+async def admin_list_npc_ai_pinned(
+    npc_id: int = Query(..., ge=1),
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npcs:read")),
+):
+    """FEAT-252: the NPC's pinned memory lines about characters (quest fates and admin lines)."""
+    return await npc_fates.list_pinned(session, npc_id)
+
+
+@router.post("/admin/npc-ai/pinned", response_model=schemas.NpcAiPinnedFactRead, status_code=201)
+async def admin_add_npc_ai_pinned(
+    body: schemas.NpcAiPinnedFactCreate,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npcs:update")),
+):
+    """FEAT-252: pin a line (≤300) — 404 unknown NPC / player character, 409 the same line already pinned."""
+    return await npc_fates.admin_pin(session, body.npc_id, body.character_id, body.fact, current_user.id)
+
+
+@router.delete("/admin/npc-ai/pinned/{fact_id}", status_code=204)
+async def admin_delete_npc_ai_pinned(
+    fact_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npcs:update")),
+):
+    """FEAT-252: unpin a line (404 when it does not exist)."""
+    await npc_fates.admin_unpin(session, fact_id)
+    return Response(status_code=204)
+
+
 @router.get("/{location_id}/posts/last-id", response_model=schemas.LastPostIdResponse)
 async def get_location_last_post_id(location_id: int, session: AsyncSession = Depends(get_db)):
     """FEAT-246 §3.7: id of the newest post on the location (public, like the feed) — the page polls it.
@@ -4881,6 +4915,7 @@ async def move_quest_holder_stage_admin(
     logger.info("Quest holder %s moved to stage %s by user %s", character_quest_id, body.stage_id, admin.id)
     if transitions:
         await quest_notify.notify_transitions(transitions)
+    await quest_escort.reconcile_quest_rows(session, [character_quest_id])  # FEAT-253: the NPC goes home
     return result
 
 
@@ -4896,6 +4931,8 @@ async def fail_quest_holder_admin(
     failures = await crud.admin_fail_character_quest(session, character_quest_id, body.reason, body.scope)
     logger.info("Quest holder %s failed by user %s (scope %s)", character_quest_id, admin.id, body.scope)
     await quest_notify.notify_failures(failures)
+    # FEAT-253: an escort of the failed rows ends, the NPC goes home
+    await quest_escort.reconcile_quest_rows(session, [f["character_quest_id"] for f in failures])
     return {"failed_character_quest_ids": [f["character_quest_id"] for f in failures]}
 
 
@@ -5114,6 +5151,76 @@ async def region_quests_attention_ack_admin(
     """FEAT-231: «Принято» / «В работе» / reopen (`open`) an item, with a note."""
     result = await quest_attention.save_ack(session, body.key, body.status, body.note, body.region_id, admin.id)
     logger.info("Attention item %s marked %s by user %s", body.key, body.status, admin.id)
+    return result
+
+
+# --------------------------------------------------------------------
+# FEAT-252: «Судьбы жителей» — the confirmation queue (view: `quests:monitor`, decide: `npcs:update`)
+# --------------------------------------------------------------------
+NPC_FATE_DECIDE = "npcs:update"
+
+
+@router.get("/admin/npc-fates")
+async def npc_fates_list_admin(
+    status: str = Query("pending", pattern="^(pending|failed|done|all)$"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(QUEST_MONITOR)),
+):
+    """FEAT-252: fired fates, newest first — pending (waits for the admin), failed (+ queued / applying),
+    done (applied / rejected) or all; each row with the NPC, the preview lines, the state and the error."""
+    return await npc_fates.list_events(session, status, page, page_size)
+
+
+@router.get("/admin/npc-fates/count")
+async def npc_fates_count_admin(
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(QUEST_MONITOR)),
+):
+    """FEAT-252: {pending, failed} for the tab badge."""
+    return await npc_fates.counts(session)
+
+
+@router.post("/admin/npc-fates/{fate_id}/approve")
+async def npc_fate_approve_admin(
+    fate_id: int,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(NPC_FATE_DECIDE)),
+):
+    """FEAT-252: «Применить» — pending / failed -> queued, then applied at once (best effort; the sweep retries).
+    404 unknown id, 409 already applied / rejected / in progress."""
+    result = await npc_fates.approve(session, fate_id, admin.id)
+    logger.info("NPC fate %s approved by user %s -> %s", fate_id, admin.id, result.get("status"))
+    return result
+
+
+@router.post("/admin/npc-fates/{fate_id}/reject")
+async def npc_fate_reject_admin(
+    fate_id: int,
+    body: Optional[schemas.NpcFateRejectRequest] = None,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(NPC_FATE_DECIDE)),
+):
+    """FEAT-252: «Отклонить» (with an optional note) — pending / failed -> rejected."""
+    result = await npc_fates.reject(session, fate_id, admin.id, body.note if body else None)
+    logger.info("NPC fate %s rejected by user %s", fate_id, admin.id)
+    return result
+
+
+@router.post("/admin/npcs/{npc_id}/deactivate-content")
+async def npc_deactivate_content_admin(
+    npc_id: int,
+    session: AsyncSession = Depends(get_db),
+    admin: UserRead = Depends(require_permission(NPC_FATE_DECIDE)),
+):
+    """FEAT-252: «Снять повторяемые задания и деревья» — the NPC's daily / weekly / repeatable quests and his
+    dialogue trees are switched off (one-off quests kept). Returns {quests, trees}."""
+    if npc_id < 1:
+        raise HTTPException(status_code=404, detail="НПС не найден")
+    result = await npc_fates.deactivate_npc_content(session, npc_id)
+    await session.commit()
+    logger.info("NPC %s content switched off by user %s: %s", npc_id, admin.id, result)
     return result
 
 
@@ -5375,6 +5482,26 @@ async def answer_quest_riddle(
     if transitions:
         await quest_notify.notify_transitions(transitions)  # after the commit, errors swallowed inside
     return result
+
+
+@router.post("/quests/escort/start", response_model=schemas.EscortStartResponse)
+async def start_quest_escort(
+    body: schemas.EscortStartRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-253 «Взять с собой»: the NPC of an `escort_npc` objective of the character's journal entry
+    (`character_quest_id` = the journal `id`) starts following the character; the attempt's time limit starts.
+    The character must stand with the NPC. 403 not the owner / not the party leader («Вести жителя может только
+    лидер отряда»); 404 «Задача сопровождения не найдена» (foreign / inactive entry, another stage, not an
+    escort); 409 «Житель уже доставлен» / «Житель уже в пути с другим» / character-service refusals («Житель
+    погиб», «Житель в другой локации», «Житель сейчас в бою», activity locks); 502 character-service unreachable.
+    The same leader again -> 200 (idempotent)."""
+    character_id = body.character_id
+    await verify_character_ownership(session, character_id, current_user.id)
+    await check_not_activity_locked(session, character_id)
+    await _refresh_quests(session, character_id)
+    return await quest_escort.start(session, character_id, body.character_quest_id, body.objective_id)
 
 
 @router.post("/quests/items/{item_id}/take")
@@ -6190,6 +6317,8 @@ async def complete_quest(
             session, cq_id, int(chosen_option["id"]) if chosen_option else None,
             crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending,
                                        shadow=shadow_points, titles=titles))
+        # FEAT-252: «судьба жителя» — once per world, same commit (SAVEPOINT: never breaks the turn-in)
+        fate_keys = await npc_fates.record(session, quest, ending_stage, cq_id, body.character_id)
         # Award experience (add_experience commits — together with the completion, the gold, the grants and
         # the snapshot; the XP-book multiplier applies to base + option)
         if total_exp > 0:
@@ -6201,6 +6330,7 @@ async def complete_quest(
 
         if world:  # FEAT-227: everybody else still holding it — «Вас опередили»; open GM offers revoked
             await _after_world_close(session, quest_id)
+        await npc_fates.after_turn_in(session, fate_keys)  # FEAT-252: auto fates applied, staff alerted
         pending_rewards = await _after_quest_completion(
             session, body.character_id, quest, quest_id, cq_id, total_currency, has_reward_items, rep_region_id,
             reputation_delta=rep_delta, fame_points=fame_points, shadow_points=shadow_points,
@@ -6444,10 +6574,14 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
                                                     commit=False)
         payouts.append({"cq_id": p_cq, "character_id": p_char, "new_balance": new_balance,
                         "rep_region_id": rep_region_id, "reward_exp": awarded_exp})
+    # FEAT-252: «судьба жителя» — once per world, the leader as the winner (SAVEPOINT: never breaks the turn-in)
+    fate_keys = await npc_fates.record(session, quest, ending_stage, cq_id, character_id,
+                                       participant_ids=[p["character_id"] for p in payouts])
     await session.commit()
 
     if world:  # FEAT-227: the other holders lost the race
         await _after_world_close(session, quest_id)
+    await npc_fates.after_turn_in(session, fate_keys)  # FEAT-252
     names = await crud._character_names(session, [p["character_id"] for p in payouts])
     own_pending: list = []
     for p in payouts:
@@ -6542,6 +6676,7 @@ async def abandon_quest(
     abandoned = await crud.abandon_quest(session, body.character_id, quest_id, outcome)
     if not abandoned:
         raise HTTPException(status_code=404, detail="Активный квест не найден")
+    await quest_escort.reconcile_character(session, body.character_id)  # FEAT-253: the NPC goes home
     if outcome.get("party"):  # FEAT-221 decision 18: only this participant leaves the run, no cooldown
         return {"detail": MSG_PARTY_QUEST_LEFT, "failed": True}
     if outcome.get("failed"):
@@ -6673,6 +6808,12 @@ async def auto_progress_quests_batch_internal(
     transitions: list = []
     arrivals: list = []  # FEAT-223 D10 / D11: (character_id, location_id) of visit_location events
     result = await crud.process_quest_event_batch(session, body.source_key, body.events, transitions, arrivals)
+    if arrivals:  # FEAT-253: a leader reached the escort destination with the NPC (committed inside)
+        try:
+            transitions.extend(await quest_escort.on_arrivals(session, arrivals))
+        except Exception:
+            logger.exception("FEAT-253: escort arrival check failed (the sweep retries)")
+            await session.rollback()
     if transitions:
         background_tasks.add_task(quest_notify.notify_transitions, transitions)
     if arrivals:

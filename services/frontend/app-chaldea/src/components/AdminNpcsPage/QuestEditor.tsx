@@ -68,6 +68,7 @@ import QuestConditionListEditor, {
 import WorldStateChip, { worldStateText } from '../Admin/WorldPage/WorldStateChip';
 import BoardPicker from '../AdminLocationsPage/EditForms/EditLocationForm/QuestBoardsEditor/BoardPicker';
 import QuestSourceItemsField from './QuestSourceItemsField';
+import NpcFateEditor, { fatesFromRead, fatesPayload, type NpcFateForm } from './NpcFateEditor';
 import QuestPoolPanel from './QuestPoolPanel';
 import {
   DIALOGUE_CONDITION_KIND_LABELS,
@@ -192,6 +193,8 @@ interface QuestFormData {
   pool_pinned: boolean;
   /** FEAT-245: «Скрыть, где берут это задание» — no «Где взять: …» in other quests' requirement lines */
   hide_source_hint: boolean;
+  /** FEAT-252: «судьба жителя» on any completion of the quest */
+  npc_fates: NpcFateForm[];
 }
 
 interface QuestListItem {
@@ -346,6 +349,7 @@ const BASE_FORM: QuestFormData = {
   courier: EMPTY_COURIER,
   pool_pinned: false,
   hide_source_hint: false,
+  npc_fates: [],
 };
 
 /** FEAT-222: an empty form of a new quest of this source */
@@ -423,6 +427,8 @@ const OBJECTIVE_TYPES = [
   { value: 'deliver_cargo', label: 'Довезти груз (свой корабль)' },
   // FEAT-225
   { value: 'riddle', label: 'Ответить на загадку' },
+  // FEAT-253
+  { value: 'escort_npc', label: 'Сопроводить жителя' },
 ];
 
 const DEFAULT_OBJECTIVE_TYPE = 'kill_mob';
@@ -431,6 +437,10 @@ const PARTY_FORBIDDEN_OBJECTIVE = 'collect';
 const TARGET_COUNT_MAX = 100_000;
 /** FEAT-225: a riddle is solved or not — the server forces target_count = 1 */
 const RIDDLE_OBJECTIVE = 'riddle';
+/** FEAT-253: «Сопроводить жителя» — the NPC (target_npc_id) to a location (target_id); always 1 */
+const ESCORT_OBJECTIVE = 'escort_npc';
+/** objective types without a counter (the server forces target_count = 1) */
+const SINGLE_COUNT_OBJECTIVES = new Set([RIDDLE_OBJECTIVE, ESCORT_OBJECTIVE]);
 
 /** FEAT-218: how the server counts each objective type — shown under the row. */
 const OBJECTIVE_HINTS: Record<string, string> = {
@@ -462,6 +472,8 @@ const OBJECTIVE_HINTS: Record<string, string> = {
   deliver_cargo:
     'Капитан на своём корабле доставил груз каравана и выгрузил его в порту. Можно ограничить регионом назначения.',
   // FEAT-225
+  escort_npc:
+    'Игрок приходит к жителю и в журнале жмёт «Взять с собой»: житель идёт за ним (в групповом задании — за лидером отряда) при каждом переходе, телепорте, корабле и караване. Цель — место назначения; засчитывается, когда игрок пришёл туда вместе с жителем. Время на дорогу обязательно. Вышло время, тюрьма или смена этапа — житель возвращается домой, задание не проваливается, можно начать снова. Задание проваливается только при смерти жителя. Стражника и моба сопровождать нельзя; пока житель в пути, напасть на него нельзя, а его лавка и услуги — там, где он стоит.',
   riddle:
     'Игрок вводит ответ в журнале (или в записке, если задание из неё). Ответ сравнивается без учёта регистра, ё/е, лишних пробелов и знаков по краям. Ответы игрокам не показываются. Модератор может отметить загадку вручную в панели «Игроки с заданием».',
 };
@@ -469,6 +481,7 @@ const OBJECTIVE_HINTS: Record<string, string> = {
 /** FEAT-219: the target of these types may stay empty («любая») — shown as the picker's tooltip. */
 const TARGET_OPTIONAL_HINT: Record<string, string> = {
   rp_post: 'Без локации — пост в любой локации',
+  escort_npc: 'Место назначения',
   craft_item: 'Без предмета — любой созданный предмет',
   gather_resource: 'Без предмета — любой добытый ресурс',
   complete_dungeon: 'Без подземелья — любое',
@@ -489,13 +502,19 @@ const TARGET_REQUIRED = new Set([
   'complete_quest',
   'write_post_in_location',
   'write_chars_in_location',
+  'escort_npc',
 ]);
 
 /** Why this objective cannot be saved yet (Russian), or null. */
 const objectiveProblem = (obj: QuestObjectiveForm): string | null => {
   if (!OBJECTIVE_TYPES.some((t) => t.value === obj.objective_type)) return 'выберите тип задачи';
+  if (obj.objective_type === ESCORT_OBJECTIVE && !obj.target_npc_id) return 'выберите жителя для сопровождения';
   if (TARGET_REQUIRED.has(obj.objective_type) && !obj.target_id) {
-    return obj.objective_type === 'kill_mob_tier' ? 'выберите тир' : 'выберите цель';
+    return obj.objective_type === 'kill_mob_tier'
+      ? 'выберите тир'
+      : obj.objective_type === ESCORT_OBJECTIVE
+        ? 'выберите место назначения'
+        : 'выберите цель';
   }
   if (!Number.isInteger(obj.target_count) || obj.target_count < 1 || obj.target_count > TARGET_COUNT_MAX) {
     return `количество — от 1 до ${TARGET_COUNT_MAX.toLocaleString('ru-RU')}`;
@@ -517,6 +536,7 @@ const targetKind = (objectiveType: string): TargetKind | null => {
     case 'write_post_in_location':
     case 'write_chars_in_location':
     case 'rp_post':
+    case 'escort_npc':
       return 'location';
     case 'complete_quest':
       return 'quest';
@@ -613,6 +633,9 @@ const describeQuestLoc = (stages: StageForm[]) => (loc: (string | number)[]): st
   describeListLoc('take_conditions', 'Условие взятия')(loc) ??
   (loc.includes('take_conditions') ? 'Условия взятия' : null) ??
   (loc.includes('is_world') ? 'Мировое событие' : null) ??
+  // FEAT-252: «Судьба жителя» of the quest (a stage's fates are covered by the stage label above)
+  describeListLoc('npc_fates', 'Судьба жителя')(loc) ??
+  (loc.includes('npc_fates') ? 'Судьбы жителей' : null) ??
   // FEAT-221: «Время и провал»
   describeListLoc('fail_conditions', 'Условие провала')(loc) ??
   (loc.includes('fail_conditions') ? 'Условия провала' : null) ??
@@ -858,6 +881,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
         courier: courierFromRead(q),
         pool_pinned: !!q.pool_pinned, // FEAT-230
         hide_source_hint: !!q.hide_source_hint, // FEAT-245
+        npc_fates: fatesFromRead(q.npc_fates), // FEAT-252
       });
       setWorldState(q.world_state ?? null);
       setSourceItemsInfo(Array.isArray(q.source_items) ? q.source_items : []);
@@ -868,7 +892,10 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
           : null,
       );
       setSourceError(null);
-      setEditWarnings(Array.isArray(q.warnings) ? q.warnings : []);
+      setEditWarnings([
+        ...(Array.isArray(q.warnings) ? q.warnings : []),
+        ...(Array.isArray(q.npc_fate_warnings) ? q.npc_fate_warnings : []), // FEAT-252
+      ]);
       setSavedStages(stages);
       setFieldErrors(NO_FIELD_ERRORS);
       setEditingId(questId);
@@ -1033,7 +1060,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
                 target_id: null,
                 target_npc_id: null,
                 params: defaultObjectiveParams(String(value)),
-                ...(value === RIDDLE_OBJECTIVE ? { target_count: 1 } : {}),
+                ...(SINGLE_COUNT_OBJECTIVES.has(String(value)) ? { target_count: 1 } : {}),
               }
             : { ...obj, [field]: value },
       ),
@@ -1257,6 +1284,12 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
     } else if (savedStages.length > 0) {
       stagesPayload = []; // the toggle was switched off: make the quest stageless
     }
+    // FEAT-252: quest-level «судьба жителя» (sent every time, [] clears)
+    const questFates = fatesPayload(form.npc_fates, 'Судьба жителя задания');
+    if (typeof questFates === 'string') {
+      toast.error(questFates);
+      return;
+    }
 
     const payload = {
       // FEAT-222: the source — an NPC quest carries no board / customer, a board quest no giver NPC
@@ -1296,7 +1329,8 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
         objective_type: obj.objective_type,
         target_count: obj.target_count,
         target_id: obj.target_id,
-        target_npc_id: obj.objective_type === 'deliver' ? obj.target_npc_id : null,
+        target_npc_id:
+          obj.objective_type === 'deliver' || obj.objective_type === ESCORT_OBJECTIVE ? obj.target_npc_id : null,
         sort_order: idx,
         params: cleanObjectiveParams(obj.objective_type, obj.params),
         ...(form.staged && obj.stage_uid !== null ? { stage_index: stageIndex.get(obj.stage_uid) ?? null } : {}),
@@ -1330,6 +1364,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
       ...courierPayload(form.courier),
       pool_pinned: form.pool_pinned, // FEAT-230
       hide_source_hint: form.hide_source_hint, // FEAT-245
+      npc_fates: questFates, // FEAT-252
     };
 
     setSaving(true);
@@ -1427,8 +1462,8 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
             </div>
           )}
 
-          {/* Target count (FEAT-225: a riddle is always 1) */}
-          {obj.objective_type !== RIDDLE_OBJECTIVE && (
+          {/* Target count (FEAT-225: a riddle is always 1; FEAT-253: an escort too) */}
+          {!SINGLE_COUNT_OBJECTIVES.has(obj.objective_type) && (
             <input
               type="number"
               value={obj.target_count}
@@ -1494,6 +1529,24 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
               ) : (
                 <span className="text-white/55 text-xs">По умолчанию — квестодатель ({giverLabel})</span>
               ))}
+          </div>
+        )}
+
+        {/* FEAT-253: escort_npc — whom to escort (the picker above is the destination) */}
+        {obj.objective_type === ESCORT_OBJECTIVE && (
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em] shrink-0">
+              Кого сопроводить
+            </span>
+            <div className="w-full sm:w-[260px] min-w-0">
+              <EntityPicker
+                kind="npc"
+                value={obj.target_npc_id}
+                onChange={(id) => setObjectiveTargetNpc(idx, id)}
+              />
+            </div>
+            {!obj.target_npc_id && <span className="text-site-red text-xs">Выберите жителя</span>}
+            <span className="text-white/55 text-xs">Место назначения — в поле цели выше</span>
           </div>
         )}
 
@@ -2199,6 +2252,21 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
             </span>
           </label>
 
+          {/* FEAT-252: what any completion of the quest does to NPCs (endings have their own) */}
+          <div className="bg-white/[0.03] rounded-card p-3 sm:p-4">
+            <NpcFateEditor
+              fates={form.npc_fates}
+              onChange={(npc_fates) => setForm((prev) => ({ ...prev, npc_fates }))}
+              isWorld={form.is_world}
+              title="Судьба жителя при сдаче задания"
+              hint={
+                form.staged
+                  ? 'Срабатывает при любой концовке. У концовок есть свои судьбы — они заменяют судьбу того же жителя отсюда.'
+                  : 'Срабатывает при сдаче задания, один раз в мире. По умолчанию ждёт подтверждения админа в «Квестах краёв» → «Судьбы жителей».'
+              }
+            />
+          </div>
+
           {/* FEAT-219: «Требования» — what a character needs to take the quest (all of them) */}
           <div className="flex flex-col gap-3 bg-white/[0.03] rounded-card p-3 sm:p-4">
             <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">Требования для взятия</span>
@@ -2617,6 +2685,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
                   generalError={fieldErrors.stagesGeneral}
                   currencyLabel={forms.many.toLowerCase()}
                   failConditionErrors={fieldErrors.stageFail}
+                  isWorld={form.is_world}
                   renderObjectives={(uid) => (
                     <>
                       {form.objectives.map((obj, idx) => (obj.stage_uid === uid ? renderObjective(obj, idx) : null))}

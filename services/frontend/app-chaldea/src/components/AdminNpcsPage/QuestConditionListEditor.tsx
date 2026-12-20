@@ -5,9 +5,16 @@ import { apiErrorMessage } from '../../api/errors';
 import { EntityPicker } from '../Admin/DungeonsPage/editor/pickers';
 import { useReputationTiers } from '../Admin/ReputationPage/useReputationRefs';
 import { useFameTierOptions } from '../Admin/ReputationPage/useShadowRefs';
+import { TitleSelect } from '../Admin/FactionsPage/adminShared';
+import { NPC_CLASSES, NPC_SEXES } from '../../constants/npc';
 import {
+  CHARACTER_CLASS_IDS_MAX,
+  CHARACTER_CONDITION_HINTS,
+  CHARACTER_RACE_IDS_MAX,
+  CHARACTER_SUBRACE_IDS_MAX,
   DIALOGUE_CONDITION_LEVEL_MAX,
   DIALOGUE_CONDITION_QUANTITY_MAX,
+  type CharacterSex,
   type DialogueCondition,
   type QuestConditionKind,
   type QuestStage,
@@ -48,6 +55,21 @@ export const conditionProblem = (c: DialogueCondition): string | null => {
   }
   if (c.kind === 'npc_dead' && !c.npc_id) return 'выберите НПС';
   if (c.kind === 'unique_mob_dead' && !c.mob_template_id) return 'выберите моба';
+  // FEAT-251
+  if (c.kind === 'char_sex' && !c.sex) return 'выберите пол';
+  if (c.kind === 'char_class') {
+    const n = c.class_ids?.length ?? 0;
+    if (n === 0) return 'выберите хотя бы один класс';
+    if (n > CHARACTER_CLASS_IDS_MAX) return `не больше ${CHARACTER_CLASS_IDS_MAX} классов`;
+  }
+  if (c.kind === 'char_race') {
+    const races = c.race_ids?.length ?? 0;
+    const subraces = c.subrace_ids?.length ?? 0;
+    if (races + subraces === 0) return 'выберите расу или подрасу';
+    if (races > CHARACTER_RACE_IDS_MAX) return `не больше ${CHARACTER_RACE_IDS_MAX} рас`;
+    if (subraces > CHARACTER_SUBRACE_IDS_MAX) return `не больше ${CHARACTER_SUBRACE_IDS_MAX} подрас`;
+  }
+  if (c.kind === 'has_title' && !c.title_id) return 'выберите титул';
   return null;
 };
 
@@ -84,6 +106,14 @@ export const cleanCondition = (c: DialogueCondition): DialogueCondition => {
   }
   if (c.kind === 'npc_dead') out.npc_id = c.npc_id;
   if (c.kind === 'unique_mob_dead') out.mob_template_id = c.mob_template_id;
+  // FEAT-251
+  if (c.kind === 'char_sex') out.sex = c.sex;
+  if (c.kind === 'char_class') out.class_ids = [...(c.class_ids ?? [])];
+  if (c.kind === 'char_race') {
+    out.race_ids = [...(c.race_ids ?? [])];
+    out.subrace_ids = [...(c.subrace_ids ?? [])];
+  }
+  if (c.kind === 'has_title') out.title_id = c.title_id;
   return out;
 };
 
@@ -126,6 +156,180 @@ const useQuestStages = (questId: number | null | undefined) => {
     };
   }, [questId]);
   return { stages, error };
+};
+
+/* ── FEAT-251: classes and races (public character-service lists), loaded once per page ── */
+
+interface ClassOption {
+  id: number;
+  name: string;
+}
+
+interface RaceOption {
+  id_race: number;
+  name: string;
+  subraces: { id_subrace: number; name: string }[];
+}
+
+let classesPromise: Promise<ClassOption[]> | null = null;
+let racesPromise: Promise<RaceOption[]> | null = null;
+
+const loadClasses = (): Promise<ClassOption[]> => {
+  if (!classesPromise) {
+    classesPromise = axios
+      .get<{ id_class: number; name: string }[]>(`${BASE_URL}/characters/classes`)
+      .then((res) => (Array.isArray(res.data) ? res.data.map((c) => ({ id: c.id_class, name: c.name })) : []));
+    classesPromise.catch(() => {
+      classesPromise = null;
+    });
+  }
+  return classesPromise;
+};
+
+const loadRaces = (): Promise<RaceOption[]> => {
+  if (!racesPromise) {
+    racesPromise = axios
+      .get<RaceOption[]>(`${BASE_URL}/characters/races`)
+      .then((res) =>
+        Array.isArray(res.data)
+          ? res.data.map((r) => ({
+              id_race: r.id_race,
+              name: r.name,
+              subraces: Array.isArray(r.subraces) ? r.subraces.map((s) => ({ id_subrace: s.id_subrace, name: s.name })) : [],
+            }))
+          : [],
+      );
+    racesPromise.catch(() => {
+      racesPromise = null;
+    });
+  }
+  return racesPromise;
+};
+
+const useLoaded = <T,>(loader: () => Promise<T>, fallbackError: string) => {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    loader()
+      .then((list) => alive && setData(list))
+      .catch((e) => alive && setError(apiErrorMessage(e, fallbackError)));
+    return () => {
+      alive = false;
+    };
+  }, [loader, fallbackError]);
+  return { data, error };
+};
+
+const toggleId = (ids: number[] | undefined, id: number): number[] => {
+  const list = ids ?? [];
+  return list.includes(id) ? list.filter((v) => v !== id) : [...list, id].sort((a, b) => a - b);
+};
+
+const Chip = ({ active, onClick, children, title }: { active: boolean; onClick: () => void; children: ReactNode; title?: string }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    title={title}
+    aria-pressed={active}
+    className={`px-2.5 py-1 rounded-full border text-xs transition-colors max-w-full break-words text-left ${
+      active ? 'border-gold/70 text-gold bg-gold/10' : 'border-white/15 text-white/60 hover:text-white hover:border-white/40'
+    }`}
+  >
+    {children}
+  </button>
+);
+
+const ClassChips = ({ values, onChange }: { values: number[] | undefined; onChange: (ids: number[]) => void }) => {
+  const { data, error } = useLoaded(loadClasses, 'Не удалось загрузить список классов');
+  // the fallback list keeps the editor usable; the error stays visible
+  const list: ClassOption[] = data ?? (error ? NPC_CLASSES.map((c) => ({ id: c.value, name: c.label })) : []);
+  const unknown = (values ?? []).filter((id) => data && !data.some((c) => c.id === id));
+  return (
+    <div className="flex flex-col gap-1.5">
+      {!data && !error && <span className="text-white/40 text-xs">Загрузка классов...</span>}
+      <div className="flex flex-wrap gap-1.5">
+        {list.map((c) => (
+          <Chip key={c.id} active={(values ?? []).includes(c.id)} onClick={() => onChange(toggleId(values, c.id))}>
+            {c.name}
+          </Chip>
+        ))}
+        {unknown.map((id) => (
+          <Chip key={`x${id}`} active onClick={() => onChange(toggleId(values, id))} title="Убрать">
+            Класс #{id} (не найден) ✕
+          </Chip>
+        ))}
+      </div>
+      {error && <span className="text-site-red text-xs">{error}</span>}
+    </div>
+  );
+};
+
+const RaceChips = ({
+  raceIds,
+  subraceIds,
+  onChange,
+}: {
+  raceIds: number[] | undefined;
+  subraceIds: number[] | undefined;
+  onChange: (patch: { race_ids: number[]; subrace_ids: number[] }) => void;
+}) => {
+  const { data, error } = useLoaded(loadRaces, 'Не удалось загрузить список рас');
+  const races = raceIds ?? [];
+  const subraces = subraceIds ?? [];
+  if (error) {
+    return (
+      <span className="text-site-red text-xs">
+        {error}
+        {races.length + subraces.length > 0 && ` (отмечено: рас ${races.length}, подрас ${subraces.length})`}
+      </span>
+    );
+  }
+  if (!data) return <span className="text-white/40 text-xs">Загрузка рас...</span>;
+  const knownSubraces = new Set(data.flatMap((r) => r.subraces.map((s) => s.id_subrace)));
+  const unknownRaces = races.filter((id) => !data.some((r) => r.id_race === id));
+  const unknownSubraces = subraces.filter((id) => !knownSubraces.has(id));
+  return (
+    <div className="flex flex-col gap-2">
+      {data.map((r) => {
+        const raceOn = races.includes(r.id_race);
+        return (
+          <div key={r.id_race} className="flex flex-wrap items-center gap-1.5">
+            <Chip
+              active={raceOn}
+              onClick={() => onChange({ race_ids: toggleId(races, r.id_race), subrace_ids: subraces })}
+              title="Вся раса (любая подраса)"
+            >
+              <span className="font-medium">{r.name}</span>
+            </Chip>
+            {r.subraces.map((s) => (
+              <Chip
+                key={s.id_subrace}
+                active={subraces.includes(s.id_subrace)}
+                onClick={() => onChange({ race_ids: races, subrace_ids: toggleId(subraces, s.id_subrace) })}
+              >
+                {s.name}
+              </Chip>
+            ))}
+          </div>
+        );
+      })}
+      {(unknownRaces.length > 0 || unknownSubraces.length > 0) && (
+        <div className="flex flex-wrap gap-1.5">
+          {unknownRaces.map((id) => (
+            <Chip key={`r${id}`} active onClick={() => onChange({ race_ids: toggleId(races, id), subrace_ids: subraces })} title="Убрать">
+              Раса #{id} (не найдена) ✕
+            </Chip>
+          ))}
+          {unknownSubraces.map((id) => (
+            <Chip key={`s${id}`} active onClick={() => onChange({ race_ids: races, subrace_ids: toggleId(subraces, id) })} title="Убрать">
+              Подраса #{id} (не найдена) ✕
+            </Chip>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 };
 
 /* ── UI pieces ── */
@@ -297,7 +501,7 @@ interface ConditionRowProps {
 const ConditionRow = ({ index, cond, kinds, onChange, onRemove, regionDefaultHint, hints, error }: ConditionRowProps) => {
   const set = (patch: Partial<DialogueCondition>) => onChange({ ...cond, ...patch });
   const known = kinds.some((k) => k.value === cond.kind);
-  const hint = hints?.[cond.kind];
+  const hint = hints?.[cond.kind] ?? CHARACTER_CONDITION_HINTS[cond.kind];
   return (
     <div className={`flex flex-col gap-2 rounded-card border p-2.5 sm:p-3 ${error ? 'border-site-red/60' : 'border-white/10'}`}>
       <div className="flex flex-wrap items-center gap-2">
@@ -418,6 +622,44 @@ const ConditionRow = ({ index, cond, kinds, onChange, onRemove, regionDefaultHin
             />
             <span className="text-white/40 text-xs">Обычный (не уникальный) моб сервер не примет</span>
           </ConditionField>
+        )}
+        {/* FEAT-251: who the character is / a held title */}
+        {cond.kind === 'char_sex' && (
+          <ConditionField label="Пол">
+            <select
+              value={cond.sex ?? ''}
+              onChange={(e) => set({ sex: (e.target.value || undefined) as CharacterSex | undefined })}
+              className="input-underline !text-sm w-full min-w-0"
+            >
+              <option value="" className={OPT}>— Пол —</option>
+              {NPC_SEXES.map((s) => (
+                <option key={s.value} value={s.value} className={OPT}>{s.label}</option>
+              ))}
+            </select>
+          </ConditionField>
+        )}
+        {cond.kind === 'char_class' && (
+          <div className="flex flex-col gap-1 min-w-0 w-full">
+            <span className={CONDITION_LABEL}>Классы (любой из)</span>
+            <ClassChips values={cond.class_ids} onChange={(class_ids) => set({ class_ids })} />
+          </div>
+        )}
+        {cond.kind === 'char_race' && (
+          <div className="flex flex-col gap-1 min-w-0 w-full">
+            <span className={CONDITION_LABEL}>Расы и подрасы (любая из)</span>
+            <RaceChips raceIds={cond.race_ids} subraceIds={cond.subrace_ids} onChange={(patch) => set(patch)} />
+          </div>
+        )}
+        {cond.kind === 'has_title' && (
+          <div className="min-w-0 w-full sm:w-[260px]">
+            <TitleSelect
+              value={cond.title_id ?? null}
+              onChange={(id) => set({ title_id: id ?? undefined })}
+              label="Титул"
+              labelClassName={CONDITION_LABEL}
+              fieldClassName="input-underline !text-sm w-full min-w-0"
+            />
+          </div>
         )}
       </div>
       {hint && <span className="text-white/40 text-xs leading-snug">{hint}</span>}

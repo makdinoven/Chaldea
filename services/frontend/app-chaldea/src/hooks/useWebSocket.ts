@@ -165,6 +165,9 @@ const bellLink = (type: string, data: BellEventData): string | undefined => {
       return typeof data.location_id === 'number' ? `/location/${data.location_id}` : undefined;
     case 'world_admin_alert':
       return `/admin/region-quests?region=${typeof data.region_id === 'number' ? data.region_id : 'none'}`;
+    // FEAT-252: «судьба «…» ждёт подтверждения / не применилась» — the «Судьбы жителей» tab
+    case 'npc_fate_pending':
+      return '/admin/region-quests?tab=fates';
     default:
       return undefined;
   }

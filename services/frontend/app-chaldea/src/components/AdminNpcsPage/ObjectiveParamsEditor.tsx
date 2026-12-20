@@ -14,6 +14,8 @@ import {
   RIDDLE_COOLDOWN_MINUTES_MAX,
   RIDDLE_MAX_ATTEMPTS_MAX,
   RIDDLE_QUESTION_MAX,
+  ESCORT_TIME_MAX,
+  ESCORT_TIME_MIN,
   type QuestObjectiveParams,
 } from '../../types/quests';
 
@@ -31,7 +33,12 @@ export const KILL_OBJECTIVE_TYPES = new Set(['kill_mob', 'kill_mob_any', 'kill_m
 /** Objective types that have a params block */
 export const hasObjectiveParams = (objectiveType: string): boolean =>
   KILL_OBJECTIVE_TYPES.has(objectiveType) ||
-  ['rp_post', 'craft_item', 'gather_resource', 'escort_caravan', 'deliver_cargo', 'riddle'].includes(objectiveType);
+  ['rp_post', 'craft_item', 'gather_resource', 'escort_caravan', 'deliver_cargo', 'riddle', 'escort_npc'].includes(
+    objectiveType,
+  );
+
+/** FEAT-253: a fresh «Сопроводить жителя» gets a day on the road */
+const ESCORT_DEFAULT_MINUTES = 24 * 60;
 
 /** Default params of a freshly chosen objective type */
 export const defaultObjectiveParams = (objectiveType: string): QuestObjectiveParams =>
@@ -39,7 +46,9 @@ export const defaultObjectiveParams = (objectiveType: string): QuestObjectivePar
     ? { min_chars: QUEST_RP_POST_MIN_CHARS }
     : objectiveType === 'riddle'
       ? { answers: [''] }
-      : {};
+      : objectiveType === 'escort_npc'
+        ? { time_limit_minutes: ESCORT_DEFAULT_MINUTES, on_success: 'stay' }
+        : {};
 
 const isIntIn = (value: number | undefined, min: number, max: number): boolean =>
   value === undefined || (Number.isInteger(value) && value >= min && value <= max);
@@ -78,6 +87,12 @@ export const objectiveParamsProblem = (objectiveType: string, params: QuestObjec
     if (params.intent_target_id && !params.intent) return 'цель намерения задаётся только вместе с намерением';
   }
   if (objectiveType === 'riddle') return riddleParamsProblem(params);
+  if (objectiveType === 'escort_npc') {
+    const limit = params.time_limit_minutes;
+    if (limit === undefined || !isIntIn(limit, ESCORT_TIME_MIN, ESCORT_TIME_MAX)) {
+      return `время на сопровождение — от ${ESCORT_TIME_MIN} до ${ESCORT_TIME_MAX.toLocaleString('ru-RU')} минут`;
+    }
+  }
   return null;
 };
 
@@ -97,7 +112,9 @@ export const cleanObjectiveParams = (objectiveType: string, params: QuestObjecti
               ? ['to_region_id']
               : objectiveType === 'riddle'
                 ? ['question', 'answers', 'max_attempts', 'cooldown_minutes', 'fail_on_exhaust']
-                : [];
+                : objectiveType === 'escort_npc'
+                  ? ['time_limit_minutes', 'on_success']
+                  : [];
   const out: QuestObjectiveParams = {};
   allowed.forEach((key) => {
     const value = params[key];
@@ -432,8 +449,38 @@ const RiddleEditor = ({ params, onChange }: Omit<ObjectiveParamsEditorProps, 'ob
   );
 };
 
+/** FEAT-253: «Сопроводить жителя» — the time on the road (required) and what the NPC does after arriving */
+const EscortNpcEditor = ({ params, onChange }: Omit<ObjectiveParamsEditorProps, 'objectiveType'>) => (
+  <>
+    <Row label="Время на дорогу, мин">
+      <input
+        type="number"
+        min={ESCORT_TIME_MIN}
+        max={ESCORT_TIME_MAX}
+        value={params.time_limit_minutes ?? ''}
+        onChange={(e) =>
+          onChange({ ...params, time_limit_minutes: e.target.value === '' ? undefined : Number(e.target.value) })
+        }
+        className="input-underline !text-sm w-full"
+        placeholder={`${ESCORT_TIME_MIN}–${ESCORT_TIME_MAX}`}
+      />
+    </Row>
+    <Row label="После прибытия">
+      <select
+        value={params.on_success ?? 'stay'}
+        onChange={(e) => onChange({ ...params, on_success: e.target.value === 'return' ? 'return' : 'stay' })}
+        className="input-underline !text-sm w-full"
+      >
+        <option value="stay" className={OPTION}>Житель остаётся на месте</option>
+        <option value="return" className={OPTION}>Житель возвращается домой</option>
+      </select>
+    </Row>
+  </>
+);
+
 const ObjectiveParamsEditor = ({ objectiveType, params, onChange }: ObjectiveParamsEditorProps) => {
   if (objectiveType === 'riddle') return <RiddleEditor params={params} onChange={onChange} />;
+  if (objectiveType === 'escort_npc') return <EscortNpcEditor params={params} onChange={onChange} />;
   if (KILL_OBJECTIVE_TYPES.has(objectiveType)) return <KillScopeEditor params={params} onChange={onChange} />;
   if (objectiveType === 'rp_post') return <RpPostEditor params={params} onChange={onChange} />;
   if (objectiveType === 'craft_item') return <CraftProfessionEditor params={params} onChange={onChange} />;

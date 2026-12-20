@@ -122,6 +122,9 @@ class Character(Base):
     # FEAT-212 (051): the physical caravan this player currently escorts (activity lock reason `caravan_escort`;
     # hidden from public lists / cards, see caravan_escort_public.py). CS is the only writer; BS/LS/IS/party read it.
     escort_caravan_id = Column(BigInteger, nullable=True, default=None)  # index ix_characters_escort_caravan (051)
+    # FEAT-253 (061, NPC only): the player this NPC follows during a quest escort («Сопроводить жителя»). CS is the
+    # only writer (npc_follow.py); BS (no attack) / LS (escort sweep) read it. Never add to public schemas.
+    npc_follow_character_id = Column(Integer, nullable=True, default=None)  # index ix_characters_npc_follow (061)
 
     # character_titles.character_id входит в составной первичный ключ, поэтому
     # ORM по умолчанию пытается занулить его при удалении персонажа и падает с

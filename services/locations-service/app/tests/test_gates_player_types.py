@@ -210,7 +210,8 @@ class TestValidateTargets:
         with patch.object(db, "execute", spy):
             await crud.validate_character_gate_targets(
                 db, _g("trade", FRIEND) + _g("npc_attack", MERCHANT) + _g("combat", MOB), HERE, AUTHOR)
-        assert spy.await_count == 1
+        # one characters query + one FEAT-253 escort lookup (npc_attack targets only)
+        assert spy.await_count == 2
 
 
 # ═══════════════════════════════════════════════════════════════════════════

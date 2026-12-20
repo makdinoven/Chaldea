@@ -201,3 +201,18 @@ export interface NpcAiMemory {
 
 /** Server limit of a memory note (`npc_ai_memories.note`). */
 export const NPC_AI_MEMORY_MAX_CHARS = 1500;
+
+/** FEAT-252: a durable line of the NPC's AI memory about a character (the AI rewrite never touches it) */
+export interface NpcAiPinnedFact {
+  id: number;
+  character_id: number;
+  character_name: string | null;
+  npc_id: number;
+  fact: string;
+  /** 'quest' = pinned by a quest fate, 'admin' = added by hand */
+  source: 'quest' | 'admin';
+  quest_id: number | null;
+  quest_title: string | null;
+  created_by_user_id: number | null;
+  created_at: string | null;
+}

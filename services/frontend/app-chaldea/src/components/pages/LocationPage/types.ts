@@ -111,6 +111,8 @@ export interface NpcInLocation {
   npc_role: string | null;
   /** FEAT-204: a patrolling guard's rough departure bucket; null/absent = not patrolling. */
   patrol_departure?: PatrolDeparture | null;
+  /** FEAT-253: the player this NPC travels with on a quest escort («В пути с …»); null/absent = not escorted. */
+  escorted_by?: { id: number; name: string } | null;
 }
 
 export type PatrolDeparture = 'soon' | 'short' | 'long';

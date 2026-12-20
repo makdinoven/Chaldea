@@ -14,6 +14,7 @@ import type {
   QuestTurnInPlace,
   RewardOption,
   RiddleState,
+  EscortState,
 } from '../../../types/quests';
 import { QUEST_GATHER_SKILLS, QUEST_POST_INTENTS } from '../../../types/quests';
 
@@ -33,6 +34,8 @@ export interface QuestObjective {
   params?: QuestObjectiveParams | null;
   /** FEAT-225: the public state of a riddle objective (null for other types) */
   riddle?: RiddleState | null;
+  /** FEAT-253: the escort block of an `escort_npc` objective (null for other types) */
+  escort?: EscortState | null;
 }
 
 export interface QuestRewardItem {
@@ -293,6 +296,7 @@ export const OBJECTIVE_TYPE_LABELS: Record<string, string> = {
   escort_caravan: 'Сопроводить караван',
   deliver_cargo: 'Довезти груз на своём корабле',
   riddle: 'Загадка',
+  escort_npc: 'Сопроводить жителя',
 };
 
 /**

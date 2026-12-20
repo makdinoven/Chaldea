@@ -1215,7 +1215,8 @@ def test_departure_none_when_switched_off(papi, pw):
 def test_departure_payload_has_no_minutes(papi, pw):
     route_patrol_into_south(pw, next_move_at=now() + timedelta(minutes=12))
     npc = _npcs(papi, L_N)[PATROL]
-    assert set(npc) == {"id", "name", "avatar", "level", "class_name", "race_name", "npc_role", "patrol_departure"}
+    assert set(npc) == {"id", "name", "avatar", "level", "class_name", "race_name", "npc_role", "patrol_departure",
+                        "escorted_by"}  # FEAT-253: «В пути с …»
 
 
 def test_patrol_guard_appears_in_the_new_location(papi, pw):

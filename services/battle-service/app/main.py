@@ -1032,6 +1032,24 @@ async def _ensure_not_activity_locked(
 
 
 NPC_UNAVAILABLE = "Этот персонаж сейчас недоступен для боя"
+# FEAT-253: an NPC walking with a player on a quest escort cannot be attacked (same text as locations-service)
+NPC_ESCORTED = "Житель сейчас в пути под охраной"
+
+
+async def _npc_escorted(db, character_id: int) -> bool:
+    """FEAT-253: ``characters.npc_follow_character_id`` is set (character-service 061). Deploy skew: the column is
+    missing -> not escorted (logged)."""
+    try:
+        row = (await db.execute(
+            text("SELECT npc_follow_character_id FROM characters WHERE id = :cid"), {"cid": character_id},
+        )).fetchone()
+    except Exception as e:
+        if activity_lock._is_missing_column(e, ("npc_follow_character_id",)):
+            logger.warning("characters.npc_follow_character_id ещё нет (миграция character-service 061 "
+                           "не применена) — сопровождение не проверяется")
+            return False
+        raise
+    return row is not None and row[0] is not None
 
 
 async def _ensure_npc_available(db, character_id: int) -> None:
@@ -1047,6 +1065,8 @@ async def _ensure_npc_available(db, character_id: int) -> None:
     unconscious_until = row[2] if len(row) > 2 else None
     if npc_status == "dead" or _is_ko(unconscious_until):
         raise HTTPException(409, NPC_UNAVAILABLE)
+    if await _npc_escorted(db, character_id):
+        raise HTTPException(409, NPC_ESCORTED)
     # FEAT-200 (fix 1): an NPC with no health left (e.g. revived without a heal) is not a valid target —
     # a battle against it would end on the first hit. No attributes row = no data, let it pass.
     hp_row = (await db.execute(

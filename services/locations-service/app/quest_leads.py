@@ -18,6 +18,9 @@ revives its lead and no accept / world-close / NPC-death code needs a hook.
   the speaker's radius — here + neighbours; guards / innkeepers the whole region) and ``record_rumour`` (the
   validated ``[зацепка N]`` tag -> `heard` / `rumour`, the teller in ``source_npc_id``).
 * «Рано» wording: ``gate_details`` adds the lock kind (``lock_kind``: level / reputation / fame / faction / other).
+  FEAT-251: a card locked by the character's sex / class / race is ``never`` (not ready, not early): no lead, no
+  «!», no rumour; a missing title is an ordinary «рано» (lock `other`). An open lead of a quest that LATER got an
+  identity condition reads as a normal open lead until it is archived (Q3: kept, no extra check).
 * Unread state: every write that is worth telling stamps ``changed_at`` + ``change_kind`` (new / knows / where /
   ready / missed); ``quest_lead_reads.seen_at`` is when the notebook was last read. The account notification is
   batched per character by ``quest_lead_notify`` (it reads the stamps, so a rolled-back write tells nothing).
@@ -90,6 +93,9 @@ LEAD_SOURCE_TYPES = (schemas.QUEST_SOURCE_NPC, schemas.QUEST_SOURCE_BOARD, schem
 
 STATUS_READY = lt.STATUS_READY
 STATUS_EARLY = lt.STATUS_EARLY
+# FEAT-251: the card is locked by the character's sex / class / race — it can never become takeable for them,
+# so it is never eligible for a lead («рано» / «!» / rumour). Like `chain`, not ready and not early.
+STATUS_NEVER = "never"
 STATUS_TAKEN = lt.STATUS_TAKEN
 STATUS_MISSED = lt.STATUS_MISSED
 
@@ -200,6 +206,13 @@ async def _held_or_finished(session: AsyncSession, character_id: int, quest_ids:
         {**params, "c": int(character_id)})).fetchall()}
 
 
+def _lock_is_identity(card: dict) -> bool:
+    """FEAT-251 §3.4: an unmet requirement (party leader ignored) is a sex / class / race condition — with or
+    without `not`, the character's identity never changes, so the quest will never open for them."""
+    return any(not r.get("met") and r.get("kind") in quest_requirements.IDENTITY_KINDS
+               for r in card.get("requirements") or [])
+
+
 def _lock_is_chain_only(card: dict) -> bool:
     """Q1: the card is locked only by unmet previous links of a chain (no level / reputation / fame / condition /
     faction lock). The party-leader requirement is ignored, as in `requirements_met`."""
@@ -232,6 +245,7 @@ def lock_kind(card: dict, npc_gate: Optional[str] = None) -> str:
         return lt.LOCK_FACTION  # the faction gate comes first in `locked_reason`
     if npc_gate:
         return lt.LOCK_REPUTATION
+    # FEAT-251: `has_title` (and identity kinds, filtered out earlier by `gate_details`) fall to `other`
     unmet = {r.get("kind") for r in requirements
              if not r.get("met") and r.get("kind") not in CHAIN_REQUIREMENT_KINDS
              and r.get("kind") != quest_requirements.REQ_PARTY_LEADER}
@@ -242,7 +256,7 @@ def lock_kind(card: dict, npc_gate: Optional[str] = None) -> str:
 
 
 class GateDetail(NamedTuple):
-    status: str                 # 'ready' | 'early' | 'chain'
+    status: str                 # 'ready' | 'early' | 'chain' | 'never' (FEAT-251)
     lock: Optional[str] = None  # early only: `lock_kind`
 
 
@@ -266,6 +280,8 @@ async def gate_details(session: AsyncSession, character_id: int, quests) -> Dict
             and quest.npc_id else None
         if npc_gate is None and quest_sources.requirements_met(card):
             out[int(quest.id)] = GateDetail(STATUS_READY)
+        elif _lock_is_identity(card):
+            out[int(quest.id)] = GateDetail(STATUS_NEVER)  # FEAT-251
         elif npc_gate is None and _lock_is_chain_only(card):
             out[int(quest.id)] = GateDetail("chain")
         else:
@@ -274,7 +290,7 @@ async def gate_details(session: AsyncSession, character_id: int, quests) -> Dict
 
 
 async def gate_statuses(session: AsyncSession, character_id: int, quests) -> Dict[int, str]:
-    """{quest_id: 'ready' | 'early' | 'chain'} — `gate_details` without the lock kind."""
+    """{quest_id: 'ready' | 'early' | 'chain' | 'never'} — `gate_details` without the lock kind."""
     return {qid: d.status for qid, d in (await gate_details(session, character_id, quests)).items()}
 
 

@@ -8,6 +8,7 @@ import { selectPermissions } from '../../redux/slices/userSlice';
 import { hasPermission } from '../../utils/permissions';
 import { useDirtyReport } from '../Admin/ExpandableList/useDirtyReport';
 import ConfirmDialog from '../pages/LocationPage/ConfirmDialog';
+import NpcAiPinnedFacts from './NpcAiPinnedFacts';
 
 /*
   FEAT-246 — «Память ИИ» of an NPC: one note per character, written by the NPC
@@ -207,6 +208,9 @@ const NpcAiMemoryPanel = ({ npcId, onDirtyChange }: NpcAiMemoryPanelProps) => {
           );
         })}
       </div>
+
+      {/* FEAT-252: durable lines the AI rewrite never touches */}
+      <NpcAiPinnedFacts npcId={npcId} canEdit={canEdit} />
 
       {confirmId !== null && (
         <ConfirmDialog

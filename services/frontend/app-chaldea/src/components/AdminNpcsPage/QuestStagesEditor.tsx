@@ -6,6 +6,7 @@ import QuestConditionListEditor, {
   conditionListProblem,
   conditionsFromRead,
 } from './QuestConditionListEditor';
+import NpcFateEditor, { fatesFromRead, fatesPayload, type NpcFateForm } from './NpcFateEditor';
 import {
   ENDING_FAME_MAX,
   ENDING_REPUTATION_LIMIT,
@@ -59,6 +60,8 @@ export interface StageForm {
   reward_shadow: string;
   /** FEAT-233: ending only — a title for this ending, IN ADDITION to the quest's title (null = none) */
   reward_title_id: number | null;
+  /** FEAT-252: ending only — «судьба жителя» of this ending */
+  npc_fates: NpcFateForm[];
 }
 
 export type StageKind = 'normal' | 'fork' | 'ending';
@@ -85,6 +88,7 @@ export const newStage = (title = ''): StageForm => {
     reward_fame: '',
     reward_shadow: '',
     reward_title_id: null,
+    npc_fates: [],
   };
 };
 
@@ -106,6 +110,7 @@ export const stagesFromRead = (stages: QuestStage[]): StageForm[] =>
     reward_fame: s.reward_fame == null ? '' : String(s.reward_fame),
     reward_shadow: s.reward_shadow == null ? '' : String(s.reward_shadow),
     reward_title_id: s.reward_title_id ?? null,
+    npc_fates: fatesFromRead(s.npc_fates), // FEAT-252
   }));
 
 export const stageKind = (stage: StageForm, objectiveCount: number): StageKind =>
@@ -148,7 +153,12 @@ export const buildStagesPayload = (
     let reputation: number | null = null;
     let fame: number | null = null;
     let shadow: number | null = null;
+    let fates: QuestStageWrite['npc_fates'] = null;
     if (s.is_ending) {
+      // FEAT-252: «судьба жителя» of this ending
+      const fateList = fatesPayload(s.npc_fates, where);
+      if (typeof fateList === 'string') return fateList;
+      fates = fateList.length ? fateList : null;
       reputation = optionalAmount(s.reward_reputation);
       fame = optionalAmount(s.reward_fame);
       if (reputation !== null && (!Number.isInteger(reputation) || Math.abs(reputation) > ENDING_REPUTATION_LIMIT)) {
@@ -194,6 +204,7 @@ export const buildStagesPayload = (
       reward_fame: fame,
       reward_shadow: shadow,
       reward_title_id: s.is_ending ? s.reward_title_id : null, // FEAT-233
+      npc_fates: fates, // FEAT-252
     });
   }
   return out;
@@ -232,6 +243,8 @@ interface QuestStagesEditorProps {
   currencyLabel: string;
   /** FEAT-221: 422 of the last save about a stage fail condition: stage index → condition index → message */
   failConditionErrors?: Record<number, Record<number, string>>;
+  /** FEAT-252: the quest is a world quest (the fate editor warns otherwise) */
+  isWorld?: boolean;
 }
 
 /** FEAT-221: «Условия провала на этом этапе» — folded unless there are conditions or errors. */
@@ -299,6 +312,7 @@ const QuestStagesEditor = ({
   generalError,
   currencyLabel,
   failConditionErrors,
+  isWorld = false,
 }: QuestStagesEditorProps) => {
   const update = (index: number, patch: Partial<StageForm>) =>
     onChange(stages.map((s, i) => (i === index ? { ...s, ...patch } : s)));
@@ -534,6 +548,14 @@ const QuestStagesEditor = ({
                 <span className="text-white/40 text-xs leading-snug sm:max-w-[520px]">
                   Заполненное значение заменяет репутацию / славу / тень задания для этой концовки (не прибавляется).
                 </span>
+                {/* FEAT-252: what this ending does to NPCs */}
+                <NpcFateEditor
+                  fates={s.npc_fates}
+                  onChange={(npc_fates) => update(idx, { npc_fates })}
+                  isWorld={isWorld}
+                  title="Судьба жителя при этой концовке"
+                  hint="Срабатывает один раз в мире. Судьба этой концовки заменяет судьбу того же жителя из настроек задания."
+                />
               </div>
             )}
 

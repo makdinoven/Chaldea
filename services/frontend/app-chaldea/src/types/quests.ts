@@ -121,7 +121,8 @@ export interface RewardOptionWrite {
  * Per-type objective parameters (`quest_objectives.params`). Keys allowed per type:
  * kill types — location_id | region_id (not both); rp_post — min_chars, intent, intent_target_id;
  * craft_item — profession_id; gather_resource — skill_slug; escort_caravan — from_region_id, to_region_id;
- * deliver_cargo — to_region_id; riddle — question, answers, max_attempts, cooldown_minutes, fail_on_exhaust.
+ * deliver_cargo — to_region_id; riddle — question, answers, max_attempts, cooldown_minutes, fail_on_exhaust;
+ * escort_npc (FEAT-253) — time_limit_minutes (required), on_success.
  */
 export interface QuestObjectiveParams {
   location_id?: number;
@@ -139,6 +140,47 @@ export interface QuestObjectiveParams {
   max_attempts?: number;
   cooldown_minutes?: number;
   fail_on_exhaust?: boolean;
+  /* FEAT-253: escort_npc */
+  time_limit_minutes?: number;
+  on_success?: EscortOnSuccess;
+}
+
+/** FEAT-253: what the escorted NPC does after arriving (locations `schemas.ESCORT_ON_SUCCESS`) */
+export type EscortOnSuccess = 'stay' | 'return';
+/** FEAT-253: escort time limit bounds, minutes (locations `schemas.ESCORT_TIME_MIN/MAX`) */
+export const ESCORT_TIME_MIN = 10;
+export const ESCORT_TIME_MAX = 7 * 24 * 60;
+
+/**
+ * FEAT-253: the journal block of an `escort_npc` objective. `state`: waiting (not started, or the last attempt
+ * ended softly — may start again), active (the NPC walks with the leader), arrived. `can_start` + `start_hint`
+ * say whether «Взять с собой» works now; `last_attempt_text` = how the previous attempt ended.
+ */
+export interface EscortState {
+  state: 'waiting' | 'active' | 'arrived' | string;
+  npc_id: number;
+  npc_name: string | null;
+  npc_avatar: string | null;
+  npc_location_id: number | null;
+  npc_location_name: string | null;
+  destination_location_id: number | null;
+  destination_location_name: string | null;
+  time_limit_minutes: number | null;
+  on_success: EscortOnSuccess | string;
+  escort_id: number | null;
+  leader_character_id: number | null;
+  leader_name: string | null;
+  started_at: string | null;
+  deadline_at: string | null;
+  can_start: boolean;
+  start_hint: string | null;
+  last_attempt_text: string | null;
+}
+
+/** FEAT-253: `POST /locations/quests/escort/start` */
+export interface EscortStartResponse {
+  detail: string;
+  escort: EscortState;
 }
 
 /** FEAT-225: riddle limits (locations `schemas.RIDDLE_*`) */
@@ -387,6 +429,8 @@ export interface QuestStage {
   reward_shadow?: number | null;
   /** FEAT-233: ending only — a title for this ending, in addition to the quest's title (null = none) */
   reward_title_id?: number | null;
+  /** FEAT-252: ending only — «судьба жителя» of this ending (null = none) */
+  npc_fates?: NpcFateRule[] | null;
 }
 
 /** Admin save shape of a stage (`QuestStageWrite`); no id = a new stage */
@@ -411,6 +455,8 @@ export interface QuestStageWrite {
   reward_shadow: number | null;
   /** FEAT-233: ending only; null = none */
   reward_title_id: number | null;
+  /** FEAT-252: ending only; null = none */
+  npc_fates: NpcFateRule[] | null;
 }
 
 /** FEAT-227: per-ending limits (`schemas`: reputation −2000..2000, fame 0..1000) */
@@ -430,7 +476,20 @@ export type DialogueConditionKind =
   | 'reputation_tier'
   | 'fame_tier'
   /* FEAT-227: world events */
-  | WorldConditionKind;
+  | WorldConditionKind
+  /* FEAT-251: who the character is (sex / class / race) and a held title */
+  | CharacterConditionKind;
+
+/** FEAT-251: character condition kinds (dialogue, boards, take conditions — never fail conditions) */
+export type CharacterConditionKind = 'char_sex' | 'char_class' | 'char_race' | 'has_title';
+
+/** FEAT-251: `characters.sex` values */
+export type CharacterSex = 'male' | 'female' | 'genderless';
+
+/** FEAT-251: limits of the id lists (`schemas.CHARACTER_*_IDS_MAX`) */
+export const CHARACTER_CLASS_IDS_MAX = 5;
+export const CHARACTER_RACE_IDS_MAX = 10;
+export const CHARACTER_SUBRACE_IDS_MAX = 20;
 
 /** FEAT-227: world-event condition kinds (dialogue, boards, take conditions and fail conditions) */
 export type WorldConditionKind = 'world_quest_closed' | 'world_quest_ending' | 'unique_mob_dead';
@@ -468,6 +527,15 @@ export interface DialogueCondition {
   npc_id?: number;
   /** FEAT-227: unique_mob_dead only */
   mob_template_id?: number;
+  /** FEAT-251: char_sex only */
+  sex?: CharacterSex;
+  /** FEAT-251: char_class only — any of these classes */
+  class_ids?: number[];
+  /** FEAT-251: char_race only — any of these races OR any of these subraces (at least one id in total) */
+  race_ids?: number[];
+  subrace_ids?: number[];
+  /** FEAT-251: has_title only — held (equipped or not) */
+  title_id?: number;
 }
 
 /** FEAT-221: a fail condition of a quest or a stage (same record shape, kinds of `FailConditionKind`) */
@@ -508,7 +576,22 @@ export const DIALOGUE_CONDITION_KIND_LABELS: { value: DialogueConditionKind; lab
   { value: 'world_quest_closed', label: 'Мировое событие свершилось' },
   { value: 'world_quest_ending', label: 'Мировое событие завершилось концовкой' },
   { value: 'unique_mob_dead', label: 'Уникальный моб повержен' },
+  // FEAT-251: who the character is
+  { value: 'char_sex', label: 'Пол персонажа' },
+  { value: 'char_class', label: 'Класс персонажа' },
+  { value: 'char_race', label: 'Раса / подраса персонажа' },
+  { value: 'has_title', label: 'Есть титул' },
 ];
+
+/** FEAT-251: what a character condition means — the condition editor shows it when the context passes no own hint */
+export const CHARACTER_CONDITION_HINTS: Partial<Record<QuestConditionKind, string>> = {
+  char_sex:
+    'Пол не меняется по ходу игры: закрытое так задание игрок не увидит в «Зацепках». «НЕ женский» = мужской или бесполый.',
+  char_class: 'Подходит любой из отмеченных классов. Закрытое так задание игрок не увидит в «Зацепках».',
+  char_race:
+    'Подходит любая из отмеченных рас ИЛИ любая из отмеченных подрас (отмеченная раса включает все свои подрасы). Закрытое так задание игрок не увидит в «Зацепках».',
+  has_title: 'Титул получен персонажем (надет или нет). Выключенный титул тоже считается.',
+};
 
 /** FEAT-227: what a world condition means — shown under the row (dialogue / board / take / fail editors) */
 export const WORLD_CONDITION_HINTS: Partial<Record<QuestConditionKind, string>> = {
@@ -1182,4 +1265,80 @@ export interface QuestPoolView {
 export interface QuestPoolWrite {
   daily_size: number | null;
   weekly_size: number | null;
+}
+
+/* ── FEAT-252: «Судьба жителя» ── */
+
+export type NpcFateMode = 'confirm' | 'auto';
+
+/** One NPC's fate on a quest / an ending (`schemas.NpcFateRule`) */
+export interface NpcFateRule {
+  npc_id: number;
+  die: boolean;
+  /** null = stays */
+  move_location_id: number | null;
+  /** removed from the world (stays in the database, stands nowhere) */
+  hide: boolean;
+  /** null = keep; '' = clear the role */
+  set_role: string | null;
+  /** a line appended to the biography; null = none */
+  bio_append: string | null;
+  /** switch off the NPC's daily / weekly / repeatable quests and dialogue trees */
+  deactivate_content: boolean;
+  /** confirm = waits for an admin, auto = applied right after the turn-in */
+  mode: NpcFateMode;
+  /** PER PLAYER: a line pinned in the NPC's AI memory about whoever turns the quest in (every completion); null = none */
+  pin_memory?: string | null;
+}
+
+export const NPC_FATES_MAX = 5;
+export const NPC_FATE_BIO_MAX = 500;
+export const NPC_PINNED_FACT_MAX = 300;
+
+export type NpcFateStatus = 'pending' | 'queued' | 'applying' | 'applied' | 'rejected' | 'failed';
+export type NpcFateFilter = 'pending' | 'failed' | 'done' | 'all';
+
+/** A fired fate in the admin queue (`GET /locations/admin/npc-fates`) */
+export interface NpcFateEvent {
+  id: number;
+  quest_id: number | null;
+  quest_title: string;
+  stage_id: number | null;
+  ending_title: string | null;
+  character_id: number | null;
+  character_name: string | null;
+  npc_id: number;
+  npc_name: string | null;
+  npc_avatar: string | null;
+  npc_status: 'alive' | 'dead' | null;
+  npc_exists: boolean;
+  npc_location_id: number | null;
+  npc_location_name: string | null;
+  rule: NpcFateRule;
+  mode: NpcFateMode;
+  status: NpcFateStatus;
+  attempts: number;
+  last_error: string | null;
+  /** «что изменится» */
+  preview: string[];
+  /** the NPC before the fate (for a manual undo) */
+  before_state: { npc_status?: string; location_id?: number | null; npc_role?: string | null; bio_len?: number } | null;
+  before_location_name: string | null;
+  decided_by: string | null;
+  decision_note: string | null;
+  created_at: string | null;
+  decided_at: string | null;
+  applied_at: string | null;
+}
+
+export interface NpcFatePage {
+  items: NpcFateEvent[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface NpcFateCounts {
+  pending: number;
+  failed: number;
 }

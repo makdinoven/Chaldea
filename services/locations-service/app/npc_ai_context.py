@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import crud
 import fame_read
+import npc_fates  # FEAT-252: pinned memory lines
 import quest_leads
 import reputation_read
 from config import settings
@@ -256,7 +257,8 @@ PLAYER_SEX_LABELS = {"male": "мужчина", "female": "женщина"}
 
 def format_user(*, character_name: str, location_name: str, npc_name: str, purpose: str, memory: Optional[str],
                 reputation: dict, quests_block: str, recent: List[dict], source_text: str,
-                character_sex: Optional[str] = None, rumours_block: str = "") -> str:
+                character_sex: Optional[str] = None, rumours_block: str = "",
+                pinned: Optional[List[str]] = None) -> str:
     recent_lines = [f"— {neutralize(p['author'] or 'кто-то')}: {neutralize(p['text'])}" for p in reversed(recent)]
     parts = [
         f"<собеседник>\nСкиталец «{neutralize(character_name)}»"
@@ -265,6 +267,9 @@ def format_user(*, character_name: str, location_name: str, npc_name: str, purpo
         f"<цель>\n{purpose_label(purpose)}. {purpose_hint(purpose)}\n</цель>",
         "<память>\n" + (neutralize(memory.strip()) if memory and memory.strip() else "вы раньше не говорили")
         + "\n</память>",
+        # FEAT-252: durable facts about this player (quest outcomes / admin) — the memory rewrite never drops them
+        ("<твёрдые_факты_о_собеседнике>\n" + "\n".join(f"— {neutralize(f)}" for f in pinned)
+         + "\nЭто правда о вас двоих — не противоречь этому.\n</твёрдые_факты_о_собеседнике>") if pinned else "",
         format_reputation(reputation),
         quests_block,
         rumours_block,
@@ -429,6 +434,7 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
     active = await _active_from_npc(session, npc_id, character_id)
     done = await _done_from_npc(session, npc_id, character_id)
     memory_row = (await session.execute(SQL_MEMORY, {"cid": character_id, "npc": npc_id})).first()
+    pinned = await npc_fates.pinned_facts_for(session, character_id, npc_id)  # FEAT-252
     recent_rows = (await session.execute(SQL_RECENT_POSTS, {
         "loc": location_id, "src": int(source_post["id"]), "lim": RECENT_POSTS})).fetchall()
     recent = [{"author": r[2], "text": clip(post_plain_text(r[1]), RECENT_POST_MAX)} for r in recent_rows]
@@ -439,7 +445,7 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
         character_name=character_name, location_name=location["name"], npc_name=npc["name"], purpose=purpose,
         memory=memory_row[0] if memory_row else None, reputation=reputation,
         quests_block=format_quests(offerable, active, done), recent=recent,
-        rumours_block=format_rumours(rumours),
+        rumours_block=format_rumours(rumours), pinned=pinned,
         source_text=clip(post_plain_text(source_post.get("content")), SOURCE_POST_MAX))
     return NpcAiContext(npc_id=npc_id, npc_name=npc["name"], location_id=location_id,
                         location_name=location["name"], character_name=character_name, purpose=purpose,
