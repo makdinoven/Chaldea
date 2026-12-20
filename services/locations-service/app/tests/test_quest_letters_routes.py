@@ -151,6 +151,33 @@ class TestAdminContent:
         assert bad_trigger.status_code == 422
         assert "Укажите уровень" in bad_trigger.text
 
+    async def test_bulk_region_with_level(self, db):
+        """FEAT-255: `enter_region` + optional `level` over the bulk route, stored and read back intact."""
+        await quest(db, 1, [], npc_id=NPC, active=False)
+        await quest(db, 2, [], npc_id=NPC, active=False)
+        with_level = {"kind": "enter_region", "region_id": REGION_B, "level": 15}
+        old_style = {"kind": "enter_region", "region_id": REGION_A}
+        async with _api(db, ADMIN) as c:
+            r = await c.put("/locations/admin/quests/lead-content", json={"items": [
+                {"quest_id": 1, "lead_letter": LETTER, "lead_letter_trigger": with_level},
+                {"quest_id": 2, "lead_letter": LETTER, "lead_letter_trigger": old_style}]})
+            one = await c.get("/locations/admin/quests/1")
+            two = await c.get("/locations/admin/quests/2")
+        assert r.status_code == 200, r.text
+        assert one.json()["lead_letter_trigger"] == with_level
+        assert two.json()["lead_letter_trigger"] == old_style
+
+    @pytest.mark.parametrize("level", [0, 1001, "abc", 2.5])
+    async def test_bulk_region_level_validation_in_russian(self, db, level):
+        await quest(db, 1, [], npc_id=NPC, active=False)
+        async with _api(db, ADMIN) as c:
+            r = await c.put("/locations/admin/quests/lead-content", json={"items": [
+                {"quest_id": 1, "lead_letter": LETTER,
+                 "lead_letter_trigger": {"kind": "enter_region", "region_id": REGION_B, "level": level}}]})
+        assert r.status_code == 422
+        assert "Уровень письма — целое число от 1 до 1000" in r.text
+        assert await scalar(db, "SELECT lead_letter FROM quests WHERE id = 1") is None
+
     async def test_quest_editor_fields_round_trip(self, db):
         await quest(db, 2, [], npc_id=NPC, active=False)
         await quest(db, 1, [], npc_id=NPC, active=False)

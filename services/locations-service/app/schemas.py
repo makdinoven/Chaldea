@@ -2737,17 +2737,39 @@ LEAD_TRIGGER_REACH_LEVEL = "reach_level"
 LEAD_TRIGGER_COMPLETE_QUEST = "complete_quest"
 LEAD_TRIGGER_FIELD = {LEAD_TRIGGER_ENTER_REGION: "region_id", LEAD_TRIGGER_REACH_LEVEL: "level",
                       LEAD_TRIGGER_COMPLETE_QUEST: "quest_id"}
+# FEAT-255: optional extra fields of a kind — `enter_region` may also wait for a level («в крае и с N уровня»)
+LEAD_TRIGGER_OPTIONAL = {LEAD_TRIGGER_ENTER_REGION: ("level",)}
+LEAD_TRIGGER_LEVEL_MAX = DIALOGUE_CONDITION_LEVEL_MAX
+MSG_LEAD_TRIGGER_LEVEL = f"Уровень письма — целое число от 1 до {LEAD_TRIGGER_LEVEL_MAX}"
 _LEAD_TRIGGER_MISSING = {LEAD_TRIGGER_ENTER_REGION: "Выберите край, при входе в который придёт письмо",
                          LEAD_TRIGGER_REACH_LEVEL: "Укажите уровень, на котором придёт письмо",
                          LEAD_TRIGGER_COMPLETE_QUEST: "Выберите задание, после которого придёт письмо"}
 
 
+def lead_trigger_level(value) -> Optional[int]:
+    """A trigger level -> int in 1..LEAD_TRIGGER_LEVEL_MAX; None stays None; anything else -> ValueError."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(MSG_LEAD_TRIGGER_LEVEL)
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(MSG_LEAD_TRIGGER_LEVEL)
+    if not 1 <= number <= LEAD_TRIGGER_LEVEL_MAX:
+        raise ValueError(MSG_LEAD_TRIGGER_LEVEL)
+    return number
+
+
 class LeadLetterTrigger(BaseModel):
-    """When a letter goes out: entering a region / reaching a level / completing a quest (one per quest)."""
+    """When a letter goes out: entering a region (optionally from a level, FEAT-255) / reaching a level /
+    completing a quest (one per quest)."""
     kind: str
     region_id: Optional[conint(ge=1)] = None
-    level: Optional[conint(ge=1, le=DIALOGUE_CONDITION_LEVEL_MAX)] = None
+    level: Optional[int] = None
     quest_id: Optional[conint(ge=1)] = None
+
+    _level = validator("level", pre=True, allow_reuse=True)(lead_trigger_level)
 
     @root_validator(skip_on_failure=True)
     def _one_field_of_its_kind(cls, values):
@@ -2757,7 +2779,8 @@ class LeadLetterTrigger(BaseModel):
             raise ValueError("Неизвестное условие отправки письма")
         if values.get(field) is None:
             raise ValueError(_LEAD_TRIGGER_MISSING[kind])
-        return {"kind": kind, **{f: (values.get(f) if f == field else None) for f in LEAD_TRIGGER_FIELD.values()}}
+        keep = {field, *LEAD_TRIGGER_OPTIONAL.get(kind, ())}
+        return {"kind": kind, **{f: (values.get(f) if f in keep else None) for f in LEAD_TRIGGER_FIELD.values()}}
 
 
 def _strip_lead_text(value):

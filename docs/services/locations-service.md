@@ -2925,7 +2925,7 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
 - **Таблицы** (`090_quest_lead_letters`):
   - `quests.lead_hint` TEXT — «намёк»: суть для слухов и записи;
   - `quests.lead_letter` TEXT — «письмо-зазывалка»;
-  - `quests.lead_letter_trigger` JSON — `{kind: enter_region|reach_level|complete_quest, region_id|level|quest_id}`;
+  - `quests.lead_letter_trigger` JSON — `{kind: enter_region|reach_level|complete_quest, region_id|level|quest_id}`; у `enter_region` есть необязательный `level` (FEAT-255): `{kind: enter_region, region_id, level?}`;
   - `quest_after_leads(quest_id, lead_quest_id)` — PK оба, `ix_qal_lead`, FK на quests CASCADE;
   - `quest_letters_sent(character_id, quest_id)` — PK, `seal_name`, `sent_at`, `opened_at`, `opened_post_id`, `ix_qls_quest`, `ix_qls_post`, FK на quests CASCADE.
 - **Модуль `quest_letters.py`.**
@@ -2933,6 +2933,7 @@ claim_key)`; повтор → 409 «Вы уже получили это». Ес�
   - Предикат — `eligible_quests(include_early=True)`: замок по полу/классу/расе = никогда, только цепочка = нет, «рано» = да. Взятое задание письма не получает.
   - Условия проверяются лениво: при прибытии (`quest_notify.notify_discoveries` → `on_arrivals`), после сдачи (`notify_unlocks` → `after_completion`) и при открытии `GET /quest-leads` (`on_journal_open`, уведомления — в фоне).
   - Письмо, ещё не подходящее персонажу, не «тратится».
+  - **Край + уровень (FEAT-255).** `enter_region` с `level` срабатывает, только когда персонаж в этом крае (край текущей локации или свежего прибытия) И его уровень ≥ `level`. Обе части проверяются во всех трёх точках, поэтому уровень, набранный уже в крае, даёт письмо при следующей сдаче задания или открытии журнала (край — по `characters.current_location_id`, как при прибытии). Без `level` — прежнее поведение (любой уровень); старые записи в БД не трогаются, миграции нет. `level` — целое 1..1000 (`LEAD_TRIGGER_LEVEL_MAX`), иначе 422 «Уровень письма — целое число от 1 до 1000» (то же для `reach_level`). Битый `level` в уже сохранённой записи при чтении отбрасывается (`trigger_for_storage`). В редакторе задания — поле «С уровня (необязательно)» и строка-описание «при входе в выбранный край с N уровня».
   - Ровно один раз — `INSERT IGNORE` в `quest_letters_sent` (rowcount = захват).
   - Печать — снимок: имя жителя или заказчик / имя доски.
   - Зацепка `heard` / `letter`, уведомление `kind=letter` «Вам письмо от X».

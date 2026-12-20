@@ -3,7 +3,9 @@
 Content (admin quest editor / bulk endpoint, validated by ``validate_lead_content``):
 * ``quests.lead_hint`` — «намёк»: the AI rumours retell it, the notebook shows it (``rumour_gist``: never the title).
 * ``quests.lead_letter`` + ``quests.lead_letter_trigger`` — the letter and when it goes out:
-  ``enter_region`` (an arrival in the region; also the character's current region when checked lazily),
+  ``enter_region`` (an arrival in the region; also the character's current region when checked lazily; with an
+  optional ``level`` (FEAT-255) only once the character is in the region AND of that level — the level part is
+  lazy like ``reach_level``, so a level gained while already in the region fires at the next check),
   ``reach_level`` (checked lazily — locations-service sees no level-up), ``complete_quest`` (that quest completed).
 * ``quest_after_leads`` — «после сдачи даёт зацепки»: completing the quest writes leads of the listed quests.
 
@@ -78,7 +80,8 @@ def _clean_text(value: Optional[str]) -> Optional[str]:
 
 
 def trigger_for_storage(trigger) -> Optional[dict]:
-    """{kind, region_id | level | quest_id} (only the field of its kind) or None."""
+    """{kind, region_id | level | quest_id} (only the field of its kind, plus its optional fields when set — the
+    `level` of `enter_region`, FEAT-255) or None. An unusable optional value is dropped (old / hand-made rows)."""
     if trigger is None:
         return None
     data = trigger if isinstance(trigger, dict) else trigger.dict()
@@ -86,7 +89,18 @@ def trigger_for_storage(trigger) -> Optional[dict]:
     field = schemas.LEAD_TRIGGER_FIELD.get(kind)
     if field is None or data.get(field) is None:
         return None
-    return {"kind": kind, field: int(data[field])}
+    try:
+        out = {"kind": kind, field: int(data[field])}
+    except (TypeError, ValueError):
+        return None
+    for extra in schemas.LEAD_TRIGGER_OPTIONAL.get(kind, ()):
+        try:
+            value = schemas.lead_trigger_level(data.get(extra))
+        except ValueError:
+            value = None
+        if value is not None:
+            out[extra] = value
+    return out
 
 
 def parse_trigger(raw) -> Optional[dict]:
@@ -233,7 +247,10 @@ def trigger_fired(trigger: Optional[dict], *, level: int, regions: Iterable[int]
     if kind == TRIGGER_REACH_LEVEL:
         return int(level or 0) >= int(trigger["level"])
     if kind == TRIGGER_ENTER_REGION:
-        return int(trigger["region_id"]) in {int(r) for r in regions}
+        if int(trigger["region_id"]) not in {int(r) for r in regions}:
+            return False
+        need = trigger.get("level")  # FEAT-255: «в крае и с N уровня» (absent = any level, the old format)
+        return need is None or int(level or 0) >= int(need)
     if kind == TRIGGER_COMPLETE_QUEST:
         return int(trigger["quest_id"]) in {int(q) for q in completed}
     return False
@@ -381,7 +398,8 @@ async def after_completion(session: AsyncSession, character_id: int, quest_id: i
 
 
 async def on_arrivals(session: AsyncSession, arrivals) -> List[dict]:
-    """After a `visit_location` batch: the due letters of every arriving character (enter_region / reach_level)."""
+    """After a `visit_location` batch: the due letters of every arriving character (enter_region [+ level] /
+    reach_level)."""
     by_character: Dict[int, List[int]] = {}
     for character_id, location_id in arrivals or []:
         by_character.setdefault(int(character_id), []).append(int(location_id))
@@ -392,7 +410,7 @@ async def on_arrivals(session: AsyncSession, arrivals) -> List[dict]:
 
 
 async def on_journal_open(session: AsyncSession, character_id: int) -> List[dict]:
-    """The notebook was opened: the lazy check (reach_level, the current region, completed quests)."""
+    """The notebook was opened: the lazy check (reach_level, the current region [+ its level], completed quests)."""
     return await _send_safely(session, character_id)
 
 

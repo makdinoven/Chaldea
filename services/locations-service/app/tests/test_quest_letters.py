@@ -123,8 +123,11 @@ class TestTriggers:
         assert quest_letters.parse_trigger('{"kind": "reach_level", "level": 3}') == {"kind": "reach_level", "level": 3}
         assert quest_letters.parse_trigger("not json") is None
         assert quest_letters.parse_trigger({"kind": "reach_level"}) is None
-        assert quest_letters.parse_trigger({"kind": "enter_region", "region_id": 2, "level": 9}) == {
-            "kind": "enter_region", "region_id": 2}
+        # FEAT-255: the optional level of enter_region is kept; other foreign fields are dropped
+        assert quest_letters.parse_trigger({"kind": "enter_region", "region_id": 2, "level": 9, "quest_id": 4}) == {
+            "kind": "enter_region", "region_id": 2, "level": 9}
+        assert quest_letters.parse_trigger({"kind": "reach_level", "level": 9, "region_id": 2}) == {
+            "kind": "reach_level", "level": 9}
 
     async def test_reach_level_is_lazy_and_sent_once(self, db):
         await _letter_quest(db, 1, {"kind": "reach_level", "level": 20})
@@ -469,6 +472,10 @@ class TestValidation:
     def test_trigger_schema(self):
         assert schemas.LeadLetterTrigger(kind="reach_level", level=5, region_id=3).dict() == {
             "kind": "reach_level", "region_id": None, "level": 5, "quest_id": None}
+        # FEAT-255: enter_region keeps its optional level, still drops the foreign quest_id
+        assert schemas.LeadLetterTrigger(kind="enter_region", region_id=3, level=7, quest_id=2).dict() == {
+            "kind": "enter_region", "region_id": 3, "level": 7, "quest_id": None}
+        assert schemas.LeadLetterTrigger(kind="enter_region", region_id=3).dict()["level"] is None
         for bad in ({"kind": "boom"}, {"kind": "reach_level"}, {"kind": "reach_level", "level": 0},
                     {"kind": "enter_region", "region_id": SQLI}, {"kind": XSS, "level": 1}):
             with pytest.raises(ValidationError):
@@ -525,6 +532,106 @@ class TestValidation:
         with pytest.raises(HTTPException) as err:
             await quest_letters.bulk_apply(db, [{"quest_id": 404, "lead_hint": "x"}])
         assert err.value.status_code == 404
+
+
+# ═══════════════════════════════════════════════════════════════════════════════ FEAT-255: region + level
+
+REGION_B_FROM_20 = {"kind": "enter_region", "region_id": REGION_B, "level": 20}
+REGION_A_FROM_20 = {"kind": "enter_region", "region_id": REGION_A, "level": 20}
+
+
+async def _move(db, location_id, char=CHAR):
+    await db.execute(text("UPDATE characters SET current_location_id = :l WHERE id = :c"),
+                     {"l": location_id, "c": char})
+    await db.commit()
+
+
+class TestRegionLevelTrigger:
+
+    def test_trigger_fired_needs_both(self):
+        f = quest_letters.trigger_fired
+        t = {"kind": "enter_region", "region_id": 3, "level": 10}
+        assert f(t, level=10, regions=[3], completed=())
+        assert f(t, level=11, regions=[3], completed=())
+        assert not f(t, level=9, regions=[3], completed=())        # in the region, too low
+        assert not f(t, level=99, regions=[4], completed=())       # high enough, elsewhere
+        assert not f(t, level=None, regions=[3], completed=())
+        # the old format (no level) = any level
+        assert f({"kind": "enter_region", "region_id": 3}, level=1, regions=[3], completed=())
+
+    async def test_arrival_too_low_then_arrival_high_enough(self, db):
+        await _letter_quest(db, 1, REGION_B_FROM_20)
+        await _move(db, LOC_B)
+        assert await quest_letters.on_arrivals(db, [(CHAR, LOC_B)]) == []       # level 10 < 20
+        assert await _sent(db) == []
+        await _level(db, 20)
+        assert [m["quest_id"] for m in await quest_letters.on_arrivals(db, [(CHAR, LOC_B)])] == [1]
+        assert await quest_letters.on_arrivals(db, [(CHAR, LOC_B)]) == []       # exactly once
+
+    async def test_high_level_elsewhere_gets_nothing(self, db):
+        """The reason for FEAT-255: a high level alone never fires a region letter."""
+        await _letter_quest(db, 1, REGION_B_FROM_20)
+        await _level(db, 50)
+        assert await quest_letters.on_journal_open(db, CHAR) == []              # CHAR stands in region A
+        assert await quest_letters.after_completion(db, CHAR, 999) == []
+        assert await _sent(db) == []
+
+    async def test_level_gained_in_the_region_fires_on_journal_open(self, db):
+        await _letter_quest(db, 1, REGION_A_FROM_20)
+        assert await quest_letters.on_journal_open(db, CHAR) == []              # in region A, level 10
+        await _level(db, 20)
+        messages = await quest_letters.on_journal_open(db, CHAR)
+        assert [(m["quest_id"], m["kind"]) for m in messages] == [(1, "letter")]
+        assert await _leads(db) == [(1, "letter", "heard", None)]
+        assert await quest_letters.on_journal_open(db, CHAR) == []
+
+    async def test_level_gained_in_the_region_fires_after_a_turn_in(self, db):
+        await quest(db, 50, [], npc_id=NPC_B, active=False)
+        await _letter_quest(db, 1, REGION_A_FROM_20)
+        await completed(db, 5000, 50)
+        assert await quest_letters.after_completion(db, CHAR, 50) == []
+        await _level(db, 21)                                                    # the turn-in levelled them up
+        assert [m["quest_id"] for m in await quest_letters.after_completion(db, CHAR, 50)] == [1]
+
+    async def test_the_region_is_the_current_one(self, db):
+        """Levelled up after leaving: the lazy check uses where the character stands NOW."""
+        await _letter_quest(db, 1, REGION_A_FROM_20)
+        await _move(db, LOC_B)
+        await _level(db, 20)
+        assert await quest_letters.on_journal_open(db, CHAR) == []              # now in region B
+        await _move(db, LOC_A)
+        assert [m["quest_id"] for m in await quest_letters.on_journal_open(db, CHAR)] == [1]
+
+    async def test_old_format_still_fires_at_any_level(self, db):
+        await _letter_quest(db, 1, {"kind": "enter_region", "region_id": REGION_A})
+        await _level(db, 1)
+        assert [m["quest_id"] for m in await quest_letters.on_journal_open(db, CHAR)] == [1]
+
+    async def test_stored_garbage_level_is_ignored_not_fatal(self, db):
+        await _letter_quest(db, 1, {"kind": "enter_region", "region_id": REGION_A, "level": "abc"})
+        assert quest_letters.parse_trigger({"kind": "enter_region", "region_id": 1, "level": 0}) == {
+            "kind": "enter_region", "region_id": 1}
+        assert [m["quest_id"] for m in await quest_letters.on_journal_open(db, CHAR)] == [1]
+
+    @pytest.mark.parametrize("level", [0, -1, 1001, "abc", 2.5, True, [3]])
+    def test_schema_rejects_a_bad_level_in_russian(self, level):
+        with pytest.raises(ValidationError) as err:
+            schemas.LeadLetterTrigger(kind="enter_region", region_id=1, level=level)
+        assert schemas.MSG_LEAD_TRIGGER_LEVEL in str(err.value)
+
+    def test_schema_accepts_the_bounds(self):
+        for level in (1, schemas.LEAD_TRIGGER_LEVEL_MAX, "7"):
+            assert schemas.LeadLetterTrigger(kind="enter_region", region_id=1, level=level).level == int(level)
+        with pytest.raises(ValidationError) as err:
+            schemas.LeadLetterTrigger(kind="reach_level", level=0)
+        assert schemas.MSG_LEAD_TRIGGER_LEVEL in str(err.value)
+
+    async def test_bulk_apply_stores_the_level(self, db):
+        await quest(db, 1, [], npc_id=NPC, active=False)
+        await quest_letters.bulk_apply(db, [{"quest_id": 1, "lead_letter": LETTER,
+                                             "lead_letter_trigger": REGION_B_FROM_20}])
+        raw = await scalar(db, "SELECT lead_letter_trigger FROM quests WHERE id = 1")
+        assert quest_letters.parse_trigger(raw) == REGION_B_FROM_20
 
 
 class TestTexts:
