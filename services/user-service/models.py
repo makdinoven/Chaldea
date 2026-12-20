@@ -92,6 +92,11 @@ class User(Base):
     # before sessions existed) are accepted only while this is NULL. "Log out
     # everywhere" and a password change set it, which kills every legacy token.
     tokens_valid_after = Column(DateTime, nullable=True)
+    # Post editor colours (FEAT-254, migration 0039): the player's own colour
+    # set as a JSON array of normalised "#rrggbb" strings, and the last colour
+    # they painted text with. One set per account, shared by all characters.
+    editor_saved_colors = Column(Text, nullable=True)
+    editor_last_color = Column(String(7), nullable=True)
 
 
 class UserSession(Base):

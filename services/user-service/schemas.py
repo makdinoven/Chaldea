@@ -1,5 +1,5 @@
 from typing import Optional, List
-from pydantic import BaseModel, EmailStr, StrictBool, validator
+from pydantic import BaseModel, EmailStr, StrictBool, StrictStr, validator
 from datetime import datetime
 
 # Базовая схема пользователя
@@ -527,6 +527,22 @@ class PrivacySettingsResponse(BaseModel):
     friends_list_privacy: str
     friend_request_privacy: str
     show_online: bool
+
+
+class EditorColorsUpdate(BaseModel):
+    """Partial update of the post editor colours (FEAT-254).
+
+    Strings are strict (no int -> str coercion) and checked in the handler so a
+    bad value yields one Russian `detail` string. `last_color: null` clears it.
+    """
+
+    saved_colors: Optional[List[StrictStr]] = None
+    last_color: Optional[StrictStr] = None
+
+
+class EditorColorsResponse(BaseModel):
+    saved_colors: List[str]
+    last_color: Optional[str] = None
 
 
 class PresenceVisibilityResponse(BaseModel):

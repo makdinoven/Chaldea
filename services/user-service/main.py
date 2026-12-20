@@ -967,6 +967,109 @@ def update_my_privacy_settings(
     return _privacy_settings_response(user)
 
 
+# ==================== POST EDITOR COLOURS (FEAT-254) ====================
+
+EDITOR_SAVED_COLORS_MAX = 24
+# Raw input cap, checked before any parsing so a huge list is refused cheaply.
+EDITOR_COLORS_RAW_INPUT_MAX = EDITOR_SAVED_COLORS_MAX * 2
+EDITOR_COLOR_INPUT_MAX_LEN = 7  # "#rrggbb"
+_HEX_COLOR_RE = re.compile(r"^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+EDITOR_COLOR_INVALID_DETAIL = "Некорректный цвет: нужен HEX-код вида #RRGGBB"
+EDITOR_COLORS_TOO_MANY_DETAIL = (
+    f"В наборе может быть не больше {EDITOR_SAVED_COLORS_MAX} цветов"
+)
+
+
+def _normalize_hex_color(value: str) -> Optional[str]:
+    """`#RGB`, `RGB`, `#RRGGBB`, `RRGGBB` (any case) -> `#rrggbb`; None if invalid."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if len(value) > EDITOR_COLOR_INPUT_MAX_LEN or not _HEX_COLOR_RE.fullmatch(value):
+        return None
+    digits = value.lstrip("#").lower()
+    if len(digits) == 3:
+        digits = "".join(ch * 2 for ch in digits)
+    return f"#{digits}"
+
+
+def _load_saved_colors(raw: Optional[str]) -> List[str]:
+    """Stored JSON -> clean list; anything malformed is dropped, never raised."""
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    result: List[str] = []
+    for item in data:
+        color = _normalize_hex_color(item) if isinstance(item, str) else None
+        if color and color not in result:
+            result.append(color)
+    return result[:EDITOR_SAVED_COLORS_MAX]
+
+
+def _editor_colors_response(user: models.User) -> schemas.EditorColorsResponse:
+    return schemas.EditorColorsResponse(
+        saved_colors=_load_saved_colors(user.editor_saved_colors),
+        last_color=_normalize_hex_color(user.editor_last_color) if user.editor_last_color else None,
+    )
+
+
+@router.get("/me/editor-colors", response_model=schemas.EditorColorsResponse)
+def get_my_editor_colors(
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Свой набор цветов редактора постов и последний использованный цвет."""
+    user = db.query(models.User).filter(models.User.id == current_user.id).first()
+    return _editor_colors_response(user)
+
+
+@router.put("/me/editor-colors", response_model=schemas.EditorColorsResponse)
+def update_my_editor_colors(
+    data: schemas.EditorColorsUpdate,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Частичное обновление: `saved_colors` заменяет набор целиком, `last_color` — последний цвет."""
+    update_fields = data.dict(exclude_unset=True)
+    new_saved: Optional[List[str]] = None
+    new_last: Optional[str] = None
+
+    if "saved_colors" in update_fields:
+        raw_list = update_fields["saved_colors"]
+        if raw_list is None:
+            raise HTTPException(status_code=422, detail=EDITOR_COLOR_INVALID_DETAIL)
+        if len(raw_list) > EDITOR_COLORS_RAW_INPUT_MAX:
+            raise HTTPException(status_code=422, detail=EDITOR_COLORS_TOO_MANY_DETAIL)
+        new_saved = []
+        for item in raw_list:
+            color = _normalize_hex_color(item)
+            if color is None:
+                raise HTTPException(status_code=422, detail=EDITOR_COLOR_INVALID_DETAIL)
+            if color not in new_saved:
+                new_saved.append(color)
+        if len(new_saved) > EDITOR_SAVED_COLORS_MAX:
+            raise HTTPException(status_code=422, detail=EDITOR_COLORS_TOO_MANY_DETAIL)
+
+    if "last_color" in update_fields and update_fields["last_color"] is not None:
+        new_last = _normalize_hex_color(update_fields["last_color"])
+        if new_last is None:
+            raise HTTPException(status_code=422, detail=EDITOR_COLOR_INVALID_DETAIL)
+
+    user = db.query(models.User).filter(models.User.id == current_user.id).first()
+    if new_saved is not None:
+        user.editor_saved_colors = json.dumps(new_saved)
+    if "last_color" in update_fields:
+        user.editor_last_color = new_last
+    db.commit()
+    db.refresh(user)
+    return _editor_colors_response(user)
+
+
 @router.put("/me/username", response_model=schemas.UsernameUpdateResponse)
 def update_username(
     data: schemas.UsernameUpdate,
