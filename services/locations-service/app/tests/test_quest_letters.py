@@ -280,6 +280,25 @@ class TestEligibility:
         await db.commit()
         assert len(await quest_letters.on_journal_open(db, CHAR)) == 1
 
+    async def test_never_eligible_letters_do_not_block_the_cap(self, db):
+        """More never-eligible fired letters than the per-check cap must not starve the eligible ones."""
+        locked = quest_letters.LETTER_EVAL_MAX + 5
+        for qid in range(1, locked + 1):
+            await _letter_quest(db, qid, REACH_5, take_conditions=[{"kind": "char_sex", "sex": "female"}])
+        await _letter_quest(db, 900, REACH_5)
+        await _letter_quest(db, 901, REACH_5)
+        sent = await quest_letters.on_journal_open(db, CHAR)
+        assert sorted(m["quest_id"] for m in sent) == [900, 901]
+        assert [r[0] for r in await _sent(db)] == [900, 901]
+
+    async def test_at_most_the_cap_per_check_the_rest_next_time(self, db):
+        total = quest_letters.LETTER_EVAL_MAX + 3
+        for qid in range(1, total + 1):
+            await _letter_quest(db, qid, REACH_5)
+        assert len(await quest_letters.on_journal_open(db, CHAR)) == quest_letters.LETTER_EVAL_MAX
+        assert len(await quest_letters.on_journal_open(db, CHAR)) == 3
+        assert len(await _sent(db)) == total
+
 
 # ═══════════════════════════════════════════════════════════════════════════════ sealed + opening
 

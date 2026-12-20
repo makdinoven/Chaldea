@@ -50,7 +50,7 @@ TRIGGER_REACH_LEVEL = schemas.LEAD_TRIGGER_REACH_LEVEL
 TRIGGER_COMPLETE_QUEST = schemas.LEAD_TRIGGER_COMPLETE_QUEST
 
 LETTER_OPEN_SYMBOL_COST = 300   # «Вскрыть письмо»: like the other light post actions (a skill, a counter chip)
-LETTER_EVAL_MAX = 20            # fired letters evaluated per check (the rest go out on the next check)
+LETTER_EVAL_MAX = 20            # letters sent per check (eligible ones; the rest go out on the next check)
 LETTER_SOURCE_TYPES = quest_leads.HINT_SOURCE_TYPES  # npc / board: a letter names a person or a board
 KIND_LETTER = "letter"          # ws `quest_update` kind of the «Вам письмо от …» notification
 
@@ -284,9 +284,8 @@ async def due_letters(session: AsyncSession, character_id: int, location_ids: It
             text(f"SELECT DISTINCT quest_id FROM character_quests WHERE character_id = :c "
                  f"AND status = 'completed' AND quest_id IN ({placeholders})"),
             {**params, "c": int(character_id)})).fetchall()}
-    fired = [q for q, t in sorted(triggers.items())
-             if trigger_fired(t, level=level, regions=regions, completed=completed)]
-    return fired[:LETTER_EVAL_MAX]
+    return [q for q, t in sorted(triggers.items())
+            if trigger_fired(t, level=level, regions=regions, completed=completed)]
 
 
 async def giver_places(session: AsyncSession, quests) -> Dict[int, Tuple[Optional[int], Optional[int], str]]:
@@ -324,10 +323,18 @@ async def send_due_letters(session: AsyncSession, character_id: int, location_id
     fired = await due_letters(session, character_id, location_ids)
     if not fired:
         return []
-    quests = [q for q in await quest_leads.load_lead_quests(session, fired)
-              if q.source_type in LETTER_SOURCE_TYPES and _clean_text(q.lead_letter)]
-    verdicts = await quest_leads.eligible_quests(session, character_id, quests, include_early=True)
-    eligible = [q for q in quests if int(q.id) in verdicts]
+    # Eligibility first, the cap second: a fired letter the character can never take (sex / class / race, ...)
+    # is never sent, so capping before the check would let such letters block every later one for good.
+    eligible = []
+    for start in range(0, len(fired), LETTER_EVAL_MAX):
+        chunk = fired[start:start + LETTER_EVAL_MAX]
+        quests = [q for q in await quest_leads.load_lead_quests(session, chunk)
+                  if q.source_type in LETTER_SOURCE_TYPES and _clean_text(q.lead_letter)]
+        verdicts = await quest_leads.eligible_quests(session, character_id, quests, include_early=True)
+        eligible.extend(sorted((q for q in quests if int(q.id) in verdicts), key=lambda q: int(q.id)))
+        if len(eligible) >= LETTER_EVAL_MAX:
+            break
+    eligible = eligible[:LETTER_EVAL_MAX]
     if not eligible:
         return []
     places = await giver_places(session, eligible)
