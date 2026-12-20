@@ -1,6 +1,6 @@
 // PerkCard — displays a single perk in the pool inside SkillUpgradeModal (FEAT-125)
 import type { SkillPerkRead } from './types';
-import { ruDamageType, ruEffectName, ruTargetSide } from './skillLabels';
+import { perkDamageBonusText, ruEffectName } from './skillLabels';
 
 export type PerkCardState = 'selected' | 'available' | 'locked' | 'unaffordable';
 
@@ -8,6 +8,8 @@ interface PerkCardProps {
   perk: SkillPerkRead;
   state: PerkCardState;
   onPick?: (perkId: number) => void;
+  /** FEAT-256: perk damage only applies to a skill that deals damage itself. */
+  skillHasDamage?: boolean;
 }
 
 const stateClasses: Record<PerkCardState, string> = {
@@ -27,7 +29,7 @@ const formatDelta = (value: number | null, label: string): string | null => {
   return `${label}: ${sign}${value}`;
 };
 
-const PerkCard = ({ perk, state, onPick }: PerkCardProps) => {
+const PerkCard = ({ perk, state, onPick, skillHasDamage = true }: PerkCardProps) => {
   const clickable = state === 'available' && typeof onPick === 'function';
 
   const deltas = [
@@ -36,6 +38,7 @@ const PerkCard = ({ perk, state, onPick }: PerkCardProps) => {
     formatDelta(perk.delta_cooldown, 'КД'),
     formatDelta(perk.delta_level_requirement, 'Треб. уровень'),
   ].filter((x): x is string => !!x);
+  const damageBonus = perkDamageBonusText(perk.damage_entries, skillHasDamage);
 
   return (
     <button
@@ -84,15 +87,8 @@ const PerkCard = ({ perk, state, onPick }: PerkCardProps) => {
         </div>
       )}
 
-      {perk.damage_entries.length > 0 && (
-        <div className="mt-2 space-y-0.5">
-          {perk.damage_entries.map((d, i) => (
-            <div key={i} className="text-[10px] sm:text-xs text-red-300/90">
-              +{d.amount} {ruDamageType(d.damage_type)}
-              {d.target_side ? ` (${ruTargetSide(d.target_side)})` : ''}
-            </div>
-          ))}
-        </div>
+      {damageBonus && (
+        <div className="mt-2 text-[10px] sm:text-xs text-red-300/90">{damageBonus}</div>
       )}
 
       {perk.effects.length > 0 && (

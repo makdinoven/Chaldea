@@ -306,6 +306,7 @@ const SkillUpgradeModal = ({
                         perk={perk}
                         state={getPerkState(perk.id)}
                         onPick={handlePickPerk}
+                        skillHasDamage={skill.base.damage_entries.length > 0}
                       />
                     ))}
                   </div>

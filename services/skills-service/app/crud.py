@@ -697,6 +697,38 @@ async def resolve_character_skill(
     return _resolve_from(skill_dict, cs_full, character_id)
 
 
+# Target sides that mean "the damage row hits the enemy" (FEAT-256).
+ENEMY_TARGET_SIDES = ("enemy", "all_enemies")
+
+
+def _merge_perk_damage(base_damage: list[dict], perk_damage: list[dict]) -> list[dict]:
+    """FEAT-256: perk damage rows are a flat bonus to the skill, not extra hits.
+
+    The battle engine turns every damage row into a separate hit and adds the
+    character's full base (main attribute + damage + weapon) to each, so a perk
+    row used to become a whole extra strike. Now the sum of the selected perks'
+    ``amount`` is added to ONE base row: the first one aimed at the enemy, or
+    the first base row if none is. Type / chance / AoE / weapon slot / target
+    are the base row's; those fields of perk rows are ignored.
+
+    A skill without base damage rows gets nothing: its perk damage is ignored
+    (it never turns a support / defence skill into an attack).
+    Rows are copied — the source dicts are never mutated.
+    """
+    merged = [dict(d) for d in base_damage]
+    if not merged:
+        return merged
+    bonus = sum(float(d.get("amount") or 0) for d in perk_damage)
+    if not bonus:
+        return merged
+    # "First" = lowest row id (the admin's creation order), so the choice does
+    # not depend on the order the DB happened to return the rows in.
+    candidates = [d for d in merged if d.get("target_side") in ENEMY_TARGET_SIDES] or merged
+    target = min(candidates, key=lambda d: (d.get("id") is None, d.get("id") or 0))
+    target["amount"] = float(target.get("amount") or 0) + bonus
+    return merged
+
+
 def _resolve_from(skill_dict: dict, cs_full: models.CharacterSkill, character_id: int) -> dict:
     """Pure part of the resolver: base + Σ delta of the selected perks."""
     skill_id = skill_dict["id"]
@@ -711,7 +743,7 @@ def _resolve_from(skill_dict: dict, cs_full: models.CharacterSkill, character_id
     cooldown = base["cooldown"]
     level_requirement = base["level_requirement"]
 
-    damage_entries = list(base["damage_entries"])
+    perk_damage: list[dict] = []
     effects = list(base["effects"])
 
     for p in selected_perks:
@@ -721,7 +753,7 @@ def _resolve_from(skill_dict: dict, cs_full: models.CharacterSkill, character_id
             cost_mana += p["delta_cost_mana"]
         if p["delta_cooldown"] is not None:
             cooldown += p["delta_cooldown"]
-        damage_entries.extend(p["damage_entries"])
+        perk_damage.extend(p["damage_entries"])
         effects.extend(p["effects"])
 
     cooldown = max(0, cooldown)
@@ -730,8 +762,9 @@ def _resolve_from(skill_dict: dict, cs_full: models.CharacterSkill, character_id
     # level_requirement is fixed at the base value (PM clarification: no delta).
 
     # Merge duplicate effects from base + perks (FEAT-125 bug fix).
-    # damage_entries are intentionally NOT merged — battle engine sums them at compute time.
     effects = _merge_resolved_effects(effects)
+    # FEAT-256: perk damage is added to the base attack, never a separate hit.
+    damage_entries = _merge_perk_damage(base["damage_entries"], perk_damage)
 
     return {
         "skill_id": skill_id,

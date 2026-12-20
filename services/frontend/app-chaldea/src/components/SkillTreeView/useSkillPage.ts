@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import axios from 'axios';
 import { parseServerDate } from '../../utils/serverDate';
-import { ruDamageType, ruEffectName, ruTargetSide } from './skillLabels';
+import { perkDamageBonusText, ruDamageType, ruEffectName, ruTargetSide } from './skillLabels';
 import { toSameOriginMedia } from '../pages/BattlePage/Arena3D/sameOriginMedia';
 import type { SkillPageAction, SkillPageModel, SkillPagePerk } from './Books3D/skillPageModel';
 import type { CharacterSkillState, ResolvedSkill, SkillPerkRead, SkillWithPerks } from './types';
@@ -35,7 +35,7 @@ const countdown = (target: string | null, now: number): string | null => {
 const signed = (value: number) => (value > 0 ? `+${value}` : `−${Math.abs(value)}`);
 
 /** A perk's changes as short lines of text. */
-const perkChanges = (perk: SkillPerkRead): string[] => {
+const perkChanges = (perk: SkillPerkRead, skillHasDamage: boolean): string[] => {
   const lines: string[] = [];
   const delta = (value: number | null, label: string) => {
     if (value != null && value !== 0) lines.push(`${label}: ${signed(value)}`);
@@ -44,8 +44,8 @@ const perkChanges = (perk: SkillPerkRead): string[] => {
   delta(perk.delta_cost_mana, 'Мана');
   delta(perk.delta_cooldown, 'Откат');
   delta(perk.delta_level_requirement, 'Треб. уровень');
-  for (const d of perk.damage_entries)
-    lines.push(`+${d.amount} ${ruDamageType(d.damage_type)}${d.target_side ? ` (${ruTargetSide(d.target_side)})` : ''}`);
+  const bonus = perkDamageBonusText(perk.damage_entries, skillHasDamage);
+  if (bonus) lines.push(bonus);
   for (const e of perk.effects)
     lines.push(`${ruEffectName(e.effect_name, e.attribute_key)}${e.duration ? ` (${e.duration} ход.)` : ''}`);
   return lines;
@@ -143,7 +143,7 @@ const useSkillPage = ({ skillId, characterId, onBack, onRefresh }: UseSkillPageA
       id: p.id,
       name: p.name,
       description: p.description,
-      changes: perkChanges(p),
+      changes: perkChanges(p, skill.base.damage_entries.length > 0),
       state: selected.has(p.id) ? 'selected' : freePoints >= 1 ? 'available' : 'locked',
     }));
 

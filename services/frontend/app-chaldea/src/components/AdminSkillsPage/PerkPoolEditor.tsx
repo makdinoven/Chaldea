@@ -182,6 +182,7 @@ const PerkRow = ({ perk, skillId, isNew, onSaved, onRemoveLocal }: PerkRowProps)
           <SkillEffectSections
             damageEntries={draft.damage_entries}
             effects={draft.effects}
+            damageMode="perkBonus"
             onAddDamage={async (d) => {
               patch('damage_entries', [...draft.damage_entries, { ...d, id: nextTempId() }]);
             }}

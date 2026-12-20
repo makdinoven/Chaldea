@@ -93,6 +93,22 @@ export const ruTargetSide = (key: string | null | undefined): string => {
   return lookup(TARGET_SIDE_RU, key) ?? key;
 };
 
+/**
+ * FEAT-256: a perk's damage rows are a flat bonus to the skill's main hit (the
+ * server adds them to the first enemy-targeted base row), never a separate hit.
+ * Returns "+N к урону навыка", or null when the perk adds nothing — or when the
+ * skill has no damage of its own (the bonus then does not apply).
+ */
+export const perkDamageBonusText = (
+  rows: { amount: number | string }[],
+  skillHasDamage = true,
+): string | null => {
+  if (!skillHasDamage) return null;
+  const total = rows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+  if (!total) return null;
+  return `${total > 0 ? '+' : '−'}${Math.abs(total)} к урону навыка`;
+};
+
 /** An effect_name (+ attribute_key) in Russian, as the battle names it. */
 export const ruEffectName = (
   name: string | null | undefined,

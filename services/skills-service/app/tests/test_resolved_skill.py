@@ -3,7 +3,9 @@
 
 Verifies the server-authoritative resolver:
 - numeric scalars summed (cost_energy / cost_mana / cooldown)
-- damage_entries / effects concatenated (base + selected perks)
+- effects concatenated + merged (base + selected perks)
+- damage_entries: perk damage added to the base attack row (FEAT-256), not
+  appended as extra hits
 - cooldown floored at 0
 - level_requirement clamped to base
 - 404 / 403 / 409 error paths
@@ -177,8 +179,11 @@ class TestResolvedSkill:
         # level_requirement clamped to base value
         assert data["level_requirement"] == 3
 
-        # damage_entries concatenated: 2 base + 1 from perk 100 = 3
-        assert len(data["damage_entries"]) == 3
+        # FEAT-256: perk damage is NOT a separate hit — perk 100's +3 is added
+        # to the first enemy-targeted base row (10 -> 13); still 2 rows.
+        assert len(data["damage_entries"]) == 2
+        amounts = sorted(de["amount"] for de in data["damage_entries"])
+        assert amounts == [2.0, 13.0]
         # All entries preserve byte-compatible field names
         for de in data["damage_entries"]:
             assert "damage_type" in de

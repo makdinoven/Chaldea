@@ -77,6 +77,11 @@ interface SkillEffectSectionsProps extends EffectSectionsHandlers {
   effects: EffectEntry[];
   /** Optional confirm prompt for delete (remote mode should pass window.confirm) */
   confirmDelete?: boolean;
+  /**
+   * FEAT-256: 'perkBonus' — the damage rows of a perk are a flat bonus added to
+   * the skill's main hit (never a separate hit), so only the amount is edited.
+   */
+  damageMode?: 'full' | 'perkBonus';
 }
 
 // ---- Shared styling helpers ----
@@ -147,13 +152,16 @@ const DamageQuantitySection = ({
   onUpdate,
   onDelete,
   confirmDelete,
+  mode,
 }: {
   rows: DamageEntry[];
   onAdd: (d: DamageEntry) => Promise<void>;
   onUpdate: (d: DamageEntry) => Promise<void>;
   onDelete: (d: DamageEntry) => Promise<void>;
   confirmDelete: boolean;
+  mode: 'full' | 'perkBonus';
 }) => {
+  const perkBonus = mode === 'perkBonus';
   const handleAdd = async () => {
     try {
       await onAdd({
@@ -189,15 +197,40 @@ const DamageQuantitySection = ({
   return (
     <div className={sectionClass}>
       <div className="flex items-center justify-between">
-        <h4 className="gold-text text-xs sm:text-sm font-medium">Колич. урон</h4>
+        <h4 className="gold-text text-xs sm:text-sm font-medium">
+          {perkBonus ? 'Доп. урон к навыку' : 'Колич. урон'}
+        </h4>
         <button type="button" onClick={handleAdd} className={addBtnClass}>
           + Добавить
         </button>
       </div>
+      {perkBonus && (
+        <p className="text-white/50 text-[11px] italic">
+          Добавляется к основному удару навыка (первой строке урона по врагу) — отдельного
+          удара не даёт. Тип, шанс, оружие и АоЕ берутся у навыка. Если у навыка нет урона,
+          значение не действует.
+        </p>
+      )}
       {rows.length === 0 && (
         <p className="text-white/40 text-[11px] italic">Нет записей</p>
       )}
-      {rows.map((row, idx) => (
+      {perkBonus && rows.map((row, idx) => (
+        <div key={row.id ?? `new-${idx}`} className={rowClass}>
+          <div className={fieldClass}>
+            <label className={labelClass}>Урон к навыку (+):</label>
+            <input
+              type="number"
+              value={typeof row.amount === 'number' ? row.amount : Number(row.amount) || 0}
+              onChange={(e) => patch(row, { amount: Number(e.target.value) })}
+              className={inputClass}
+            />
+          </div>
+          <button type="button" onClick={() => del(row)} className={delBtnClass}>
+            Удалить
+          </button>
+        </div>
+      ))}
+      {!perkBonus && rows.map((row, idx) => (
         <div key={row.id ?? `new-${idx}`} className={rowClass}>
           <TargetSideToggle
             side={row.target_side}
@@ -880,6 +913,7 @@ const SkillEffectSections = ({
   onUpdateEffect,
   onDeleteEffect,
   confirmDelete = false,
+  damageMode = 'full',
 }: SkillEffectSectionsProps) => {
   const categorized = useMemo(() => {
     const buff: EffectEntry[] = [];
@@ -904,6 +938,7 @@ const SkillEffectSections = ({
         onUpdate={onUpdateDamage}
         onDelete={onDeleteDamage}
         confirmDelete={confirmDelete}
+        mode={damageMode}
       />
       <BuffDebuffSection
         rows={categorized.buff}
