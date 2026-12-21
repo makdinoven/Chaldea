@@ -11,6 +11,7 @@ import type {
   QuestPastStage,
   QuestRewardTitle,
   QuestSourceInfo,
+  QuestStagePath,
   QuestTurnInPlace,
   RewardOption,
   RiddleState,
@@ -113,6 +114,8 @@ export interface ActiveQuest {
   at_ending?: boolean;
   current_stage?: QuestCurrentStage | null;
   past_stages?: QuestPastStage[];
+  /** FEAT-258: the path from the current stage to the first fork; null with `has_stages` = hidden */
+  stage_path?: QuestStagePath | null;
   /** FEAT-221: deadline (UTC) and seconds left at the moment of the response; null = no time limit */
   deadline_at?: string | null;
   seconds_left?: number | null;

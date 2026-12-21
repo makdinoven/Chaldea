@@ -40,6 +40,8 @@ SOURCE_HINT = "hint"                # source 7: the «Нужно: задание
 STATUS_READY = "ready"
 STATUS_EARLY = "early"
 STATUS_TAKEN = "taken"
+STATUS_DONE = "done"      # the character (or their party) completed the quest
+STATUS_FAILED = "failed"  # failed and not takeable again
 STATUS_MISSED = "missed"
 
 FALLBACK_NPC = "Кто-то из местных"
@@ -433,6 +435,24 @@ _RUMOUR: Tuple[Variant, ...] = (
        "Узнала от местных ({where}, {who}): {npc} ({loc}) ищет, кому поручить дело.",
        "Местные говорят ({where}, {who}): {npc} ({loc}) ищет, кому поручить дело."),
 )
+# the same rumour told on parting: the giver of a just finished quest names one more job nearby (nominative names,
+# the giver only in the present tense, as everywhere)
+_RUMOUR_PARTING: Tuple[Variant, ...] = (
+    _v("{who} на прощание говорит: {npc} ({loc}) ищет, кому поручить дело."),
+    _v("Уже собрался уходить, а {who} добавляет: {npc} ({loc}) ждёт помощи.",
+       "Уже собралась уходить, а {who} добавляет: {npc} ({loc}) ждёт помощи.",
+       "Пора уходить, а {who} добавляет: {npc} ({loc}) ждёт помощи."),
+    _v("Дело закрыто. {who} советует не засиживаться: {loc}, {npc} — там тоже нужны руки."),
+    _v("Попрощался и получил совет. {who} уверяет, что {npc} ({loc}) ищет помощника.",
+       "Попрощалась и получила совет. {who} уверяет, что {npc} ({loc}) ищет помощника.",
+       "Совет на прощание. {who} уверяет, что {npc} ({loc}) ищет помощника."),
+    _v("{who} провожает до порога и вспоминает: {npc} ({loc}) кого-то ищет для работы."),
+    _v("Напоследок узнал, куда заглянуть дальше: {loc}, {npc}. {who} говорит, работа найдётся.",
+       "Напоследок узнала, куда заглянуть дальше: {loc}, {npc}. {who} говорит, работа найдётся.",
+       "Напоследок — куда заглянуть дальше: {loc}, {npc}. {who} говорит, работа найдётся."),
+    _v("«Раз уж взялись помогать…» — {who} кивает в сторону: {loc}, {npc}. Там тоже есть забота."),
+    _v("Одной заботой меньше. {who} тут же называет другую: {npc} ({loc}) ищет надёжного человека."),
+)
 _RUMOUR_EARLY: Tuple[Variant, ...] = (
     _v("{where}, {who}: по словам этого жителя, {npc} ({loc}) ищет людей покрепче. Мне пока рано."),
     _v("Краем уха услышал ({where}, {who}): {npc} ({loc}) ищет помощи, но мне бы сперва набраться опыта.",
@@ -745,7 +765,7 @@ EARLY_WHY: Dict[str, Tuple[Variant, ...]] = {
     ),
 }
 
-# --- status notes (taken / missed) ---------------------------------------------------------------------------
+# --- status notes (taken / done / failed / missed) ---------------------------------------------------------------------------
 _NOTE_TAKEN: Tuple[Variant, ...] = (
     _v("→ взялся", "→ взялась", "→ взято"),
     _v("→ взялся за дело", "→ взялась за дело", "→ дело взято"),
@@ -755,6 +775,26 @@ _NOTE_TAKEN: Tuple[Variant, ...] = (
     _v("→ взял на себя", "→ взяла на себя", "→ на мне"),
     _v("→ договорился", "→ договорилась", "→ договорённость есть"),
     _v("→ в работе"),
+)
+_NOTE_DONE: Tuple[Variant, ...] = (
+    _v("→ сделано"),
+    _v("→ справился", "→ справилась", "→ всё получилось"),
+    _v("→ дело закрыто"),
+    _v("→ довёл до конца", "→ довела до конца", "→ доведено до конца"),
+    _v("→ готово, вычёркиваю"),
+    _v("→ выполнил", "→ выполнила", "→ выполнено"),
+    _v("→ с этим покончено"),
+    _v("→ разобрался", "→ разобралась", "→ улажено"),
+)
+_NOTE_FAILED: Tuple[Variant, ...] = (
+    _v("→ не вышло"),
+    _v("→ не справился", "→ не справилась", "→ не получилось"),
+    _v("→ сорвалось"),
+    _v("→ не довёл до конца", "→ не довела до конца", "→ до конца не дошло"),
+    _v("→ провалил дело", "→ провалила дело", "→ дело провалено"),
+    _v("→ второго шанса не будет"),
+    _v("→ не смог", "→ не смогла", "→ не сложилось"),
+    _v("→ зря взялся", "→ зря взялась", "→ всё впустую"),
 )
 _NOTE_MISSED: Tuple[Variant, ...] = (
     _v("опоздал", "опоздала", "опоздание"),
@@ -809,12 +849,13 @@ ALL_POOLS: Dict[str, Tuple[Variant, ...]] = {
     "unlock_board": _UNLOCK_BOARD, "unlock_board_early": _UNLOCK_BOARD_EARLY,
     "hint_a": _HINT_A, "hint_a_early": _HINT_A_EARLY, "hint_b": _HINT_B, "hint_b_early": _HINT_B_EARLY,
     "hint_a_same": _HINT_A_SAME, "hint_a_same_early": _HINT_A_SAME_EARLY,
-    "rumour": _RUMOUR, "rumour_early": _RUMOUR_EARLY,
+    "rumour": _RUMOUR, "rumour_parting": _RUMOUR_PARTING, "rumour_early": _RUMOUR_EARLY,
     "letter_npc": _LETTER_NPC, "letter_npc_early": _LETTER_NPC_EARLY,          # stage 3
     "letter_board": _LETTER_BOARD, "letter_board_early": _LETTER_BOARD_EARLY,
     "after_npc": _AFTER_NPC, "after_npc_early": _AFTER_NPC_EARLY,
     "after_board": _AFTER_BOARD, "after_board_early": _AFTER_BOARD_EARLY,
-    "note_taken": _NOTE_TAKEN, "note_missed": _NOTE_MISSED,
+    "note_taken": _NOTE_TAKEN, "note_done": _NOTE_DONE, "note_failed": _NOTE_FAILED,
+    "note_missed": _NOTE_MISSED,
 }
 
 
@@ -888,11 +929,12 @@ def lead_text(*, source: str, status: str, kind: str, character_sex: Optional[st
               location_name: Optional[str] = None, board_name: Optional[str] = None,
               npc_role: Optional[str] = None, character_id: Optional[int] = None,
               quest_id: Optional[int] = None, lock_kind: Optional[str] = None,
-              teller_name: Optional[str] = None, teller_location: Optional[str] = None) -> str:
+              teller_name: Optional[str] = None, teller_location: Optional[str] = None,
+              parting: bool = False) -> str:
     """The first-person record of one lead. `status` early picks the «рано» wording (`lock_kind`: level /
     unknown -> the experience wording, reputation / fame / faction / other -> its own reason); taken / missed keep
     the memory text (the status note is separate, see `status_note`). A rumour (stage 2) names who told it
-    (`teller_name`, `teller_location`). The wording is chosen by (character_id, quest_id, source)."""
+    (`teller_name`, `teller_location`); `parting` = the giver of a finished quest told it. The wording is chosen by (character_id, quest_id, source)."""
     g = gender_key(character_sex)
     values = {
         "loc": location_name or FALLBACK_LOCATION,
@@ -906,7 +948,9 @@ def lead_text(*, source: str, status: str, kind: str, character_sex: Optional[st
     template = _early_locked(_pool_key(source, kind), g, lock_kind, character_id, quest_id, source) \
         if early else None
     if template is None:
-        template = _pick(_pool_for(source, early, kind, npc_role), g, character_id, quest_id, source)
+        pool = _RUMOUR_PARTING if parting and not early and _pool_key(source, kind) == "rumour" \
+            else _pool_for(source, early, kind, npc_role)
+        template = _pick(pool, g, character_id, quest_id, source)
     return template.format(**values)
 
 
@@ -953,10 +997,14 @@ def hint_text(*, where_known: bool, status: str, character_sex: Optional[str] = 
 
 def status_note(status: str, character_sex: Optional[str] = None, *, character_id: Optional[int] = None,
                 quest_id: Optional[int] = None) -> Optional[str]:
-    """«→ взялась» / «опоздала» (gendered, varied) for taken / missed; None otherwise."""
+    """«→ взялась» / «опоздала» (gendered, varied) for taken / done / failed / missed; None otherwise."""
     g = gender_key(character_sex)
     if status == STATUS_TAKEN:
         return _pick(_NOTE_TAKEN, g, character_id, quest_id, STATUS_TAKEN)
+    if status == STATUS_DONE:
+        return _pick(_NOTE_DONE, g, character_id, quest_id, STATUS_DONE)
+    if status == STATUS_FAILED:
+        return _pick(_NOTE_FAILED, g, character_id, quest_id, STATUS_FAILED)
     if status == STATUS_MISSED:
         return _pick(_NOTE_MISSED, g, character_id, quest_id, STATUS_MISSED)
     return None

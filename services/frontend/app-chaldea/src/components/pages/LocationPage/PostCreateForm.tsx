@@ -1059,7 +1059,7 @@ const PostCreateForm = ({
       {confirmChoiceOpen && questChoice && (
         <ConfirmDialog
           title={`Решение: ${questChoice.npcName}`}
-          message={`«${questChoice.text}» Точно? Изменить решение будет нельзя.`}
+          message={`«${questChoice.text.trim().replace(/([^.])\.$/, '$1')}». Точно? Изменить решение будет нельзя.`}
           confirmLabel="Да, опубликовать"
           cancelLabel="Ещё подумаю"
           onConfirm={() => void publishPost()}

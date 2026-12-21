@@ -360,12 +360,23 @@ class TestEndings:
 
 class TestJournalAndHistory:
 
-    async def test_future_stages_are_never_sent(self, db):
-        qid = await create_amulet(db)
+    async def test_future_stages_of_a_hidden_quest_are_never_sent(self, db):
+        qid = await create_amulet(db, show_stages=False)  # FEAT-258: the display switched off
         await accept(db, qid)
         entry = (await journal(db))[qid]
         dumped = json.dumps(schemas.ActiveQuestRead(**entry).dict(), ensure_ascii=False, default=str)
         for secret in ("Развилка", "Верность", "Выгода", "Амулет продан", "Рассказать старосте"):
+            assert secret not in dumped, secret
+        assert entry["current_stage"]["reward_currency"] == 0 and entry["current_stage"]["ending_title"] is None
+
+    async def test_a_shown_quest_sends_the_fork_but_no_branch(self, db):
+        """FEAT-258: with the display on the fork is visible, what lies behind it is not."""
+        qid = await create_amulet(db)
+        await accept(db, qid)
+        entry = (await journal(db))[qid]
+        dumped = json.dumps(schemas.ActiveQuestRead(**entry).dict(), ensure_ascii=False, default=str)
+        assert "Развилка" in dumped
+        for secret in ("Верность", "Выгода", "Амулет продан", "Рассказать старосте"):
             assert secret not in dumped, secret
         assert entry["current_stage"]["reward_currency"] == 0 and entry["current_stage"]["ending_title"] is None
 

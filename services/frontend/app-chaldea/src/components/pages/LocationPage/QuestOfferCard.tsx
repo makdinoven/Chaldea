@@ -5,6 +5,7 @@
 import { AlertTriangle, CheckCircle2, Clock, Hourglass, Lock, MapPin, RotateCcw, Users, XCircle } from 'lucide-react';
 import QuestRewardChips from '../../CommonComponents/QuestRewardChips';
 import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
+import { QuestCardSteps } from '../../CommonComponents/QuestSteps';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import QuestRepeatDeadlineHint from '../../CommonComponents/QuestRepeatDeadlineHint';
 import QuestRequirementText from '../../CommonComponents/QuestRequirementText';
@@ -29,10 +30,6 @@ const chipClass = (tone: 'blue' | 'gold' | 'red' | 'epic' | 'muted'): string =>
       muted: 'bg-white/10 text-white/70',
     }[tone]
   }`;
-
-/** Sorted first-stage objectives of a card */
-export const sortedObjectives = (quest: QuestOfferCardData) =>
-  [...(quest.objectives ?? [])].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
 
 /** «Сдавать: …»; `ownBoardId` = the board the card is opened at (a board quest's own board reads «на этой доске») */
 const turnInText = (quest: QuestOfferCardData, ownBoardId?: number): string | null => {
@@ -82,7 +79,6 @@ const QuestOfferCard = ({
   const lockedButtonText =
     lockedReason && hasUnmet && lockedReason.startsWith('Нужно:') ? 'Пока нельзя взять' : lockedReason;
   const rewardOptions = [...(quest.reward_options ?? [])].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
-  const objectives = sortedObjectives(quest);
   const cooldown = quest.retry_cooldown_minutes ?? 0;
   const turnIn = turnInText(quest, ownBoardId);
 
@@ -96,24 +92,7 @@ const QuestOfferCard = ({
           {quest.description && (
             <p className="text-white/70 text-sm leading-relaxed whitespace-pre-wrap break-words">{quest.description}</p>
           )}
-          {objectives.length > 0 && (
-            <div className="flex flex-col gap-1">
-              <span className="text-white/50 text-xs uppercase font-medium tracking-[0.06em]">Что сделать</span>
-              <ul className="flex flex-col gap-1 pl-4 list-disc marker:text-gold/60">
-                {objectives.map((o) => (
-                  <li key={o.id} className="text-white/80 text-sm break-words">
-                    {o.description}
-                    {o.target_count > 1 ? ` — ${o.target_count}` : ''}
-                  </li>
-                ))}
-              </ul>
-              {quest.has_stages && (
-                <span className="text-xs italic text-white/50">
-                  Задание из нескольких этапов — дальнейшие откроются по ходу дела.
-                </span>
-              )}
-            </div>
-          )}
+          <QuestCardSteps quest={quest} />
         </div>
       )}
 

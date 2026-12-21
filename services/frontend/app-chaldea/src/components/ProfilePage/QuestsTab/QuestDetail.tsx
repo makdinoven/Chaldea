@@ -11,6 +11,7 @@ import { AlertTriangle, Check, ChevronDown, Coins, Crown, Feather, Flag, GitFork
 import QuestRewardChips, { QuestShadowChip, QuestTitleChips } from '../../CommonComponents/QuestRewardChips';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
+import { QuestHiddenStepsNote, QuestJournalSteps, hasJournalSteps } from '../../CommonComponents/QuestSteps';
 import SectionHeader from '../shared/SectionHeader';
 import GoldIconFrame from '../shared/GoldIconFrame';
 import LoadingState from '../shared/LoadingState';
@@ -96,6 +97,7 @@ const QuestDetail = ({
   );
   // FEAT-220: stages (future stages are never sent by the server)
   const stage = quest.has_stages ? quest.current_stage ?? null : null;
+  const stagePath = quest.has_stages ? quest.stage_path ?? null : null;
   const pastStages = quest.has_stages ? quest.past_stages ?? [] : [];
   const bonus = endingBonus(quest);
   const [pastOpen, setPastOpen] = useState(false);
@@ -495,6 +497,20 @@ const QuestDetail = ({
             })}
           </div>
         )}
+
+        {/* FEAT-258: the path up to the first fork, or the note of a quest that hides it */}
+        {stage && stagePath && hasJournalSteps(stagePath, stage.awaiting_choice) && (
+          <div className="flex flex-col gap-2.5 min-w-0">
+            <SectionHeader title="Дальше по заданию" />
+            <QuestJournalSteps
+              path={stagePath}
+              currentNumber={stage.number}
+              awaitingChoice={stage.awaiting_choice}
+            />
+          </div>
+        )}
+        {/* On an ending the «Концовка» block above has already said it all */}
+        {stage && !stagePath && !stage.is_ending && <QuestHiddenStepsNote />}
 
         {/* Rewards */}
         {hasRewards && (

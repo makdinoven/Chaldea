@@ -349,6 +349,7 @@ async def rewrite_memory(row_id: int, model: str, ctx: npc_ai_context.NpcAiConte
                 f"<старая_заметка>\n{prompts.neutralize(old_note or 'пусто')}\n</старая_заметка>\n\n"
                 f"<пост_скитальца>\n{prompts.neutralize(source_text)}\n</пост_скитальца>\n\n"
                 f"<ответ_жителя>\n{prompts.neutralize(reply_text)}\n</ответ_жителя>\n\n"
+                + (f"{ctx.affairs_block}\n\n" if ctx.affairs_block else "") +
                 "Напиши новую заметку целиком.")
         resp = await _create(model, NPC_AI_MEMORY_MAX_TOKENS, [{"type": "text", "text": prompts.MEMORY_RULES}],
                              [{"role": "user", "content": user}])
@@ -371,7 +372,7 @@ async def rewrite_memory(row_id: int, model: str, ctx: npc_ai_context.NpcAiConte
 
 async def _reply_one(*, post_id: int, npc_id: int, character_id: int, user_id: Optional[int], location_id: int,
                      purpose: str, authorization: Optional[str], decision=None,
-                     talked: Optional[list] = None) -> bool:
+                     talked: Optional[list] = None, came_for: Optional[list] = None) -> bool:
     """One NPC's reply. True = its post is published (or another run owns this reply); False = there is none, and the
     caller falls back (FEAT-257: the ready line of a decision, the «откройте разговор» notice of a counted talk)."""
     purpose = purpose if purpose in NPC_PURPOSES else PURPOSE_CHAT
@@ -384,7 +385,8 @@ async def _reply_one(*, post_id: int, npc_id: int, character_id: int, user_id: O
         async with _npc_lock(npc_id), _global_semaphore():
             await _reply_locked(row_id=row_id, post_id=post_id, npc_id=npc_id, character_id=character_id,
                                 user_id=user_id, location_id=location_id, purpose=purpose,
-                                authorization=authorization, decision=decision, talked=talked, outcome=outcome)
+                                authorization=authorization, decision=decision, talked=talked, came_for=came_for,
+                                outcome=outcome)
     except _Fail as fail:
         logger.info("npc_ai: post %s npc %s → %s (%s)", post_id, npc_id, fail.status, fail.reason)
         await _safe_finish(row_id, fail.status, fail.reason)
@@ -406,7 +408,8 @@ async def _safe_finish(row_id: int, status: str, reason: str) -> None:
 
 async def _reply_locked(*, row_id: int, post_id: int, npc_id: int, character_id: int, user_id: Optional[int],
                         location_id: int, purpose: str, authorization: Optional[str], decision=None,
-                        talked: Optional[list] = None, outcome: Optional[dict] = None) -> None:
+                        talked: Optional[list] = None, came_for: Optional[list] = None,
+                        outcome: Optional[dict] = None) -> None:
     async with async_session() as s:
         status = await npc_ai_state.get_status(s)
         if not status.api_key_configured:
@@ -433,7 +436,8 @@ async def _reply_locked(*, row_id: int, post_id: int, npc_id: int, character_id:
         if purpose not in caps.purposes:  # stale UI / crafted request → just a talk
             purpose = PURPOSE_CHAT
         ctx = await npc_ai_context.build(s, npc=npc, character_id=character_id, location_id=location_id,
-                                         source_post=source, purpose=purpose, decision=decision, talked=talked)
+                                         source_post=source, purpose=purpose, decision=decision, talked=talked,
+                                         came_for=came_for)
         model = status.settings.model
         style = status.settings.style
         old_note = (await s.execute(npc_ai_context.SQL_MEMORY, {"cid": character_id, "npc": npc_id})).scalar()
@@ -502,12 +506,13 @@ async def _record_rumour_lead(character_id: int, rumour, npc_id: int, row_id: in
 async def handle_post(*, post_id: int, character_id: int, user_id: Optional[int], location_id: int,
                       npc_ids: List[int], purposes: Optional[Dict[int, str]] = None,
                       authorization: Optional[str] = None, choice_post_id: Optional[int] = None,
-                      talked: Optional[list] = None) -> None:
+                      talked: Optional[list] = None, came_for: Optional[list] = None) -> None:
     """Background task (added LAST after a post with an ``npc_dialogue`` gate or a decision). Never raises.
 
     FEAT-257: ``choice_post_id`` = this post made a decision (its NPC is among ``npc_ids``): that NPC reacts exactly
     once — by an AI reply, else (no AI, no key, any failure) by the ready line of the chosen branch. ``talked`` = the
-    counted `talk_to` objectives: if an NPC that answers by AI stays silent, the author is told to open the window."""
+    counted `talk_to` objectives: if an NPC that answers by AI stays silent, the author is told to open the window.
+    ``came_for`` = the quest chips of the post (`quest_choices.chips_for_post`): what the traveller came to him for."""
     if not npc_ids:
         return
     try:
@@ -530,7 +535,8 @@ async def handle_post(*, post_id: int, character_id: int, user_id: Optional[int]
                 published = await _reply_one(
                     post_id=post_id, npc_id=npc_id, character_id=character_id, user_id=user_id,
                     location_id=location_id, purpose=purposes.get(npc_id) or PURPOSE_CHAT,
-                    authorization=authorization, decision=own_decision, talked=own_talks)
+                    authorization=authorization, decision=own_decision, talked=own_talks,
+                    came_for=[t for t in came_for or [] if int(t.npc_id) == int(npc_id)])
             if published:
                 continue
             if own_decision is not None:

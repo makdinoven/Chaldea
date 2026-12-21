@@ -2947,6 +2947,9 @@ class QuestCreate(BaseModel):
     pool_pinned: Optional[bool] = None
     # FEAT-245: «Скрыть, где берут это задание» (no source hint in other quests' requirement lines)
     hide_source_hint: Optional[bool] = None
+    # FEAT-258: «Показывать этапы заранее» (absent / null: create = not is_world; PUT = unchanged, but reset to
+    # `not is_world` when the world flag changes)
+    show_stages: Optional[bool] = None
     # FEAT-252: «судьба жителя» on ANY completion of the quest (<= 5, one per NPC; null on PUT = unchanged)
     npc_fates: Optional[List[NpcFateRule]] = None
     # FEAT-249 stage 3 (PUT: absent = unchanged, null / '' clears; `after_lead_quest_ids` null = unchanged, [] clears)
@@ -3049,6 +3052,9 @@ class QuestUpdate(BaseModel):
     pool_pinned: Optional[bool] = None
     # FEAT-245: «Скрыть, где берут это задание» (no source hint in other quests' requirement lines)
     hide_source_hint: Optional[bool] = None
+    # FEAT-258: «Показывать этапы заранее» (absent / null: create = not is_world; PUT = unchanged, but reset to
+    # `not is_world` when the world flag changes)
+    show_stages: Optional[bool] = None
     # FEAT-252: «судьба жителя» on ANY completion of the quest (<= 5, one per NPC; null on PUT = unchanged)
     npc_fates: Optional[List[NpcFateRule]] = None
     # FEAT-249 stage 3 (PUT: absent = unchanged, null / '' clears; `after_lead_quest_ids` null = unchanged, [] clears)
@@ -3170,6 +3176,7 @@ class QuestRead(BaseModel):
     take_conditions: Optional[List[dict]] = None
     pool_pinned: bool = False  # FEAT-230
     hide_source_hint: bool = False  # FEAT-245
+    show_stages: bool = True  # FEAT-258
     # admin hints: dead / deleted / unplaced turn-in NPC, inactive previous quest, stage / dialogue hints
     warnings: List[str] = []
     # FEAT-252: quest-level «судьба жителя» rules + the editor hints of every rule (quest and endings)
@@ -3185,7 +3192,7 @@ class QuestRead(BaseModel):
     def _default_source(cls, value):
         return value or QUEST_SOURCE_NPC  # a transient (unsaved) ORM quest has no server default yet
 
-    @validator("consume_source_item", "discovery_hidden_until_met", pre=True, always=True)
+    @validator("consume_source_item", "discovery_hidden_until_met", "show_stages", pre=True, always=True)
     def _default_on(cls, value):
         return True if value is None else bool(value)  # FEAT-223: NULL of a transient quest = the default (on)
 
@@ -3734,6 +3741,23 @@ class QuestCurrentStageRead(BaseModel):
     reward_items: List[QuestRewardItemRead] = []
 
 
+class QuestStagePathObjective(BaseModel):
+    description: str
+    target_count: int = 1
+
+
+class QuestStagePathStep(BaseModel):
+    title: str
+    objectives: List[QuestStagePathObjective] = []
+
+
+class QuestStagePathRead(BaseModel):
+    """FEAT-258: the visible stages (from the first / current one up to the first fork). A whitelist: nothing about
+    endings, branches, rewards, descriptions or ids. `decision_ahead` = the rest depends on the player's choice."""
+    stages: List[QuestStagePathStep] = []
+    decision_ahead: bool = False
+
+
 class QuestPastStageRead(BaseModel):
     """FEAT-220: a passed stage of the holder's path. `choice_text` = the dialogue answer given ON this
     stage (the one that took the player out of it), None when it was left by objectives / admin."""
@@ -3801,6 +3825,8 @@ class ActiveQuestRead(BaseModel):
     at_ending: bool = True
     current_stage: Optional[QuestCurrentStageRead] = None
     past_stages: List[QuestPastStageRead] = []
+    # FEAT-258: the way ahead, `stages[0]` = the current stage; None = stageless or hidden (`has_stages` tells which)
+    stage_path: Optional[QuestStagePathRead] = None
     # FEAT-221: timer (deadline in UTC + seconds left at the moment of the response; None = no limit), fail
     # conditions of the quest + the current stage, the party block (task #3; None = solo)
     deadline_at: Optional[datetime] = None
@@ -4138,6 +4164,8 @@ class QuestAvailableRead(BaseModel):
     turn_in_npc_name: Optional[str] = None
     reward_options: List[RewardOptionRead] = []
     has_stages: bool = False  # FEAT-220: `objectives` = the first stage only
+    # FEAT-258: the first stage and the way ahead up to the first fork; None = stageless or hidden
+    stage_path: Optional[QuestStagePathRead] = None
     # FEAT-221: time limit, retake rule, party flag, quest-level fail conditions («Провал, если: …»)
     time_limit_minutes: Optional[int] = None
     retry_cooldown_minutes: Optional[int] = None
@@ -5473,7 +5501,7 @@ class QuestLeadEntry(BaseModel):
     npc_avatar: Optional[str] = None
     source: str
     knowledge: Literal["heard", "knows"]
-    status: Literal["ready", "early", "taken", "missed"]
+    status: Literal["ready", "early", "taken", "done", "failed", "missed"]
     # source 7 only: 'where' = the giver is known (filed there), 'unknown' = «где взять — не знаю» (the title is in
     # `text`, the giver is not revealed)
     hint: Optional[Literal["where", "unknown"]] = None

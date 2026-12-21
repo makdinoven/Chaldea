@@ -28,7 +28,8 @@ export type QuestLeadSource = 'seen' | 'find' | 'unlock' | 'rumour' | 'letter' |
 export type QuestLeadHint = 'where' | 'unknown';
 /** What changed in an unread record */
 export type QuestLeadChangeKind = 'new' | 'knows' | 'where' | 'ready' | 'missed';
-export type QuestLeadStatus = 'ready' | 'early' | 'taken' | 'missed';
+/** taken = in progress; done = completed; failed = failed for good; missed = gone before it was taken */
+export type QuestLeadStatus = 'ready' | 'early' | 'taken' | 'done' | 'failed' | 'missed';
 
 export interface QuestLeadEntry {
   quest_id: number;
@@ -43,7 +44,7 @@ export interface QuestLeadEntry {
   hint?: QuestLeadHint | null;
   /** First-person record, gendered by the character's sex */
   text: string;
-  /** «→ взялась» / «опоздала» … */
+  /** «→ взялась» / «→ справилась» / «→ не вышло» / «опоздала» … */
   status_note: string | null;
   pinned: boolean;
   hidden: boolean;

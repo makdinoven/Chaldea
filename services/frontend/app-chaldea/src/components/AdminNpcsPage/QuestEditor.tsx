@@ -192,6 +192,8 @@ interface QuestFormData {
   turn_in_board_location_id: number | null;
   /** FEAT-227: «Мировое событие» — one in the world, the first to turn it in wins (standard type only) */
   is_world: boolean;
+  /** FEAT-258: «Показывать этапы заранее» — follows `is_world` (the opposite), can be changed by hand */
+  show_stages: boolean;
   /** FEAT-227: all-of conditions to take the quest (world events, dialogue kinds) */
   take_conditions: DialogueCondition[];
   /** FEAT-229: items issued at accept, their stolen versions and the failure penalty */
@@ -233,6 +235,8 @@ interface QuestListItem {
   assignments_count?: number;
   /** FEAT-227 */
   is_world?: boolean;
+  /** FEAT-258 */
+  show_stages?: boolean;
   world_state?: QuestWorldState | null;
   /** FEAT-230 */
   pool_pinned?: boolean;
@@ -354,6 +358,7 @@ const BASE_FORM: QuestFormData = {
   turn_in_board_id: null,
   turn_in_board_location_id: null,
   is_world: false,
+  show_stages: true,
   take_conditions: [],
   courier: EMPTY_COURIER,
   pool_pinned: false,
@@ -891,6 +896,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
         turn_in_board_location_id: null,
         // FEAT-227
         is_world: !!q.is_world,
+        show_stages: q.show_stages ?? !q.is_world, // FEAT-258
         take_conditions: conditionsFromRead(q.take_conditions),
         // FEAT-229
         courier: courierFromRead(q),
@@ -1384,6 +1390,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
       is_party: form.is_party,
       // FEAT-227: sent every time (null clears the take conditions)
       is_world: form.is_world,
+      show_stages: form.show_stages, // FEAT-258: sent every time
       take_conditions: form.take_conditions.length ? form.take_conditions.map(cleanCondition) : null,
       // FEAT-229: sent every time ([] / null clear)
       ...courierPayload(form.courier),
@@ -2109,6 +2116,8 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
                     ...prev,
                     quest_type: next,
                     is_world: next === WORLD_QUEST_TYPE ? prev.is_world : false,
+                    // FEAT-258: losing the world flag opens the path again
+                    show_stages: prev.is_world && next !== WORLD_QUEST_TYPE ? true : prev.show_stages,
                   }));
                 }}
                 className="input-underline"
@@ -2213,7 +2222,10 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
                 type="checkbox"
                 checked={form.is_world}
                 disabled={form.quest_type !== WORLD_QUEST_TYPE}
-                onChange={(e) => setForm((prev) => ({ ...prev, is_world: e.target.checked }))}
+                onChange={(e) => {
+                  const isWorld = e.target.checked;
+                  setForm((prev) => ({ ...prev, is_world: isWorld, show_stages: !isWorld }));
+                }}
                 className="w-4 h-4 mt-0.5 accent-gold shrink-0"
               />
               <span className="text-white/90 text-sm">Мировое событие — единственное в мире</span>
@@ -2237,6 +2249,26 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
               </div>
             )}
           </div>
+
+          {/* FEAT-258: the path (stage titles + objectives) is visible up to the first fork */}
+          <label className="flex items-start gap-2 cursor-pointer select-none bg-white/[0.03] rounded-card p-3 sm:p-4">
+            <input
+              type="checkbox"
+              checked={form.show_stages}
+              onChange={(e) => {
+                const showStages = e.target.checked;
+                setForm((prev) => ({ ...prev, show_stages: showStages }));
+              }}
+              className="w-4 h-4 mt-0.5 accent-gold shrink-0"
+            />
+            <span className="flex flex-col gap-1 min-w-0">
+              <span className="text-white/90 text-sm">Показывать этапы заранее</span>
+              <span className="text-white/40 text-xs leading-snug">
+                Игрок видит названия этапов и цели до первой развилки — до взятия и в журнале. Описания, ветки и
+                концовки не показываются. Для мировых заданий по умолчанию выключено.
+              </span>
+            </span>
+          </label>
 
           {/* FEAT-230: «Всегда на доске» — outside the rotating pool of a board / an NPC */}
           {(form.quest_type === 'daily' || form.quest_type === 'weekly') &&

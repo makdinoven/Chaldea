@@ -29,7 +29,7 @@ from feat257_helpers import (  # noqa: E402
 )
 from npc_ai_helpers import GOOD_MEMORY, GOOD_REPLY, resp  # noqa: E402
 from quest219_sqlite import (  # noqa: E402,F401  (event_loop is a fixture)
-    CHAR, LOC_A, LOC_B, NPC, NPC_B, SWORD, USER, event_loop,
+    CHAR, LOC_A, LOC_B, MOB, NPC, NPC_B, SWORD, USER, event_loop, scalar,
 )
 from stage220_helpers import (  # noqa: E402
     accept, create_quest, create_tree, effect, obj, stage, staged_ids,
@@ -420,6 +420,173 @@ class TestAffairs:
         with patch.object(quest_choices, "walk_tree", AsyncMock(side_effect=RuntimeError("boom"))):
             await env.run(ai)
         assert (await replies(db))[0]["status"] == "done"
+
+
+class TestQuestChip:
+    """The post carries a quest chip «Пост: … (Диалог с НПС «X»)» — X knows what the visit is about."""
+
+    async def _quest(self, db, giver=NPC_B, target=NPC, title="Весть вдове", extra=()):
+        params = {"intent": "npc_dialogue", **({"intent_target_id": target} if target else {})}
+        qid = await create_quest(db, [
+            stage("Передать весть", sort_order=0, description="Рассказать о гибели мужа"),
+            stage("Дождаться ответа", True, sort_order=1, description="Она просит время"),
+            stage("ТАЙНЫЙ ФИНАЛ", True, sort_order=2, description="НЕ ГОВОРИТЬ")],
+            [obj("rp_post", 0, description="Поговорить о муже", params=params), *extra], npc_id=giver, title=title)
+        await accept(db, qid)
+        return qid, await scalar(db, "SELECT id FROM quest_objectives WHERE quest_id = :q AND objective_type = 'rp_post'",
+                                 q=qid)
+
+    async def _prompt(self, env, ai):
+        client = env.use(resp(ZERO), resp(GOOD_MEMORY))
+        await env.run(ai)
+        [prompt] = prompts_of(client)
+        return prompt, (prompt.split("<дела_скитальца>")[1].split("</дела_скитальца>")[0]
+                        if "<дела_скитальца>" in prompt else "")
+
+    @pytest.mark.parametrize("route", ["create", "move"])
+    @pytest.mark.parametrize("giver, target", [(NPC_B, NPC), (NPC, NPC), (NPC_B, None)])
+    async def test_one_ai_reply_that_knows_why_he_came(self, db, env, route, giver, target):
+        await ai_on(db)
+        qid, chip = await self._quest(db, giver, target)
+        _d, ai, _n = await publish(db, route=route, gates=[talk_gate()], chips=[chip])
+        [kwargs] = ai                                                   # exactly one task, for him only
+        assert kwargs["npc_ids"] == [NPC]
+        assert await scalar(db, "SELECT s.title FROM character_quests cq JOIN quest_stages s "
+                                "ON s.id = cq.current_stage_id WHERE cq.quest_id = :q", q=qid) == "Дождаться ответа"
+        prompt, block = await self._prompt(env, ai)
+        assert len(await npc_posts(db)) == 1 and [r["status"] for r in await replies(db)] == ["done"]
+        assert "за этим он сейчас и пришёл к тебе: Поговорить о муже; Передать весть: Рассказать о гибели мужа" in block
+        assert "сейчас: Дождаться ответа" in block
+        assert "ТАЙНЫЙ ФИНАЛ" not in prompt and "НЕ ГОВОРИТЬ" not in prompt
+        assert "Пришёл по делу" in prompt and "просто поговорить" not in prompt
+
+    async def test_without_the_chip_he_still_knows_the_quest(self, db, env):
+        await ai_on(db)
+        await self._quest(db)
+        _d, ai, _n = await publish(db, gates=[talk_gate()])
+        prompt, block = await self._prompt(env, ai)
+        assert "Весть вдове" in block and "с чем он ещё должен к тебе обратиться: Поговорить о муже" in block
+        assert "за этим он сейчас" not in block and "просто поговорить" in prompt
+
+    async def test_a_post_aimed_at_somebody_else_is_not_told(self, db, env):
+        await ai_on(db)
+        await self._quest(db, target=NPC_B)
+        _d, ai, _n = await publish(db, gates=[talk_gate()])
+        assert (await self._prompt(env, ai))[1] == ""
+
+    async def test_a_chosen_purpose_keeps_its_hint(self, db, env):
+        await ai_on(db)
+        _q, chip = await self._quest(db, giver=NPC)
+        _d, ai, _n = await publish(db, gates=[talk_gate()], chips=[chip],
+                                   purposes=[{"npc_id": NPC, "purpose": "quests"}])
+        await self._quest(db, giver=NPC, title="Ещё одно")
+        assert "Запрос на задания" in (await self._prompt(env, ai))[0]
+
+    async def test_the_chips_go_first_and_once_with_a_talk(self, db, env):
+        await ai_on(db)
+        for i in range(3):
+            await self._quest(db, title=f"Старое дело {i}")
+        _q, chip = await self._quest(db, title="Весть", extra=[
+            obj("talk_to", 0, target=NPC, description="Выслушать ответ")])
+        _d, ai, _n = await publish(db, gates=[talk_gate()], chips=[chip])
+        _p, block = await self._prompt(env, ai)
+        titles = [line.split(" — ")[0] for line in block.strip().split("\n") if line.startswith("«")]
+        assert titles == ["«Весть»", "«Старое дело 0»", "«Старое дело 1»"]
+        assert "пришёл к тебе: Поговорить о муже; Выслушать ответ; Передать весть" in block
+
+    async def test_the_quest_of_the_decision_is_told_once(self, db, env):
+        await ai_on(db)
+        w = await at_fork(db)
+        talk = quest_choices.Talk(NPC, "", w.cq, 1, w.qid, "Амулет", "Пост у развилки", "Развилка", None)
+        _d, ai, _n = await publish(db, choice=await choice_body(db, SELL, w.qid), gates=[talk_gate()])
+        ai[0]["came_for"] = [talk]
+        prompt, _block = await self._prompt(env, ai)
+        assert "<решение>" in prompt and "Пост у развилки" not in prompt and "Пришёл по делу" in prompt
+
+    async def test_a_riddle_answer_never_reaches_the_model(self, db, env):
+        await ai_on(db)
+        _q, chip = await self._quest(db, extra=[obj("riddle", 0, description="Загадка", params={
+            "question": "Кто идёт утром на четырёх?", "answers": ["СЕКРЕТНЫЙОТВЕТ"]})])
+        _d, ai, _n = await publish(db, gates=[talk_gate()], chips=[chip])
+        assert "СЕКРЕТНЫЙОТВЕТ".lower() not in (await self._prompt(env, ai))[0].lower()
+
+
+class TestHisOwnPart:
+    """The complaint: the quest of Y says that X himself ordered the work, and X «не давал никакого письма»."""
+
+    ABOUT = "Наставник написал письмо и просит отнести его кузнецу."
+    NOTE = "Скиталец выдумал какое-то письмо. Я ему ничего не давал."
+
+    async def _letter(self, db, objectives=None, **update):
+        qid = await create_quest(db, [
+            stage("Забрать письмо", sort_order=0, description="Письмо Наставника лежит у Кузнеца"),
+            stage("Вернуться", True, sort_order=1, description="Рассказать, как всё прошло"),
+            stage("ТАЙНЫЙ ФИНАЛ", True, sort_order=2, description="НЕ ГОВОРИТЬ")],
+            objectives or [obj("rp_post", 1, description="Рассказать Наставнику о письме",
+                               params={"intent": "npc_dialogue", "intent_target_id": NPC})],
+            npc_id=NPC_B, title="Чужое письмо")
+        for column, value in {"description": self.ABOUT, **update}.items():
+            await execute(db, f"UPDATE quests SET {column} = :v WHERE id = :q", v=value, q=qid)
+        await accept(db, qid)
+        return qid
+
+    async def _second_stage(self, db, qid):
+        ids, _objectives = await staged_ids(db, qid)
+        cq = await scalar(db, "SELECT id FROM character_quests WHERE quest_id = :q", q=qid)
+        await execute(db, "UPDATE character_quests SET current_stage_id = :s WHERE id = :c", s=ids["Вернуться"], c=cq)
+        await execute(db, "INSERT INTO character_quest_stages (character_quest_id, stage_id, stage_title, via, "
+                          "entered_at) VALUES (:c, :s, 'Вернуться', 'objectives', '2026-12-21 10:00:00')",
+                      s=ids["Вернуться"], c=cq)
+
+    async def _run(self, db, env, **kw):
+        await ai_on(db)
+        _d, ai, _n = await publish(db, gates=[talk_gate()], **kw)
+        client = env.use(resp(ZERO), resp(GOOD_MEMORY))
+        await env.run(ai)
+        return client, prompts_of(client)[0]
+
+    async def test_the_facts_and_the_rule_beat_the_old_note(self, db, env):
+        await self._second_stage(db, await self._letter(db))
+        await execute(db, "INSERT INTO npc_ai_memories (character_id, npc_id, note) VALUES (:c, :n, :m)",
+                      c=CHAR, n=NPC, m=self.NOTE)
+        client, prompt = await self._run(db, env)
+        giver = await scalar(db, "SELECT name FROM characters WHERE id = :n", n=NPC_B)
+        block = prompt.split("<дела_скитальца>")[1]
+        for part in (f"«Чужое письмо» — это дело ему передал другой житель — {giver}", f"суть дела: {self.ABOUT}",
+                     "уже позади: Забрать письмо: Письмо Наставника лежит у Кузнеца",
+                     "сейчас: Вернуться", "не отрицай её"):
+            assert part in block
+        assert self.NOTE in prompt and "ТАЙНЫЙ ФИНАЛ" not in prompt and "НЕ ГОВОРИТЬ" not in prompt
+        rules = client.calls[0].kwargs["system"][0]["text"]
+        assert "Всё в блоке <дела_скитальца> — правда" in rules and "Дела важнее памяти" in rules
+        memory = client.calls[-1].kwargs                                # the rewrite sees the same facts and its rule
+        assert self.ABOUT in memory["messages"][0]["content"] and "старой заметке — убери" in memory["system"][0]["text"]
+
+    async def test_sizes_are_limited(self, db, env):
+        qid = await self._letter(db, description="<p>" + "щ" * 5000 + "</p>")
+        await execute(db, "UPDATE quest_stages SET description = :d WHERE quest_id = :q", d="ы" * 5000, q=qid)
+        await self._second_stage(db, qid)
+        _c, prompt = await self._run(db, env)
+        block = prompt.split("<дела_скитальца>")[1].split("</дела_скитальца>")[0]
+        assert block.count("щ") <= npc_ai_context.AFFAIR_ABOUT_MAX
+        [passed] = [line for line in block.split("\n") if "уже позади" in line]
+        assert len(passed) <= npc_ai_context.AFFAIR_PASSED_TEXT_MAX + 20
+
+    async def test_the_turn_in_npc_knows_the_quest(self, db, env):
+        await self._letter(db, objectives=[obj("kill_mob", 0, target=MOB)], turn_in_mode="npc", turn_in_npc_id=NPC)
+        _c, prompt = await self._run(db, env)
+        assert self.ABOUT in prompt and "сдать это дело он должен тебе" in prompt
+
+    async def test_a_quest_that_does_not_concern_him_is_not_told(self, db, env):
+        await self._letter(db, objectives=[obj("kill_mob", 0, target=MOB)], turn_in_mode="npc", turn_in_npc_id=NPC_B)
+        _c, prompt = await self._run(db, env)
+        assert "Чужое письмо" not in prompt
+
+    async def test_the_customer_of_a_board_note(self, db, env):
+        await self._letter(db, objectives=[obj("kill_mob", 0, target=MOB)], source_type="board", npc_id=None,
+                           customer_npc_id=NPC, customer_text="Наставник")
+        _c, prompt = await self._run(db, env)
+        assert "он взял это дело с доски объявлений; заказчик — ты сам" in prompt
 
 
 # ------------------------------------------------------------------------------------------------- memory lines

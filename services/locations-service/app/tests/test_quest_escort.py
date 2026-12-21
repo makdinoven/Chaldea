@@ -1130,7 +1130,7 @@ class TestMigration089:
             for d in (down if isinstance(down, (tuple, list)) else (down,)):
                 if d:
                     downs.add(d)
-        assert revs - downs == {"091_post_quest_choices"}  # FEAT-257 moved the head
+        assert revs - downs == {"092_quest_show_stages"}  # FEAT-258 moved the head
 
     def test_up_down_up_on_sqlite(self, tmp_path):
         engine = create_engine(f"sqlite:///{tmp_path / 'm089.db'}")

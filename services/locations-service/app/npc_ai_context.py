@@ -11,10 +11,10 @@ later quest stages, dialogue branches other than a few sample lines, any other c
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import httpx
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import crud
@@ -25,9 +25,9 @@ import quest_leads
 import reputation_read
 from config import settings
 from npc_ai_prompts import (
-    CRIMINAL_ROLES, ROLE_LABELS, SEX_LABELS, clip, neutralize, post_plain_text, purpose_hint, romance_attitude,
+    BUSINESS_HINT, BUSINESS_LABEL, CRIMINAL_ROLES, ROLE_LABELS, SEX_LABELS, clip, neutralize, post_plain_text, purpose_hint, romance_attitude,
 )
-from npc_purposes import purpose_label
+from npc_purposes import PURPOSE_CHAT, purpose_label
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,10 @@ QUESTS_MAX = 8
 AFFAIRS_MAX = 3           # FEAT-257: <дела_скитальца>
 AFFAIR_TEXTS_MAX = 2
 AFFAIR_TEXT_MAX = 600
+AFFAIR_OBJECTIVE_MAX = 160
+AFFAIR_ABOUT_MAX = 700    # the quest description — the only place that says what the NPC himself did
+AFFAIR_PASSED_MAX = 4     # the last passed stages of the character's own path
+AFFAIR_PASSED_TEXT_MAX = 200
 DECISION_ANSWER_MAX = 1500
 RECENT_POSTS = 6
 RECENT_POST_MAX = 600
@@ -87,14 +91,41 @@ SQL_ACTIVE_GOALS = text(
     "FROM quest_objectives o LEFT JOIN character_quest_progress p "
     "ON p.objective_id = o.id AND p.character_quest_id = :cqid "
     "WHERE o.quest_id = :qid AND (o.stage_id IS NULL OR o.stage_id = :stage) ORDER BY o.sort_order, o.id")
-# FEAT-257: active quests whose current stage has an objective aimed at this NPC (whoever gave the quest)
+# FEAT-257: active quests whose current stage has an objective aimed at this NPC (whoever gave the quest), or which are
+# turned in to him / signed by him as the customer although somebody else handed them out
 SQL_ACTIVE_ABOUT_NPC = text(
-    "SELECT DISTINCT cq.quest_id FROM character_quests cq JOIN quest_objectives o ON o.quest_id = cq.quest_id "
-    "JOIN quests q ON q.id = cq.quest_id "
-    "WHERE cq.character_id = :cid AND cq.status = 'active' "
+    "SELECT DISTINCT cq.quest_id FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
+    "LEFT JOIN quest_objectives o ON o.quest_id = cq.quest_id "
+    "  AND (o.stage_id IS NULL OR o.stage_id = cq.current_stage_id) "
+    "WHERE cq.character_id = :cid AND cq.status = 'active' AND ("
+    "((q.npc_id IS NULL OR q.npc_id <> :npc) AND (q.customer_npc_id = :npc "
+    "  OR (q.turn_in_mode = 'npc' AND q.turn_in_npc_id = :npc))) "
+    "OR ((o.objective_type = 'talk_to' AND o.target_id = :npc) "
+    "  OR (o.objective_type = 'deliver' AND COALESCE(o.target_npc_id, q.npc_id) = :npc))) ORDER BY cq.quest_id")
+# FEAT-257: unfinished «напиши пост» objectives of the current stages; whom they are aimed at is in the JSON `params`
+# (`intent` + `intent_target_id`), read in Python — no dialect-specific JSON SQL
+SQL_ACTIVE_RP_POSTS = text(
+    "SELECT cq.quest_id, o.params, o.description FROM character_quest_progress cqp "
+    "JOIN character_quests cq ON cq.id = cqp.character_quest_id "
+    "JOIN quest_objectives o ON o.id = cqp.objective_id "
+    "WHERE cq.character_id = :cid AND cq.status = 'active' AND cqp.is_completed = 0 "
+    "AND o.objective_type = 'rp_post' AND o.params IS NOT NULL "
     "AND (o.stage_id IS NULL OR o.stage_id = cq.current_stage_id) "
-    "AND ((o.objective_type = 'talk_to' AND o.target_id = :npc) "
-    "  OR (o.objective_type = 'deliver' AND COALESCE(o.target_npc_id, q.npc_id) = :npc)) ORDER BY cq.quest_id")
+    f"AND {crud.quest_stages.NOT_OVERDUE_SQL} ORDER BY cq.quest_id, o.id")
+SQL_GIVEN_BY_NPC = text("SELECT id FROM quests WHERE npc_id = :npc AND id IN :ids").bindparams(
+    bindparam("ids", expanding=True))
+# who handed the quest out and what it is about — the card the player saw at accept
+SQL_AFFAIR_QUEST = text(
+    "SELECT q.description, q.source_type, q.npc_id, giver.name AS giver, q.customer_text, q.customer_npc_id, "
+    "customer.name AS customer, q.turn_in_mode, q.turn_in_npc_id FROM quests q "
+    "LEFT JOIN characters giver ON giver.id = q.npc_id LEFT JOIN characters customer ON customer.id = q.customer_npc_id "
+    "WHERE q.id = :qid")
+# the stages this character has really entered (his own path), the current one excluded, newest first
+SQL_PASSED_STAGES = text(
+    "SELECT s.title, s.description FROM character_quests cq "
+    "JOIN character_quest_stages p ON p.character_quest_id = cq.id JOIN quest_stages s ON s.id = p.stage_id "
+    "WHERE cq.character_id = :cid AND cq.status = 'active' AND cq.quest_id = :qid "
+    "AND (cq.current_stage_id IS NULL OR p.stage_id <> cq.current_stage_id) ORDER BY p.id DESC LIMIT 12")
 SQL_ACTIVE_STAGE = text(
     "SELECT q.title, s.title, s.description FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
     "LEFT JOIN quest_stages s ON s.id = cq.current_stage_id "
@@ -149,6 +180,7 @@ class NpcAiContext:
     refused: bool = False            # the NPC's regional reputation gate refuses this character (§3.0-Q1)
     character_sex: Optional[str] = None  # 'male' / 'female' from the card; anything else = unknown
     rumours: List["quest_leads.Rumour"] = field(default_factory=list)  # FEAT-249 stage 2: the <слухи> block
+    affairs_block: str = ""          # FEAT-257: <дела_скитальца> — the memory rewrite must not contradict it
 
     def quest_id_for(self, number: Optional[int]) -> Optional[int]:
         for q in self.offerable:
@@ -298,9 +330,14 @@ def format_decision(*, quest_title: str, option_text: str, answer_text: Optional
 class Affair:
     """FEAT-257: a quest of the character in which this NPC takes part (the giver may be somebody else)."""
     title: str
-    talked_objective: Optional[str] = None       # this very post counted «поговорить» — with the stage BEFORE it
-    talked_stage: Optional[str] = None
+    given: str = ""                              # who handed it out
+    about: str = ""                              # the quest description, as on the card at accept
+    passed: List[str] = field(default_factory=list)  # the last stages behind him, oldest first
+    turn_in: bool = False                        # it is turned in to this NPC
+    talked_objective: Optional[str] = None       # what this very post is about (its quest chip, a counted
+    talked_stage: Optional[str] = None           # «поговорить») — with the stage BEFORE it
     now: str = ""
+    wants: List[str] = field(default_factory=list)   # unfinished posts he still has to write to this NPC
     texts: List[str] = field(default_factory=list)
     must_decide: bool = False
 
@@ -310,15 +347,22 @@ def format_affairs(affairs: List[Affair]) -> str:
         return ""
     lines = []
     for a in affairs:
-        lines.append(f"«{neutralize(a.title)}»")
+        lines.append(f"«{neutralize(a.title)}»" + (f" — {neutralize(a.given)}" if a.given else ""))
+        if a.about:
+            lines.append(f"  суть дела: {neutralize(a.about)}")
+        lines += [f"  уже позади: {p}" for p in a.passed]
         if a.talked_objective is not None:
             lines.append("  за этим он сейчас и пришёл к тебе: "
                          + "; ".join(x for x in (neutralize(a.talked_objective), a.talked_stage) if x))
         if a.now:
             lines.append(f"  сейчас: {a.now}")
+        lines += [f"  с чем он ещё должен к тебе обратиться: {neutralize(w)}" for w in a.wants]
         lines += [f"  что ты можешь об этом рассказать: {neutralize(t)}" for t in a.texts]
+        if a.turn_in:
+            lines.append("  когда всё будет сделано, сдать это дело он должен тебе")
         if a.must_decide:
             lines.append("  он должен сам принять решение по этому делу — не решай за него и не подсказывай выбор")
+    lines.append("Всё это правда, и твоя часть в этих делах — тоже: не отрицай её.")
     return "<дела_скитальца>\n" + "\n".join(lines) + "\n</дела_скитальца>"
 
 
@@ -328,13 +372,17 @@ PLAYER_SEX_LABELS = {"male": "мужчина", "female": "женщина"}
 def format_user(*, character_name: str, location_name: str, npc_name: str, purpose: str, memory: Optional[str],
                 reputation: dict, quests_block: str, recent: List[dict], source_text: str,
                 character_sex: Optional[str] = None, rumours_block: str = "",
-                pinned: Optional[List[str]] = None, affairs_block: str = "", decision_block: str = "") -> str:
+                pinned: Optional[List[str]] = None, affairs_block: str = "", decision_block: str = "",
+                on_business: bool = False) -> str:
+    """``on_business`` (FEAT-257): the post is about a quest — «пришёл просто поговорить» of `chat` would mislead."""
+    business = on_business and purpose == PURPOSE_CHAT
+    goal, hint = (BUSINESS_LABEL, BUSINESS_HINT) if business else (purpose_label(purpose), purpose_hint(purpose))
     recent_lines = [f"— {neutralize(p['author'] or 'кто-то')}: {neutralize(p['text'])}" for p in reversed(recent)]
     parts = [
         f"<собеседник>\nСкиталец «{neutralize(character_name)}»"
         + (f", {PLAYER_SEX_LABELS[character_sex]}" if character_sex in PLAYER_SEX_LABELS else "")
         + "\n</собеседник>",
-        f"<цель>\n{purpose_label(purpose)}. {purpose_hint(purpose)}\n</цель>",
+        f"<цель>\n{goal}. {hint}\n</цель>",
         "<память>\n" + (neutralize(memory.strip()) if memory and memory.strip() else "вы раньше не говорили")
         + "\n</память>",
         # FEAT-252: durable facts about this player (quest outcomes / admin) — the memory rewrite never drops them
@@ -389,7 +437,9 @@ async def _example_lines(session: AsyncSession, npc_id: int) -> List[str]:
 
 async def _offerable_quests(session: AsyncSession, npc_id: int, character_id: int) -> List[OfferableQuest]:
     """Quests this NPC can give this character NOW (status available, no locked reason) — the read the
-    ``/npcs/{id}/quests`` endpoint does, without ``_refresh_quests``."""
+    ``/npcs/{id}/quests`` endpoint does, without ``_refresh_quests``.
+    FEAT-258: the cards carry ``stage_path`` (future stages) — it must NOT be copied into the prompt, for shown
+    quests either: the resident would retell or skip steps the player has not reached."""
     cards = [c for c in await crud.get_available_quests_for_npc(session, npc_id, character_id)
              if c.get("player_status") == "available" and not c.get("locked_reason")]
     if len(cards) > QUESTS_MAX:
@@ -438,20 +488,81 @@ async def _done_from_npc(session: AsyncSession, npc_id: int, character_id: int) 
     return [r[0] for r in rows]
 
 
-async def load_affairs(session: AsyncSession, npc_id: int, character_id: int, talked: list) -> List[Affair]:
-    """FEAT-257: at most AFFAIRS_MAX active quests that concern this NPC — those this post has just talked about
-    (`quest_choices.Talk` rows, the stage as it was before), those with an objective aimed at him, those his
-    dialogue tree speaks of. Never raises (a failure → no block)."""
+def _objective_text(value: Optional[str]) -> str:
+    return clip(crud.strip_html_tags(value or ""), AFFAIR_OBJECTIVE_MAX)
+
+
+async def _posts_for_npc(session: AsyncSession, npc_id: int, character_id: int) -> Dict[int, List[str]]:
+    """{quest_id: [objective text]} — the unfinished `rp_post` objectives aimed at this NPC («Диалог с НПС» + him)."""
+    out: Dict[int, List[str]] = {}
+    for quest_id, raw_params, description in (await session.execute(SQL_ACTIVE_RP_POSTS, {
+            "cid": character_id, crud.quest_stages.DEADLINE_NOW_PARAM: _utcnow()})).fetchall():
+        params = crud._objective_params(raw_params)
+        if params.get("intent") == "npc_dialogue" and str(params.get("intent_target_id")) == str(npc_id):
+            out.setdefault(int(quest_id), []).append(_objective_text(description))
+    return out
+
+
+async def _quests_about(session: AsyncSession, npc_id: int, character_id: int, posts: Dict[int, List[str]]) -> List[int]:
+    """Active quests with an objective aimed at this NPC; his own go last — <задания> tells them already."""
+    ids = {int(r[0]) for r in (await session.execute(
+        SQL_ACTIVE_ABOUT_NPC, {"cid": character_id, "npc": npc_id})).fetchall()} | set(posts)
+    if not ids:
+        return []
+    own = {int(r[0]) for r in (await session.execute(SQL_GIVEN_BY_NPC, {"npc": npc_id, "ids": sorted(ids)})).fetchall()}
+    return sorted(ids, key=lambda quest_id: (quest_id in own, quest_id))
+
+
+def _given_text(quest, npc_id: int) -> str:
+    """Who handed the quest out, addressed to the NPC who reads it."""
+    source = quest["source_type"]
+    if source == crud.schemas.QUEST_SOURCE_NPC:
+        if quest["npc_id"] == npc_id:
+            return "это дело ты поручил ему сам"
+        return f"это дело ему передал другой житель — {quest['giver']}" if quest["giver"] else ""
+    given = {crud.schemas.QUEST_SOURCE_BOARD: "он взял это дело с доски объявлений",
+             crud.schemas.QUEST_SOURCE_ITEM: "он узнал об этом деле из найденной вещи или записки",
+             crud.schemas.QUEST_SOURCE_PLACE: "он наткнулся на это дело сам, в пути"}.get(source, "")
+    customer = "ты сам" if quest["customer_npc_id"] == npc_id else (quest["customer_text"] or quest["customer"])
+    return f"{given}; заказчик — {clip(customer, AFFAIR_OBJECTIVE_MAX)}" if given and customer else given
+
+
+async def _affair_facts(session: AsyncSession, npc_id: int, character_id: int, quest_id: int, told: set) -> dict:
+    """What makes the NPC recognise his part: the card of the quest and the stages already behind this character
+    (``told`` = stage texts shown elsewhere in the block). Never a future stage or an option."""
+    quest = (await session.execute(SQL_AFFAIR_QUEST, {"qid": quest_id})).mappings().first()
+    if quest is None:
+        return {}
+    passed: List[str] = []
+    for title, description in (await session.execute(
+            SQL_PASSED_STAGES, {"cid": character_id, "qid": quest_id})).fetchall():
+        full = _stage_text(title, description)
+        line = clip(full, AFFAIR_PASSED_TEXT_MAX)
+        if line and full not in told and line not in passed and len(passed) < AFFAIR_PASSED_MAX:
+            passed.append(line)
+    return {"given": _given_text(quest, npc_id),
+            "about": clip(post_plain_text(quest["description"]), AFFAIR_ABOUT_MAX),
+            "passed": passed[::-1],
+            "turn_in": quest["turn_in_mode"] == "npc" and (quest["turn_in_npc_id"] or quest["npc_id"]) == npc_id}
+
+
+async def load_affairs(session: AsyncSession, npc_id: int, character_id: int, talked: list,
+                       came_for: Optional[list] = None) -> List[Affair]:
+    """FEAT-257: at most AFFAIRS_MAX active quests that concern this NPC — those of this post's quest chips
+    (``came_for``) and those it has just talked about (``talked``; both `quest_choices.Talk` rows, the stage as it was
+    before the post), those with an objective aimed at him, those his dialogue tree speaks of. Never raises (a
+    failure → no block). Each one carries the quest's own card and the passed stages, so the NPC recognises his own part
+    in a quest somebody else handed out."""
     try:
         import quest_choices  # lazy: quest_choices imports crud, not this module — kept out of the import cycle
         walk = await quest_choices.walk_tree(session, npc_id, character_id)
         texts = walk.quest_texts if walk is not None else {}
         deciding = {c.quest_id for c in walk.choices} if walk is not None else set()
-        by_quest = {}
-        for t in talked or []:
-            by_quest.setdefault(int(t.quest_id), t)
-        aimed = [int(r[0]) for r in (await session.execute(
-            SQL_ACTIVE_ABOUT_NPC, {"cid": character_id, "npc": npc_id})).fetchall()]
+        by_quest: Dict[int, list] = {}  # one entry per quest: a chip and a talk of the same quest go together
+        for t in [*(came_for or []), *(talked or [])]:
+            by_quest.setdefault(int(t.quest_id), []).append(t)
+        posts = await _posts_for_npc(session, npc_id, character_id)
+        aimed = await _quests_about(session, npc_id, character_id, posts)
         order: List[int] = []
         for quest_id in [*by_quest, *aimed, *texts, *sorted(deciding)]:
             if quest_id not in order:
@@ -459,14 +570,19 @@ async def load_affairs(session: AsyncSession, npc_id: int, character_id: int, ta
         out: List[Affair] = []
         for quest_id in order:
             row = (await session.execute(SQL_ACTIVE_STAGE, {"cid": character_id, "qid": quest_id})).first()
-            talk = by_quest.get(quest_id)
+            about = by_quest.get(quest_id) or []
+            talk = about[0] if about else None
+            objectives = list(dict.fromkeys(_objective_text(t.objective_text) for t in about))
             if row is None and talk is None:
                 continue  # completed / failed: its answers are not about a current affair
+            now = _stage_text(row[1], row[2]) if row is not None else ""
+            before = _stage_text(talk.stage_title, talk.stage_description) if talk is not None else None
             out.append(Affair(
+                **await _affair_facts(session, npc_id, character_id, quest_id, {now, before}),
                 title=(row[0] if row is not None else talk.quest_title) or "",
-                talked_objective=clip(crud.strip_html_tags(talk.objective_text), 160) if talk is not None else None,
-                talked_stage=_stage_text(talk.stage_title, talk.stage_description) if talk is not None else None,
-                now=_stage_text(row[1], row[2]) if row is not None else "",
+                talked_objective="; ".join(o for o in objectives if o) if talk is not None else None,
+                talked_stage=before, now=now,
+                wants=[w for w in dict.fromkeys(posts.get(quest_id, [])) if w and w not in objectives][:AFFAIR_TEXTS_MAX],
                 texts=[clip(post_plain_text(t), AFFAIR_TEXT_MAX) for t in texts.get(quest_id, [])[:AFFAIR_TEXTS_MAX]],
                 must_decide=quest_id in deciding))
             if len(out) >= AFFAIRS_MAX:
@@ -558,9 +674,11 @@ async def load_reputation(session: AsyncSession, character_id: int, npc: dict, r
 
 
 async def build(session: AsyncSession, *, npc: dict, character_id: int, location_id: int, source_post: dict,
-                purpose: str, decision=None, talked: Optional[list] = None) -> NpcAiContext:
+                purpose: str, decision=None, talked: Optional[list] = None,
+                came_for: Optional[list] = None) -> NpcAiContext:
     """Assemble the whole context of one reply. ``npc`` = :func:`load_npc` row. FEAT-257: ``decision`` = the stored
-    decision this post told THIS NPC (`quest_choices.ChoiceRow`), ``talked`` = the `talk_to` objectives it counted."""
+    decision this post told THIS NPC (`quest_choices.ChoiceRow`), ``talked`` = the `talk_to` objectives it counted,
+    ``came_for`` = its quest chips aimed at this NPC."""
     npc_id = int(npc["id"])
     now = _utcnow()
     character = (await session.execute(SQL_CHARACTER, {"id": character_id})).mappings().first() or {}
@@ -583,7 +701,10 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
     rumours = [] if refused else await load_rumours(session, character_id, npc)
     active = await _active_from_npc(session, npc_id, character_id)
     done = await _done_from_npc(session, npc_id, character_id)
-    affairs = await load_affairs(session, npc_id, character_id, talked or [])  # FEAT-257
+    if decision is not None:  # <решение> tells what he came with in that quest
+        came_for = [t for t in came_for or [] if int(t.quest_id) != int(decision.quest_id)]
+    affairs = await load_affairs(session, npc_id, character_id, talked or [], came_for)  # FEAT-257
+    affairs_block = format_affairs(affairs)
     decided = await decision_block(session, decision)
     memory_row = (await session.execute(SQL_MEMORY, {"cid": character_id, "npc": npc_id})).first()
     pinned = await npc_fates.pinned_facts_for(session, character_id, npc_id)  # FEAT-252
@@ -598,9 +719,10 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
         memory=memory_row[0] if memory_row else None, reputation=reputation,
         quests_block=format_quests(offerable, active, done, current), recent=recent,
         rumours_block=format_rumours(rumours), pinned=pinned,
-        affairs_block=format_affairs(affairs), decision_block=decided,
+        affairs_block=affairs_block, decision_block=decided,
+        on_business=bool(decided) or any(a.talked_objective is not None for a in affairs),
         source_text=clip(post_plain_text(source_post.get("content")), SOURCE_POST_MAX))
     return NpcAiContext(npc_id=npc_id, npc_name=npc["name"], location_id=location_id,
                         location_name=location["name"], character_name=character_name, purpose=purpose,
                         character_sex=character_sex, static_text=static_text, user_text=user_text, offerable=offerable, refused=refused,
-                        rumours=rumours)
+                        rumours=rumours, affairs_block=affairs_block)

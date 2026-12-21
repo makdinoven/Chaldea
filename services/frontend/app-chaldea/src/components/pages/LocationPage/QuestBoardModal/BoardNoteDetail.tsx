@@ -4,7 +4,8 @@
 // FEAT-223: everything below the parchment is the shared `QuestOfferCard`.
 import { Skull } from 'lucide-react';
 import type { BoardQuestCard } from '../../../../types/quests';
-import QuestOfferCard, { sortedObjectives } from '../QuestOfferCard';
+import { QuestCardSteps } from '../../../CommonComponents/QuestSteps';
+import QuestOfferCard from '../QuestOfferCard';
 import { sealClass } from './BoardNote';
 
 interface BoardNoteDetailProps {
@@ -20,7 +21,6 @@ interface BoardNoteDetailProps {
 const BoardNoteDetail = ({ quest, boardId, boardName, isCharacterHere, accepting, onAccept }: BoardNoteDetailProps) => {
   const { notice } = quest;
   const style = notice?.style ?? 'plain';
-  const objectives = sortedObjectives(quest);
 
   return (
     <div className="flex flex-col gap-5">
@@ -69,25 +69,7 @@ const BoardNoteDetail = ({ quest, boardId, boardName, isCharacterHere, accepting
           <p className="lore-body text-[15px] sm:text-base whitespace-pre-wrap break-words">{quest.description}</p>
         )}
 
-        {objectives.length > 0 && (
-          <div className="flex flex-col gap-1.5">
-            <div className="lore-divider my-1" />
-            <span className="text-xs uppercase tracking-[0.08em] text-ink-muted">Что сделать</span>
-            <ul className="flex flex-col gap-1 pl-4 list-disc marker:text-ink/50">
-              {objectives.map((o) => (
-                <li key={o.id} className="lore-body text-sm break-words">
-                  {o.description}
-                  {o.target_count > 1 ? ` — ${o.target_count}` : ''}
-                </li>
-              ))}
-            </ul>
-            {quest.has_stages && (
-              <span className="text-xs italic text-ink-muted">
-                Задание из нескольких этапов — дальнейшие откроются по ходу дела.
-              </span>
-            )}
-          </div>
-        )}
+        <QuestCardSteps quest={quest} tone="parchment" />
       </article>
 
       <QuestOfferCard

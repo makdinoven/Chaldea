@@ -78,6 +78,21 @@ async def _put_lead(db, qid, *, char=CHAR, npc=NPC, location=LOC_A, source="seen
     await db.commit()
 
 
+async def _ended(db, qid, status, *, days_ago=0, reason=None, cq_id=None, accepted_days_ago=30):
+    """A completed / failed row with its own end moment."""
+    cq_id = cq_id or qid * 100 + 50
+    await _row(db, qid, status, cq_id=cq_id, accepted_days_ago=accepted_days_ago)
+    column = "completed_at" if status == "completed" else "failed_at"
+    await db.execute(text(f"UPDATE character_quests SET {column} = :t, fail_reason = :r WHERE id = :id"),
+                     {"t": crud._utcnow() - timedelta(days=days_ago), "r": reason, "id": cq_id})
+    await db.commit()
+
+
+async def _status(db, qid, view="active"):
+    entry = _by_quest(await quest_leads.journal(db, CHAR, view)).get(qid)
+    return entry and entry["status"]
+
+
 async def _row(db, qid, status="active", *, char=CHAR, cq_id=None, accepted_days_ago=0):
     accepted = crud._utcnow() - timedelta(days=accepted_days_ago)
     await db.execute(text(
@@ -417,12 +432,93 @@ class TestJournal:
         entry = _by_quest(await quest_leads.journal(db, CHAR, "active"))[1]
         assert entry["status"] == "taken" and entry["status_note"] == note
 
-    @pytest.mark.parametrize("status", ["completed", "failed"])
-    async def test_finished_or_failed_counts_as_taken(self, db, status):
+    @pytest.mark.parametrize("sex", ["female", "male", "genderless"])
+    async def test_completed_is_done(self, db, sex):
+        await _sex(db, sex)
         await _q(db, 1)
         await _put_lead(db, 1)
-        await _row(db, 1, status)
-        assert _by_quest(await quest_leads.journal(db, CHAR, "active"))[1]["status"] == "taken"
+        await _ended(db, 1, "completed")
+        entry = _by_quest(await quest_leads.journal(db, CHAR, "active"))[1]
+        assert entry["status"] == "done"
+        assert entry["status_note"] == lt.status_note("done", sex, character_id=CHAR, quest_id=1)
+        assert entry["unread"] is False and entry["change_kind"] is None  # finishing is not «новое»
+
+    async def test_finishing_does_not_change_the_unread_counter(self, db):
+        await _q(db, 1)
+        await quest_leads.upsert_leads(db, CHAR, [
+            {"quest_id": 1, "npc_id": NPC, "location_id": LOC_A, "source": "seen", "knowledge": "knows"}])
+        await quest_leads.mark_read(db, CHAR)
+        await _ended(db, 1, "completed")
+        assert (await quest_leads.unread_count(db, CHAR))["unread"] == 0
+        assert (await quest_leads.journal(db, CHAR, "active"))["counts"]["unread"] == 0
+
+    async def test_world_quest_closed_by_the_character_is_done(self, db):
+        await _q(db, 1, is_world=True, world_closed_at=crud._utcnow())
+        await _put_lead(db, 1)
+        await _ended(db, 1, "completed")
+        assert await _status(db, 1) == "done"
+
+    async def test_world_quest_closed_by_somebody_else_is_failed(self, db):
+        await _sex(db, "female")
+        await _q(db, 1, is_world=True, world_closed_at=crud._utcnow())
+        await _put_lead(db, 1)
+        await _ended(db, 1, "failed", reason="world_closed")
+        entry = _by_quest(await quest_leads.journal(db, CHAR, "active"))[1]
+        assert entry["status"] == "failed"
+        assert entry["status_note"] in {v["female"] for v in lt.ALL_POOLS["note_failed"]}
+
+    async def test_final_failure_is_failed(self, db):
+        await _q(db, 1, fail_is_final=True)
+        await _put_lead(db, 1)
+        await _ended(db, 1, "failed", reason="timeout")
+        assert await _status(db, 1) == "failed"
+
+    async def test_final_flag_ignores_a_lost_party(self, db):
+        await _q(db, 1, fail_is_final=True)
+        await _put_lead(db, 1)
+        await _ended(db, 1, "failed", reason="party_left")
+        assert await _status(db, 1) == "ready"
+
+    async def test_retakeable_failure_returns_to_open(self, db):
+        await _q(db, 1)
+        await _q(db, 2, min_level=50)
+        await _put_lead(db, 1, age_days=40)  # the attempt refreshed the old lead: not archived at once
+        await _put_lead(db, 2)
+        await _ended(db, 1, "failed", reason="timeout")
+        await _ended(db, 2, "failed", reason="timeout")
+        assert await _status(db, 1) == "ready" and await _status(db, 2) == "early"
+
+    async def test_cooldown_reads_as_early_and_stays_listed(self, db):
+        await _q(db, 1, retry_cooldown_minutes=60)
+        await _put_lead(db, 1)
+        await _ended(db, 1, "failed", reason="timeout")
+        journal = await quest_leads.journal(db, CHAR, "active")
+        assert _by_quest(journal)[1]["status"] == "early" and journal["counts"]["active"] == 1
+        assert _by_quest(journal)[1]["text"] == lt.lead_text(
+            source="seen", status="early", kind="npc", npc_name="Наставник", location_name="Застава",
+            character_id=CHAR, quest_id=1, lock_kind=lt.LOCK_OTHER,
+            character_sex=await scalar(db, "SELECT sex FROM characters WHERE id = :c", c=CHAR))
+        await db.execute(text("UPDATE character_quests SET failed_at = :t"),
+                         {"t": crud._utcnow() - timedelta(hours=2)})
+        await db.commit()
+        assert await _status(db, 1) == "ready"
+
+    async def test_abandoned_returns_to_open(self, db):
+        await _q(db, 1)
+        await _put_lead(db, 1)
+        await _row(db, 1, "abandoned")
+        assert await _status(db, 1) == "ready"
+
+    async def test_several_rows_active_then_completed_then_failure(self, db):
+        await _q(db, 1, fail_is_final=True)
+        await _put_lead(db, 1)
+        await _ended(db, 1, "failed", days_ago=9, reason="timeout", cq_id=1)
+        await _ended(db, 1, "failed", days_ago=2, reason="timeout", cq_id=2)
+        assert await _status(db, 1) == "failed"  # the latest failure: not archived by the 9-day-old one
+        await _ended(db, 1, "completed", cq_id=3)
+        assert await _status(db, 1) == "done"
+        await _row(db, 1, "active", cq_id=4)
+        assert await _status(db, 1) == "taken"
 
     @pytest.mark.parametrize("npc", [NPC_DEAD, NPC_UNPLACED])
     async def test_missed_when_the_giver_is_dead_or_unplaced(self, db, npc):
@@ -475,13 +571,18 @@ class TestJournal:
         assert set(_by_quest(active)) == {2} and set(_by_quest(archive)) == {1}
         assert active["counts"] == {"active": 1, "archive": 1, "hidden": 0, "unread": 0}
 
-    async def test_archive_7_days_after_taken(self, db):
+    async def test_an_active_quest_is_never_archived(self, db):
         await _q(db, 1)
-        await _q(db, 2)
-        await _put_lead(db, 1)
-        await _put_lead(db, 2)
-        await _row(db, 1, "active", accepted_days_ago=8)
-        await _row(db, 2, "active", accepted_days_ago=6)
+        await _put_lead(db, 1, age_days=100)
+        await _row(db, 1, "active", accepted_days_ago=90)
+        assert await _status(db, 1) == "taken"
+
+    @pytest.mark.parametrize("status", ["completed", "failed"])
+    async def test_archive_7_days_after_the_end(self, db, status):  # not after the take (30 days ago)
+        for qid, days in ((1, 8), (2, 6)):
+            await _q(db, qid, fail_is_final=True)
+            await _put_lead(db, qid, age_days=40)
+            await _ended(db, qid, status, days_ago=days, reason="timeout")
         assert set(_by_quest(await quest_leads.journal(db, CHAR, "archive"))) == {1}
         assert set(_by_quest(await quest_leads.journal(db, CHAR, "active"))) == {2}
 

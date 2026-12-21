@@ -33,9 +33,12 @@ import npc_ai_context  # noqa: E402
 import npc_ai_prompts as prompts  # noqa: E402
 import quest_leads  # noqa: E402
 import quest_leads_text as lt  # noqa: E402
+import quest_letters  # noqa: E402
+import quest_notify  # noqa: E402
 import reputation_read  # noqa: E402
 from quest219_sqlite import (  # noqa: E402,F401  (db / event_loop are fixtures)
-    CHAR, LOC_A, LOC_B, NPC, NPC_B, NPC_DEAD, REGION_A, REGION_B, db, event_loop, prereq, quest,
+    CHAR, LOC_A, LOC_B, NPC, NPC_B, NPC_DEAD, OTHER_CHAR, REGION_A, REGION_B, completed, db, event_loop,
+    prereq, quest,
 )
 
 TITLE = "СЕКРЕТНОЕ НАЗВАНИЕ"
@@ -711,3 +714,173 @@ class TestContextBlock:
                                           rumours=[_rumour(qid=1047)])
         assert ctx.rumour_for(1047).quest_id == 1047
         assert ctx.rumour_for(1) is None and ctx.rumour_for(None) is None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════ the follow-up lead on parting
+
+FINISHED = 90
+
+
+async def _finish(db, giver=SPEAKER, *, char=CHAR, cq_id=9000, create=True, **cols):
+    if create:
+        await _q(db, FINISHED, npc=giver, **cols)
+    await completed(db, cq_id, FINISHED, char=char)
+
+
+async def _after(db, char=CHAR, **kw):
+    return await quest_letters.after_completion(db, char, FINISHED, **kw)
+
+
+async def _follow_ups(db, char=CHAR):
+    rows = (await db.execute(text(
+        "SELECT quest_id, npc_id, location_id, source, knowledge, source_npc_id, source_quest_id, change_kind "
+        "FROM quest_leads WHERE character_id = :c ORDER BY quest_id"), {"c": char})).fetchall()
+    return [tuple(r) for r in rows]
+
+
+class TestFollowUp:
+
+    async def test_one_rumour_nearest_first(self, db):
+        await _finish(db)
+        await _q(db, 1, npc=NPC_B)   # the neighbour
+        await _q(db, 2, npc=NPC)     # here
+        await _q(db, 3, npc=INNKEEPER)
+        with patch.object(quest_letters.quest_lead_notify, "schedule") as schedule:
+            assert await _after(db) == []
+        assert await _follow_ups(db) == [(2, NPC, LOC_A, "rumour", "heard", SPEAKER, FINISHED, "new")]
+        schedule.assert_called_once_with([CHAR])
+
+    async def test_repeated_call_writes_nothing_more(self, db):
+        await _finish(db)
+        await _q(db, 1, npc=NPC)
+        await _q(db, 2, npc=NPC_B)
+        await _after(db)
+        await _after(db)
+        assert [r[0] for r in await _follow_ups(db)] == [1]
+
+    async def test_text_is_told_on_parting(self, db):
+        await _finish(db)
+        await _q(db, 1, npc=NPC)
+        await _after(db)
+        journal = await quest_leads.journal(db, CHAR, "active")
+        entry = journal["regions"][0]["locations"][0]["entries"][0]
+        assert entry["text"] == lt.lead_text(
+            source="rumour", status="ready", kind="npc", npc_name="Наставник", location_name="Застава",
+            character_id=CHAR, quest_id=1, teller_name="Гретхен", teller_location="Застава", parting=True)
+        assert "Гретхен" in entry["text"] and TITLE not in entry["text"] and entry["unread"] is True
+
+    @pytest.mark.parametrize("known", ["heard", "knows"])
+    async def test_a_known_lead_does_not_count(self, db, known):
+        await _finish(db)
+        await _q(db, 1, npc=NPC)
+        await _put_lead(db, 1, known)
+        await _after(db)
+        assert [r[0] for r in await _follow_ups(db)] == [1] and (await _leads(db))[0][3] == "seen"
+        await _q(db, 2, npc=NPC_B)
+        await _after(db)
+        assert [r[0] for r in await _follow_ups(db)] == [1, 2]
+
+    async def test_nothing_nearby(self, db):
+        await _finish(db)
+        await _q(db, 1, npc=GIVER_C)                 # out of a merchant's radius
+        await _q(db, 2, npc=NPC, min_level=50)       # not takeable now
+        await _q(db, 3, npc=SPEAKER)                 # the speaker's own
+        with patch.object(quest_letters.quest_lead_notify, "schedule") as schedule:
+            await _after(db)
+        assert await _follow_ups(db) == [] and not schedule.called
+
+    async def test_innkeeper_knows_the_region(self, db, regions):
+        await _finish(db, INNKEEPER)
+        await _q(db, 1, npc=GIVER_C)
+        await _after(db)
+        assert [r[0] for r in await _follow_ups(db)] == [1]
+
+    async def test_a_world_quest_may_be_mentioned(self, db):
+        await _finish(db)
+        await _q(db, 1, npc=NPC, is_world=True)
+        await _after(db)
+        assert [r[0] for r in await _follow_ups(db)] == [1]
+
+    async def test_not_when_something_was_unlocked(self, db):
+        await _finish(db)
+        await _q(db, 1, npc=NPC)
+        await _after(db, unlocked=True)
+        assert await _follow_ups(db) == []
+
+    async def test_not_when_an_after_quest_hint_was_written(self, db):
+        await _finish(db)
+        await _q(db, 1, npc=NPC)
+        await _q(db, 2, npc=NPC_B)
+        await quest_letters.set_after_leads(db, FINISHED, [2])
+        await db.commit()
+        await _after(db)
+        await _after(db)  # a retry writes no hint any more — and still no rumour
+        assert [(r[0], r[3]) for r in await _follow_ups(db)] == [(2, "after_quest")]
+
+    async def test_not_when_a_letter_was_sent(self, db):
+        await _finish(db)
+        await _q(db, 1, npc=NPC)
+        letter = {"user_id": 1, "message": "Вам письмо", "character_id": CHAR, "quest_id": 5, "kind": "letter"}
+        with patch.object(quest_letters, "send_due_letters", AsyncMock(return_value=[letter])):
+            assert await _after(db) == [letter]
+        assert await _follow_ups(db) == []
+
+    @pytest.mark.parametrize("cols", [
+        {"quest_type": "daily"}, {"quest_type": "weekly"}, {"quest_type": "repeatable"},
+        {"source_type": "board"}, {"source_type": "item"}, {"source_type": "place"}, {"source_type": "personal"}])
+    async def test_no_speaker_or_repeatable(self, db, cols):
+        await _finish(db, **cols)
+        await _q(db, 1, npc=NPC)
+        await _after(db)
+        assert await _follow_ups(db) == []
+
+    @pytest.mark.parametrize("change", ["npc_status = 'dead'", "current_location_id = NULL"])
+    async def test_giver_dead_or_unplaced(self, db, change):
+        await _finish(db)
+        await _q(db, 1, npc=NPC)
+        await db.execute(text(f"UPDATE characters SET {change} WHERE id = {SPEAKER}"))
+        await db.commit()
+        await _after(db)
+        assert await _follow_ups(db) == []
+
+    async def test_not_completed_gives_nothing(self, db):
+        await _q(db, FINISHED, npc=SPEAKER)
+        await _q(db, 1, npc=NPC)
+        await _after(db)
+        assert await _follow_ups(db) == []
+
+    async def test_party_members_each_by_their_own_eligibility(self, db):
+        await _finish(db)
+        await _finish(db, char=OTHER_CHAR, cq_id=9001, create=False)
+        await _q(db, 1, npc=NPC)
+        await _q(db, 2, npc=NPC_B)
+        await _put_lead(db, 1, "knows")  # CHAR knows the nearest one already
+        await _after(db)
+        await _after(db, OTHER_CHAR)
+        assert [r[0] for r in await _follow_ups(db) if r[6]] == [2]
+        assert [r[0] for r in await _follow_ups(db, OTHER_CHAR)] == [1]
+
+    async def test_errors_are_swallowed(self, db):
+        await _finish(db)
+        with patch.object(quest_leads, "rumour_candidates", AsyncMock(side_effect=RuntimeError("boom"))):
+            assert await _after(db) == []
+
+    @pytest.mark.real_quest_notify
+    @pytest.mark.parametrize("announced", [True, False])
+    async def test_notify_unlocks_tells_whether_a_quest_was_announced(self, db, announced):
+        class _Ctx:
+            async def __aenter__(self):
+                return db
+
+            async def __aexit__(self, *_a):
+                return False
+        await _finish(db)
+        await _q(db, 1, npc=NPC)
+        message = {"user_id": 1, "message": "Доступно новое задание", "character_id": CHAR, "quest_id": 7,
+                   "kind": "unlocked"}
+        with patch.object(quest_notify, "async_session", _Ctx), \
+                patch.object(quest_notify, "_publish", AsyncMock()), \
+                patch.object(quest_notify, "build_unlock_messages",
+                             AsyncMock(return_value=[message] if announced else [])):
+            await quest_notify.notify_unlocks(CHAR, FINISHED)
+        assert len(await _follow_ups(db)) == (0 if announced else 1)

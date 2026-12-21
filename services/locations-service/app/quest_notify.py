@@ -429,8 +429,10 @@ async def notify_unlocks(character_id: int, quest_id: int) -> None:
     try:
         async with async_session() as session:
             messages = await build_unlock_messages(session, character_id, quest_id)
-            # FEAT-249 stage 3: after-quest hints + letters (a `complete_quest` trigger); errors swallowed inside
-            messages += await quest_letters.after_completion(session, character_id, quest_id)
+            # FEAT-249 stage 3: after-quest hints + letters (a `complete_quest` trigger), and — when all of it gave
+            # nothing new — one job nearby from the giver; errors swallowed inside
+            messages += await quest_letters.after_completion(session, character_id, quest_id,
+                                                             unlocked=bool(messages))
         for m in messages:
             await _publish(m["user_id"], m["message"], m["character_id"], m["quest_id"], m["kind"], m.get("extra"))
     except Exception as exc:

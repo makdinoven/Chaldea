@@ -66,6 +66,7 @@ class Stage:
     next_stage_id: Optional[int]
     ending_title: Optional[str]
     objective_ids: List[int] = field(default_factory=list)
+    objectives: List[dict] = field(default_factory=list)  # FEAT-258: [{description, target_count}], player-safe
 
     @property
     def is_fork(self) -> bool:
@@ -114,15 +115,46 @@ async def stage_graphs(session: AsyncSession, quest_ids: Iterable[int]) -> Dict[
         stages.setdefault(int(r[1]), []).append(stage)
         by_id[stage.id] = stage
     obj_rows = (await session.execute(
-        text(f"SELECT id, stage_id FROM quest_objectives WHERE quest_id IN ({placeholders}) "
+        text(f"SELECT id, stage_id, description, target_count FROM quest_objectives WHERE quest_id IN ({placeholders}) "
              f"AND stage_id IS NOT NULL ORDER BY sort_order, id"),
         params,
     )).fetchall()
-    for oid, sid in obj_rows:
+    for oid, sid, description, target_count in obj_rows:
         stage = by_id.get(int(sid))
         if stage is not None:
             stage.objective_ids.append(int(oid))
+            stage.objectives.append({"description": description or "", "target_count": int(target_count or 1)})
     return {qid: StageGraph(qid, lst) for qid, lst in stages.items()}
+
+
+def visible_path(graph: StageGraph, start: Optional[Stage]) -> Optional[dict]:
+    """FEAT-258: the stages a player may see from `start` (the first stage on a card, the current one in the
+    journal) up to and including the first fork: {"stages": [{title, objectives}], "decision_ahead"}.
+
+    A whitelist of fields: endings (as such), branches, descriptions, rewards, fail conditions, riddle params and
+    ids never get in; a last stage looks like any other step. Quests without a fork stage but with several endings
+    branch right from a normal stage (escort outcomes): the walk stops before the ending, which is not certain."""
+    if start is None:
+        return None
+    forkless = not any(s.is_fork for s in graph.stages) and sum(1 for s in graph.stages if s.is_ending) > 1
+    steps: List[dict] = []
+    decision_ahead = False
+    seen = set()  # old bad data may loop
+    current: Optional[Stage] = start
+    while current is not None and current.id not in seen:
+        seen.add(current.id)
+        steps.append({"title": current.title, "objectives": [dict(o) for o in current.objectives]})
+        if current.is_ending:
+            break
+        if current.is_fork:
+            decision_ahead = True
+            break
+        following = graph.next_of(current)
+        if following is not None and following.is_ending and forkless:
+            decision_ahead = True
+            break
+        current = following
+    return {"stages": steps, "decision_ahead": decision_ahead}
 
 
 async def stage_graph(session: AsyncSession, quest_id: int) -> Optional[StageGraph]:

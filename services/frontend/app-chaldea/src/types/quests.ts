@@ -729,6 +729,21 @@ export interface QuestCurrentStage {
   reward_items: RewardOptionItem[];
 }
 
+/** FEAT-258: a step of the visible path — only the title and the objectives are ever sent */
+export interface QuestStagePathStep {
+  title: string;
+  objectives: { description: string; target_count: number }[];
+}
+
+/**
+ * FEAT-258: the path up to the first fork (`QuestStagePathRead`). `stages[0]` = the first stage on a card, the
+ * holder's current stage in the journal. null with `has_stages` = the quest hides what comes next.
+ */
+export interface QuestStagePath {
+  stages: QuestStagePathStep[];
+  decision_ahead: boolean;
+}
+
 /** A passed stage of the player's path (`QuestPastStageRead`); `choice_text` = the answer given on it */
 export interface QuestPastStage {
   stage_id: number;
@@ -1046,6 +1061,8 @@ export interface QuestCard extends QuestCourierInfo {
   reward_items: RewardOptionItem[] | null;
   objectives: QuestCardObjective[];
   has_stages: boolean;
+  /** FEAT-258: null = stageless, or the path is hidden (see `has_stages`) */
+  stage_path?: QuestStagePath | null;
   player_status: QuestPlayerStatus;
   available_again_at: string | null;
   min_reputation_tier: string | null;

@@ -1524,6 +1524,22 @@ async def _talks_for_post(session: AsyncSession, character_id: int, location_id:
         return []
 
 
+async def _chips_for_post(session: AsyncSession, selected: list, gate_list: list) -> list:
+    """FEAT-257: the quest chips of this post for the NPCs it addresses, as the quests stand before it (what they are
+    told about the visit). Never fails the post."""
+    if not selected:
+        return []
+    try:
+        return await quest_choices.chips_for_post(session, selected, _npc_dialogue_targets(gate_list))
+    except Exception as exc:
+        logger.warning("quest chips of a post not read for the NPC: %s", type(exc).__name__)
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        return []
+
+
 async def _count_talks(character_id: int, location_id: int, talks: list) -> list:
     """FEAT-257: count the conversations in an own session (the receipts are shared by a post and the dialogue
     window). Errors are logged — opening the window still counts. Returns the counted ones."""
@@ -1626,12 +1642,15 @@ def _check_npc_purposes(npc_purposes, gate_list: list) -> None:
 
 def _schedule_npc_ai(background_tasks: BackgroundTasks, *, post_id: int, character_id: int, user_id,
                      location_id: int, gate_list: list, npc_purposes, authorization: Optional[str],
-                     quest_choice=None, talked: Optional[list] = None) -> None:
+                     quest_choice=None, talked: Optional[list] = None,
+                     came_for: Optional[list] = None) -> None:
     """FEAT-246 §3.5: the AI-reply task, added LAST (after XP / quest tasks) and only for a post that addresses
     NPCs with `npc_dialogue` or (FEAT-257) makes a decision — then the chosen NPC reacts first. Everything else
     (AI-enabled filter, switch, fuse, the ready line) is decided inside the task."""
     targets = _npc_dialogue_targets(gate_list)
     extra: dict = {"talked": list(talked)} if talked else {}
+    if came_for:
+        extra["came_for"] = list(came_for)
     if quest_choice is not None:
         chosen = int(quest_choice.npc_id)
         targets = [chosen] + [t for t in targets if t != chosen]
@@ -1832,6 +1851,7 @@ async def create_new_post(
         session, post_data.character_id, post_data.location_id, skill_uses)
     # FEAT-257: the conversations this post counts — as the quests stand before it (and before its decision)
     talks = await _talks_for_post(session, post_data.character_id, post_data.location_id, gate_list)
+    came_for = await _chips_for_post(session, quest_selected, gate_list)
     if quest_choice is not None:
         # FEAT-257: end the read-only transaction, so the hook re-checks the decision on a fresh MySQL snapshot. It
         # must happen BEFORE the cast: `execute_plan` holds the post-counter lock until the post commit.
@@ -1906,7 +1926,8 @@ async def create_new_post(
     _schedule_npc_ai(background_tasks, post_id=post_id, character_id=post_data.character_id,
                      user_id=current_user.id, location_id=post_data.location_id, gate_list=gate_list,
                      npc_purposes=npc_purposes, authorization=authorization, quest_choice=quest_choice,
-                     talked=talked)
+                     talked=talked,
+                     came_for=[c for c in came_for if c.objective_id in (quest_recorded or [])])
 
     # FEAT-249 source 1: inline (the frontend refetches the markers right after this response), capped, own session
     await _record_seen_lead(post_data.character_id, post_data.location_id)
@@ -2381,6 +2402,7 @@ async def move_and_post(
         session, movement.character_id, destination_location_id, mp_skill_uses)
     # FEAT-257: the conversations this post counts — as the quests stand before it
     mp_talks = await _talks_for_post(session, movement.character_id, destination_location_id, mp_gates)
+    mp_came_for = await _chips_for_post(session, mp_quests, mp_gates)
     if mp_choice is not None:
         await session.commit()  # FEAT-257: a fresh snapshot for the hook, before the counter lock (see /posts/)
     await post_skills.execute_plan(session, mp_skill_plan)
@@ -2574,7 +2596,8 @@ async def move_and_post(
     _schedule_npc_ai(background_tasks, post_id=new_post_id, character_id=movement.character_id,
                      user_id=current_user.id, location_id=destination_location_id, gate_list=mp_gates,
                      npc_purposes=mp_npc_purposes, authorization=authorization, quest_choice=mp_choice,
-                     talked=mp_talked)
+                     talked=mp_talked,
+                     came_for=[c for c in mp_came_for if c.objective_id in (mp_quests_recorded or [])])
 
     # FEAT-249 source 1: the location page writes every post through this route — same inline, capped hook
     await _record_seen_lead(movement.character_id, destination_location_id)

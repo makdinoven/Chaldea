@@ -8473,6 +8473,8 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         take_conditions=data.get("take_conditions") or None,
         pool_pinned=bool(data.get("pool_pinned")),  # FEAT-230
         hide_source_hint=bool(data.get("hide_source_hint")),  # FEAT-245
+        show_stages=not data.get("is_world") if data.get("show_stages") is None
+        else bool(data["show_stages"]),  # FEAT-258
         npc_fates=npc_fates.rules_for_storage(data.get("npc_fates")),  # FEAT-252
     )
     session.add(quest)
@@ -8956,6 +8958,10 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
     if "fail_conditions" in data:
         quest.fail_conditions = data["fail_conditions"] or None
     # FEAT-227: the world flag (state row created when it becomes a world quest) and the take conditions
+    if data.get("show_stages") is not None:  # FEAT-258: explicit, else reset only when the world flag changes
+        quest.show_stages = bool(data["show_stages"])
+    elif effective_world != bool(quest.is_world):
+        quest.show_stages = not effective_world
     quest.is_world = effective_world
     if effective_world:
         await quest_world.ensure_state(session, quest_id)
@@ -9748,7 +9754,7 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
     item_infos = await get_item_infos(
         session, [ri["item_id"] for items in reward_lists.values() for ri in items]
         + quest_courier.issued_item_ids(all_quests))  # FEAT-229: «Вам выдадут: …»
-    # FEAT-220: a staged quest previews only its FIRST stage's objectives (future stages stay hidden)
+    # FEAT-220: `objectives` of a staged quest = its FIRST stage only; the rest only in `stage_path` (FEAT-258)
     stage_graphs = await quest_stages.stage_graphs(session, [q.id for q in all_quests]) if all_quests else {}
     # FEAT-227: a quest gone for the world (closed / its first target — a unique mob — dead) is shown only to a
     # character still holding it (the safety nets fail such rows; a killer may still turn it in)
@@ -9806,6 +9812,9 @@ async def _quest_cards(session: AsyncSession, all_quests, character_id: int, now
                 if q.id not in stage_graphs or o.stage_id == stage_graphs[q.id].first.id
             ],
             "has_stages": q.id in stage_graphs,
+            # FEAT-258: the stages up to the first fork; None = stageless or hidden (a missing flag hides)
+            "stage_path": (quest_stages.visible_path(stage_graphs[q.id], stage_graphs[q.id].first)
+                           if q.id in stage_graphs and getattr(q, "show_stages", False) else None),
             "player_status": status,
             "available_again_at": available_again_at,
             "min_reputation_tier": q.min_reputation_tier,
@@ -10412,8 +10421,10 @@ def _past_stage_entries(path: List[dict], current_open: bool) -> List[dict]:
 
 
 async def _journal_stage_fields(session: AsyncSession, rows) -> Dict[int, dict]:
-    """FEAT-220 §3.7 journal fields per character quest: has_stages, at_ending, current_stage, past_stages.
-    `rows`: (cq_id, quest_id, ... , current_stage_id at index 13). Future stages are never sent."""
+    """FEAT-220 §3.7 journal fields per character quest: has_stages, at_ending, current_stage, past_stages,
+    stage_path (FEAT-258: from the current stage up to the first fork; None = hidden).
+    `rows`: (cq_id, quest_id, ... , current_stage_id at index 13, ... , show_stages LAST). Future stages are sent
+    only in `stage_path`."""
     staged = await _staged_quest_ids(session, [r[1] for r in rows])
     stages = await quest_stages.stage_details(session, [r[13] for r in rows if r[13] is not None])
     staged_cq = [int(r[0]) for r in rows if int(r[1]) in staged]
@@ -10425,7 +10436,8 @@ async def _journal_stage_fields(session: AsyncSession, rows) -> Dict[int, dict]:
     for r in rows:
         cq_id, quest_id = int(r[0]), int(r[1])
         if quest_id not in staged:
-            out[cq_id] = {"has_stages": False, "at_ending": True, "current_stage": None, "past_stages": []}
+            out[cq_id] = {"has_stages": False, "at_ending": True, "current_stage": None, "past_stages": [],
+                          "stage_path": None}
             continue
         stage = _own_stage(stages, r[13], quest_id)
         path = paths.get(cq_id, [])
@@ -10433,8 +10445,12 @@ async def _journal_stage_fields(session: AsyncSession, rows) -> Dict[int, dict]:
             and path[-1]["completed_at"] is None
         past = _past_stage_entries(path, current_open)
         current = None
+        stage_path = None
         if stage is not None:
-            graph_stage = graphs.get(quest_id).by_id.get(stage["id"]) if graphs.get(quest_id) else None
+            graph = graphs.get(quest_id)
+            graph_stage = graph.by_id.get(stage["id"]) if graph else None
+            if graph_stage is not None and r[-1]:
+                stage_path = quest_stages.visible_path(graph, graph_stage)
             is_ending = stage["is_ending"]
             current = {
                 "id": stage["id"], "number": len(past) + 1, "title": stage["title"],
@@ -10446,7 +10462,7 @@ async def _journal_stage_fields(session: AsyncSession, rows) -> Dict[int, dict]:
                 "reward_items": _enrich_reward_list(bonus_lists[cq_id], infos),
             }
         out[cq_id] = {"has_stages": True, "at_ending": bool(stage and stage["is_ending"]),
-                      "current_stage": current, "past_stages": past}
+                      "current_stage": current, "past_stages": past, "stage_path": stage_path}
     return out
 
 
@@ -10466,7 +10482,8 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
                    q.turn_in_board_id, q.place_location_id, cq.source_item_id, cq.anchor_location_id,
                    q.is_world, q.shadow_reward, qs.is_ending, qs.reward_shadow,
                    q.issue_items, q.fail_reputation_penalty, q.fail_shadow_penalty,
-                   q.reward_title_id, qs.reward_title_id, cq.quiet_expiry
+                   q.reward_title_id, qs.reward_title_id, cq.quiet_expiry,
+                   q.show_stages
             FROM character_quests cq
             JOIN quests q ON cq.quest_id = q.id
             LEFT JOIN quest_stages qs ON qs.id = cq.current_stage_id AND qs.quest_id = cq.quest_id

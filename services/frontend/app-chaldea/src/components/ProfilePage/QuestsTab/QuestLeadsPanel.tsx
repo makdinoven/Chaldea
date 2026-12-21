@@ -121,7 +121,9 @@ const EntryRow = ({ entry, highlight, placeName, busy, onChange, onOpenLetter }:
   const source = sourceIcon(entry);
   const letter = entry.letter ?? null;
   const taken = entry.status === 'taken';
-  const missed = entry.status === 'missed';
+  const done = entry.status === 'done';
+  // gone for good: failed without a second try, or somebody else was faster
+  const lost = entry.status === 'failed' || entry.status === 'missed';
   return (
     <li
       className={`relative flex flex-wrap items-start gap-x-3 gap-y-1 py-2.5 ${
@@ -140,8 +142,8 @@ const EntryRow = ({ entry, highlight, placeName, busy, onChange, onOpenLetter }:
         <div className="flex-1 min-w-0">
           {placeName && <p className="font-lore text-ink-muted text-xs break-words">{placeName}</p>}
           <p
-            className={`lore-body text-[15px] sm:text-base break-words ${taken ? 'line-through' : ''} ${
-              missed ? 'opacity-50' : ''
+            className={`lore-body text-[15px] sm:text-base break-words ${done ? 'line-through' : ''} ${
+              lost ? 'opacity-50' : ''
             }`}
           >
             {entry.text}
@@ -151,8 +153,9 @@ const EntryRow = ({ entry, highlight, placeName, busy, onChange, onOpenLetter }:
           <div className="flex flex-wrap gap-1.5 mt-1 empty:hidden">
             {letter?.sealed && <span className="lore-badge">запечатано</span>}
             {entry.status === 'early' && !letter?.sealed && <span className="lore-badge lore-badge-warn">рано</span>}
-            {taken && entry.status_note && <span className="lore-badge lore-badge-ok">{entry.status_note}</span>}
-            {missed && entry.status_note && (
+            {taken && entry.status_note && <span className="lore-badge">{entry.status_note}</span>}
+            {done && entry.status_note && <span className="lore-badge lore-badge-ok">{entry.status_note}</span>}
+            {lost && entry.status_note && (
               <span className="lore-badge lore-badge-danger">{entry.status_note}</span>
             )}
             {entry.source === 'hint' && entry.hint === 'unknown' && <span className="lore-badge">не знаю где</span>}
@@ -288,6 +291,15 @@ const QuestLeadsPanel = ({ characterId, onUnreadChange }: QuestLeadsPanelProps) 
   }, [load]);
 
   useEffect(() => cancelAutoMark, []);
+
+  // A solo turn-in sends no push: a notebook left open in another browser tab catches up when it is shown again
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void load();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [load]);
 
   // A quest push (taken / unlocked / discovered / the batched «В записной книжке…») may change the notebook
   useEffect(() => {

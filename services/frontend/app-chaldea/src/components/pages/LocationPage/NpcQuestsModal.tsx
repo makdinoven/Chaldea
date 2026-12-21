@@ -11,6 +11,7 @@ import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import QuestRewardChips, { QuestShadowChip, QuestTitleChips } from '../../CommonComponents/QuestRewardChips';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
+import { QuestCardSteps } from '../../CommonComponents/QuestSteps';
 import QuestRotationHint from '../../CommonComponents/QuestRotationHint';
 import QuestRepeatDeadlineHint from '../../CommonComponents/QuestRepeatDeadlineHint';
 import useQuestTurnIn from '../../ProfilePage/QuestsTab/useQuestTurnIn';
@@ -18,12 +19,14 @@ import { AlertTriangle, Hourglass, Lock, RotateCcw, Users, XCircle } from 'lucid
 import { type PartyAcceptOutcome, QuestPartyConfirmModal, QuestPartyResultModal } from './QuestPartyDialogs';
 import {
   type QuestAcceptResponse,
+  type QuestCardObjective,
   type QuestCourierInfo,
   type QuestFailConditionView,
   type QuestPlayerStatus,
   type QuestPoolRotation,
   type QuestRequirement,
   type QuestRewardTitle,
+  type QuestStagePath,
   type QuestTurnInMode,
   type RewardOption,
   type TurnInOffer,
@@ -65,8 +68,11 @@ interface Quest extends QuestCourierInfo {
   turn_in_npc_id?: number | null;
   turn_in_npc_name?: string | null;
   reward_options?: RewardOption[];
-  /** FEAT-220: a staged quest (later stages stay hidden until reached) */
+  /** the first stage's objectives (all of them for a stageless quest) */
+  objectives?: QuestCardObjective[];
+  /** FEAT-220: a staged quest; FEAT-258: its path up to the first fork, null = hidden */
   has_stages?: boolean;
+  stage_path?: QuestStagePath | null;
   /** FEAT-221: time limit, retake rule, party flag and quest-level fail conditions */
   time_limit_minutes?: number | null;
   retry_cooldown_minutes?: number | null;
@@ -232,8 +238,12 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
       }
       const issued = res.data ? acceptIssuedMessage(res.data) : null; // FEAT-229: «Получено: …»
       if (issued) toast(issued, { duration: 7000 });
-      // Remove accepted quest from list
-      setQuests((prev) => prev.filter((q) => q.id !== questId));
+      // The taken quest stays in the window («Задание принято»), as the server lists it; the refetch below also
+      // brings the new offer / hint of an AI NPC and the turn-in block
+      setQuests((prev) =>
+        prev.map((q) => (q.id === questId ? { ...q, player_status: 'active' as const, locked_reason: null } : q)),
+      );
+      void fetchData();
       window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail: { character_id: characterId } }));
     } catch (err) {
       // FEAT-197: a reputation gate answers 403 «Нужна репутация: X» — shown as is.
@@ -443,6 +453,9 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
                   Мин. уровень: {quest.min_level}
                 </p>
               )}
+
+              {/* FEAT-258: what is ahead */}
+              <QuestCardSteps quest={quest} className="mb-3" />
 
               {/* Rewards */}
               <div className="flex flex-wrap items-center gap-3 mb-3">

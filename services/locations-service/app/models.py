@@ -712,6 +712,9 @@ class Quest(Base):
     # FEAT-245: «Скрыть, где берут это задание» — when another quest requires this one, its requirement line
     # does NOT show where this quest is given (secret chain starts stay a riddle)
     hide_source_hint = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    # FEAT-258: «Показывать этапы заранее» — the player sees the stages up to the first fork (cards + journal);
+    # off = future stages are never sent. Default: on for ordinary quests, off for world ones (set by crud)
+    show_stages = Column(Boolean, nullable=False, default=True, server_default=text("1"))
     # FEAT-252: «судьба жителя» rules fired on ANY completion of the quest ([{npc_id, die, move_location_id, hide,
     # set_role, bio_append, deactivate_content, mode}], <= 5; see `npc_fates.py`); NULL = none
     npc_fates = Column(JSON(none_as_null=True), nullable=True)

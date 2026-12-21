@@ -1,9 +1,10 @@
 """FEAT-249 — quest leads («Зацепки») and the NPC markers «!» / «?».
 
 Knowledge model per (character, quest): unknown (no row) -> **heard** (a journal entry) -> **knows** (a journal
-entry + «!» on the giver while the quest is takeable now) -> taken (derived from ``character_quests``).
+entry + «!» on the giver while the quest is takeable now) -> taken -> done / failed (derived from
+``character_quests``, see ``_held_states``).
 Only the knowledge level, the memory (where / from whom) and the player's flags are stored in ``quest_leads``;
-taken / missed / early / archived are derived at read time from live data (§3.1), so an NPC that comes back
+taken / done / failed / missed / early / archived are derived at read time from live data (§3.1), so an NPC that comes back
 revives its lead and no accept / world-close / NPC-death code needs a hook.
 
 * ``eligible_quests`` — the single lead predicate (§3.2). It CALLS the existing gates (``crud._quest_cards``,
@@ -44,6 +45,7 @@ from sqlalchemy.orm import selectinload
 import crud
 import faction_read
 import models
+import quest_failure
 import quest_lead_notify
 import quest_leads_text as lt
 import quest_requirements
@@ -84,7 +86,7 @@ KNOWLEDGE_HEARD = "heard"
 KNOWLEDGE_KNOWS = "knows"
 
 ARCHIVE_OPEN_DAYS = 14    # an untaken lead not refreshed for this long goes to the archive
-ARCHIVE_CLOSED_DAYS = 7   # a taken / missed lead goes to the archive this long after it was taken / missed
+ARCHIVE_CLOSED_DAYS = 7   # a done / failed / missed lead goes to the archive this long after that moment
 LEADS_MAX_ROWS = 300      # gate evaluation cap per journal view (newest rows)
 LEAD_HOOK_TIMEOUT_S = 1.5  # the inline post hook never holds a post longer than this
 
@@ -97,6 +99,8 @@ STATUS_EARLY = lt.STATUS_EARLY
 # so it is never eligible for a lead («рано» / «!» / rumour). Like `chain`, not ready and not early.
 STATUS_NEVER = "never"
 STATUS_TAKEN = lt.STATUS_TAKEN
+STATUS_DONE = lt.STATUS_DONE
+STATUS_FAILED = lt.STATUS_FAILED
 STATUS_MISSED = lt.STATUS_MISSED
 
 VIEW_ACTIVE = "active"
@@ -653,12 +657,12 @@ SQL_RUMOUR_CANDIDATES = """
 
 
 async def rumour_candidates(session: AsyncSession, character_id: int, speaker: dict,
-                            limit: int = RUMOUR_MAX) -> List[Rumour]:
+                            limit: int = RUMOUR_MAX, only_new: bool = False) -> List[Rumour]:
     """The rumours `speaker` (a `characters` row: id, npc_role, current_location_id) may tell this character:
     NPC quests of OTHER living NPCs within the radius that pass the lead predicate as READY (takeable now;
     repeatables, «Скрыть, где берут», faction-secret for non-members, held / finished excluded by the shared
     gates), the character does not `know` yet. Order: not yet heard first, then nearest, then quest id; one per
-    giver; at most `limit`. A prisoner hears none (nothing outside the prison is takeable). Read-only."""
+    giver; at most `limit`. `only_new`: only quests the character has no lead of at all. A prisoner hears none (nothing outside the prison is takeable). Read-only."""
     if speaker.get("current_location_id") is None or not await _is_player(session, character_id):
         return []
     if await _is_jailed(session, character_id):
@@ -668,6 +672,8 @@ async def rumour_candidates(session: AsyncSession, character_id: int, speaker: d
     rows = (await session.execute(
         text(SQL_RUMOUR_CANDIDATES.format(prefilter=PREFILTER_SQL, locations=placeholders)),
         {**params, "c": int(character_id), "speaker": int(speaker["id"])})).fetchall()
+    if only_new:
+        rows = [r for r in rows if not int(r[4])]
     ordered = sorted(rows, key=lambda r: (int(r[4]), radius.get(int(r[2]), DIST_REGION), int(r[0])))
     ordered = ordered[:RUMOUR_EVAL_MAX]
     if not ordered:
@@ -695,16 +701,42 @@ async def rumour_candidates(session: AsyncSession, character_id: int, speaker: d
     return out
 
 
-async def record_rumour(session: AsyncSession, character_id: int, rumour: Rumour, teller_npc_id: int) -> int:
+async def record_rumour(session: AsyncSession, character_id: int, rumour: Rumour, teller_npc_id: int,
+                        source_quest_id: Optional[int] = None) -> int:
     """The NPC retold `rumour` ([зацепка N] validated against the list given for this reply): a `heard` /
     `rumour` lead — giver, the giver's location, who told it. Never upgrades or downgrades an existing row (a
     `knows` lead stays `knows`; a repeated rumour changes nothing). The quest is re-checked against the lead
-    prefilter (it may have been closed while the model was thinking). No commit. Returns rows written."""
+    prefilter (it may have been closed while the model was thinking). `source_quest_id`: the finished quest whose giver told it on parting
+    (`record_follow_up`). No commit. Returns rows written."""
     if not await load_lead_quests(session, [rumour.quest_id]):
         return 0
     return await upsert_leads(session, character_id, [{
         "quest_id": int(rumour.quest_id), "npc_id": int(rumour.npc_id), "location_id": int(rumour.location_id),
-        "source": SOURCE_RUMOUR, "knowledge": KNOWLEDGE_HEARD, "source_npc_id": int(teller_npc_id)}])
+        "source": SOURCE_RUMOUR, "knowledge": KNOWLEDGE_HEARD, "source_npc_id": int(teller_npc_id),
+        "source_quest_id": int(source_quest_id) if source_quest_id is not None else None}])
+
+
+async def record_follow_up(session: AsyncSession, character_id: int, quest_id: int) -> int:
+    """The character completed `quest_id` and got nothing new from it: its giver mentions ONE job nearby — a
+    rumour lead (`heard`) with `source_quest_id` = the finished quest. Only a non-repeatable NPC quest whose giver
+    is alive and placed; only a quest the character has no lead of (`rumour_candidates`: takeable now, nearest
+    first). A lead already written for this completion -> nothing (a retry). No commit. Returns rows written."""
+    speaker = (await session.execute(text(
+        "SELECT n.id, n.npc_role, n.current_location_id FROM quests q JOIN characters n ON n.id = q.npc_id "
+        "WHERE q.id = :q AND q.source_type = 'npc' AND q.quest_type = :standard "
+        "AND n.is_npc = 1 AND n.npc_status = :alive AND n.current_location_id IS NOT NULL "
+        "AND EXISTS (SELECT 1 FROM character_quests cq WHERE cq.character_id = :c AND cq.quest_id = q.id "
+        "AND cq.status = 'completed') "
+        "AND NOT EXISTS (SELECT 1 FROM quest_leads l WHERE l.character_id = :c AND l.source_quest_id = q.id "
+        "AND l.source IN (:rumour, :after))"),
+        {"q": int(quest_id), "c": int(character_id), "standard": QUEST_TYPE_STANDARD, "alive": NPC_STATUS_ALIVE,
+         "rumour": SOURCE_RUMOUR, "after": SOURCE_AFTER_QUEST})).mappings().first()
+    if speaker is None:
+        return 0
+    found = await rumour_candidates(session, character_id, dict(speaker), limit=1, only_new=True)
+    if not found:
+        return 0
+    return await record_rumour(session, character_id, found[0], int(speaker["id"]), source_quest_id=int(quest_id))
 
 
 # ------------------------------------------------------------------------------------------------ world close
@@ -864,15 +896,52 @@ async def _characters(session: AsyncSession, ids: Iterable) -> Dict[int, dict]:
                         "location_id": r[6], "npc_role": r[7]} for r in rows}
 
 
-async def _taken_at(session: AsyncSession, character_id: int, quest_ids: List[int]) -> Dict[int, Optional[datetime]]:
-    """{quest_id: MAX(accepted_at)} of the quests the character has ANY row of (taken)."""
+class _HeldState(NamedTuple):
+    """What the character's own rows of a quest say about its lead."""
+    status: Optional[str] = None            # taken / done / failed; None = open (never held, or takeable again)
+    accepted_at: Optional[datetime] = None  # the latest take
+    completed_at: Optional[datetime] = None
+    failed_at: Optional[datetime] = None    # the latest failure
+    cooldown: bool = False                  # open, but the retake cooldown still runs
+
+
+_NEVER_HELD = _HeldState()
+
+
+async def _held_states(session: AsyncSession, character_id: int, quest_ids: List[int],
+                       now: datetime) -> Dict[int, _HeldState]:
+    """{quest_id: _HeldState} of the quests the character has any row of. Several rows (retakes): active wins,
+    then completed, then the failures — final (`quest_failure.retake_block`) -> `failed`, else open again. An
+    abandoned / expired row leaves the lead open."""
     if not quest_ids:
         return {}
     placeholders, params = crud._in_params("lt", quest_ids)
-    return {int(r[0]): crud._as_datetime(r[1]) for r in (await session.execute(
-        text(f"SELECT quest_id, MAX(accepted_at) FROM character_quests WHERE character_id = :c "
-             f"AND quest_id IN ({placeholders}) GROUP BY quest_id"),
-        {**params, "c": int(character_id)})).fetchall()}
+    rows = (await session.execute(
+        text(f"SELECT cq.quest_id, "
+             f"MAX(CASE WHEN cq.status = 'active' THEN 1 ELSE 0 END), "
+             f"MAX(CASE WHEN cq.status = 'completed' THEN 1 ELSE 0 END), "
+             f"MAX(CASE WHEN cq.status = 'completed' THEN cq.completed_at END), "
+             f"MAX(CASE WHEN cq.status = 'failed' THEN COALESCE(cq.failed_at, cq.accepted_at) END), "
+             f"MAX(cq.accepted_at), MAX(q.fail_is_final), MAX(q.retry_cooldown_minutes) "
+             f"FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
+             f"WHERE cq.character_id = :c AND cq.quest_id IN ({placeholders}) GROUP BY cq.quest_id"),
+        {**params, "c": int(character_id)})).fetchall()
+    failed_ids = [int(r[0]) for r in rows if not r[1] and not r[2] and r[4] is not None]
+    penalised = await quest_failure.last_failures(session, character_id, failed_ids) if failed_ids else {}
+    out: Dict[int, _HeldState] = {}
+    for quest_id, active, done, completed_at, failed_at, accepted_at, is_final, cooldown in rows:
+        block = None
+        if active:
+            status: Optional[str] = STATUS_TAKEN
+        elif done:
+            status = STATUS_DONE
+        else:
+            block = quest_failure.retake_block(is_final, cooldown, penalised.get(int(quest_id)), now)
+            status = STATUS_FAILED if block and block[0] == quest_failure.PLAYER_STATUS_FAILED_FINAL else None
+        out[int(quest_id)] = _HeldState(
+            status, crud._as_datetime(accepted_at), crud._as_datetime(completed_at), crud._as_datetime(failed_at),
+            bool(block and block[0] == quest_failure.PLAYER_STATUS_COOLDOWN))
+    return out
 
 
 def _npc_gone(state: Optional[dict]) -> bool:
@@ -914,9 +983,9 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
         return {"counts": {**{v: 0 for v in VIEWS}, "unread": 0}, **{v: [] for v in views}}
     seen_at = await _seen_at(session, character_id)
 
-    # --- cheap pass: taken / missed / faction-hidden / archive / hidden (no gate evaluation) ---
-    taken_at = await _taken_at(session, character_id, [l.quest_id for l in leads])
-    open_ids = [l.quest_id for l in leads if l.quest_id not in taken_at]
+    # --- cheap pass: taken / done / failed / missed / faction-hidden / archive / hidden (no gate evaluation) ---
+    held = await _held_states(session, character_id, [l.quest_id for l in leads], now)
+    open_ids = [l.quest_id for l in leads if (held.get(l.quest_id) or _NEVER_HELD).status is None]
     dead_target = await quest_world.dead_target_quest_ids(session, open_ids) if open_ids else set()
     givers = await _characters(session, [l.giver_id for l in leads if l.kind == schemas.QUEST_SOURCE_NPC])
     boards = await crud.board_rows(session, [l.board_id for l in leads
@@ -926,15 +995,16 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
 
     classified = []  # (lead, status or None = open, view)
     for l in leads:
-        if l.quest_id in taken_at:
-            status: Optional[str] = STATUS_TAKEN
-        else:
+        state = held.get(l.quest_id) or _NEVER_HELD
+        status: Optional[str] = state.status
+        if status is None:
             missed = (not l.quest_active or l.world_closed_at is not None or l.quest_id in dead_target
                       or (l.kind == schemas.QUEST_SOURCE_NPC and _npc_gone(givers.get(l.giver_id)
                                                                            if l.giver_id else None))
                       or (l.kind == schemas.QUEST_SOURCE_BOARD
                           and not (l.board_id and (boards.get(l.board_id) or {}).get("is_active"))))
-            status = STATUS_MISSED if missed else None
+            if missed:  # gone after the character failed it: it cannot be taken again, but they were not late
+                status = STATUS_FAILED if state.failed_at is not None else STATUS_MISSED
             if status is None and faction_gates.gate(l.faction_id, l.min_faction_rank_id).hidden:
                 continue  # a secret faction's quest the character no longer may see: not listed at all
         if l.hidden_at is not None:
@@ -942,13 +1012,18 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
         elif l.pinned:
             view = VIEW_ACTIVE
         elif status == STATUS_TAKEN:
-            view = VIEW_ARCHIVE if _older(taken_at.get(l.quest_id) or l.updated_at, now, ARCHIVE_CLOSED_DAYS) \
-                else VIEW_ACTIVE
+            view = VIEW_ACTIVE  # for as long as the quest is active
+        elif status in (STATUS_DONE, STATUS_FAILED):
+            ended_at = state.completed_at if status == STATUS_DONE else state.failed_at
+            view = VIEW_ARCHIVE if _older(ended_at or l.updated_at, now, ARCHIVE_CLOSED_DAYS) else VIEW_ACTIVE
         elif status == STATUS_MISSED:
             view = VIEW_ARCHIVE if _older(l.world_closed_at or l.updated_at, now, ARCHIVE_CLOSED_DAYS) \
                 else VIEW_ACTIVE
         else:
-            view = VIEW_ARCHIVE if _older(l.updated_at, now, ARCHIVE_OPEN_DAYS) else VIEW_ACTIVE
+            # a failed / abandoned attempt refreshes the lead: it must not drop into the archive at once
+            touched = max((t for t in (l.updated_at, state.accepted_at, state.failed_at) if t is not None),
+                          default=None)
+            view = VIEW_ARCHIVE if _older(touched, now, ARCHIVE_OPEN_DAYS) else VIEW_ACTIVE
         classified.append((l, status, view))
 
     counts = {v: sum(1 for _l, _s, view in classified if view == v) for v in VIEWS}
@@ -969,7 +1044,9 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
     details = await gate_details(session, character_id, open_quests) if open_quests else {}
     statuses = {qid: d.status for qid, d in details.items()}
     # an open quest the gates drop (faction-hidden after a rank / membership change) is not listed
-    hidden_by_gates = {int(q.id) for q in open_quests} - set(statuses)
+    # (a retake cooldown is dropped by the gates too, but the lead stays: «рано» until it ends)
+    cooling = {qid for qid, s in held.items() if s.cooldown} - set(statuses)
+    hidden_by_gates = {int(q.id) for q in open_quests} - set(statuses) - cooling
 
     me = (await session.execute(text("SELECT sex FROM characters WHERE id = :c"), {"c": int(character_id)})).first()
     my_sex = me[0] if me else None
@@ -1011,6 +1088,8 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
                 continue
             status = STATUS_READY if statuses.get(l.quest_id) == STATUS_READY else STATUS_EARLY
         lock = (details.get(l.quest_id) or GateDetail(status)).lock if status == STATUS_EARLY else None
+        if status == STATUS_EARLY and l.quest_id in cooling:
+            lock = lt.LOCK_OTHER
         npc_id = (l.npc_id or l.giver_id) if l.kind == schemas.QUEST_SOURCE_NPC else None
         npc = npcs.get(npc_id) if npc_id else None
         location_id = _filed_at(l)
@@ -1047,7 +1126,8 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
                                  npc_role=npc["npc_role"] if npc else None,
                                  character_id=character_id, quest_id=l.quest_id, lock_kind=lock,
                                  teller_name=teller["name"] if teller else None,
-                                 teller_location=teller_place["name"] if teller_place else None)
+                                 teller_location=teller_place["name"] if teller_place else None,
+                                 parting=l.source == SOURCE_RUMOUR and l.source_quest_id is not None)
         letter = letters.get(l.quest_id)
         # stage 3: a sealed letter tells only its seal — no text, no place, no «рано», no hint (owner 2026-12-20)
         sealed = bool(letter and letter[1] and l.source == SOURCE_LETTER)

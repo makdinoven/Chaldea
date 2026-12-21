@@ -62,7 +62,7 @@ class TestTemplates:
         assert "Ричард ан Аталлэ ищет людей, но мне, похоже, рано." in text
         assert "есть дело" not in text
 
-    @pytest.mark.parametrize("status", [lt.STATUS_TAKEN, lt.STATUS_MISSED])
+    @pytest.mark.parametrize("status", [lt.STATUS_TAKEN, lt.STATUS_DONE, lt.STATUS_FAILED, lt.STATUS_MISSED])
     def test_taken_and_missed_keep_the_memory_text(self, status):
         assert _text(status=status) == _text(status=lt.STATUS_READY)
 
@@ -158,6 +158,9 @@ _GENDERED = {
     "Получил": "Получила", "Узнал": "Узнала", "Отложил": "Отложила", "взялся": "взялась", "взял": "взяла",
     "договорился": "договорилась", "опоздал": "опоздала", "успел": "успела", "упустил": "упустила",
     "прозевал": "прозевала",
+    "справился": "справилась", "довёл": "довела", "выполнил": "выполнила", "разобрался": "разобралась",
+    "провалил": "провалила", "смог": "смогла",
+    "собрался": "собралась", "Попрощался": "Попрощалась",
     # source 7 / change notes
     "видел": "видела", "Спросил": "Спросила", "Услышал": "Услышала", "увидел": "увидела", "дорос": "доросла", "узнал": "узнала",
     # stage 3: letters / after-quest hints
@@ -193,7 +196,8 @@ class TestVariety:
                    for v in lt.ALL_POOLS[key]}
         assert _variants_of(key) == allowed  # 400 leads reach every variant, and nothing else
 
-    @pytest.mark.parametrize("status,key", [(lt.STATUS_TAKEN, "note_taken"), (lt.STATUS_MISSED, "note_missed")])
+    @pytest.mark.parametrize("status,key", [(lt.STATUS_TAKEN, "note_taken"), (lt.STATUS_DONE, "note_done"),
+                                            (lt.STATUS_FAILED, "note_failed"), (lt.STATUS_MISSED, "note_missed")])
     def test_status_notes_spread_over_the_pool(self, status, key):
         notes = {lt.status_note(status, "male", character_id=c, quest_id=7) for c in range(300)}
         assert notes == {v["male"] for v in lt.ALL_POOLS[key]}

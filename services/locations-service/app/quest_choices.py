@@ -318,7 +318,8 @@ async def check_for_post(session: AsyncSession, character_id: int, location_id: 
 
 @dataclass(frozen=True)
 class Talk:
-    """An open `talk_to` objective about an NPC — with the stage as it was BEFORE the conversation counted."""
+    """An open objective about a talk to an NPC (`talk_to`, or the `rp_post` of a quest chip) — with the stage as it was
+    BEFORE the conversation counted."""
     npc_id: int
     npc_name: str
     character_quest_id: int
@@ -360,6 +361,23 @@ async def talks_for_post(session: AsyncSession, character_id: int, location_id: 
         if talks and not await reputation_read.npc_gate_failure(session, character_id, npc_id):
             out += talks
     return out
+
+
+async def chips_for_post(session: AsyncSession, selected: List[dict], npc_ids: Iterable[int]) -> List[Talk]:
+    """The quest chips of a post that are written TO an addressed NPC (`rp_post` with the intent `npc_dialogue`; without
+    a target — to every addressed one), with the stage as it is now: call it before the post counts. ``selected`` =
+    `crud.select_post_quest_objectives` rows. Read only."""
+    chips = [o for o in selected if o.get("intent") == "npc_dialogue"]
+    npc_ids = [int(n) for n in npc_ids]
+    if not chips or not npc_ids:
+        return []
+    stages = {int(r[0]): (r[1], r[2]) for r in (await session.execute(text(
+        "SELECT cq.id, s.title, s.description FROM character_quests cq "
+        "LEFT JOIN quest_stages s ON s.id = cq.current_stage_id WHERE cq.id IN :ids").bindparams(
+            bindparam("ids", expanding=True)), {"ids": sorted({o["character_quest_id"] for o in chips})})).fetchall()}
+    return [Talk(npc_id, "", o["character_quest_id"], o["objective_id"], o["quest_id"], o["quest_title"] or "",
+                 o["description"] or "", *stages.get(o["character_quest_id"], (None, None)))
+            for npc_id in npc_ids for o in chips if o["intent_target_id"] in (None, npc_id)]
 
 
 async def talk_gate_id(session: AsyncSession, character_id: int, npc_id: int, location_id: int) -> Optional[int]:

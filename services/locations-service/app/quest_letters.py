@@ -388,20 +388,42 @@ async def record_after_quest(session: AsyncSession, character_id: int, quest_id:
         "source_quest_id": int(quest_id)} for q in eligible])
 
 
-async def after_completion(session: AsyncSession, character_id: int, quest_id: int) -> List[dict]:
+async def after_completion(session: AsyncSession, character_id: int, quest_id: int,
+                           unlocked: bool = False) -> List[dict]:
     """After a turn-in (inside `quest_notify.notify_unlocks`): the after-quest hints (committed, the batched
-    notebook notification), then the due letters (a `complete_quest` trigger). Errors are logged and swallowed."""
+    notebook notification), then the due letters (a `complete_quest` trigger). When this completion gave nothing
+    new — no hint, no letter, no announced quest (`unlocked`) — the giver mentions one job nearby
+    (`quest_leads.record_follow_up`). Errors are logged and swallowed."""
+    nothing_new = not unlocked
     try:
         if await record_after_quest(session, character_id, quest_id):
+            nothing_new = False
             await session.commit()
             quest_lead_notify.schedule([int(character_id)])
     except Exception as exc:
         logger.warning("Подсказки после задания %s (персонаж %s) не записаны: %s", quest_id, character_id, exc)
+        nothing_new = False  # unknown what it would have given
         try:
             await session.rollback()
         except Exception:
             pass
-    return await _send_safely(session, character_id)
+    messages = await _send_safely(session, character_id)
+    if nothing_new and not messages:
+        await _follow_up_safely(session, character_id, quest_id)
+    return messages
+
+
+async def _follow_up_safely(session: AsyncSession, character_id: int, quest_id: int) -> None:
+    try:
+        if await quest_leads.record_follow_up(session, character_id, quest_id):
+            await session.commit()
+            quest_lead_notify.schedule([int(character_id)])
+    except Exception as exc:
+        logger.warning("Слух на прощание после задания %s (персонаж %s) не записан: %s", quest_id, character_id, exc)
+        try:
+            await session.rollback()
+        except Exception:
+            pass
 
 
 async def on_arrivals(session: AsyncSession, arrivals) -> List[dict]:
