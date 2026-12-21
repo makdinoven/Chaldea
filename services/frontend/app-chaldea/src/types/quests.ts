@@ -1324,6 +1324,36 @@ export interface NpcFateRule {
   pin_memory?: string | null;
 }
 
+/** FEAT-260 (admin only): `quest` — the NPC does not know the quest; `stages` — he does not know some stages */
+export type NpcSecretMode = 'quest' | 'stages';
+
+export interface NpcSecretWrite {
+  npc_id: number;
+  mode: NpcSecretMode;
+  /** mode `quest`: he learns the quest once the character reaches one of these; [] = never */
+  learns_at_stage_ids?: number[];
+  /** mode `stages` */
+  hidden_stage_ids?: number[];
+}
+
+export interface NpcSecretRead {
+  npc_id: number;
+  /** null = the NPC was deleted */
+  npc_name: string | null;
+  mode: NpcSecretMode;
+  learns_at_stage_ids: number[];
+  hidden_stage_ids: number[];
+}
+
+/** An NPC taking part in the saved quest */
+export interface NpcSecretCandidate {
+  npc_id: number;
+  npc_name: string | null;
+  is_giver: boolean;
+}
+
+export const NPC_SECRETS_MAX = 10;
+
 export const NPC_FATES_MAX = 5;
 export const NPC_FATE_BIO_MAX = 500;
 export const NPC_PINNED_FACT_MAX = 300;

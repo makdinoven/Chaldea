@@ -11,6 +11,8 @@ import { isOwnAccount, SAME_ACCOUNT_HINT } from '../../../utils/sameAccount';
 import { parseServerDate } from '../../../utils/serverDate';
 import { LocationData, NeighborLocation, NpcInLocation, Post } from './types';
 import type {
+  HandOverResult,
+  PostDeliveryOption,
   PostQuestOption,
   PostQuestOptionsResponse,
   PostSkillOptionsResponse,
@@ -24,6 +26,7 @@ import LocationArtView from './LocationArtView';
 import PlayersSection from './PlayersSection';
 import PostCard from './PostCard';
 import PostCreateForm from './PostCreateForm';
+import { handOverToasts } from './PostActionsPicker/deliveryChips';
 import PostEditModal from './PostEditModal';
 import PostVersionHistoryModal from './PostVersionHistoryModal';
 import NeighborsSection from './NeighborsSection';
@@ -89,6 +92,8 @@ interface CreatePostResponse extends LawArrivalResponse {
   quest_update?: QuestUpdateNotice | null;
   choice_gift?: ChoiceGift | null;
   talk_progress?: TalkProgress[];
+  /** FEAT-259: items handed over with the post; the post is published whatever they say. */
+  hand_overs?: HandOverResult[];
 }
 
 /** FEAT-257: the purpose key that opens an NPC's dialogue window (`NpcProfileModal` `initialAction`). */
@@ -843,29 +848,51 @@ const LocationPage = () => {
   // FEAT-237: rp_post quest objectives the post being written here can claim.
   const [questOptions, setQuestOptions] = useState<PostQuestOption[]>([]);
   const [questOptionsError, setQuestOptionsError] = useState<string | null>(null);
+  // FEAT-259: items the character may hand to NPCs here together with the post.
+  const [deliveryOptions, setDeliveryOptions] = useState<PostDeliveryOption[]>([]);
+  /** Several triggers re-read the options — only the newest answer counts. */
+  const questOptionsSeqRef = useRef(0);
   const refetchQuestOptions = useCallback(() => {
-    if (!character?.id || !locationId) {
-      setQuestOptions([]);
-      setQuestOptionsError(null);
-      return;
-    }
+    if (!character?.id || !locationId) return;
+    const seq = ++questOptionsSeqRef.current;
     axios
       .get<PostQuestOptionsResponse>(`${BASE_URL}/locations/${locationId}/post-quest-options`, {
         params: { character_id: character.id },
       })
       .then((r) => {
+        if (seq !== questOptionsSeqRef.current) return;
         setQuestOptions(r.data?.options ?? []);
+        setDeliveryOptions(r.data?.deliveries ?? []);
         setQuestOptionsError(null);
       })
       .catch((err) => {
-        setQuestOptions([]);
+        if (seq !== questOptionsSeqRef.current) return;
+        // The chips read before stay: a failed re-read must not drop what is already selected.
         const message = apiErrorMessage(err, 'Не удалось загрузить задания');
         setQuestOptionsError(message);
         toast.error(`Не удалось загрузить задания для поста: ${message}`);
       });
   }, [character?.id, locationId]);
   useEffect(() => {
+    // another location / character — nothing read before applies
+    questOptionsSeqRef.current += 1;
+    setQuestOptions([]);
+    setDeliveryOptions([]);
+    setQuestOptionsError(null);
     refetchQuestOptions();
+  }, [refetchQuestOptions]);
+  // FEAT-259: a hand-over in the dialogue window (or any quest push) changes the chips
+  useEffect(() => {
+    let timer: number | undefined;
+    const onQuestUpdated = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(refetchQuestOptions, NPC_MARKERS_DEBOUNCE_MS);
+    };
+    window.addEventListener(QUEST_UPDATED_EVENT, onQuestUpdated);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener(QUEST_UPDATED_EVENT, onQuestUpdated);
+    };
   }, [refetchQuestOptions]);
 
   // FEAT-238: the character's skills for the «Навыки» section of the composer.
@@ -1061,7 +1088,13 @@ const LocationPage = () => {
         else toast.success(gift.message, { duration: 6000 });
         dispatch(getMe());
       }
-      if (notice || talks.length > 0) {
+      // FEAT-259: a toast per outcome; the dialogue window is not opened for a hand-over.
+      const handOvers = Array.isArray(data?.hand_overs) ? data.hand_overs : [];
+      const handed = handOverToasts(handOvers);
+      if (handed.received) toast.success(handed.received, { duration: 6000 });
+      if (handed.already) toast(handed.already, { icon: 'ℹ️', duration: 7000 });
+      if (handed.failed) toast.error(handed.failed, { duration: 8000 });
+      if (notice || talks.length > 0 || handOvers.some((h) => h.status !== 'failed')) {
         const detail: QuestUpdateEventDetail = {
           character_id: character?.id ?? undefined,
           ...(notice
@@ -1096,6 +1129,7 @@ const LocationPage = () => {
       npcPurposes: NpcPurposeIn[] = [],
       openLetterQuestId: number | null = null,
       questChoice: PendingQuestChoice | null = null,
+      deliverProgressIds: number[] = [],
     ) => {
       const choiceBody: QuestChoiceIn | null = questChoice && {
         npc_id: questChoice.npcId,
@@ -1118,6 +1152,8 @@ const LocationPage = () => {
             ...(openLetterQuestId !== null ? { open_letter_quest_id: openLetterQuestId } : {}),
             // FEAT-257: «Решение: <имя>»
             ...(choiceBody ? { quest_choice: choiceBody } : {}),
+            // FEAT-259: «Передать: <предмет>»
+            ...(deliverProgressIds.length > 0 ? { deliver_progress_ids: deliverProgressIds } : {}),
           },
         );
         // FEAT-198: the guards met the character on arrival — the refreshed
@@ -1153,14 +1189,15 @@ const LocationPage = () => {
         toast.error(apiErrorMessage(err, 'Не удалось отправить пост'));
         // A quest may have changed stage / expired while the post was written —
         // refresh the chips so the next attempt offers only what is still valid.
-        if (questObjectiveIds.length > 0) refetchQuestOptions();
+        if (questObjectiveIds.length > 0 || deliverProgressIds.length > 0) refetchQuestOptions();
         // FEAT-238: mana / cooldown / targets may have changed — refresh the skill chips.
         if (skillUses.length > 0) refetchSkillOptions();
         if (openLetterQuestId !== null) refetchLetters();
         // FEAT-257: is the decision still offered? The feed is re-read too — the answer may have been
         // lost after the post was saved. The chip itself stays; it only turns red.
-        if (questChoice) {
-          void recheckPendingChoice();
+        if (questChoice) void recheckPendingChoice();
+        // FEAT-259: the same for a hand-over — the item may already have left the bag.
+        if (questChoice || deliverProgressIds.length > 0) {
           void fetchLocationData();
           refetchGates();
           bumpTalkState();
@@ -1791,6 +1828,8 @@ const LocationPage = () => {
                   questOptions={questOptions}
                   questOptionsError={questOptionsError}
                   onRetryQuestOptions={refetchQuestOptions}
+                  deliveries={deliveryOptions}
+                  onActionsPanelOpen={refetchQuestOptions}
                   skillOptions={skillOptions?.skills ?? []}
                   skillTargets={skillOptions?.targets ?? []}
                   currentMana={skillOptions?.current_mana ?? null}

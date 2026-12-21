@@ -210,20 +210,26 @@ REAL_EMIT = main._emit_quest_events  # some suites replace it in `main` with a n
 
 
 async def publish(db, *, route="move", choice=None, gates=(), chars=1100, char=CHAR, uid=USER, loc=LOC_A, frm=None,
-                  net=None, letter=None, skills=(), content=None, purposes=(), spies_out=None, chips=()):
+                  net=None, letter=None, skills=(), content=None, purposes=(), spies_out=None, chips=(), deliver=None,
+                  extra=()):
     """A post through a real publishing route. `frm` = where the character stands for move_and_post (default: at
     `loc`). `chips` = quest objective ids of the post; their quest events run here, as the background task does BEFORE
-    the AI one. -> (response dict, [handle_post kwargs], net)."""
+    the AI one. `deliver` = progress ids of «Передать» chips (FEAT-259); `extra` = more context managers around the
+    route. -> (response dict, [handle_post kwargs], net)."""
     net = net or Net()
     net.location = loc if frm is None else frm
     bg = BackgroundTasks()
     body = {"character_id": char, "content": content or "ж" * chars, "gates": list(gates), "quest_choice": choice,
             "open_letter_quest_id": letter, "npc_purposes": list(purposes),
             "skill_uses": [{"skill_id": s} for s in skills], "quest_objective_ids": list(chips)}
+    if deliver is not None:
+        body["deliver_progress_ids"] = list(deliver)
     with ExitStack() as stack:
         spies = patches(stack, db, net)
         if spies_out is not None:
             spies_out.append(spies)
+        for manager in extra:
+            stack.enter_context(manager)
         if route == "create":
             result = await main.create_new_post(schemas.PostCreate(location_id=loc, **body), bg, session=db,
                                                 current_user=user(uid), authorization=None)

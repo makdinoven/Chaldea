@@ -38,6 +38,7 @@ import quest_world
 import quest_leads  # FEAT-249
 import quest_letters  # FEAT-249 stage 3
 import quest_choices  # FEAT-257
+import quest_handover  # FEAT-259
 import movement_feed  # FEAT-250
 import movement_notify  # FEAT-250
 import quest_pools  # FEAT-230
@@ -1497,15 +1498,65 @@ async def _refresh_quests_for_post(session: AsyncSession, character_id: int, que
 
 
 async def _check_quest_choice(session: AsyncSession, character_id: int, location_id: int, quest_choice,
-                              gate_list: list) -> None:
+                              gate_list: list) -> Optional[int]:
     """FEAT-257: the decision of a new post, before anything is spent (`quest_choices.check_for_post`; the prisoner
-    rule of FEAT-248 first)."""
+    rule of FEAT-248 first). Returns the id of the quest it decides, None without a decision."""
     if quest_choice is None:
-        return
+        return None
     await check_not_locked_for_quest(
         session, character_id, lambda: crud.get_npc_location(session, int(quest_choice.npc_id)))
-    await quest_choices.check_for_post(session, character_id, location_id, quest_choice,
-                                       _npc_dialogue_targets(gate_list))
+    found = await quest_choices.check_for_post(session, character_id, location_id, quest_choice,
+                                               _npc_dialogue_targets(gate_list))
+    return found.quest_id
+
+
+async def _check_hand_overs(session: AsyncSession, character_id: int, location_id: int, progress_ids,
+                            gate_list: list, decided_quest_id: Optional[int]) -> list:
+    """FEAT-259: the «Передать» chips of a new post, before anything is spent. Returns the rows to hand over."""
+    rows, shortages = await quest_handover.check_for_post(
+        session, character_id, location_id, progress_ids or [], _npc_dialogue_targets(gate_list), decided_quest_id)
+    if shortages:
+        raise HTTPException(status_code=400, detail=await _shortage_message(session, shortages))
+    return rows
+
+
+async def _hand_over_for_post(character_id: int, rows: list, post_id: int) -> List[quest_handover.HandOver]:
+    """FEAT-259: the hand-overs of a saved post, one by one in the order of the chips, each in an own session. Never
+    raises: the post is final, a failed hand-over is a result. After an unconfirmed take (inventory-service is
+    down) the rest is not tried — the request must not wait for every timeout."""
+    results: List[quest_handover.HandOver] = []
+    unreachable = False
+    for row in rows:
+        status, message = quest_handover.FAILED, quest_handover.MSG_FAILED
+        if not unreachable:
+            try:
+                async with async_session() as own_session:
+                    done = await _hand_over_to_npc(own_session, character_id, row["npc_id"], row["progress_id"],
+                                                   take_timeout=quest_handover.TAKE_TIMEOUT_S)
+                status, message = quest_handover.RECEIVED, done["message"]
+            except DeliveryAlreadyDone as exc:
+                status, message = quest_handover.ALREADY, str(exc.detail)
+            except HTTPException as exc:
+                unreachable = exc.status_code == 502
+                message = quest_handover.MSG_UNCONFIRMED if unreachable else str(exc.detail)
+            except Exception as exc:
+                logger.error("hand-over %s of post %s failed: %s", row["progress_id"], post_id, type(exc).__name__)
+        results.append(quest_handover.result(row, status, message))
+    return results
+
+
+async def _settle_hand_overs(session: AsyncSession, character_id: int, rows: list, post) -> tuple:
+    """FEAT-259: (results, response fields) of the post's hand-overs. Ends the read snapshot of the request session, so
+    that what follows sees the stages they moved."""
+    if not rows:
+        return [], {}
+    results = await _hand_over_for_post(character_id, rows, int(post.id))
+    try:
+        await session.commit()
+    except Exception as exc:
+        logger.warning("the session was not refreshed after hand-overs: %s", type(exc).__name__)
+        await _recover_session(session, post)
+    return results, {"hand_overs": [h.as_dict() for h in results]}
 
 
 async def _talks_for_post(session: AsyncSession, character_id: int, location_id: int, gate_list: list) -> list:
@@ -1643,7 +1694,7 @@ def _check_npc_purposes(npc_purposes, gate_list: list) -> None:
 def _schedule_npc_ai(background_tasks: BackgroundTasks, *, post_id: int, character_id: int, user_id,
                      location_id: int, gate_list: list, npc_purposes, authorization: Optional[str],
                      quest_choice=None, talked: Optional[list] = None,
-                     came_for: Optional[list] = None) -> None:
+                     came_for: Optional[list] = None, handed: Optional[list] = None) -> None:
     """FEAT-246 §3.5: the AI-reply task, added LAST (after XP / quest tasks) and only for a post that addresses
     NPCs with `npc_dialogue` or (FEAT-257) makes a decision — then the chosen NPC reacts first. Everything else
     (AI-enabled filter, switch, fuse, the ready line) is decided inside the task."""
@@ -1651,6 +1702,8 @@ def _schedule_npc_ai(background_tasks: BackgroundTasks, *, post_id: int, charact
     extra: dict = {"talked": list(talked)} if talked else {}
     if came_for:
         extra["came_for"] = list(came_for)
+    if handed:
+        extra["handed"] = list(handed)  # FEAT-259: `quest_handover.HandOver` results
     if quest_choice is not None:
         chosen = int(quest_choice.npc_id)
         targets = [chosen] + [t for t in targets if t != chosen]
@@ -1837,7 +1890,11 @@ async def create_new_post(
     # FEAT-249 stage 3: «Вскрыть письмо» — the character's own sealed letter (checked before anything is spent)
     letter_quest_id = await quest_letters.check_sealed(
         session, post_data.character_id, getattr(post_data, "open_letter_quest_id", None))
-    await _check_quest_choice(session, post_data.character_id, post_data.location_id, quest_choice, gate_list)
+    decided_quest_id = await _check_quest_choice(
+        session, post_data.character_id, post_data.location_id, quest_choice, gate_list)
+    hand_over_rows = await _check_hand_overs(  # FEAT-259
+        session, post_data.character_id, post_data.location_id,
+        getattr(post_data, "deliver_progress_ids", None), gate_list, decided_quest_id)
     _validate_intent_post(char_count, gate_list, _quest_min_chars(quest_selected), len(skill_uses),
                           quest_selected, letter_open=letter_quest_id is not None,
                           choice=quest_choice is not None)
@@ -1880,7 +1937,9 @@ async def create_new_post(
         session, post_id, post_data.character_id, quest_selected, post_obj=result)
     # FEAT-257: counted before the response — the AI task and the page's first refetch see the new stage
     talked = await _count_talks(post_data.character_id, post_data.location_id, talks)
-    choice_fields = {**await _talk_fields(session, talked, result),
+    # FEAT-259: the items go before the response and before the AI answer; the gate of this post is open by now
+    handed, hand_over_fields = await _settle_hand_overs(session, post_data.character_id, hand_over_rows, result)
+    choice_fields = {**hand_over_fields, **await _talk_fields(session, talked, result),
                      **await _settle_quest_choice(session, choice_applier, post_data.character_id, result)}
 
     # Calculate XP and schedule background award + log
@@ -1926,7 +1985,7 @@ async def create_new_post(
     _schedule_npc_ai(background_tasks, post_id=post_id, character_id=post_data.character_id,
                      user_id=current_user.id, location_id=post_data.location_id, gate_list=gate_list,
                      npc_purposes=npc_purposes, authorization=authorization, quest_choice=quest_choice,
-                     talked=talked,
+                     talked=talked, handed=handed,
                      came_for=[c for c in came_for if c.objective_id in (quest_recorded or [])])
 
     # FEAT-249 source 1: inline (the frontend refetches the markers right after this response), capped, own session
@@ -2389,7 +2448,11 @@ async def move_and_post(
     mp_letter_quest_id = await quest_letters.check_sealed(
         session, movement.character_id, getattr(movement, "open_letter_quest_id", None))
     # FEAT-257: a decision needs the character next to the NPC already — it cannot be posted with a move (409)
-    await _check_quest_choice(session, movement.character_id, destination_location_id, mp_choice, mp_gates)
+    mp_decided_quest_id = await _check_quest_choice(
+        session, movement.character_id, destination_location_id, mp_choice, mp_gates)
+    mp_hand_over_rows = await _check_hand_overs(  # FEAT-259
+        session, movement.character_id, destination_location_id,
+        getattr(movement, "deliver_progress_ids", None), mp_gates, mp_decided_quest_id)
     _validate_intent_post(plain_char_count, mp_gates, _quest_min_chars(mp_quests), len(mp_skill_uses),
                           mp_quests, letter_open=mp_letter_quest_id is not None, choice=mp_choice is not None)
     # FEAT-211 3.12: a caravan target must stand in the destination location.
@@ -2484,7 +2547,10 @@ async def move_and_post(
                 raise HTTPException(status_code=500, detail="Не удалось списать выносливость за переход")
     # FEAT-257: the conversations of this post, then what its decision brings
     mp_talked = await _count_talks(movement.character_id, destination_location_id, mp_talks)
-    mp_choice_fields = {**await _talk_fields(session, mp_talked, new_post), **await _settle_quest_choice(
+    # FEAT-259: after the move and its price — a failed one has taken nothing from the bag
+    mp_handed, mp_hand_over_fields = await _settle_hand_overs(
+        session, movement.character_id, mp_hand_over_rows, new_post)
+    mp_choice_fields = {**mp_hand_over_fields, **await _talk_fields(session, mp_talked, new_post), **await _settle_quest_choice(
         session, mp_choice_applier, movement.character_id, new_post)}
 
     # 7.5. Fire-and-forget: track location visit for battle pass
@@ -2596,7 +2662,7 @@ async def move_and_post(
     _schedule_npc_ai(background_tasks, post_id=new_post_id, character_id=movement.character_id,
                      user_id=current_user.id, location_id=destination_location_id, gate_list=mp_gates,
                      npc_purposes=mp_npc_purposes, authorization=authorization, quest_choice=mp_choice,
-                     talked=mp_talked,
+                     talked=mp_talked, handed=mp_handed,
                      came_for=[c for c in mp_came_for if c.objective_id in (mp_quests_recorded or [])])
 
     # FEAT-249 source 1: the location page writes every post through this route — same inline, capped hook
@@ -4456,11 +4522,83 @@ async def run_dialogue_action(
     return {"action_type": action, "success": True, **result}
 
 
-MSG_DELIVERY_DONE = "Предмет уже передан"
+MSG_DELIVERY_DONE = crud.MSG_DELIVERY_DONE
 MSG_DELIVERY_BUSY = "Другой участник отряда уже передаёт этот предмет, попробуйте чуть позже"
 MSG_DELIVERY_REFUNDED = "Другой участник отряда уже передал этот предмет — ваши предметы возвращены"
 MSG_DELIVERY_REFUND_PENDING = ("Другой участник отряда уже передал этот предмет — ваши предметы будут возвращены, "
                                "повторите выдачу в журнале заданий")
+
+
+class DeliveryAlreadyDone(HTTPException):
+    """The objective is closed already: by another tab, an earlier request or another party member."""
+
+    def __init__(self, detail: str):
+        super().__init__(status_code=409, detail=detail)
+
+
+async def _hand_over_to_npc(session: AsyncSession, character_id: int, npc_id: int, progress_id: int, *,
+                            take_timeout: Optional[float] = None) -> dict:
+    """The hand-over of a `deliver` objective after the ownership check: the button of the dialogue window and
+    (FEAT-259) the chip of a post. Checks and errors — see `deliver_to_npc`."""
+    # FEAT-248: a prisoner may hand quest items to an NPC inside their prison
+    await check_not_locked_for_quest(session, character_id, lambda: crud.get_npc_location(session, npc_id))
+    await _require_npc_gate(session, character_id, npc_id, MSG_NPC_DIALOGUE_GATE)
+    try:
+        await check_not_in_battle(session, character_id, "Действие недоступно во время боя")
+    except HTTPException as exc:
+        raise HTTPException(status_code=409, detail=exc.detail)
+    await _refresh_quests(session, character_id)  # FEAT-221: an overdue / failed quest takes no delivery
+    delivery = await crud.get_delivery(session, character_id, npc_id, progress_id)
+    if delivery is None:
+        raise HTTPException(status_code=404, detail="Задание на доставку этому НПС не найдено")
+    if delivery["is_completed"]:
+        raise DeliveryAlreadyDone(MSG_DELIVERY_DONE)
+    # FEAT-221 (QA #7): a party objective is handed in by one participant at a time — claim it before the take
+    claim_key = None
+    if delivery.get("party_run_id") is not None:
+        claim_key = await crud.claim_party_delivery(session, delivery["party_run_id"], delivery["objective_id"])
+        if claim_key is None:
+            raise HTTPException(status_code=409, detail=MSG_DELIVERY_BUSY)
+    try:
+        if claim_key is not None:  # fresh re-check under the claim: another participant may have finished it
+            delivery = await crud.get_delivery(session, character_id, npc_id, progress_id)
+            if delivery is None:
+                raise HTTPException(status_code=404, detail="Задание на доставку этому НПС не найдено")
+            if delivery["is_completed"]:
+                raise DeliveryAlreadyDone(MSG_DELIVERY_DONE)
+        await session.rollback()
+        take_key = crud.deliver_take_key(character_id, progress_id, delivery["accepted_at"])
+        # FEAT-259: committed before the take — if the answer is lost, the row is offered as ready to repeat
+        await crud.mark_collect_take_started(session, take_key)
+        try:
+            replayed = await _take_items_from_bag(
+                session, character_id, take_key,
+                [{"item_id": delivery["item_id"], "quantity": delivery["target_count"]}], timeout=take_timeout)
+        except HTTPException as exc:
+            if exc.status_code == 400:  # a shortage: inventory-service has no receipt, nothing was taken
+                await crud.clear_take_started(session, take_key)
+            raise
+        stage_transitions: list = []  # FEAT-220: the stage advance runs inside the delivery commit
+        if not await crud.complete_delivery(session, progress_id, delivery["target_count"], stage_transitions):
+            if claim_key is not None and not replayed:
+                # a mirror completed the run's objective while our items were being taken (a write path that
+                # takes no claim): the items must not be lost — give them back (retryable from the journal)
+                raise DeliveryAlreadyDone(await _refund_delivery(session, character_id, delivery))
+            raise DeliveryAlreadyDone(MSG_DELIVERY_DONE)
+    finally:
+        if claim_key is not None:
+            try:
+                await crud.release_party_delivery(session, claim_key)
+            except Exception as exc:  # the hand-in is already decided: a failed cleanup must not turn it into an error
+                logger.warning("hand-in claim of quest %s not released: %s", delivery and delivery["quest_id"],
+                               type(exc).__name__)
+    # FEAT-219 §3.5: the hand-over completed the objective — notify after its commit (errors swallowed)
+    await quest_notify.notify_transitions([{
+        "character_id": character_id, "quest_id": delivery["quest_id"], "objective_id": delivery["objective_id"]},
+        *stage_transitions])
+    return {"objective_id": delivery["objective_id"], "quest_id": delivery["quest_id"],
+            "current_count": delivery["target_count"], "target_count": delivery["target_count"],
+            "is_completed": True, "message": "Предмет передан"}
 
 
 @router.post("/npcs/{npc_id}/deliver", response_model=schemas.DeliverResponse)
@@ -4480,55 +4618,8 @@ async def deliver_to_npc(
     FEAT-221 party row: the run's hand-in claim of the objective is taken before the take (another participant
     handing it in -> 409, nothing taken) and the objective is re-read under it; if a mirror still completed it
     while the items were being taken, the items go back as a reward grant (409 with the refund text)."""
-    character_id = body.character_id
-    await verify_character_ownership(session, character_id, current_user.id)
-    # FEAT-248: a prisoner may hand quest items to an NPC inside their prison
-    await check_not_locked_for_quest(session, character_id, lambda: crud.get_npc_location(session, npc_id))
-    await _require_npc_gate(session, character_id, npc_id, MSG_NPC_DIALOGUE_GATE)
-    try:
-        await check_not_in_battle(session, character_id, "Действие недоступно во время боя")
-    except HTTPException as exc:
-        raise HTTPException(status_code=409, detail=exc.detail)
-    await _refresh_quests(session, character_id)  # FEAT-221: an overdue / failed quest takes no delivery
-    delivery = await crud.get_delivery(session, character_id, npc_id, body.progress_id)
-    if delivery is None:
-        raise HTTPException(status_code=404, detail="Задание на доставку этому НПС не найдено")
-    if delivery["is_completed"]:
-        raise HTTPException(status_code=409, detail=MSG_DELIVERY_DONE)
-    # FEAT-221 (QA #7): a party objective is handed in by one participant at a time — claim it before the take
-    claim_key = None
-    if delivery.get("party_run_id") is not None:
-        claim_key = await crud.claim_party_delivery(session, delivery["party_run_id"], delivery["objective_id"])
-        if claim_key is None:
-            raise HTTPException(status_code=409, detail=MSG_DELIVERY_BUSY)
-    try:
-        if claim_key is not None:  # fresh re-check under the claim: another participant may have finished it
-            delivery = await crud.get_delivery(session, character_id, npc_id, body.progress_id)
-            if delivery is None:
-                raise HTTPException(status_code=404, detail="Задание на доставку этому НПС не найдено")
-            if delivery["is_completed"]:
-                raise HTTPException(status_code=409, detail=MSG_DELIVERY_DONE)
-        await session.rollback()
-        replayed = await _take_items_from_bag(
-            session, character_id, crud.deliver_take_key(character_id, body.progress_id, delivery["accepted_at"]),
-            [{"item_id": delivery["item_id"], "quantity": delivery["target_count"]}])
-        stage_transitions: list = []  # FEAT-220: the stage advance runs inside the delivery commit
-        if not await crud.complete_delivery(session, body.progress_id, delivery["target_count"], stage_transitions):
-            if claim_key is not None and not replayed:
-                # a mirror completed the run's objective while our items were being taken (a write path that
-                # takes no claim): the items must not be lost — give them back (retryable from the journal)
-                raise HTTPException(status_code=409, detail=await _refund_delivery(session, character_id, delivery))
-            raise HTTPException(status_code=409, detail=MSG_DELIVERY_DONE)
-    finally:
-        if claim_key is not None:
-            await crud.release_party_delivery(session, claim_key)
-    # FEAT-219 §3.5: the hand-over completed the objective — notify after its commit (errors swallowed)
-    await quest_notify.notify_transitions([{
-        "character_id": character_id, "quest_id": delivery["quest_id"], "objective_id": delivery["objective_id"]},
-        *stage_transitions])
-    return {"objective_id": delivery["objective_id"], "quest_id": delivery["quest_id"],
-            "current_count": delivery["target_count"], "target_count": delivery["target_count"],
-            "is_completed": True, "message": "Предмет передан"}
+    await verify_character_ownership(session, body.character_id, current_user.id)
+    return await _hand_over_to_npc(session, body.character_id, npc_id, body.progress_id)
 
 
 # --------------------------------------------------------------------
@@ -6424,13 +6515,13 @@ async def _shortage_message(session: AsyncSession, shortages: list) -> str:
 
 
 async def _take_items_from_bag(session: AsyncSession, character_id: int, operation_key: str,
-                               items: list) -> bool:
+                               items: list, *, timeout: Optional[float] = None) -> bool:
     """FEAT-218: all-or-nothing take through inventory-service (exactly once per `operation_key` — a
     replay after a crash takes nothing again). Shortage -> 400 with the item names; any other failure
     -> 502 (nothing changed on our side, the player may simply retry). Returns True when inventory-service
     answered with a replay (the items were taken by an earlier call with this key)."""
     try:
-        async with httpx.AsyncClient(timeout=QUEST_TAKE_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=timeout or QUEST_TAKE_TIMEOUT) as client:
             resp = await client.post(
                 f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/characters/{character_id}/items/take",
                 json={"operation_key": operation_key, "items": items},
@@ -7831,11 +7922,13 @@ async def post_quest_options(
     location can count for (active quest, current stage, not overdue, this location or none). Owner / admin
     only, like the gate status (it describes one character's quests).
     FEAT-243: with `post_id` (the edit modal) — the chips that post may still add: without the ones it holds and
-    without quests taken after it (404 for a post of another character / location)."""
+    without quests taken after it (404 for a post of another character / location).
+    FEAT-259: `deliveries` — the «Передать» chips for the NPCs standing here ([] while editing)."""
     await visibility.require_private_access(session, character_id, current_user)
     if post_id is not None:
         return {"options": await crud.post_quest_options_for_edit(session, character_id, location_id, post_id)}
-    return {"options": await crud.post_quest_options(session, character_id, location_id)}
+    return {"options": await crud.post_quest_options(session, character_id, location_id),
+            "deliveries": await quest_handover.options_here(session, character_id, location_id)}
 
 
 @router.get("/{location_id}/post-skill-options", response_model=schemas.PostSkillOptionsResponse)

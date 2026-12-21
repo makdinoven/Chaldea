@@ -75,7 +75,7 @@ _DDL = (
     "character_id INTEGER, dropped_out_at TEXT)",
 )
 
-_MODELS = (models.Quest, models.QuestSourcePool, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress,
+_MODELS = (models.Quest, models.QuestSourcePool, models.QuestObjective, models.CharacterQuest, models.CharacterQuestProgress, models.QuestEventReceipt,
            models.DialogueTree, models.DialogueNode, models.DialogueOption, models.DialogueNodeClaim,
            # FEAT-219: read by the player quest crud (requirements, reward options)
            models.QuestPrerequisite, models.QuestRewardOption,
@@ -654,7 +654,8 @@ class TestDeliveries:
         offers = await crud.get_npc_deliveries(db, CHAR, NPC)
         assert offers == [{"progress_id": 50, "objective_id": 11, "quest_id": 1, "quest_title": "Посылка",
                            "description": "Отнести шкуры", "item_id": PELT, "item_name": "Шкура волка",
-                           "item_image": "pelt.png", "held": 2, "required": 3}]
+                           "item_image": "pelt.png", "held": 2, "required": 3,
+                           "resume": False, "npc_id": NPC, "stage_id": None}]
         assert await crud.get_npc_deliveries(db, CHAR, OTHER_NPC) == []
 
     async def test_explicit_recipient(self, db):

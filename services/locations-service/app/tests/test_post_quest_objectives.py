@@ -64,7 +64,7 @@ PATROL, SCOUT, FAR, ANYWHERE, NEEDS_MOB, DONE_OBJ, STAGED, OVERDUE_OBJ, FOREIGN 
 _DDL = (
     "CREATE TABLE characters (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', user_id INTEGER, "
     "level INTEGER NOT NULL DEFAULT 1, current_location_id INTEGER, is_npc INTEGER NOT NULL DEFAULT 0, "
-    "npc_status TEXT NOT NULL DEFAULT 'alive')",
+    "npc_status TEXT NOT NULL DEFAULT 'alive', unconscious_until TIMESTAMP)",
     "CREATE TABLE active_mobs (character_id INTEGER PRIMARY KEY, status TEXT)",
 )
 _MODELS = (models.Location, models.LocationNeighbor, models.Post, models.ActionGate, models.PostQuestObjective,

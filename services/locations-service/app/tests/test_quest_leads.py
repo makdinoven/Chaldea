@@ -458,14 +458,21 @@ class TestJournal:
         await _ended(db, 1, "completed")
         assert await _status(db, 1) == "done"
 
-    async def test_world_quest_closed_by_somebody_else_is_failed(self, db):
+    async def test_world_quest_closed_by_somebody_else_is_missed(self, db):
+        """FEAT-260: the character held it and was late — «опоздал(а)», not «провалил(а)»."""
         await _sex(db, "female")
         await _q(db, 1, is_world=True, world_closed_at=crud._utcnow())
         await _put_lead(db, 1)
         await _ended(db, 1, "failed", reason="world_closed")
         entry = _by_quest(await quest_leads.journal(db, CHAR, "active"))[1]
-        assert entry["status"] == "failed"
-        assert entry["status_note"] in {v["female"] for v in lt.ALL_POOLS["note_failed"]}
+        assert entry["status"] == "missed"
+        assert entry["status_note"] in {v["female"] for v in lt.ALL_POOLS["note_missed"]}
+
+    async def test_own_failure_of_a_world_quest_closed_later_stays_failed(self, db):
+        await _q(db, 1, is_world=True, world_closed_at=crud._utcnow())
+        await _put_lead(db, 1)
+        await _ended(db, 1, "failed", reason="timeout")
+        assert await _status(db, 1) == "failed"
 
     async def test_final_failure_is_failed(self, db):
         await _q(db, 1, fail_is_final=True)

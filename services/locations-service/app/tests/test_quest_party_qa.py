@@ -402,7 +402,7 @@ class TestDriftAtEveryHook:
                               c=cqs[OTHER_CHAR])
         takes = []
 
-        async def take(session, character_id, key, items):
+        async def take(session, character_id, key, items, **_kw):
             takes.append(character_id)
             if character_id == OTHER_CHAR:  # the leader's hand-over lands between his check and his completion
                 async with Session() as other:

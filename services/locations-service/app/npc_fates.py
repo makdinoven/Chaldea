@@ -145,18 +145,23 @@ async def pin_fact(session: AsyncSession, *, character_id: int, npc_id: int, fac
     return bool(result.rowcount)
 
 
-async def pinned_facts_for(session: AsyncSession, character_id: int, npc_id: int) -> List[str]:
+async def pinned_facts_for(session: AsyncSession, character_id: int, npc_id: int, secrets=None) -> List[str]:
     """The pinned lines of one (character, NPC) pair, oldest first (<= NPC_PINNED_FACTS_PER_PAIR_MAX). FEAT-257:
     the newest NPC_PINNED_FACTS_ADMIN_RESERVED admin lines always, the rest of the places go to the newest of all
-    the other lines — so a fresh decision reaches the AI however old the acquaintance is."""
+    the other lines — so a fresh decision reaches the AI however old the acquaintance is. FEAT-260 `secrets` (`quest_secrets.NpcSecrets`):
+    a decision of a quest he does not know, or one that led to a stage hidden from him, is left out; the lines an admin
+    wrote for him (by hand or in «судьба жителя») stay."""
     pair = {"c": int(character_id), "n": int(npc_id)}
     admin = await _optional_rows(session, (
         "SELECT id, fact FROM npc_ai_pinned_facts WHERE character_id = :c AND npc_id = :n AND source = :src "
         "ORDER BY id DESC LIMIT :lim"),
         {**pair, "src": PIN_SOURCE_ADMIN, "lim": schemas.NPC_PINNED_FACTS_ADMIN_RESERVED})
     newest = await _optional_rows(session, (
-        "SELECT id, fact FROM npc_ai_pinned_facts WHERE character_id = :c AND npc_id = :n "
-        "ORDER BY id DESC LIMIT :lim"), {**pair, "lim": schemas.NPC_PINNED_FACTS_PER_PAIR_MAX})
+        "SELECT id, fact, source, quest_id, stage_id FROM npc_ai_pinned_facts WHERE character_id = :c "
+        "AND npc_id = :n ORDER BY id DESC"), pair)
+    if secrets is not None:
+        newest = [r for r in newest or [] if r[2] != PIN_SOURCE_CHOICE
+                  or (secrets.knows(r[3]) and not secrets.stage_hidden(r[3], r[4]))]
     picked = {int(r[0]): r[1] for r in admin or []}
     for row in newest or []:
         if len(picked) >= schemas.NPC_PINNED_FACTS_PER_PAIR_MAX:

@@ -69,7 +69,7 @@ DDL = (
     "infamy INTEGER NOT NULL DEFAULT 0, updated_at TIMESTAMP)",
     "CREATE TABLE renown_tiers (scale TEXT NOT NULL, code TEXT NOT NULL, sort_order INTEGER NOT NULL, "
     "name TEXT NOT NULL, min_value INTEGER NOT NULL, PRIMARY KEY (scale, code))",
-    "CREATE TABLE quests (id INTEGER PRIMARY KEY, npc_id INTEGER, title TEXT, description TEXT)",
+    "CREATE TABLE quests (id INTEGER PRIMARY KEY, npc_id INTEGER, title TEXT, description TEXT, npc_secrets TEXT)",
     "CREATE TABLE quest_stages (id INTEGER PRIMARY KEY, quest_id INTEGER, title TEXT, description TEXT)",
     "CREATE TABLE character_quests (id INTEGER PRIMARY KEY, character_id INTEGER, quest_id INTEGER, "
     "status TEXT, current_stage_id INTEGER, completed_at TIMESTAMP)",

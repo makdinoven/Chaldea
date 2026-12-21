@@ -769,6 +769,37 @@ class TestFollowUp:
             character_id=CHAR, quest_id=1, teller_name="Гретхен", teller_location="Застава", parting=True)
         assert "Гретхен" in entry["text"] and TITLE not in entry["text"] and entry["unread"] is True
 
+    async def test_far_from_the_giver_nobody_is_named(self, db):
+        """FEAT-260: turned in from the journal elsewhere — no farewell, a neutral record; still written once."""
+        await _finish(db)
+        await _q(db, 1, npc=NPC)
+        await _q(db, 2, npc=NPC_B)
+        await db.execute(text("UPDATE characters SET current_location_id = :l WHERE id = :c"), {"l": LOC_B, "c": CHAR})
+        await db.commit()
+        await _after(db)
+        await _after(db)
+        [lead] = await _follow_ups(db)
+        assert lead[3] == "rumour" and lead[5] is None and lead[6] == FINISHED
+        entry = (await quest_leads.journal(db, CHAR, "active"))["regions"][0]["locations"][0]["entries"][0]
+        assert entry["text"] in {v[g].format(npc="Наставник", loc="Застава")
+                                 for v in lt.ALL_POOLS["rumour_untold"] for g in ("male", "female", "neutral")}
+        assert "Гретхен" not in entry["text"]
+
+    @pytest.mark.parametrize("lock", [None, "level", "reputation"])
+    async def test_untold_early_names_no_teller(self, db, lock):
+        for qid in range(1, 40):
+            line = lt.lead_text(source="rumour", status="early", kind="npc", npc_name="Марта", location_name="Брод",
+                                character_id=CHAR, quest_id=qid, lock_kind=lock, untold=True)
+            assert "Марта" in line and lt.FALLBACK_NPC not in line and lt.FALLBACK_LOCATION not in line
+
+    async def test_a_quest_kept_secret_from_the_teller_is_never_told(self, db):
+        """FEAT-260: the victim retells it neither as a rumour nor on parting."""
+        await _finish(db)
+        await _q(db, 1, npc=NPC, npc_secrets=[{"npc_id": SPEAKER, "mode": "quest", "learns_at_stage_ids": []}])
+        await _q(db, 2, npc=NPC_B)
+        await _after(db)
+        assert [r[0] for r in await _follow_ups(db)] == [2]
+
     @pytest.mark.parametrize("known", ["heard", "knows"])
     async def test_a_known_lead_does_not_count(self, db, known):
         await _finish(db)

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, X } from 'react-feather';
 import type {
+  PostDeliveryOption,
   PostQuestOption,
   PostSkillOption,
   PostSkillTarget,
@@ -29,6 +30,7 @@ import {
   questIntentHint,
   questIntentUnmet,
 } from './questChips';
+import { deliveryBagText, deliveryBlocker, deliveryName, deliveryUnmet } from './deliveryChips';
 import { skillChipLabel, skillCostText, skillEffectHint, targetsForSkill } from './skillChips';
 import type { NpcCapabilitiesResponse } from '../../../../types/npcAi';
 import {
@@ -77,6 +79,12 @@ export interface PostActionsPickerProps {
   questBlocker?: (opt: PostQuestOption) => string | null;
   /** FEAT-243, edit mode: heading hint of the «Задания» section (default: the composer's). */
   questSectionNote?: string;
+  /** FEAT-259, create mode only: items the character may hand to NPCs here («Передать жителю»). */
+  deliveries?: PostDeliveryOption[];
+  selectedDeliveryIds?: number[];
+  onToggleDelivery?: (opt: PostDeliveryOption) => void;
+  /** The panel was opened — the parent may re-read what it offers. */
+  onPanelOpen?: () => void;
   /** Edit mode: gates the post already owns / has requested — read-only chips. */
   lockedGates?: LockedGate[];
   /** Edit mode: quest objectives chosen at publication — read-only chips (decision В1). */
@@ -161,6 +169,10 @@ const PostActionsPicker = ({
   onRetryQuestOptions,
   questBlocker,
   questSectionNote,
+  deliveries = [],
+  selectedDeliveryIds = [],
+  onToggleDelivery,
+  onPanelOpen,
   lockedGates = [],
   lockedQuestMarks = [],
   skillOptions,
@@ -209,7 +221,8 @@ const PostActionsPicker = ({
   const hasSkillSection = skillMode && skills.length > 0;
   const letterMode = onSelectLetter !== undefined;
   const hasLetterSection = letterMode && sealedLetters.length > 0;
-  const canPick = types.length > 0 || hasQuestSection || hasSkillSection || hasLetterSection;
+  const hasDeliverySection = onToggleDelivery !== undefined && deliveries.length > 0;
+  const canPick = types.length > 0 || hasQuestSection || hasDeliverySection || hasSkillSection || hasLetterSection;
 
   // A lone gate type needs no extra click to reach its targets.
   useEffect(() => {
@@ -234,7 +247,11 @@ const PostActionsPicker = ({
 
   const targetName = (at: string, id: number) => {
     if (TARGETLESS_GATES.has(at)) return TARGETLESS_CHIP_LABEL[at] ?? gateLabel(at);
-    return gateOptions[at]?.find((o) => o.id === id)?.name ?? `#${id}`;
+    return (
+      gateOptions[at]?.find((o) => o.id === id)?.name ??
+      (at === NPC_DIALOGUE_GATE ? deliveries.find((d) => d.npc_id === id)?.npc_name : undefined) ??
+      `#${id}`
+    );
   };
 
   /** FEAT-246: «Торговля» etc. for a selected NPC target; null for «Просто поговорить» / unknown. */
@@ -313,6 +330,15 @@ const PostActionsPicker = ({
     (selectedGates[at] ?? []).map((id) => ({ at, id })),
   );
   const selectedQuests = quests.filter((o) => selectedQuestIds.includes(o.objective_id));
+  const selectedDeliveries = deliveries.filter((d) => selectedDeliveryIds.includes(d.progress_id));
+  /** FEAT-259: why a hand-over cannot go with this post; a selected one must also address its NPC. */
+  const deliveryProblem = (d: PostDeliveryOption, on: boolean): string | null =>
+    deliveryBlocker(d, selectedDeliveries, questChoice?.questId ?? null) ??
+    (on ? deliveryUnmet(d, selectedGates) : null);
+  const deliveryProblems = selectedDeliveries.flatMap((d) => {
+    const problem = deliveryProblem(d, true);
+    return problem ? [{ id: d.progress_id, text: `Передать: ${deliveryName(d)}. ${problem}` }] : [];
+  });
   const selectedSkillChips = selectedSkills
     .map((u) => ({ use: u, opt: skills.find((o) => o.skill_id === u.skill_id) }))
     .filter((x): x is { use: PostSkillUse; opt: PostSkillOption } => x.opt !== undefined);
@@ -322,6 +348,7 @@ const PostActionsPicker = ({
     selectedLetter === null &&
     selectedGateChips.length === 0 &&
     selectedQuests.length === 0 &&
+    selectedDeliveries.length === 0 &&
     selectedSkillChips.length === 0 &&
     lockedGates.length === 0 &&
     lockedQuestMarks.length === 0 &&
@@ -416,6 +443,19 @@ const PostActionsPicker = ({
             {onToggleQuest && removeBtn(o.quest_title, () => onToggleQuest(o))}
           </span>
         ))}
+        {selectedDeliveries.map((d) => (
+          <span
+            key={`d-${d.progress_id}`}
+            className={`${CHIP_BASE} pr-0.5 ${
+              deliveryProblem(d, true)
+                ? 'border-site-red/60 bg-site-red/10 text-site-red'
+                : 'chip-outline chip-outline-active'
+            }`}
+          >
+            <span className="min-w-0 break-words">🎁 Передать: {deliveryName(d)}</span>
+            {onToggleDelivery && removeBtn(`передача — ${deliveryName(d)}`, () => onToggleDelivery(d))}
+          </span>
+        ))}
         {selectedSkillChips.map(({ use, opt }) => {
           const label = skillChipLabel(opt, use.target_character_id, skillTargets);
           return (
@@ -448,7 +488,10 @@ const PostActionsPicker = ({
         {canPick && (
           <button
             type="button"
-            onClick={() => setOpen((v) => !v)}
+            onClick={() => {
+              if (!open) onPanelOpen?.();
+              setOpen(!open);
+            }}
             aria-expanded={open}
             disabled={disabled}
             className="chip-outline rounded-full px-3.5 min-h-[32px] text-xs font-medium ml-auto disabled:opacity-40 disabled:cursor-not-allowed"
@@ -487,6 +530,12 @@ const PostActionsPicker = ({
           )}
         </div>
       )}
+
+      {deliveryProblems.map((p) => (
+        <span key={p.id} role="alert" className="text-xs text-site-red break-words">
+          {p.text}
+        </span>
+      ))}
 
       {questOptionsError && (
         <div className="flex flex-wrap items-center gap-2 text-xs text-site-red break-words">
@@ -571,6 +620,58 @@ const PostActionsPicker = ({
                         </span>
                       )}
                     </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* FEAT-259: «Передать жителю» — the item leaves the bag right after the post is saved. */}
+          {hasDeliverySection && (
+            <div className="flex flex-col gap-2 min-w-0">
+              <span className="text-[11.5px] font-medium text-white/70 break-words">
+                Передать жителю{' '}
+                <span className="text-white/40 font-normal">
+                  — вместе с постом; «Диалог с НПС» ({gateCost(NPC_DIALOGUE_GATE)} симв.) отметится сам, сверх него ничего не нужно
+                </span>
+              </span>
+              <div className="flex flex-col gap-2 min-w-0">
+                {deliveries.map((d) => {
+                  const on = selectedDeliveryIds.includes(d.progress_id);
+                  const problem = deliveryProblem(d, on);
+                  return (
+                    <div key={d.progress_id} className="flex flex-col items-start gap-1 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onToggleDelivery?.(d)}
+                        disabled={disabled || (!on && problem !== null)}
+                        aria-pressed={on}
+                        aria-describedby={`post-delivery-${d.progress_id}`}
+                        className={`chip-outline rounded-card px-3 py-1.5 min-h-[44px] max-w-full text-left flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed ${
+                          on ? 'chip-outline-active' : ''
+                        }`}
+                      >
+                        {d.item_image ? (
+                          <img src={d.item_image} alt="" className="w-7 h-7 rounded-full object-cover shrink-0" />
+                        ) : (
+                          <span aria-hidden="true" className="w-7 h-7 shrink-0 inline-flex items-center justify-center">
+                            🎁
+                          </span>
+                        )}
+                        <span className="min-w-0 text-[11.5px] font-medium break-words">
+                          {on ? '✓ ' : ''}Передать: {deliveryName(d)}
+                        </span>
+                      </button>
+                      <span
+                        id={`post-delivery-${d.progress_id}`}
+                        className="flex flex-col gap-0.5 max-w-full pl-1 text-[11px] break-words"
+                      >
+                        <span className="text-white/50">
+                          Задание «{d.quest_title}» · {deliveryBagText(d)}
+                        </span>
+                        {problem && <span className="text-site-red">{problem}</span>}
+                      </span>
+                    </div>
                   );
                 })}
               </div>
@@ -693,7 +794,7 @@ const PostActionsPicker = ({
           {/* One collapsed accordion row per gate type; targets inside. */}
           {types.length > 0 && (
             <div className="flex flex-col gap-1.5 min-w-0">
-              {((questMode && quests.length > 0) || hasSkillSection || hasLetterSection) && (
+              {((questMode && quests.length > 0) || hasDeliverySection || hasSkillSection || hasLetterSection) && (
                 <span className="text-[11.5px] font-medium text-white/70">
                   Действия{' '}
                   <span className="text-white/40 font-normal">— по желанию, увеличивают минимум символов</span>

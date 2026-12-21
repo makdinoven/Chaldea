@@ -638,6 +638,8 @@ class PostCreate(BaseModel):
     open_letter_quest_id: Optional[conint(gt=0)] = None
     # FEAT-257: the decision this post makes (one per post; ignored by the edit path)
     quest_choice: Optional[QuestChoiceIn] = None
+    # FEAT-259: `deliver` objectives (progress ids) whose items this post hands to an addressed NPC
+    deliver_progress_ids: conlist(conint(gt=0), max_items=5) = []
 
 
 class QuestMark(BaseModel):
@@ -675,6 +677,21 @@ class PostQuestOption(BaseModel):
 
 class PostQuestOptionsResponse(BaseModel):
     options: List[PostQuestOption] = []
+    # FEAT-259: «Передать: <предмет>» chips; [] while editing a post
+    deliveries: List["PostDeliveryOption"] = []
+
+
+class HandOverResult(BaseModel):
+    """FEAT-259: one hand-over of a just-created post. `status`: received / already / failed."""
+    progress_id: int
+    npc_id: int
+    npc_name: str
+    quest_id: int
+    quest_title: str
+    item_name: str
+    quantity: int
+    status: str
+    message: str
 
 
 class PostResponse(BaseModel):
@@ -701,8 +718,10 @@ class PostResponse(BaseModel):
     quest_update: Optional["QuestUpdateNotice"] = None
     choice_gift: Optional[ChoiceGift] = None
     talk_progress: List[TalkProgress] = []
+    # FEAT-259: what became of the «Передать» chips (create response only)
+    hand_overs: List[HandOverResult] = []
 
-    @validator("quest_marks", "skill_marks", "letter_marks", "npc_purposes", "talk_progress", pre=True)
+    @validator("quest_marks", "skill_marks", "letter_marks", "npc_purposes", "talk_progress", "hand_overs", pre=True)
     def _quest_marks_list(cls, value):
         # an ORM `Post` has no such attribute — whatever orm_mode reads that is not a list means «none»
         return value if isinstance(value, list) else []
@@ -1169,6 +1188,8 @@ class MovementPostRequest(BaseModel):
     open_letter_quest_id: Optional[conint(gt=0)] = None
     # FEAT-257: same as PostCreate (never together with a real move)
     quest_choice: Optional[QuestChoiceIn] = None
+    # FEAT-259: `deliver` objectives (progress ids) whose items this post hands to an addressed NPC
+    deliver_progress_ids: conlist(conint(gt=0), max_items=5) = []
 
 class QuickMoveRequest(BaseModel):
     character_id: int
@@ -1872,6 +1893,8 @@ class DeliveryOffer(BaseModel):
     item_image: Optional[str] = None
     held: int = 0
     required: int
+    # FEAT-259: the take was sent earlier, but the hand-over was not finished — ready to repeat (nothing is taken twice)
+    resume: bool = False
 
 
 class DialogueNodeResponse(BaseModel):
@@ -1891,6 +1914,14 @@ class DialogueNodeResponse(BaseModel):
     after_choice: Optional[AfterChoiceInfo] = None
 
 
+class PostDeliveryOption(DeliveryOffer):
+    """FEAT-259: a «Передать: <предмет>» chip of the composer."""
+    npc_id: int
+    npc_name: str
+    disabled_reason: Optional[str] = None
+
+
+PostQuestOptionsResponse.update_forward_refs()
 PostResponse.update_forward_refs()
 
 
@@ -2651,6 +2682,57 @@ class NpcFateRule(BaseModel):
         return values
 
 
+NPC_SECRETS_MAX = 10
+NPC_SECRET_STAGES_MAX = 20
+
+
+class NpcSecretWrite(BaseModel):
+    """FEAT-260: `quest` — the NPC does not know the quest until the character has reached one of
+    `learns_at_stage_ids` (empty = never); `stages` — he knows it, except `hidden_stage_ids`."""
+    npc_id: conint(gt=0)
+    mode: str
+    learns_at_stage_ids: conlist(conint(gt=0), max_items=NPC_SECRET_STAGES_MAX) = []
+    hidden_stage_ids: conlist(conint(gt=0), max_items=NPC_SECRET_STAGES_MAX) = []
+
+    @root_validator(skip_on_failure=True)
+    def _mode_fields(cls, values):
+        mode = values["mode"]
+        if mode not in ("quest", "stages"):
+            raise ValueError("Укажите, что скрыто от жителя: всё задание или отдельные этапы")
+        if mode == "quest" and values["hidden_stage_ids"]:
+            raise ValueError("Скрытые этапы указываются только для жителя, который о задании знает")
+        if mode == "stages" and values["learns_at_stage_ids"]:
+            raise ValueError("Этап, на котором житель узнаёт о задании, указывается, только если скрыто всё задание")
+        if mode == "stages" and not values["hidden_stage_ids"]:
+            raise ValueError("Выберите этапы, которые нужно скрыть от жителя")
+        return values
+
+
+def validate_npc_secrets(value):
+    if value is None:
+        return value
+    if len(value) > NPC_SECRETS_MAX:
+        raise ValueError(f"Жителей со скрытыми сведениями — не больше {NPC_SECRETS_MAX}")
+    if len({e.npc_id for e in value}) != len(value):
+        raise ValueError("Житель указан дважды")
+    return value
+
+
+class NpcSecretRead(BaseModel):
+    npc_id: int
+    npc_name: Optional[str] = None
+    mode: str
+    learns_at_stage_ids: List[int] = []
+    hidden_stage_ids: List[int] = []
+
+
+class NpcSecretCandidate(BaseModel):
+    """An NPC that takes part in the quest; the giver may only have stages hidden from him."""
+    npc_id: int
+    npc_name: Optional[str] = None
+    is_giver: bool = False
+
+
 def validate_npc_fates(value):
     """FEAT-252: None stays None (PUT: unchanged); [] clears; <= 5 rules, one rule per NPC."""
     if value is None:
@@ -2957,10 +3039,13 @@ class QuestCreate(BaseModel):
     lead_letter: Optional[constr(max_length=LEAD_LETTER_MAX)] = None
     lead_letter_trigger: Optional[LeadLetterTrigger] = None
     after_lead_quest_ids: Optional[conlist(conint(ge=1), max_items=AFTER_LEADS_MAX)] = None
+    # FEAT-260: what NPCs must not know (null on PUT = unchanged, [] clears; references checked in `quest_secrets`)
+    npc_secrets: Optional[List[NpcSecretWrite]] = None
 
     _lead_text = validator("lead_hint", "lead_letter", allow_reuse=True)(_strip_lead_text)
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
     _npc_fates = validator("npc_fates", allow_reuse=True)(validate_npc_fates)  # FEAT-252
+    _npc_secrets = validator("npc_secrets", allow_reuse=True)(validate_npc_secrets)  # FEAT-260
     _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
     _take_plain = validator("take_conditions", allow_reuse=True)(_fail_conditions_plain)
     _source_items = validator("source_item_ids", allow_reuse=True)(validate_source_item_ids)
@@ -3062,10 +3147,13 @@ class QuestUpdate(BaseModel):
     lead_letter: Optional[constr(max_length=LEAD_LETTER_MAX)] = None
     lead_letter_trigger: Optional[LeadLetterTrigger] = None
     after_lead_quest_ids: Optional[conlist(conint(ge=1), max_items=AFTER_LEADS_MAX)] = None
+    # FEAT-260: what NPCs must not know (null on PUT = unchanged, [] clears; references checked in `quest_secrets`)
+    npc_secrets: Optional[List[NpcSecretWrite]] = None
 
     _lead_text = validator("lead_hint", "lead_letter", allow_reuse=True)(_strip_lead_text)
     _source = validator("source_type", allow_reuse=True)(validate_quest_source)
     _npc_fates = validator("npc_fates", allow_reuse=True)(validate_npc_fates)  # FEAT-252
+    _npc_secrets = validator("npc_secrets", allow_reuse=True)(validate_npc_secrets)  # FEAT-260
     _take_count = validator("take_conditions", pre=True, allow_reuse=True)(_take_conditions_count)
     _take_plain = validator("take_conditions", allow_reuse=True)(_fail_conditions_plain)
     _source_items = validator("source_item_ids", allow_reuse=True)(validate_source_item_ids)
@@ -3187,6 +3275,13 @@ class QuestRead(BaseModel):
     lead_letter: Optional[str] = None
     lead_letter_trigger: Optional[dict] = None
     after_lead_quest_ids: List[int] = []
+    # FEAT-260 (this answer is for admins only)
+    npc_secrets: List[NpcSecretRead] = []
+    npc_secret_candidates: List[NpcSecretCandidate] = []
+
+    @validator("npc_secrets", pre=True, always=True)
+    def _default_secrets(cls, value):
+        return value or []  # NULL = no marks
 
     @validator("source_type", pre=True, always=True)
     def _default_source(cls, value):

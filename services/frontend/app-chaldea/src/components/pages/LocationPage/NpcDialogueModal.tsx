@@ -349,6 +349,24 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop, onCh
     }
   };
 
+  /** Only the offers are re-read: the conversation stays where it is. */
+  const reloadDeliveries = async () => {
+    if (!characterId) return;
+    try {
+      const res = await axios.get<DialogueNode>(`${BASE_URL}/locations/npcs/${npcId}/dialogue`, {
+        params: { character_id: characterId },
+      });
+      setDeliveries(Array.isArray(res.data.deliveries) ? res.data.deliveries : []);
+    } catch (err) {
+      toast.error(`Не удалось обновить список передач: ${apiErrorMessage(err, 'ошибка сервера')}`);
+    }
+  };
+
+  const notifyQuestUpdated = () =>
+    window.dispatchEvent(
+      new CustomEvent(QUEST_UPDATED_EVENT, { detail: { character_id: characterId ?? undefined } }),
+    );
+
   const handleDeliver = async (offer: DeliveryOffer) => {
     if (!characterId || deliveringId !== null) return;
     setDeliveringId(offer.progress_id);
@@ -361,12 +379,16 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop, onCh
       if (res.data?.is_completed !== false) {
         setDeliveries((prev) => prev.filter((d) => d.progress_id !== offer.progress_id));
       }
+      notifyQuestUpdated(); // FEAT-259: the «Передать» chip of the composer goes too
     } catch (err) {
-      // 409 «already delivered» — the offer is stale either way
-      if (axios.isAxiosError(err) && err.response?.status === 409) {
-        setDeliveries((prev) => prev.filter((d) => d.progress_id !== offer.progress_id));
-      }
       toast.error(apiErrorMessage(err, 'Не удалось передать предмет'));
+      // 400 — the bag has changed; 409 — already handed over, or a party member is busy with it:
+      // the server knows which offers are left
+      const status = axios.isAxiosError(err) ? err.response?.status : undefined;
+      if (status === 400 || status === 409) {
+        await reloadDeliveries();
+        notifyQuestUpdated();
+      }
     } finally {
       setDeliveringId(null);
     }

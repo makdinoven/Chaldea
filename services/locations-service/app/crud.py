@@ -5600,38 +5600,76 @@ async def character_balance(session: AsyncSession, character_id: int) -> Optiona
     return await _character_balance(session, character_id)
 
 
-_DELIVERY_SQL = """
+MSG_DELIVERY_DONE = "Предмет уже передан"
+
+# every `deliver` objective of the character's current stages; the recipient = `target_npc_id`, NULL = the quest giver
+_DELIVERY_RECIPIENT_SQL = "COALESCE(qo.target_npc_id, q.npc_id)"
+_DELIVERY_COMMON_SQL = """
     SELECT cqp.id, qo.id, q.id, q.title, qo.description, qo.target_id, qo.target_count, cqp.is_completed,
-           cq.accepted_at, cq.id, cq.party_run_id
+           cq.accepted_at, cq.id, cq.party_run_id, """ + _DELIVERY_RECIPIENT_SQL + """, qo.stage_id
     FROM character_quests cq
     JOIN quests q ON q.id = cq.quest_id
     JOIN quest_objectives qo ON qo.quest_id = cq.quest_id
     JOIN character_quest_progress cqp ON cqp.character_quest_id = cq.id AND cqp.objective_id = qo.id
     WHERE cq.character_id = :cid AND cq.status = 'active' AND qo.objective_type = 'deliver'
-      AND COALESCE(qo.target_npc_id, q.npc_id) = :npc
       AND """ + quest_stages.STAGE_SCOPE_SQL + """
       AND """ + quest_stages.NOT_OVERDUE_SQL + """
 """
+_DELIVERY_SQL = _DELIVERY_COMMON_SQL + f" AND {_DELIVERY_RECIPIENT_SQL} = :npc"
+_DELIVERY_OPEN_SQL = " AND cqp.is_completed = 0 ORDER BY q.id, qo.sort_order, qo.id"
+_DELIVERY_HERE_SQL = (_DELIVERY_COMMON_SQL + f" AND {_DELIVERY_RECIPIENT_SQL} IN (SELECT n.id FROM characters n "
+                      "WHERE n.is_npc = 1 AND n.current_location_id = :loc AND COALESCE(n.npc_status, 'alive') = 'alive' "
+                      "AND (n.unconscious_until IS NULL OR n.unconscious_until <= :now_npc))" + _DELIVERY_OPEN_SQL)
 
 
 async def get_npc_deliveries(session: AsyncSession, character_id: int, npc_id: int) -> List[dict]:
     """FEAT-218 R7: the character's open `deliver` objectives this NPC takes (the recipient is
     `target_npc_id`, NULL = the quest giver), with the item name / image and how many are in the bag."""
     rows = (await session.execute(
-        text(_DELIVERY_SQL + " AND cqp.is_completed = 0 ORDER BY q.id, qo.sort_order, qo.id"),
+        text(_DELIVERY_SQL + _DELIVERY_OPEN_SQL),
         {"cid": character_id, "npc": npc_id, quest_stages.DEADLINE_NOW_PARAM: _utcnow()},
     )).fetchall()
+    return await _delivery_offers(session, character_id, rows)
+
+
+async def get_deliveries_at(session: AsyncSession, character_id: int, location_id: int) -> List[dict]:
+    """FEAT-259: `get_npc_deliveries` of every NPC standing at this location, alive and conscious (+ `npc_name`)."""
+    now = _utcnow()
+    rows = (await session.execute(text(_DELIVERY_HERE_SQL), {
+        "cid": character_id, "loc": location_id, "now_npc": now, quest_stages.DEADLINE_NOW_PARAM: now})).fetchall()
+    offers = await _delivery_offers(session, character_id, rows)
+    if offers:
+        placeholders, params = _in_params("dn", sorted({o["npc_id"] for o in offers}))
+        names = {int(r[0]): r[1] for r in (await session.execute(
+            text(f"SELECT id, name FROM characters WHERE id IN ({placeholders})"), params)).fetchall()}
+        for o in offers:
+            o["npc_name"] = names.get(o["npc_id"]) or DIALOGUE_NPC_FALLBACK_NAME
+    return offers
+
+
+async def _delivery_offers(session: AsyncSession, character_id: int, rows) -> List[dict]:
+    """`DeliveryOffer` dicts (+ `npc_id`). FEAT-259 `resume`: the take of this row was sent, but the objective stayed
+    open (a crash, a lost answer) — the items may be gone from the bag already, so the row is offered as ready and the
+    next attempt replays the take with the same key."""
+    rows = [r for r in rows if r[5] is not None]
     if not rows:
         return []
-    item_ids = [int(r[5]) for r in rows if r[5] is not None]
+    keys = {int(r[0]): deliver_take_key(character_id, int(r[0]), r[8]) for r in rows}
+    placeholders, params = _in_params("tk", sorted(keys.values()))
+    started = {r[0] for r in (await session.execute(
+        text(f"SELECT source_key FROM quest_event_receipts WHERE source_key IN ({placeholders})"), params)).fetchall()}
+    item_ids = [int(r[5]) for r in rows]
     held = await held_item_counts(session, character_id, item_ids)
     infos = await get_item_infos(session, item_ids)
+    resumed = {pid for pid, key in keys.items() if key in started}
     return [{
         "progress_id": int(r[0]), "objective_id": int(r[1]), "quest_id": int(r[2]), "quest_title": r[3],
         "description": r[4], "item_id": int(r[5]),
         "item_name": infos.get(int(r[5]), (None, None))[0], "item_image": infos.get(int(r[5]), (None, None))[1],
-        "held": held.get(int(r[5]), 0), "required": int(r[6]),
-    } for r in rows if r[5] is not None]
+        "held": max(held.get(int(r[5]), 0), int(r[6]) if int(r[0]) in resumed else 0), "required": int(r[6]),
+        "resume": int(r[0]) in resumed, "npc_id": int(r[11]),
+        "stage_id": int(r[12]) if r[12] is not None else None,
+    } for r in rows]
 
 
 async def get_delivery(session: AsyncSession, character_id: int, npc_id: int, progress_id: int) -> Optional[dict]:
@@ -7340,7 +7378,7 @@ async def dialogue_quest_references(session: AsyncSession, active_only: bool = F
     """Every dialogue option that carries conditions or a branch effect:
     [{option_text, tree_id, tree_title, tree_active, npc_name, conditions: [..], effect: {..} | None}]."""
     sql = """
-        SELECT o.text, o.conditions, o.quest_effect, t.id, t.title, t.is_active, c.name
+        SELECT o.text, o.conditions, o.quest_effect, t.id, t.title, t.is_active, c.name, t.npc_id
         FROM dialogue_options o
         JOIN dialogue_nodes n ON n.id = o.node_id
         JOIN dialogue_trees t ON t.id = n.tree_id
@@ -7358,7 +7396,8 @@ async def dialogue_quest_references(session: AsyncSession, active_only: bool = F
         if not conditions and effect is None:
             continue
         refs.append({"option_text": r[0], "tree_id": int(r[3]), "tree_title": r[4], "tree_active": bool(r[5]),
-                     "npc_name": r[6] or DIALOGUE_NPC_FALLBACK_NAME, "conditions": conditions, "effect": effect})
+                     "npc_name": r[6] or DIALOGUE_NPC_FALLBACK_NAME, "npc_id": r[7],
+                     "conditions": conditions, "effect": effect})
     return refs
 
 
@@ -8294,6 +8333,7 @@ async def quest_admin_view(session: AsyncSession, quest: Quest) -> dict:
     offers_count, assigned_count = (await assignment_counts(session, [quest.id])).get(int(quest.id), (0, 0))
     stages_view = await quest_stages_view(session, quest.id)
     import quest_letters  # FEAT-249 stage 3 (local: quest_letters imports crud)
+    import quest_secrets  # FEAT-260 (local: imports crud)
     data.update(
         lead_letter_trigger=quest_letters.parse_trigger(getattr(quest, "lead_letter_trigger", None)),
         after_lead_quest_ids=(await quest_letters.after_lead_ids(session, [quest.id])).get(int(quest.id), []),
@@ -8321,6 +8361,7 @@ async def quest_admin_view(session: AsyncSession, quest: Quest) -> dict:
         if quest.is_world else None,
         take_conditions=_fail_list(quest.take_conditions),
         issue_items=await quest_courier.admin_issue_view(session, getattr(quest, "issue_items", None)),  # FEAT-229
+        **await quest_secrets.admin_view(session, quest),  # FEAT-260
     )
     return data
 
@@ -8506,6 +8547,9 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         await sync_quest_reward_options(session, quest.id, reward_options)
     if source_item_ids:  # FEAT-223 D2
         await replace_source_items(session, quest.id, source_item_ids)
+    if data.get("npc_secrets"):  # FEAT-260: needs the saved objectives
+        import quest_secrets  # local: imports crud
+        await quest_secrets.apply(session, quest, data["npc_secrets"])
 
     await session.commit()
     await session.refresh(quest)
@@ -9014,6 +9058,9 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
         await sync_quest_reward_options(session, quest_id, reward_options)
     if source_item_ids is not None:  # FEAT-223 D2: replace (or drop when leaving «предмет»)
         await replace_source_items(session, quest_id, source_item_ids)
+    if data.get("npc_secrets") is not None or quest.npc_secrets:  # FEAT-260: null = unchanged, [] clears
+        import quest_secrets  # local: imports crud
+        await quest_secrets.apply(session, quest, data.get("npc_secrets"))
 
     await session.commit()
     # Re-fetch with objectives (populate_existing: the identity map holds the pre-save collection)
@@ -10868,8 +10915,15 @@ async def collect_take_started(session: AsyncSession, take_key: str) -> bool:
     )).first() is not None
 
 
+async def clear_take_started(session: AsyncSession, take_key: str) -> None:
+    """FEAT-259: drop the "take sent" marker — inventory-service answered that nothing was taken. Commits."""
+    await session.execute(text("DELETE FROM quest_event_receipts WHERE source_key = :k"), {"k": take_key})
+    await session.commit()
+
+
 async def mark_collect_take_started(session: AsyncSession, take_key: str) -> None:
-    """Commit the "take sent" marker BEFORE the HTTP take. If the turn-in then fails after inventory took the
+    """Commit the "take sent" marker BEFORE the HTTP take (a collect turn-in, FEAT-259: a `deliver` hand-over). If the
+    turn-in then fails after inventory took the
     items, the next turn-in skips the local bag pre-check (the bag is already empty) and lets the take replay
     with the same key — no double take, and the quest is not locked forever."""
     insert = "INSERT IGNORE" if session.bind.dialect.name == "mysql" else "INSERT OR IGNORE"

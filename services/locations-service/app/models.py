@@ -718,6 +718,9 @@ class Quest(Base):
     # FEAT-252: «судьба жителя» rules fired on ANY completion of the quest ([{npc_id, die, move_location_id, hide,
     # set_role, bio_append, deactivate_content, mode}], <= 5; see `npc_fates.py`); NULL = none
     npc_fates = Column(JSON(none_as_null=True), nullable=True)
+    # FEAT-260: what NPCs must not know ([{npc_id, mode, learns_at_stage_ids | hidden_stage_ids}], see
+    # `quest_secrets.py`); NULL = nothing is hidden. Admins only — never in a player's answer
+    npc_secrets = Column(JSON(none_as_null=True), nullable=True)
     # FEAT-249 stage 3: «намёк» (rumours / the notebook; never the title), «письмо-зазывалка» + when it goes out
     # ({kind: enter_region|reach_level|complete_quest, region_id|level|quest_id}; see `quest_letters.py`)
     lead_hint = Column(Text, nullable=True)

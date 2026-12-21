@@ -453,6 +453,35 @@ _RUMOUR_PARTING: Tuple[Variant, ...] = (
     _v("«Раз уж взялись помогать…» — {who} кивает в сторону: {loc}, {npc}. Там тоже есть забота."),
     _v("Одной заботой меньше. {who} тут же называет другую: {npc} ({loc}) ищет надёжного человека."),
 )
+# FEAT-260: a follow-up after a quest turned in far from its giver — nobody told it face to face, no teller is named
+_RUMOUR_UNTOLD: Tuple[Variant, ...] = (
+    _v("Дошёл слух: {npc} ({loc}) ищет, кому поручить дело."),
+    _v("Говорят, {npc} ({loc}) ищет помощника."),
+    _v("{loc}. По слухам, {npc} ждёт того, кто возьмётся за дело."),
+    _v("Ходят разговоры, что {npc} ({loc}) нуждается в надёжных руках."),
+    _v("Одной заботой меньше. А {npc} ({loc}), говорят, ищет людей."),
+    _v("Узнал, куда заглянуть дальше: {loc}, {npc}. Говорят, работа найдётся.",
+       "Узнала, куда заглянуть дальше: {loc}, {npc}. Говорят, работа найдётся.",
+       "Куда заглянуть дальше: {loc}, {npc}. Говорят, работа найдётся."),
+    _v("Запомнил слух: {npc} ({loc}) кого-то ищет для работы.",
+       "Запомнила слух: {npc} ({loc}) кого-то ищет для работы.",
+       "Слух на заметку: {npc} ({loc}) кого-то ищет для работы."),
+    _v("Поговаривают, что {npc} ({loc}) ждёт помощи. Надо бы зайти."),
+)
+_RUMOUR_UNTOLD_EARLY: Tuple[Variant, ...] = (
+    _v("Дошёл слух: {npc} ({loc}) ищет людей покрепче. Мне пока рано."),
+    _v("Говорят, {npc} ({loc}) ищет помощника, но мне бы сперва набраться опыта."),
+    _v("{loc}. По слухам, {npc} ищет людей бывалых. Мне туда рано."),
+    _v("Ходят разговоры, что {npc} ({loc}) ищет людей. Вернусь к этому, когда окрепну."),
+    _v("{npc} ({loc}), говорят, ищет помощника. Мне такое пока не по силам."),
+    _v("Запомнил слух: {npc} ({loc}). Подрасту — наведаюсь.",
+       "Запомнила слух: {npc} ({loc}). Подрасту — наведаюсь.",
+       "Слух на заметку: {npc} ({loc}). Подрасту — наведаюсь."),
+    _v("Поговаривают, что {npc} ({loc}) ждёт помощи. Мне пока не по плечу."),
+    _v("Узнал, что {npc} ({loc}) ищет людей. Отложил до поры.",
+       "Узнала, что {npc} ({loc}) ищет людей. Отложила до поры.",
+       "Говорят, {npc} ({loc}) ищет людей. Это на потом."),
+)
 _RUMOUR_EARLY: Tuple[Variant, ...] = (
     _v("{where}, {who}: по словам этого жителя, {npc} ({loc}) ищет людей покрепче. Мне пока рано."),
     _v("Краем уха услышал ({where}, {who}): {npc} ({loc}) ищет помощи, но мне бы сперва набраться опыта.",
@@ -662,6 +691,12 @@ EARLY_HEADS: Dict[str, Tuple[Variant, ...]] = {
            "Запомнила слух ({where}, {who}): {npc} ({loc}), дело есть, но мне его пока не дадут.",
            "Слух на заметку ({where}, {who}): {npc} ({loc}), дело есть, но мне его пока не дадут."),
     ),
+    "rumour_untold": (
+        _v("Дошёл слух: {npc} ({loc}) ищет помощи — только меня пока не возьмут."),
+        _v("Говорят, {npc} ({loc}) ищет людей. Но мне туда пока рано."),
+        _v("Ходят разговоры, что {npc} ({loc}) ищет помощника. Не для меня — пока."),
+        _v("Поговаривают, что {npc} ({loc}) ждёт помощи, но мне это дело пока не дадут."),
+    ),
     "letter_npc": (
         _v("Пришло письмо: {npc} ({loc}) зовёт меня, только к делу меня пока не подпустят."),
         _v("Конверт с печатью: {npc} ({loc}) ждёт меня — но не сейчас."),
@@ -804,7 +839,7 @@ _NOTE_MISSED: Tuple[Variant, ...] = (
     _v("мимо — опоздал", "мимо — опоздала", "мимо"),
     _v("дело ушло"),
     _v("прозевал", "прозевала", "прозевано"),
-    _v("время вышло"),
+    _v("другие успели раньше"),
 )
 
 CHANGE_NOTE_LETTER = "letter"  # stage 3: CHANGE_NOTES key of an opened letter
@@ -850,6 +885,7 @@ ALL_POOLS: Dict[str, Tuple[Variant, ...]] = {
     "hint_a": _HINT_A, "hint_a_early": _HINT_A_EARLY, "hint_b": _HINT_B, "hint_b_early": _HINT_B_EARLY,
     "hint_a_same": _HINT_A_SAME, "hint_a_same_early": _HINT_A_SAME_EARLY,
     "rumour": _RUMOUR, "rumour_parting": _RUMOUR_PARTING, "rumour_early": _RUMOUR_EARLY,
+    "rumour_untold": _RUMOUR_UNTOLD, "rumour_untold_early": _RUMOUR_UNTOLD_EARLY,  # FEAT-260
     "letter_npc": _LETTER_NPC, "letter_npc_early": _LETTER_NPC_EARLY,          # stage 3
     "letter_board": _LETTER_BOARD, "letter_board_early": _LETTER_BOARD_EARLY,
     "after_npc": _AFTER_NPC, "after_npc_early": _AFTER_NPC_EARLY,
@@ -930,11 +966,11 @@ def lead_text(*, source: str, status: str, kind: str, character_sex: Optional[st
               npc_role: Optional[str] = None, character_id: Optional[int] = None,
               quest_id: Optional[int] = None, lock_kind: Optional[str] = None,
               teller_name: Optional[str] = None, teller_location: Optional[str] = None,
-              parting: bool = False) -> str:
+              parting: bool = False, untold: bool = False) -> str:
     """The first-person record of one lead. `status` early picks the «рано» wording (`lock_kind`: level /
     unknown -> the experience wording, reputation / fame / faction / other -> its own reason); taken / missed keep
     the memory text (the status note is separate, see `status_note`). A rumour (stage 2) names who told it
-    (`teller_name`, `teller_location`); `parting` = the giver of a finished quest told it. The wording is chosen by (character_id, quest_id, source)."""
+    (`teller_name`, `teller_location`); `parting` = the giver of a finished quest told it, `untold` = nobody did (no teller is named). The wording is chosen by (character_id, quest_id, source)."""
     g = gender_key(character_sex)
     values = {
         "loc": location_name or FALLBACK_LOCATION,
@@ -945,11 +981,18 @@ def lead_text(*, source: str, status: str, kind: str, character_sex: Optional[st
         "where": teller_location or FALLBACK_LOCATION,
     }
     early = status == STATUS_EARLY
-    template = _early_locked(_pool_key(source, kind), g, lock_kind, character_id, quest_id, source) \
+    key = _pool_key(source, kind)
+    if untold and key == "rumour":
+        key = "rumour_untold"
+    template = _early_locked(key, g, lock_kind, character_id, quest_id, source) \
         if early else None
     if template is None:
-        pool = _RUMOUR_PARTING if parting and not early and _pool_key(source, kind) == "rumour" \
-            else _pool_for(source, early, kind, npc_role)
+        if key == "rumour_untold":
+            pool = ALL_POOLS[f"{key}_early" if early else key]
+        elif parting and not early and key == "rumour":
+            pool = _RUMOUR_PARTING
+        else:
+            pool = _pool_for(source, early, kind, npc_role)
         template = _pick(pool, g, character_id, quest_id, source)
     return template.format(**values)
 

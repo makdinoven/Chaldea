@@ -10,7 +10,7 @@ import { usePostDraft } from '../../../hooks/usePostDraft';
 import { htmlToSpellText, replaceWordInHtml } from '../../../api/spellcheck';
 import { useAppSelector } from '../../../redux/store';
 import { NpcInLocation } from './types';
-import type { PostQuestOption, PostSkillOption, PostSkillTarget, PostSkillUse } from './types';
+import type { PostDeliveryOption, PostQuestOption, PostSkillOption, PostSkillTarget, PostSkillUse } from './types';
 import ConfirmDialog from './ConfirmDialog';
 import DraftsPanel from './DraftsPanel';
 import PostActionsPicker, { type NpcPurposeState } from './PostActionsPicker/PostActionsPicker';
@@ -23,6 +23,7 @@ import {
   type PendingQuestChoice,
 } from '../../../types/npcAi';
 import { questIntentBlocker, questIntentUnmet } from './PostActionsPicker/questChips';
+import { deliveryBlocker, deliveryUnmet } from './PostActionsPicker/deliveryChips';
 import { skillSumBlocker } from './PostActionsPicker/skillChips';
 import {
   MIN_POST_LENGTH,
@@ -52,6 +53,7 @@ interface PostCreateFormProps {
     npcPurposes?: NpcPurposeIn[],
     openLetterQuestId?: number | null,
     questChoice?: PendingQuestChoice | null,
+    deliverProgressIds?: number[],
   ) => Promise<void>;
   /**
    * FEAT-246: called after a successful post with the addressed NPCs that answer
@@ -71,6 +73,10 @@ interface PostCreateFormProps {
   /** FEAT-237: the options failed to load — shown inline in the «Задания» section. */
   questOptionsError?: string | null;
   onRetryQuestOptions?: () => void;
+  /** FEAT-259: items the character may hand to NPCs here together with the post. */
+  deliveries?: PostDeliveryOption[];
+  /** The actions panel was opened — the bag may have changed since the options were read. */
+  onActionsPanelOpen?: () => void;
   /** FEAT-238: the character's skills for the «Навыки» section (with why unavailable). */
   skillOptions?: PostSkillOption[];
   /** FEAT-238: possible targets of peaceful skills on this location. */
@@ -118,6 +124,8 @@ const PostCreateForm = ({
   questOptions = [],
   questOptionsError = null,
   onRetryQuestOptions,
+  deliveries = [],
+  onActionsPanelOpen,
   skillOptions = [],
   skillTargets = [],
   currentMana = null,
@@ -143,6 +151,8 @@ const PostCreateForm = ({
   const [selectedGates, setSelectedGates] = useState<Record<string, number[]>>({});
   // FEAT-237: quest objectives this post claims (strict — unselected ones do not advance).
   const [selectedQuestIds, setSelectedQuestIds] = useState<number[]>([]);
+  // FEAT-259: `progress_id`s of the items handed over with this post.
+  const [selectedDeliveryIds, setSelectedDeliveryIds] = useState<number[]>([]);
   // FEAT-238: skills used in this post (each once), with an optional peaceful target.
   const [selectedSkills, setSelectedSkills] = useState<PostSkillUse[]>([]);
   // FEAT-249 stage 3: the sealed letter this post opens (one per post).
@@ -248,6 +258,8 @@ const PostCreateForm = ({
     .map((t) => toWireGate(t, selectedGates[t]));
   // Only chips still offered count — a refetch may have dropped an objective.
   const selectedQuests = questOptions.filter((o) => selectedQuestIds.includes(o.objective_id));
+  // FEAT-259: a hand-over costs no symbols of its own — only the conversation it needs.
+  const selectedDeliveries = deliveries.filter((d) => selectedDeliveryIds.includes(d.progress_id));
   // Only skills still offered count — a refetch may have dropped one.
   const activeSkills = selectedSkills.filter((u) => skillOptions.some((o) => o.skill_id === u.skill_id));
   // Only a letter still sealed counts — a refetch may have dropped it.
@@ -283,7 +295,10 @@ const PostCreateForm = ({
     const auto = autoDialogueNpcRef.current;
     const needed = questChoice && !openDialogueNpcIds.includes(questChoice.npcId) ? questChoice.npcId : null;
     const current = selectedGates.npc_dialogue ?? [];
-    const kept = auto !== null && auto !== needed ? current.filter((id) => id !== auto) : current;
+    // FEAT-259: a selected hand-over needs the same target — it stays without the decision.
+    const usedByDelivery = selectedDeliveries.some((d) => d.npc_id === auto);
+    const kept =
+      auto !== null && auto !== needed && !usedByDelivery ? current.filter((id) => id !== auto) : current;
     const add = needed !== null && !kept.includes(needed);
     autoDialogueNpcRef.current = add || auto === needed ? needed : null;
     if (add || kept.length !== current.length) {
@@ -403,6 +418,14 @@ const PostCreateForm = ({
     });
   }, [questOptions]);
 
+  // FEAT-259: the same for hand-overs (done, stage changed, the NPC left).
+  useEffect(() => {
+    setSelectedDeliveryIds((prev) => {
+      const next = prev.filter((id) => deliveries.some((d) => d.progress_id === id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [deliveries]);
+
   // FEAT-238: drop skills no longer offered; a target that left the location falls back to «Без цели».
   useEffect(() => {
     setSelectedSkills((prev) => {
@@ -463,6 +486,20 @@ const PostCreateForm = ({
     });
   };
 
+  /** FEAT-259: a hand-over chip; selecting it addresses the NPC, like `toggleQuest` does. */
+  const toggleDelivery = (opt: PostDeliveryOption) => {
+    if (selectedDeliveryIds.includes(opt.progress_id)) {
+      setSelectedDeliveryIds((prev) => prev.filter((id) => id !== opt.progress_id));
+      return;
+    }
+    if (deliveryBlocker(opt, selectedDeliveries, questChoice?.questId ?? null)) return;
+    setSelectedDeliveryIds((prev) => [...prev, opt.progress_id]);
+    setSelectedGates((prev) => {
+      const cur = prev.npc_dialogue ?? [];
+      return cur.includes(opt.npc_id) ? prev : { ...prev, npc_dialogue: [...cur, opt.npc_id] };
+    });
+  };
+
   useEffect(() => {
     if (!isEditorOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
@@ -509,6 +546,17 @@ const PostCreateForm = ({
       return;
     }
 
+    const deliveryProblem = selectedDeliveries
+      .map(
+        (d) =>
+          deliveryBlocker(d, selectedDeliveries, questChoice?.questId ?? null) ?? deliveryUnmet(d, selectedGates),
+      )
+      .find(Boolean);
+    if (deliveryProblem) {
+      toast.error(deliveryProblem);
+      return;
+    }
+
     if (!meetsMinLength) {
       toast.error(
         `Для выбранных действий${selectedQuests.length > 0 ? ' и заданий' : ''} нужно минимум ${requiredSymbols} символов (сейчас: ${charCount})`,
@@ -550,6 +598,7 @@ const PostCreateForm = ({
         buildNpcPurposes(),
         activeLetterId,
         questChoice,
+        selectedDeliveries.map((d) => d.progress_id),
       );
       if (awaitIds.length > 0) onAwaitNpcReplies?.(awaitIds);
       // Reset only after a genuine success — see the catch below.
@@ -561,6 +610,7 @@ const PostCreateForm = ({
       setIsEditorOpen(false);
       setSelectedGates({});
       setSelectedQuestIds([]);
+      setSelectedDeliveryIds([]);
       setSelectedSkills([]);
       setSelectedLetterId(null);
       setNpcPurposes({});
@@ -613,6 +663,7 @@ const PostCreateForm = ({
     setSelectedNpcId(null);
     setSelectedGates({});
     setSelectedQuestIds([]);
+    setSelectedDeliveryIds([]);
     setSelectedSkills([]);
     setSelectedLetterId(null);
     onRemoveQuestChoice?.();
@@ -862,6 +913,10 @@ const PostCreateForm = ({
                 onToggleQuest={toggleQuest}
                 questOptionsError={questOptionsError}
                 onRetryQuestOptions={onRetryQuestOptions}
+                deliveries={deliveries}
+                selectedDeliveryIds={selectedDeliveryIds}
+                onToggleDelivery={toggleDelivery}
+                onPanelOpen={onActionsPanelOpen}
                 skillOptions={skillOptions}
                 skillTargets={skillTargets}
                 selectedSkills={activeSkills}

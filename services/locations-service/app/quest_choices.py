@@ -302,16 +302,17 @@ async def resolve(session: AsyncSession, character_id: int, choice: "schemas.Que
 
 
 async def check_for_post(session: AsyncSession, character_id: int, location_id: int,
-                         choice: "schemas.QuestChoiceIn", addressed_npc_ids: Iterable[int]) -> None:
+                         choice: "schemas.QuestChoiceIn", addressed_npc_ids: Iterable[int]) -> Choice:
     """Every check of a decision before the post spends anything (§3.2 errors). The route also checks the activity
-    lock. `addressed_npc_ids` = the `npc_dialogue` targets of this very post: they open the dialogue themselves."""
+    lock. `addressed_npc_ids` = the `npc_dialogue` targets of this very post: they open the dialogue themselves.
+    Returns the answer found (its quest is the real one, `choice.quest_id` is only the client's word)."""
     npc_id = int(choice.npc_id)
     npc_location = await require_near_npc(session, character_id, npc_id, location_id)
     if npc_id not in {int(i) for i in addressed_npc_ids} and not await crud.check_action_gate(
             session, character_id, npc_location, "npc_dialogue", npc_id):
         raise HTTPException(status_code=403, detail=MSG_ADDRESS_NPC)
     await reputation_read.require_npc_tier(session, character_id, npc_id)
-    await resolve(session, character_id, choice)
+    return await resolve(session, character_id, choice)
 
 
 # ------------------------------------------------------------------------------------------------- talk_to

@@ -43,6 +43,7 @@ import crud  # noqa: E402
 import faction_read  # noqa: E402
 import main  # noqa: E402
 import quest_letters  # noqa: E402  (FEAT-249 stage 3: the admin view reads after-quest hints)
+import quest_secrets  # noqa: E402
 import models  # noqa: E402
 import schemas  # noqa: E402
 from auth_http import UserRead, get_admin_user, get_current_user_via_http  # noqa: E402
@@ -417,6 +418,7 @@ def admin_http():
             patch.object(crud, "quest_admin_warnings", AsyncMock(return_value={})),             patch.object(crud, "quest_stage_warnings", AsyncMock(return_value={})),             patch.object(crud, "quest_stages_view", AsyncMock(return_value=[])), \
             patch.object(crud, "assignment_counts", AsyncMock(return_value={})), \
             patch.object(quest_letters, "after_lead_ids", AsyncMock(return_value={})), \
+            patch.object(quest_secrets, "involved_npcs", AsyncMock(return_value=[])), \
             TestClient(main.app) as c:
         yield c
     main.app.dependency_overrides.clear()

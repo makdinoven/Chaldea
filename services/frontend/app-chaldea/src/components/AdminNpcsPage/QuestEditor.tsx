@@ -69,6 +69,7 @@ import WorldStateChip, { worldStateText } from '../Admin/WorldPage/WorldStateChi
 import BoardPicker from '../AdminLocationsPage/EditForms/EditLocationForm/QuestBoardsEditor/BoardPicker';
 import QuestSourceItemsField from './QuestSourceItemsField';
 import NpcFateEditor, { fatesFromRead, fatesPayload, type NpcFateForm } from './NpcFateEditor';
+import QuestNpcSecretsEditor, { secretsFromRead, secretsPayload, type NpcSecretForm } from './QuestNpcSecretsEditor';
 import QuestPoolPanel from './QuestPoolPanel';
 import QuestLeadContentSection, {
   EMPTY_LEAD_CONTENT,
@@ -91,6 +92,7 @@ import {
   QUEST_SOURCE_ITEMS_MAX,
   type QuestSourceItemAdmin,
   type NoticeStyle,
+  type NpcSecretCandidate,
   type QuestSourceType,
   type SealColor,
   type QuestObjectiveParams,
@@ -204,6 +206,8 @@ interface QuestFormData {
   hide_source_hint: boolean;
   /** FEAT-252: «судьба жителя» on any completion of the quest */
   npc_fates: NpcFateForm[];
+  /** FEAT-260: «Кто не знает о задании» */
+  npc_secrets: NpcSecretForm[];
   /** FEAT-249 stage 3: «Намёк», «Письмо-зазывалка» + trigger, «После сдачи даёт зацепки» */
   lead_content: LeadContentForm;
 }
@@ -364,6 +368,7 @@ const BASE_FORM: QuestFormData = {
   pool_pinned: false,
   hide_source_hint: false,
   npc_fates: [],
+  npc_secrets: [],
   lead_content: EMPTY_LEAD_CONTENT,
 };
 
@@ -578,6 +583,9 @@ interface QuestFieldErrors {
   timeFail: TimeFailErrors;
   /** FEAT-227: «Условия взятия»: row index → message */
   takeConditions: Record<number, string>;
+  /** FEAT-260: «Кто не знает о задании»: row index → message */
+  npcSecrets: Record<number, string>;
+  npcSecretsGeneral: string | null;
 }
 
 const NO_FIELD_ERRORS: QuestFieldErrors = {
@@ -587,6 +595,8 @@ const NO_FIELD_ERRORS: QuestFieldErrors = {
   stageFail: {},
   timeFail: NO_TIME_FAIL_ERRORS,
   takeConditions: {},
+  npcSecrets: {},
+  npcSecretsGeneral: null,
 };
 
 /** FEAT-220: 422 entries → per-card messages (indices are payload indices = form indices). */
@@ -598,6 +608,8 @@ const questFieldErrors = (err: unknown): QuestFieldErrors => {
     stageFail: {},
     timeFail: { ...NO_TIME_FAIL_ERRORS, fail_conditions: {} },
     takeConditions: {},
+    npcSecrets: {},
+    npcSecretsGeneral: null,
   };
   const tf = out.timeFail;
   for (const { loc, msg } of validationEntries(err)) {
@@ -606,6 +618,14 @@ const questFieldErrors = (err: unknown): QuestFieldErrors => {
     if (ti >= 0) {
       const tk = loc[ti + 1];
       if (typeof tk === 'number') out.takeConditions[tk] = out.takeConditions[tk] ?? msg;
+      continue;
+    }
+    // FEAT-260: «Кто не знает о задании»
+    const ni = loc.indexOf('npc_secrets');
+    if (ni >= 0) {
+      const nk = loc[ni + 1];
+      if (typeof nk === 'number') out.npcSecrets[nk] = out.npcSecrets[nk] ?? msg;
+      else out.npcSecretsGeneral = out.npcSecretsGeneral ?? msg;
       continue;
     }
     const si = loc.indexOf('stages');
@@ -651,6 +671,9 @@ const describeQuestLoc = (stages: StageForm[]) => (loc: (string | number)[]): st
   // FEAT-252: «Судьба жителя» of the quest (a stage's fates are covered by the stage label above)
   describeListLoc('npc_fates', 'Судьба жителя')(loc) ??
   (loc.includes('npc_fates') ? 'Судьбы жителей' : null) ??
+  // FEAT-260
+  describeListLoc('npc_secrets', 'Кто не знает о задании, житель')(loc) ??
+  (loc.includes('npc_secrets') ? 'Кто не знает о задании' : null) ??
   // FEAT-221: «Время и провал»
   describeListLoc('fail_conditions', 'Условие провала')(loc) ??
   (loc.includes('fail_conditions') ? 'Условия провала' : null) ??
@@ -696,6 +719,8 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
   const [editWarnings, setEditWarnings] = useState<string[]>([]);
   /** FEAT-220: stages as saved on the server (the progress panel moves holders between them) */
   const [savedStages, setSavedStages] = useState<QuestStage[]>([]);
+  /** FEAT-260: NPCs of the saved quest that may be marked in «Кто не знает о задании» */
+  const [secretCandidates, setSecretCandidates] = useState<NpcSecretCandidate[]>([]);
   /** FEAT-220: per-card 422 messages of the last save */
   const [fieldErrors, setFieldErrors] = useState<QuestFieldErrors>(NO_FIELD_ERRORS);
   /** FEAT-222: the look the server would pick now («Авто») and the giver NPC name of the open quest */
@@ -791,6 +816,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
     setSavedTurnInBoardName(null);
     setWorldState(null);
     setSavedStages([]);
+    setSecretCandidates([]);
     setFieldErrors(NO_FIELD_ERRORS);
     setEditorOpen(true);
     setOpenSeq((n) => n + 1);
@@ -903,6 +929,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
         pool_pinned: !!q.pool_pinned, // FEAT-230
         hide_source_hint: !!q.hide_source_hint, // FEAT-245
         npc_fates: fatesFromRead(q.npc_fates), // FEAT-252
+        npc_secrets: secretsFromRead(q.npc_secrets), // FEAT-260
         lead_content: leadContentFromRead(q), // FEAT-249 stage 3
       });
       setWorldState(q.world_state ?? null);
@@ -919,6 +946,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
         ...(Array.isArray(q.npc_fate_warnings) ? q.npc_fate_warnings : []), // FEAT-252
       ]);
       setSavedStages(stages);
+      setSecretCandidates(Array.isArray(q.npc_secret_candidates) ? q.npc_secret_candidates : []);
       setFieldErrors(NO_FIELD_ERRORS);
       setEditingId(questId);
       setEditorOpen(true);
@@ -1321,6 +1349,16 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
       toast.error(questFates);
       return;
     }
+    // FEAT-260: sent on every edit ([] clears); a new quest has nobody to choose from yet
+    const npcSecrets = secretsPayload(
+      form.npc_secrets,
+      form.staged ? form.stages : [],
+      form.source_type === 'npc' ? form.npc_id : null,
+    );
+    if (typeof npcSecrets === 'string') {
+      toast.error(npcSecrets);
+      return;
+    }
 
     const payload = {
       // FEAT-222: the source — an NPC quest carries no board / customer, a board quest no giver NPC
@@ -1397,6 +1435,7 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
       pool_pinned: form.pool_pinned, // FEAT-230
       hide_source_hint: form.hide_source_hint, // FEAT-245
       npc_fates: questFates, // FEAT-252
+      ...(editingId ? { npc_secrets: npcSecrets } : {}), // FEAT-260
       ...leadContent, // FEAT-249 stage 3
     };
 
@@ -2330,6 +2369,20 @@ const QuestEditor = ({ source, onClose, embedded = false, onDirtyChange, initial
                   ? 'Срабатывает при любой концовке. У концовок есть свои судьбы — они заменяют судьбу того же жителя отсюда.'
                   : 'Срабатывает при сдаче задания, один раз в мире. По умолчанию ждёт подтверждения админа в «Квестах краёв» → «Судьбы жителей».'
               }
+            />
+          </div>
+
+          {/* FEAT-260: what the AI must not tell NPCs of this quest */}
+          <div className="bg-white/[0.03] rounded-card p-3 sm:p-4">
+            <QuestNpcSecretsEditor
+              secrets={form.npc_secrets}
+              onChange={(npc_secrets) => setForm((prev) => ({ ...prev, npc_secrets }))}
+              candidates={secretCandidates}
+              stages={form.staged ? form.stages : []}
+              giverId={form.source_type === 'npc' ? form.npc_id : null}
+              questSaved={editingId !== null}
+              errors={fieldErrors.npcSecrets}
+              generalError={fieldErrors.npcSecretsGeneral}
             />
           </div>
 

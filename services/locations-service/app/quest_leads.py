@@ -49,6 +49,7 @@ import quest_failure
 import quest_lead_notify
 import quest_leads_text as lt
 import quest_requirements
+import quest_secrets  # FEAT-260
 import quest_sources
 import quest_world
 import reputation_read
@@ -672,6 +673,8 @@ async def rumour_candidates(session: AsyncSession, character_id: int, speaker: d
     rows = (await session.execute(
         text(SQL_RUMOUR_CANDIDATES.format(prefilter=PREFILTER_SQL, locations=placeholders)),
         {**params, "c": int(character_id), "speaker": int(speaker["id"])})).fetchall()
+    secrets = await quest_secrets.load(session, int(speaker["id"]), character_id)  # FEAT-260: not his to know
+    rows = [r for r in rows if secrets.knows(r[0])]
     if only_new:
         rows = [r for r in rows if not int(r[4])]
     ordered = sorted(rows, key=lambda r: (int(r[4]), radius.get(int(r[2]), DIST_REGION), int(r[0])))
@@ -701,7 +704,7 @@ async def rumour_candidates(session: AsyncSession, character_id: int, speaker: d
     return out
 
 
-async def record_rumour(session: AsyncSession, character_id: int, rumour: Rumour, teller_npc_id: int,
+async def record_rumour(session: AsyncSession, character_id: int, rumour: Rumour, teller_npc_id: Optional[int],
                         source_quest_id: Optional[int] = None) -> int:
     """The NPC retold `rumour` ([зацепка N] validated against the list given for this reply): a `heard` /
     `rumour` lead — giver, the giver's location, who told it. Never upgrades or downgrades an existing row (a
@@ -712,7 +715,7 @@ async def record_rumour(session: AsyncSession, character_id: int, rumour: Rumour
         return 0
     return await upsert_leads(session, character_id, [{
         "quest_id": int(rumour.quest_id), "npc_id": int(rumour.npc_id), "location_id": int(rumour.location_id),
-        "source": SOURCE_RUMOUR, "knowledge": KNOWLEDGE_HEARD, "source_npc_id": int(teller_npc_id),
+        "source": SOURCE_RUMOUR, "knowledge": KNOWLEDGE_HEARD, "source_npc_id": int(teller_npc_id) if teller_npc_id is not None else None,
         "source_quest_id": int(source_quest_id) if source_quest_id is not None else None}])
 
 
@@ -720,9 +723,12 @@ async def record_follow_up(session: AsyncSession, character_id: int, quest_id: i
     """The character completed `quest_id` and got nothing new from it: its giver mentions ONE job nearby — a
     rumour lead (`heard`) with `source_quest_id` = the finished quest. Only a non-repeatable NPC quest whose giver
     is alive and placed; only a quest the character has no lead of (`rumour_candidates`: takeable now, nearest
-    first). A lead already written for this completion -> nothing (a retry). No commit. Returns rows written."""
+    first). A lead already written for this completion -> nothing (a retry). FEAT-260: a character who stands somewhere
+    else (turned in from the journal) heard nothing from the giver — the lead then names no teller. No commit. Returns
+    rows written."""
     speaker = (await session.execute(text(
-        "SELECT n.id, n.npc_role, n.current_location_id FROM quests q JOIN characters n ON n.id = q.npc_id "
+        "SELECT n.id, n.npc_role, n.current_location_id, "
+        "(SELECT me.current_location_id FROM characters me WHERE me.id = :c) AS here FROM quests q JOIN characters n ON n.id = q.npc_id "
         "WHERE q.id = :q AND q.source_type = 'npc' AND q.quest_type = :standard "
         "AND n.is_npc = 1 AND n.npc_status = :alive AND n.current_location_id IS NOT NULL "
         "AND EXISTS (SELECT 1 FROM character_quests cq WHERE cq.character_id = :c AND cq.quest_id = q.id "
@@ -736,7 +742,9 @@ async def record_follow_up(session: AsyncSession, character_id: int, quest_id: i
     found = await rumour_candidates(session, character_id, dict(speaker), limit=1, only_new=True)
     if not found:
         return 0
-    return await record_rumour(session, character_id, found[0], int(speaker["id"]), source_quest_id=int(quest_id))
+    near = speaker["here"] is not None and int(speaker["here"]) == int(speaker["current_location_id"])
+    return await record_rumour(session, character_id, found[0], int(speaker["id"]) if near else None,
+                               source_quest_id=int(quest_id))
 
 
 # ------------------------------------------------------------------------------------------------ world close
@@ -902,6 +910,7 @@ class _HeldState(NamedTuple):
     accepted_at: Optional[datetime] = None  # the latest take
     completed_at: Optional[datetime] = None
     failed_at: Optional[datetime] = None    # the latest failure
+    beaten: bool = False                    # FEAT-260: that failure = somebody else finished the world quest first
     cooldown: bool = False                  # open, but the retake cooldown still runs
 
 
@@ -922,14 +931,16 @@ async def _held_states(session: AsyncSession, character_id: int, quest_ids: List
              f"MAX(CASE WHEN cq.status = 'completed' THEN 1 ELSE 0 END), "
              f"MAX(CASE WHEN cq.status = 'completed' THEN cq.completed_at END), "
              f"MAX(CASE WHEN cq.status = 'failed' THEN COALESCE(cq.failed_at, cq.accepted_at) END), "
-             f"MAX(cq.accepted_at), MAX(q.fail_is_final), MAX(q.retry_cooldown_minutes) "
+             f"MAX(cq.accepted_at), MAX(q.fail_is_final), MAX(q.retry_cooldown_minutes), "
+             f"MAX(CASE WHEN cq.status = 'failed' AND cq.fail_reason = :beaten "
+             f"THEN COALESCE(cq.failed_at, cq.accepted_at) END) "
              f"FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
              f"WHERE cq.character_id = :c AND cq.quest_id IN ({placeholders}) GROUP BY cq.quest_id"),
-        {**params, "c": int(character_id)})).fetchall()
+        {**params, "c": int(character_id), "beaten": quest_failure.REASON_WORLD_CLOSED})).fetchall()
     failed_ids = [int(r[0]) for r in rows if not r[1] and not r[2] and r[4] is not None]
     penalised = await quest_failure.last_failures(session, character_id, failed_ids) if failed_ids else {}
     out: Dict[int, _HeldState] = {}
-    for quest_id, active, done, completed_at, failed_at, accepted_at, is_final, cooldown in rows:
+    for quest_id, active, done, completed_at, failed_at, accepted_at, is_final, cooldown, beaten_at in rows:
         block = None
         if active:
             status: Optional[str] = STATUS_TAKEN
@@ -940,6 +951,7 @@ async def _held_states(session: AsyncSession, character_id: int, quest_ids: List
             status = STATUS_FAILED if block and block[0] == quest_failure.PLAYER_STATUS_FAILED_FINAL else None
         out[int(quest_id)] = _HeldState(
             status, crud._as_datetime(accepted_at), crud._as_datetime(completed_at), crud._as_datetime(failed_at),
+            beaten_at is not None and beaten_at == failed_at,
             bool(block and block[0] == quest_failure.PLAYER_STATUS_COOLDOWN))
     return out
 
@@ -1003,8 +1015,9 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
                                                                            if l.giver_id else None))
                       or (l.kind == schemas.QUEST_SOURCE_BOARD
                           and not (l.board_id and (boards.get(l.board_id) or {}).get("is_active"))))
-            if missed:  # gone after the character failed it: it cannot be taken again, but they were not late
-                status = STATUS_FAILED if state.failed_at is not None else STATUS_MISSED
+            if missed:  # gone after the character failed it: it cannot be taken again, but they were not late —
+                # unless somebody else finished it while they held it (FEAT-260)
+                status = STATUS_FAILED if state.failed_at is not None and not state.beaten else STATUS_MISSED
             if status is None and faction_gates.gate(l.faction_id, l.min_faction_rank_id).hidden:
                 continue  # a secret faction's quest the character no longer may see: not listed at all
         if l.hidden_at is not None:
@@ -1127,7 +1140,9 @@ async def _journal_views(session: AsyncSession, character_id: int, views: Iterab
                                  character_id=character_id, quest_id=l.quest_id, lock_kind=lock,
                                  teller_name=teller["name"] if teller else None,
                                  teller_location=teller_place["name"] if teller_place else None,
-                                 parting=l.source == SOURCE_RUMOUR and l.source_quest_id is not None)
+                                 parting=l.source == SOURCE_RUMOUR and l.source_quest_id is not None
+                                 and l.source_npc_id is not None,
+                                 untold=l.source == SOURCE_RUMOUR and l.source_npc_id is None)
         letter = letters.get(l.quest_id)
         # stage 3: a sealed letter tells only its seal — no text, no place, no «рано», no hint (owner 2026-12-20)
         sealed = bool(letter and letter[1] and l.source == SOURCE_LETTER)

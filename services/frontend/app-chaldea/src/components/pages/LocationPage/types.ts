@@ -260,8 +260,46 @@ export interface QuestMark {
   intent_target_id?: number | null;
 }
 
+/**
+ * FEAT-259: an open «передать предмет» objective whose recipient stands on this location —
+ * a «Передать» chip of the composer.
+ */
+export interface PostDeliveryOption {
+  progress_id: number;
+  objective_id: number;
+  quest_id: number;
+  quest_title: string;
+  description: string | null;
+  item_id: number;
+  item_name: string;
+  item_image: string | null;
+  held: number;
+  required: number;
+  /** An interrupted hand-over: the items may already be taken, a repeat only finishes it. */
+  resume: boolean;
+  npc_id: number;
+  npc_name: string;
+  /** Russian text shown as is; `null` = the chip can be selected. */
+  disabled_reason: string | null;
+}
+
 export interface PostQuestOptionsResponse {
   options: PostQuestOption[];
+  /** FEAT-259: always `[]` for an edited post. */
+  deliveries?: PostDeliveryOption[];
+}
+
+/** FEAT-259: what became of one hand-over of a just published post (`PostResponse.hand_overs`). */
+export interface HandOverResult {
+  progress_id: number;
+  npc_id: number;
+  npc_name: string | null;
+  quest_id: number;
+  quest_title: string;
+  item_name: string;
+  quantity: number;
+  status: 'received' | 'already' | 'failed';
+  message: string;
 }
 
 /** FEAT-238: a peaceful amount of a skill (`resource`: hp | mana | energy | stamina). */
