@@ -525,6 +525,11 @@ def sweep_period() -> int:
                                       or SWEEP_DEFAULT_SECONDS))
 
 
+async def _sweep_quest_choices(session: AsyncSession) -> List[Dict]:
+    import quest_choices  # lazy: quest_choices -> crud -> this module
+    return await quest_choices.sweep_step(session)
+
+
 async def sweep_once(session_factory=None, now: Optional[datetime] = None) -> List[Dict]:
     """One pass (§3.3): (1) expiry of up to 500 overdue rows, (2) fail conditions of up to 200 rows (oldest
     ``fail_checked_at`` first, stamped), (3) party membership sync of up to 200 active runs (oldest
@@ -547,6 +552,8 @@ async def sweep_once(session_factory=None, now: Optional[datetime] = None) -> Li
         ("world", lambda s: quest_world.sweep_world(s, now=now)),
         # FEAT-229: failure consequences still pending (offline players, lost calls) — own commits per row
         ("fail consequences", quest_courier.sweep_step),
+        # FEAT-257: gifts of decisions made by a post that are still owed — own sessions / commits per row
+        ("quest choices", _sweep_quest_choices),
     )
     for name, step in steps:
         try:

@@ -57,9 +57,10 @@ class NpcCapabilities:
     def purpose_options(self) -> List[dict]:
         return [{"key": k, "label": NPC_PURPOSES[k]} for k in self.purposes]
 
-    def actions(self, chosen: Optional[str] = None) -> List[dict]:
-        """Buttons snapshot under an AI reply: the chosen purpose first, then the rest; 'chat' excluded."""
-        keys = [k for k in self.purposes if k != PURPOSE_CHAT]
+    def actions(self, chosen: Optional[str] = None, *, offered: bool = False) -> List[dict]:
+        """Buttons snapshot under an AI reply: the chosen purpose first, then the rest; 'chat' excluded.
+        FEAT-257: a reply that offers a quest has its card instead of the «Задания» button."""
+        keys = [k for k in self.purposes if k != PURPOSE_CHAT and not (offered and k == PURPOSE_QUESTS)]
         if chosen in keys:
             keys.remove(chosen)
             keys.insert(0, chosen)

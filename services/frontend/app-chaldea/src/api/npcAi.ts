@@ -10,6 +10,8 @@ import type {
   NpcAiSettings,
   NpcAiSettingsUpdate,
   NpcCapabilitiesResponse,
+  NpcTalkState,
+  PostQuestChoiceText,
 } from '../types/npcAi';
 import type { LocationLastIds } from '../types/locationMovements';
 
@@ -67,6 +69,28 @@ export const clearNpcCapabilitiesCache = (npcId?: number): void => {
   for (const key of Array.from(capabilitiesCache.keys())) {
     if (key.startsWith(`${npcId}:`)) capabilitiesCache.delete(key);
   }
+};
+
+/** FEAT-257: decisions this character may post to the NPC now, and the quest he offers (owner only). */
+export const fetchNpcTalkState = async (npcId: number, characterId: number): Promise<NpcTalkState> => {
+  const { data } = await axios.get<NpcTalkState>(`${LOCATIONS}/npcs/${npcId}/talk-state`, {
+    params: { character_id: characterId },
+  });
+  return { ...data, choices: Array.isArray(data?.choices) ? data.choices : [] };
+};
+
+/** Server limit of `post_ids` in one request. */
+export const POST_CHOICES_MAX_IDS = 100;
+
+/** FEAT-257: the exact words of the character's own decisions, by post (owner only). */
+export const fetchPostQuestChoices = async (
+  characterId: number,
+  postIds: number[],
+): Promise<PostQuestChoiceText[]> => {
+  const { data } = await axios.get<PostQuestChoiceText[]>(`${LOCATIONS}/posts/quest-choices`, {
+    params: { character_id: characterId, post_ids: postIds.join(',') },
+  });
+  return Array.isArray(data) ? data : [];
 };
 
 /** Id of the newest post on the location (`null` = no posts) — the feed poll compares it. */

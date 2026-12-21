@@ -16,7 +16,12 @@ import DraftsPanel from './DraftsPanel';
 import PostActionsPicker, { type NpcPurposeState } from './PostActionsPicker/PostActionsPicker';
 import { getNpcCapabilitiesCached } from '../../../api/npcAi';
 import { apiErrorMessage } from '../../../api/errors';
-import { NPC_PURPOSE_CHAT, type NpcPurposeIn } from '../../../types/npcAi';
+import {
+  NPC_PURPOSE_CHAT,
+  QUEST_CHOICE_SYMBOL_COST,
+  type NpcPurposeIn,
+  type PendingQuestChoice,
+} from '../../../types/npcAi';
 import { questIntentBlocker, questIntentUnmet } from './PostActionsPicker/questChips';
 import { skillSumBlocker } from './PostActionsPicker/skillChips';
 import {
@@ -46,6 +51,7 @@ interface PostCreateFormProps {
     skillUses?: PostSkillUse[],
     npcPurposes?: NpcPurposeIn[],
     openLetterQuestId?: number | null,
+    questChoice?: PendingQuestChoice | null,
   ) => Promise<void>;
   /**
    * FEAT-246: called after a successful post with the addressed NPCs that answer
@@ -76,7 +82,23 @@ interface PostCreateFormProps {
   onRetrySkillOptions?: () => void;
   /** FEAT-249 stage 3: the character's sealed letters («Вскрыть письмо», one per post). */
   sealedLetters?: QuestLetterSummary[];
+  /**
+   * FEAT-257: the decision picked in a conversation; the page owns it. A new object opens the
+   * editor and scrolls to it.
+   */
+  questChoice?: PendingQuestChoice | null;
+  /** Why the server would refuse it — shown on the chip, publishing is blocked. */
+  questChoiceProblem?: string | null;
+  questChoiceChecking?: boolean;
+  onRemoveQuestChoice?: () => void;
+  onRecheckQuestChoice?: () => void;
+  /** FEAT-257: NPCs with an open «Диалог с НПС» gate — a decision needs no new address to them. */
+  openDialogueNpcIds?: number[];
 }
+
+/** FEAT-257: the editor replaces the collapsed line after its exit animation (0.15 s). */
+const CHOICE_SCROLL_DELAY_MS = 220;
+const CHOICE_NEEDS_DIALOGUE_TEXT = 'Обратитесь к жителю в этом же посте: отметьте «Диалог с НПС»';
 
 /** «Черновик сохранён · 14:30» — time only, the draft is always recent. */
 const formatSavedAt = (epochMs: number): string =>
@@ -104,6 +126,12 @@ const PostCreateForm = ({
   onRetrySkillOptions,
   onAwaitNpcReplies,
   sealedLetters = [],
+  questChoice = null,
+  questChoiceProblem = null,
+  questChoiceChecking = false,
+  onRemoveQuestChoice,
+  onRecheckQuestChoice,
+  openDialogueNpcIds = [],
 }: PostCreateFormProps) => {
   const [content, setContent] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -124,6 +152,8 @@ const PostCreateForm = ({
   const [npcPurposeStates, setNpcPurposeStates] = useState<Record<number, NpcPurposeState>>({});
   // FEAT-156: «Отмена» must not silently destroy a written post.
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
+  // FEAT-257: «Точно? Изменить решение будет нельзя».
+  const [confirmChoiceOpen, setConfirmChoiceOpen] = useState(false);
   // FEAT-156 (T13): «Пост» / «Черновики» switch and the draft-related dialogs.
   const [activeTab, setActiveTab] = useState<EditorTab>('post');
   /** Text chosen in «Черновики» that is waiting for an overwrite confirmation. */
@@ -229,6 +259,7 @@ const PostCreateForm = ({
       ...selectedQuests.map((o) => o.min_chars),
       ...activeSkills.map(() => SKILL_GATE_COST),
       ...(activeLetterId !== null ? [LETTER_OPEN_SYMBOL_COST] : []),
+      ...(questChoice ? [QUEST_CHOICE_SYMBOL_COST] : []),
     ],
     selectedQuests,
   );
@@ -244,6 +275,43 @@ const PostCreateForm = ({
       return { ...prev, [actionType]: next };
     });
   };
+
+  // ── FEAT-257: a decision picked in a conversation ──
+  /** The «Диалог с НПС» target added for the decision — it leaves together with the decision. */
+  const autoDialogueNpcRef = useRef<number | null>(null);
+  useEffect(() => {
+    const auto = autoDialogueNpcRef.current;
+    const needed = questChoice && !openDialogueNpcIds.includes(questChoice.npcId) ? questChoice.npcId : null;
+    const current = selectedGates.npc_dialogue ?? [];
+    const kept = auto !== null && auto !== needed ? current.filter((id) => id !== auto) : current;
+    const add = needed !== null && !kept.includes(needed);
+    autoDialogueNpcRef.current = add || auto === needed ? needed : null;
+    if (add || kept.length !== current.length) {
+      setSelectedGates((prev) => ({ ...prev, npc_dialogue: add ? [...kept, needed] : kept }));
+    }
+
+    if (!questChoice) return;
+    setNpcMode(false);
+    setSelectedNpcId(null);
+    setActiveTab('post');
+    setIsEditorOpen(true);
+    const timer = window.setTimeout(
+      () => formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+      CHOICE_SCROLL_DELAY_MS,
+    );
+    return () => window.clearTimeout(timer);
+    // Runs once per pick: a target the player removes later is not forced back (submit explains it).
+  }, [questChoice]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Why the decision cannot be published now. */
+  const choiceBlocker =
+    questChoice === null
+      ? null
+      : questChoiceProblem ??
+        (openDialogueNpcIds.includes(questChoice.npcId) ||
+        (selectedGates.npc_dialogue ?? []).includes(questChoice.npcId)
+          ? null
+          : CHOICE_NEEDS_DIALOGUE_TEXT);
 
   // ── FEAT-246: «Цель обращения» for every selected «Диалог с НПС» target ──
   const selectedDialogueNpcIds = useMemo(() => selectedGates.npc_dialogue ?? [], [selectedGates]);
@@ -270,6 +338,17 @@ const PostCreateForm = ({
       if (!npcPurposeStates[npcId]) loadNpcPurposes(npcId);
     });
   }, [selectedDialogueNpcIds, npcPurposeStates, loadNpcPurposes]);
+
+  // FEAT-257: does the NPC of the decision answer by himself? (He may not be addressed in this post.)
+  const choiceNpcId = questChoice?.npcId ?? null;
+  const choiceNpcState = choiceNpcId !== null ? npcPurposeStates[choiceNpcId] : undefined;
+  useEffect(() => {
+    if (choiceNpcId !== null && !choiceNpcState) loadNpcPurposes(choiceNpcId);
+  }, [choiceNpcId, choiceNpcState, loadNpcPurposes]);
+  const choiceNpcError = choiceNpcState?.status === 'error' ? choiceNpcState.error : null;
+  useEffect(() => {
+    if (choiceNpcError) toast.error(`Не удалось узнать, ответит ли житель сам: ${choiceNpcError}`);
+  }, [choiceNpcError]);
 
   // A removed target drops its purpose; a purpose the NPC no longer offers falls back to «Просто поговорить».
   useEffect(() => {
@@ -309,9 +388,9 @@ const PostCreateForm = ({
       return [{ npc_id: npcId, purpose }];
     });
 
-  /** Addressed NPCs that will answer by themselves. */
+  /** Addressed NPCs (and the one of the decision) that will answer by themselves. */
   const aiNpcIds = (): number[] =>
-    selectedDialogueNpcIds.filter((npcId) => {
+    Array.from(new Set([...(choiceNpcId !== null ? [choiceNpcId] : []), ...selectedDialogueNpcIds])).filter((npcId) => {
       const state = npcPurposeStates[npcId];
       return state?.status === 'ok' && state.caps.ai_replies;
     });
@@ -388,7 +467,8 @@ const PostCreateForm = ({
     if (!isEditorOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
       if (formRef.current && !formRef.current.contains(e.target as Node)) {
-        if (isContentEmpty(content)) {
+        // FEAT-257: an editor holding a decision never folds away with it.
+        if (isContentEmpty(content) && !questChoice) {
           setIsEditorOpen(false);
           setNpcMode(false);
           setSelectedNpcId(null);
@@ -398,7 +478,7 @@ const PostCreateForm = ({
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [isEditorOpen, content]);
+  }, [isEditorOpen, content, questChoice]);
 
   const handleSubmit = async () => {
     if (isContentEmpty(content) || submitting) return;
@@ -441,6 +521,24 @@ const PostCreateForm = ({
       return;
     }
 
+    if (choiceBlocker) {
+      toast.error(choiceBlocker);
+      return;
+    }
+
+    // FEAT-257: a decision is final — ask first.
+    if (questChoice) {
+      setConfirmChoiceOpen(true);
+      return;
+    }
+
+    await publishPost();
+  };
+
+  /** Sends the post; every check above has passed (and a decision is confirmed). */
+  const publishPost = async () => {
+    if (submitting) return;
+    setConfirmChoiceOpen(false);
     setSubmitting(true);
     try {
       const awaitIds = aiNpcIds();
@@ -451,6 +549,7 @@ const PostCreateForm = ({
         activeSkills,
         buildNpcPurposes(),
         activeLetterId,
+        questChoice,
       );
       if (awaitIds.length > 0) onAwaitNpcReplies?.(awaitIds);
       // Reset only after a genuine success — see the catch below.
@@ -516,6 +615,7 @@ const PostCreateForm = ({
     setSelectedQuestIds([]);
     setSelectedSkills([]);
     setSelectedLetterId(null);
+    onRemoveQuestChoice?.();
     setNpcPurposes({});
     setActiveTab('post');
     spellCheck.reset();
@@ -655,7 +755,7 @@ const PostCreateForm = ({
   return (
     <div
       ref={formRef}
-      className="bg-site-bg backdrop-blur-sm rounded-card border border-gold-dark/20 shadow-card"
+      className="scroll-mt-4 bg-site-bg backdrop-blur-sm rounded-card border border-gold-dark/20 shadow-card"
     >
       <AnimatePresence mode="wait">
         {!isEditorOpen ? (
@@ -773,6 +873,11 @@ const PostCreateForm = ({
                 sealedLetters={sealedLetters}
                 selectedLetterId={activeLetterId}
                 onSelectLetter={setSelectedLetterId}
+                questChoice={questChoice}
+                questChoiceBlocker={choiceBlocker}
+                onRemoveQuestChoice={onRemoveQuestChoice}
+                onRecheckQuestChoice={questChoiceProblem ? onRecheckQuestChoice : undefined}
+                questChoiceChecking={questChoiceChecking}
                 npcPurposeStates={characterId !== null ? npcPurposeStates : undefined}
                 npcPurposes={npcPurposes}
                 onSetNpcPurpose={setNpcPurpose}
@@ -948,6 +1053,17 @@ const PostCreateForm = ({
           cancelLabel="Продолжить писать"
           onConfirm={resetForm}
           onCancel={() => setConfirmCancelOpen(false)}
+        />
+      )}
+
+      {confirmChoiceOpen && questChoice && (
+        <ConfirmDialog
+          title={`Решение: ${questChoice.npcName}`}
+          message={`«${questChoice.text}» Точно? Изменить решение будет нельзя.`}
+          confirmLabel="Да, опубликовать"
+          cancelLabel="Ещё подумаю"
+          onConfirm={() => void publishPost()}
+          onCancel={() => setConfirmChoiceOpen(false)}
         />
       )}
 

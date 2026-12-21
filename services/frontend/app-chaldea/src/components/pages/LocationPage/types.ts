@@ -1,4 +1,4 @@
-import type { AiReplyMark, NpcPurposeMark } from '../../../types/npcAi';
+import type { AiReplyMark, ChoiceMark, NpcPurposeMark } from '../../../types/npcAi';
 
 export interface Player {
   id: number;
@@ -73,6 +73,8 @@ export interface Post {
   skill_marks?: SkillMark[];
   /** FEAT-249 stage 3: «вскрыла письмо с печатью «…»» — the letters this post opened (never their text). */
   letter_marks?: LetterMark[];
+  /** FEAT-257: a decision was taken in this post («Решение: <имя>») — the NPC only, never the option's text. */
+  choice_mark?: ChoiceMark | null;
   /** FEAT-246: purpose of each addressed NPC («Торговля», «Запрос на задания»…), on the source post. */
   npc_purposes?: NpcPurposeMark[];
   /** FEAT-246: set on an NPC post written by the AI in reply to a player's post. */

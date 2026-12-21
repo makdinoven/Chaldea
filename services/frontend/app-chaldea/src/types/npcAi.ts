@@ -99,6 +99,87 @@ export interface NpcAiReplyEventData {
   [key: string]: unknown;
 }
 
+/* ── FEAT-257: decisions through a post, single offer ── */
+
+/** Symbols a decision adds to the post (locations-service QUEST_CHOICE_SYMBOL_COST) */
+export const QUEST_CHOICE_SYMBOL_COST = 300;
+
+/** Wire shape of `quest_choice` in a new post. */
+export interface QuestChoiceIn {
+  npc_id: number;
+  quest_id: number;
+  option_key: string;
+}
+
+/** The decision waiting in the composer («Решение: <имя>»). */
+export interface PendingQuestChoice {
+  npcId: number;
+  npcName: string;
+  questId: number;
+  questTitle: string;
+  optionKey: string;
+  /** The exact words of the answer — shown to the author only. */
+  text: string;
+}
+
+/** `choice_mark` of a post: public, never the text of the option. */
+export interface ChoiceMark {
+  npc_id: number;
+  npc_name: string | null;
+}
+
+/** `choice_gift` of the create response: what the NPC handed over with the decision. */
+export interface ChoiceGift {
+  message: string;
+  /** Not delivered yet — the server retries by itself. */
+  pending: boolean;
+}
+
+/** `talk_progress` of the create response: a «Поговорить» objective this post completed. */
+export interface TalkProgress {
+  npc_id: number;
+  npc_name: string | null;
+  quest_id: number;
+  quest_title: string;
+  ai_replies: boolean;
+}
+
+/** An answer that moves a quest and may be chosen now. */
+export interface TalkStateChoice {
+  option_key: string;
+  quest_id: number;
+  quest_title: string;
+  text: string;
+}
+
+/** What this NPC offers: `single` = only the quest he named in his reply. */
+export interface TalkStateOffer {
+  mode: 'open' | 'single';
+  quest_id: number | null;
+  quest_title: string | null;
+  /** His reply is still being written. */
+  pending: boolean;
+  hint: string | null;
+}
+
+/** `GET /locations/npcs/{npc_id}/talk-state?character_id=` (owner only) */
+export interface NpcTalkState {
+  npc_id: number;
+  npc_name: string | null;
+  choices: TalkStateChoice[];
+  /** Why no decision can be posted right now (the NPC is elsewhere, prison…). */
+  choices_blocked_reason: string | null;
+  /** Absent until the backend part of the single offer is there. */
+  offer?: TalkStateOffer | null;
+}
+
+/** One row of `GET /locations/posts/quest-choices` (owner only) */
+export interface PostQuestChoiceText {
+  post_id: number;
+  quest_title: string;
+  text: string;
+}
+
 /* ── Admin (section 3.4-E) ── */
 
 /** FEAT-247: which provider keys are set on the server (booleans only). */
@@ -209,8 +290,8 @@ export interface NpcAiPinnedFact {
   character_name: string | null;
   npc_id: number;
   fact: string;
-  /** 'quest' = pinned by a quest fate, 'admin' = added by hand */
-  source: 'quest' | 'admin';
+  /** 'quest' = pinned by a quest fate, 'admin' = added by hand, 'choice' = a decision taken in a post (FEAT-257) */
+  source: 'quest' | 'admin' | 'choice';
   quest_id: number | null;
   quest_title: string | null;
   created_by_user_id: number | null;

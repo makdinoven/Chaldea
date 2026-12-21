@@ -286,7 +286,8 @@ def ending_label(stage: Optional[dict]) -> Optional[str]:
 
 async def stage_paths(session: AsyncSession, cq_ids: Iterable[int]) -> Dict[int, List[dict]]:
     """{cq_id: [{stage_id, title, via, choice_text, npc_id, entered_at, completed_at}]} oldest first — the
-    stage path (history rows) of several character quests in one query."""
+    stage path (history rows) of several character quests in one query. The order is the insertion order (id): the
+    server clock may step back, `entered_at` is only shown."""
     ids = sorted({int(c) for c in cq_ids})
     if not ids:
         return {}
@@ -294,7 +295,7 @@ async def stage_paths(session: AsyncSession, cq_ids: Iterable[int]) -> Dict[int,
     rows = (await session.execute(
         text(f"SELECT character_quest_id, stage_id, stage_title, via, choice_text, npc_id, entered_at, "
              f"completed_at FROM character_quest_stages WHERE character_quest_id IN ({placeholders}) "
-             f"ORDER BY character_quest_id, entered_at, id"),
+             f"ORDER BY character_quest_id, id"),
         {f"sp{i}": c for i, c in enumerate(ids)},
     )).fetchall()
     out: Dict[int, List[dict]] = {}
@@ -325,7 +326,7 @@ async def _history_stage_ids(session: AsyncSession, cq_id: int) -> List[int]:
     """Stage ids of the character quest's path, latest first."""
     rows = (await session.execute(
         text("SELECT stage_id FROM character_quest_stages WHERE character_quest_id = :cq "
-             "ORDER BY entered_at DESC, id DESC"),
+             "ORDER BY id DESC"),
         {"cq": int(cq_id)},
     )).fetchall()
     return [int(r[0]) for r in rows]

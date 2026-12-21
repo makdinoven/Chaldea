@@ -35,6 +35,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import crud  # noqa: E402
 import econ_core  # noqa: E402
 import main  # noqa: E402
+import models  # noqa: E402
 import reputation_core as rc  # noqa: E402
 import reputation_read  # noqa: E402
 import reputation_sqlite  # noqa: E402
@@ -66,6 +67,7 @@ REFUSED = "Торговцы этого края отказываются име�
 async def rdb(shop_db):
     """shop_db + the reputation tables (empty = default settings / tiers) + characters.reputation_min_tier."""
     await reputation_sqlite.create_async(shop_db)
+    await shop_db.run_sync(lambda s: models.PostQuestChoice.__table__.create(s.connection()))  # FEAT-257
     await shop_db.commit()
     return shop_db
 

@@ -758,6 +758,15 @@ export interface QuestUpdateNotice {
   failed?: boolean;
 }
 
+/** The text of a branch notice (the server's message, else built from the titles) */
+export const questUpdateText = (notice: QuestUpdateNotice): string => {
+  if (notice.message) return notice.message;
+  const quest = notice.quest_title ? `Задание «${notice.quest_title}»` : 'Задание';
+  if (notice.failed) return `${quest} провалено`;
+  if (notice.ready) return `${quest}: можно сдать`;
+  return notice.stage_title ? `${quest}: новый этап — «${notice.stage_title}»` : `${quest} обновлено`;
+};
+
 /** A dialogue answer as the player gets it: locked = shown with a lock and «Нужно: …», not clickable */
 export interface DialogueOptionView {
   id: number;
@@ -765,6 +774,13 @@ export interface DialogueOptionView {
   next_node_id: number | null;
   locked?: boolean;
   locked_reason?: string | null;
+  /** FEAT-257: the answer moves a quest — it is chosen by a post, never by `choose` */
+  by_post?: boolean;
+  /** FEAT-257: identifies a `by_post` answer (`QuestChoiceIn.option_key`) */
+  option_key?: string | null;
+  /** FEAT-257: the quest a `by_post` answer moves */
+  quest_id?: number | null;
+  quest_title?: string | null;
 }
 
 /** Server texts of `choose` after which the open node is stale and the dialogue restarts from its root */

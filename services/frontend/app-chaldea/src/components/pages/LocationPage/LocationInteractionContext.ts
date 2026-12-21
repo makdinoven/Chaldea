@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react';
+import type { PendingQuestChoice } from '../../../types/npcAi';
 
 /**
  * FEAT-237 stage 3: what the location page knows about the current character's
@@ -20,6 +21,17 @@ export interface LocationInteractionValue {
   squadMemberIds: ReadonlySet<number>;
   /** Re-read squads after a successful invite. */
   onSquadChanged: () => void;
+  /**
+   * FEAT-257: put a decision into the composer («Решение: <имя>»), open it and scroll to it.
+   * `false` = refused, the reason is already shown — keep the calling window open.
+   * `null` = there is no composer around (not a LocationPage).
+   */
+  pickQuestChoice: ((choice: PendingQuestChoice) => boolean) | null;
+  /**
+   * FEAT-257: grows whenever the NPCs' `talk-state` may have changed (own post, AI reply, quest
+   * update) — put it into the effect deps of whatever loads `fetchNpcTalkState`.
+   */
+  talkStateVersion: number;
 }
 
 const noop = () => {};
@@ -30,6 +42,8 @@ export const LocationInteractionContext = createContext<LocationInteractionValue
   squadInvitePartyId: null,
   squadMemberIds: new Set<number>(),
   onSquadChanged: noop,
+  pickQuestChoice: null,
+  talkStateVersion: 0,
 });
 
 export const useLocationInteraction = (): LocationInteractionValue =>

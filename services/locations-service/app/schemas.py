@@ -558,6 +558,67 @@ class NpcCapabilitiesResponse(BaseModel):
     quartermaster_state: Optional[str] = None
 
 
+class QuestChoiceIn(BaseModel):
+    """FEAT-257: the decision a post makes at a fork («Решение: <житель>»). ``option_key`` identifies the answer
+    by its effect and words (``quest_choices.option_key``); ``quest_id`` only picks the error text."""
+    npc_id: conint(gt=0)
+    quest_id: conint(gt=0)
+    option_key: constr(regex=r"^[0-9a-f]{40}$")
+
+
+class ChoiceMark(BaseModel):
+    """FEAT-257: public mark of a decision post — never the text of the chosen answer."""
+    npc_id: int
+    npc_name: Optional[str] = None
+
+
+class ChoiceGift(BaseModel):
+    """FEAT-257: what the NPC handed over right after the decision (create response only)."""
+    message: str
+    pending: bool = False   # not delivered yet — the sweep retries
+
+
+class TalkProgress(BaseModel):
+    """FEAT-257: a `talk_to` objective this post counted (create response only)."""
+    npc_id: int
+    npc_name: Optional[str] = None
+    quest_id: int
+    quest_title: str = ""
+    ai_replies: bool = False
+
+
+class TalkChoice(BaseModel):
+    option_key: str
+    quest_id: int
+    quest_title: str = ""
+    text: str
+
+
+class TalkOffer(BaseModel):
+    """FEAT-257 §3.8: which quests of the NPC may be taken now: `open` = the whole list, `single` = `quest_id`."""
+    mode: str = "open"
+    quest_id: Optional[int] = None
+    quest_title: Optional[str] = None
+    pending: bool = False
+    hint: Optional[str] = None
+
+
+class TalkStateResponse(BaseModel):
+    """FEAT-257: ``GET /locations/npcs/{npc_id}/talk-state`` (owner only)."""
+    npc_id: int
+    npc_name: Optional[str] = None
+    choices: List[TalkChoice] = []
+    choices_blocked_reason: Optional[str] = None
+    offer: TalkOffer = TalkOffer()
+
+
+class OwnPostChoice(BaseModel):
+    """FEAT-257: the exact decision of the author's own post."""
+    post_id: int
+    quest_title: str = ""
+    text: str
+
+
 class PostCreate(BaseModel):
     character_id: int
     location_id: int
@@ -575,6 +636,8 @@ class PostCreate(BaseModel):
     npc_purposes: conlist(NpcPurposeIn, max_items=NPC_PURPOSES_MAX) = []
     # FEAT-249 stage 3: «Вскрыть письмо» — the character's own sealed letter (by its quest id) this post opens
     open_letter_quest_id: Optional[conint(gt=0)] = None
+    # FEAT-257: the decision this post makes (one per post; ignored by the edit path)
+    quest_choice: Optional[QuestChoiceIn] = None
 
 
 class QuestMark(BaseModel):
@@ -633,8 +696,13 @@ class PostResponse(BaseModel):
     # FEAT-246: purposes chosen for addressed NPCs / the AI-reply mark of an NPC reply post
     npc_purposes: List[NpcPurposeMark] = []
     ai_reply: Optional[AiReplyMark] = None
+    # FEAT-257: «Решение: <житель>» (public) + what only the author's create response carries
+    choice_mark: Optional[ChoiceMark] = None
+    quest_update: Optional["QuestUpdateNotice"] = None
+    choice_gift: Optional[ChoiceGift] = None
+    talk_progress: List[TalkProgress] = []
 
-    @validator("quest_marks", "skill_marks", "letter_marks", "npc_purposes", pre=True)
+    @validator("quest_marks", "skill_marks", "letter_marks", "npc_purposes", "talk_progress", pre=True)
     def _quest_marks_list(cls, value):
         # an ORM `Post` has no such attribute — whatever orm_mode reads that is not a list means «none»
         return value if isinstance(value, list) else []
@@ -643,6 +711,10 @@ class PostResponse(BaseModel):
     def _ai_reply_mark(cls, value):
         # same idea: an ORM `Post` (or a test double) carries no real mark — anything but a mark/dict means «none»
         return value if isinstance(value, (dict, AiReplyMark)) else None
+
+    @validator("choice_mark", "quest_update", "choice_gift", pre=True)
+    def _choice_fields(cls, value):
+        return value if isinstance(value, (dict, BaseModel)) else None
 
     class Config:
         orm_mode = True
@@ -989,6 +1061,8 @@ class ClientPost(BaseModel):
     # FEAT-246: purposes chosen for addressed NPCs ([NpcPurposeMark]) / AI-reply mark (NPC reply posts only)
     npc_purposes: List[NpcPurposeMark] = []
     ai_reply: Optional[AiReplyMark] = None
+    # FEAT-257: «Решение: <житель>» — the NPC only, never the chosen answer
+    choice_mark: Optional[ChoiceMark] = None
     # FEAT-159: the «изменено» marker. None on posts that were never edited.
     edited_at: Optional[datetime] = None
     # Derived in crud.get_post_details by comparing posts.edited_by_user_id with
@@ -1093,6 +1167,8 @@ class MovementPostRequest(BaseModel):
     npc_purposes: conlist(NpcPurposeIn, max_items=NPC_PURPOSES_MAX) = []
     # FEAT-249 stage 3: same as PostCreate
     open_letter_quest_id: Optional[conint(gt=0)] = None
+    # FEAT-257: same as PostCreate (never together with a real move)
+    quest_choice: Optional[QuestChoiceIn] = None
 
 class QuickMoveRequest(BaseModel):
     character_id: int
@@ -1759,6 +1835,18 @@ class DialogueOptionResponse(BaseModel):
     # FEAT-220 §3.3: an option whose conditions are unmet but shown (`show_locked`): disabled, «Нужно: …»
     locked: bool = False
     locked_reason: Optional[str] = None
+    # FEAT-257: this answer moves / fails a quest — it is made by a post (`quest_choice` with this key), never by
+    # `choose`; `next_node_id` is hidden
+    by_post: bool = False
+    option_key: Optional[str] = None
+    # what `quest_choice` needs besides the key (per-character responses only, like the key)
+    quest_id: Optional[int] = None
+    quest_title: Optional[str] = None
+
+
+class AfterChoiceInfo(BaseModel):
+    """FEAT-257: the conversation about the newest decision can be continued (GET …/dialogue/after-choice)."""
+    quest_title: str = ""
 
 
 class QuestUpdateNotice(BaseModel):
@@ -1799,6 +1887,11 @@ class DialogueNodeResponse(BaseModel):
     turn_ins: List["TurnInOffer"] = []
     # FEAT-220 §3.4: set by `choose` when the chosen answer moved a quest to another stage
     quest_update: Optional[QuestUpdateNotice] = None
+    # FEAT-257: GET dialogue, own character only
+    after_choice: Optional[AfterChoiceInfo] = None
+
+
+PostResponse.update_forward_refs()
 
 
 class DialogueActionRequest(BaseModel):
@@ -2476,7 +2569,8 @@ QUEST_STAGE_ENDING_TITLE_MAX = 100
 NPC_FATES_MAX = 5
 NPC_FATE_BIO_MAX = 500
 NPC_PINNED_FACT_MAX = 300           # a pinned line of the NPC's AI memory about a character
-NPC_PINNED_FACTS_PER_PAIR_MAX = 10  # lines per (character, NPC) given to the AI
+NPC_PINNED_FACTS_PER_PAIR_MAX = 15  # lines per (character, NPC) given to the AI
+NPC_PINNED_FACTS_ADMIN_RESERVED = 5  # FEAT-257: of them, places kept for the newest admin lines
 NPC_FATE_MODE_CONFIRM = "confirm"   # waits for an admin («Применить» in «Квесты краёв» -> «Судьбы жителей»)
 NPC_FATE_MODE_AUTO = "auto"         # applied right after the turn-in
 NPC_FATE_MODES = (NPC_FATE_MODE_CONFIRM, NPC_FATE_MODE_AUTO)
@@ -5498,7 +5592,7 @@ class NpcAiPinnedFactRead(BaseModel):
     character_name: Optional[str] = None
     npc_id: int
     fact: str
-    source: str                       # 'quest' | 'admin'
+    source: str                       # 'quest' | 'admin' | 'choice'
     quest_id: Optional[int] = None
     quest_title: Optional[str] = None
     created_by_user_id: Optional[int] = None

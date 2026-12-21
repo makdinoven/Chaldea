@@ -86,7 +86,7 @@ async def _progress(db, cq_id, oid):
 async def _path(db, cq_id):
     return [tuple(r) for r in (await db.execute(text(
         "SELECT stage_id, via, completed_at IS NOT NULL FROM character_quest_stages "
-        "WHERE character_quest_id = :c ORDER BY entered_at, id"), {"c": cq_id})).fetchall()]
+        "WHERE character_quest_id = :c ORDER BY id"), {"c": cq_id})).fetchall()]
 
 
 async def _journal(db):

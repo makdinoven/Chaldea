@@ -7,6 +7,7 @@ import math
 import time
 import uuid
 import httpx
+from dataclasses import dataclass, field
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
@@ -2427,6 +2428,8 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
     skill_marks_map = await post_skills.skill_marks_for_posts(session, post_ids)  # FEAT-238
     import quest_letters  # FEAT-249 stage 3 (local: quest_letters imports crud)
     letter_marks_map = await quest_letters.letter_marks_for_posts(session, post_ids)
+    import quest_choices  # FEAT-257 (local: quest_choices imports crud)
+    choice_marks_map = await quest_choices.choice_marks_for_posts(session, post_ids)
     npc_purposes_map = await npc_purpose_marks_for_posts(session, post_ids)  # FEAT-246
     ai_reply_map = await ai_reply_marks_for_posts(session, post_ids)  # FEAT-246
 
@@ -2439,6 +2442,7 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
         detailed["quest_marks"] = quest_marks_map.get(post.id, [])
         detailed["skill_marks"] = skill_marks_map.get(post.id, [])
         detailed["letter_marks"] = letter_marks_map.get(post.id, [])
+        detailed["choice_mark"] = choice_marks_map.get(post.id)
         detailed["npc_purposes"] = npc_purposes_map.get(post.id, [])
         detailed["ai_reply"] = ai_reply_map.get(post.id)
 
@@ -3073,6 +3077,8 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
     skill_marks_map = await post_skills.skill_marks_for_posts(session, post_ids)  # FEAT-238: one batch too
     import quest_letters  # FEAT-249 stage 3 (local: quest_letters imports crud)
     letter_marks_map = await quest_letters.letter_marks_for_posts(session, post_ids)
+    import quest_choices  # FEAT-257 (local: quest_choices imports crud)
+    choice_marks_map = await quest_choices.choice_marks_for_posts(session, post_ids)
     npc_purposes_map = await npc_purpose_marks_for_posts(session, post_ids)  # FEAT-246: one batch
     ai_reply_map = await ai_reply_marks_for_posts(session, post_ids)  # FEAT-246: one batch
     for post_dict in detailed_posts:
@@ -3084,6 +3090,7 @@ async def get_client_location_details(session: AsyncSession, location_id: int, u
         post_dict["quest_marks"] = quest_marks_map.get(pid, [])
         post_dict["skill_marks"] = skill_marks_map.get(pid, [])
         post_dict["letter_marks"] = letter_marks_map.get(pid, [])
+        post_dict["choice_mark"] = choice_marks_map.get(pid)
         post_dict["npc_purposes"] = npc_purposes_map.get(pid, [])
         post_dict["ai_reply"] = ai_reply_map.get(pid)
 
@@ -5049,6 +5056,8 @@ MSG_OPTION_UNAVAILABLE = "Этот ответ сейчас недоступен"
 MSG_OPTION_UNAVAILABLE_REASON = "Этот ответ сейчас недоступен — {reason}"
 MSG_CHOICE_QUEST_NOT_TAKEN = "Задание не взято"
 MSG_CHOICE_ALREADY_MADE = "Выбор уже сделан"
+MSG_CHOICE_CHANGED = ("Этот вариант изменился или больше недоступен. Выберите решение заново — "
+                      "текст поста сохранён")  # FEAT-257
 MSG_QUEST_UPDATE_STAGE = "Задание «{title}»: новый этап — «{stage}»"
 MSG_QUEST_UPDATE_FAILED = "Задание «{title}» провалено: {reason}"  # FEAT-221 §3.2.2
 MSG_DIALOGUE_FAIL_DEFAULT = "Провалено в разговоре с «{npc}»"
@@ -5114,6 +5123,16 @@ async def _effect_applicable(ctx: "quest_requirements.RequirementContext", effec
     return stage is not None and stage[0] == quest_id
 
 
+async def effect_target_missing(ctx: "quest_requirements.RequirementContext", effect: dict) -> bool:
+    """FEAT-257: a `quest_set_stage` whose target is no stage of that quest (deleted, or the quest has no stages any
+    more) — the tree is out of date, the player has not chosen anything."""
+    quest_id, to_id, _froms = _effect_ids(effect)
+    if _is_fail_effect(effect):
+        return False
+    stage = (await ctx.stages([to_id]))[to_id] if to_id is not None else None
+    return stage is None or stage[0] != quest_id
+
+
 async def filter_dialogue_options(
     session: AsyncSession, node_data: dict, character_id: Optional[int], npc_id: Optional[int],
 ) -> dict:
@@ -5121,7 +5140,9 @@ async def filter_dialogue_options(
     Plain answers: as before. Options with conditions / an effect: without a character -> omitted; conditions
     unmet -> omitted, or (`show_locked`) shown with `locked: true` and `locked_reason` «Нужно: …»; an effect that
     cannot apply -> omitted. `is_end` is recomputed over the visible options. One query per kind of read for
-    the whole node."""
+    the whole node.
+    FEAT-257: an answer with an effect is a decision — `by_post` + its `option_key`, `next_node_id` hidden."""
+    import quest_choices  # lazy: quest_choices imports this module
     options = node_data.get("options")
     if not options:
         return node_data
@@ -5142,6 +5163,10 @@ async def filter_dialogue_options(
     for o in options:
         logic = o.pop(OPTION_LOGIC_KEY, None)
         entry = {**o, "locked": False, "locked_reason": None}
+        if logic and logic["effect"] is not None:
+            entry["by_post"] = True
+            entry["option_key"] = quest_choices.option_key(logic["effect"], o["text"])
+            entry["quest_id"] = _effect_ids(logic["effect"])[0]
         if not logic:
             visible.append(entry)
             continue
@@ -5161,120 +5186,106 @@ async def filter_dialogue_options(
             visible.append({**entry, "locked": True, "locked_reason": reason})
     node_data["options"] = visible
     node_data["is_end"] = _is_end(visible)
+    for entry in visible:
+        if entry.get("by_post"):
+            entry["next_node_id"] = None  # FEAT-257: the answer node of a decision is never given to the client
+            entry["quest_title"] = (await ctx.quest_infos([entry["quest_id"]]))[entry["quest_id"]][0] or ""
     return node_data
 
 
-async def _current_stage_fresh(session: AsyncSession, cq_id: int) -> Optional[int]:
-    row = (await session.execute(
-        text("SELECT current_stage_id FROM character_quests WHERE id = :cq AND status = 'active'"),
-        {"cq": int(cq_id)})).first()
-    return int(row[0]) if row is not None and row[0] is not None else None
+@dataclass
+class EffectResult:
+    """FEAT-257: what a branch effect did (nothing is committed yet)."""
+    quest_id: int
+    cq_id: int
+    from_stage_id: Optional[int]
+    to_stage_id: Optional[int] = None
+    transitions: List[dict] = field(default_factory=list)
+    failures: List[dict] = field(default_factory=list)
 
 
-async def apply_dialogue_option(
-    session: AsyncSession, character_id: int, npc_id: int, option_text: str, logic: dict,
-    failures_out: Optional[list] = None,
-) -> Tuple[List[dict], Optional[dict]]:
-    """FEAT-220 `choose` of an option with conditions / a branch effect (ownership, activity lock and the NPC
-    gate are checked by the route). Re-checks the conditions (403) and applies `quest_set_stage`:
-    claim `current -> to` (`enter_stage`, via 'dialogue', the option text as the choice) + `advance_stages`,
-    one commit. Returns (transitions for `quest_notify`, quest_update notice | None).
+async def check_option_conditions(session: AsyncSession, character_id: int, npc_id: int, logic: dict,
+                                  ctx: Optional["quest_requirements.RequirementContext"] = None) -> None:
+    """The conditions of a dialogue answer, re-checked on the server: 403 «Этот ответ сейчас недоступен» (with
+    «Нужно: …» only for `show_locked`). Read only."""
+    if not logic.get("conditions"):
+        return
+    ctx = ctx or quest_requirements.RequirementContext(session, int(character_id), _utcnow())
+    results = await quest_requirements.evaluate(
+        ctx, _condition_requirements(logic["conditions"], npc_id), dialogue=True,
+        source_hints=False)  # FEAT-245: a 403 carries only the «Нужно: …» string
+    reason = quest_requirements.locked_reason(results)
+    if reason is not None:
+        raise HTTPException(status_code=403, detail=(
+            MSG_OPTION_UNAVAILABLE_REASON.format(reason=reason) if logic.get("show_locked")
+            else MSG_OPTION_UNAVAILABLE))
 
-    Idempotent: the character already on the target stage (double click, a concurrent identical click) -> no-op,
-    no error. 409 «Задание не взято» / «Выбор уже сделан» (stage not among `from_stage_ids`, or another choice
-    won the claim).
 
-    FEAT-221 §3.2.2 `quest_fail`: the same checks, then the fail claim (reason 'dialogue', the effect's text or
-    «Провалено в разговоре с «NPC»»; a party row takes its whole run, decision 19), one commit; the failures go
-    to `failures_out` (notify after the commit) and the notice carries `failed: true`."""
-    ctx = quest_requirements.RequirementContext(session, int(character_id), _utcnow())
-    effect = logic.get("effect")
-    active = None
-    if effect is not None:
-        quest_id, to_id, froms = _effect_ids(effect)
-        active = (await ctx.active_quests()).get(quest_id) if quest_id is not None else None
-        if active is not None and to_id is not None and active[1] == to_id:
-            return [], None  # the choice is already made — a repeated click just navigates
-    if logic.get("conditions"):
-        results = await quest_requirements.evaluate(
-            ctx, _condition_requirements(logic["conditions"], npc_id), dialogue=True,
-            source_hints=False)  # FEAT-245: a 403 carries only the «Нужно: …» string
-        reason = quest_requirements.locked_reason(results)
-        if reason is not None:
-            raise HTTPException(status_code=403, detail=(
-                MSG_OPTION_UNAVAILABLE_REASON.format(reason=reason) if logic.get("show_locked")
-                else MSG_OPTION_UNAVAILABLE))
-    if effect is None:
-        return [], None
+async def apply_option_effect(
+    session: AsyncSession, character_id: int, npc_id: int, option_text: str, effect: dict,
+    ctx: Optional["quest_requirements.RequirementContext"] = None,
+) -> EffectResult:
+    """FEAT-257: the branch effect of a dialogue answer, inside the caller's transaction — never commits, never
+    rolls back. The caller has checked the conditions, and rolls everything back on an exception.
+
+    `quest_set_stage`: claim `current -> to` for the character's row and the rest of its party run (ascending ids),
+    then `advance_stages`. `quest_fail`: the fail claim of the same rows. Every «nothing happened» outcome is a 409:
+    the quest is not active, the stage is not among `from_stage_ids`, already on the target, any claim lost."""
+    ctx = ctx or quest_requirements.RequirementContext(session, int(character_id), _utcnow())
+    quest_id, to_id, froms = _effect_ids(effect)
+    active = (await ctx.active_quests()).get(quest_id) if quest_id is not None else None
     if active is None:
         raise HTTPException(status_code=409, detail=MSG_CHOICE_QUEST_NOT_TAKEN)
-    if _is_fail_effect(effect):
-        return [], await _apply_fail_effect(session, ctx, npc_id, effect, active, failures_out)
     cq_id, current = active
-    if current is None or (froms and current not in froms):
+    if froms and current not in froms:
+        raise HTTPException(status_code=409, detail=MSG_CHOICE_ALREADY_MADE)
+    result = EffectResult(quest_id=quest_id, cq_id=cq_id, from_stage_id=current)
+    if _is_fail_effect(effect):
+        fail_text = (effect.get("fail_text") or "").strip()
+        if not fail_text:
+            npc_name = (await session.execute(
+                text("SELECT name FROM characters WHERE id = :id"), {"id": int(npc_id)})).scalar()
+            fail_text = MSG_DIALOGUE_FAIL_DEFAULT.format(npc=npc_name or DIALOGUE_NPC_FALLBACK_NAME)
+        ids = sorted({int(cq_id), *await quest_party.run_rows(session, cq_id)})
+        result.failures = await quest_failure.fail_rows(
+            session, ids, quest_failure.REASON_DIALOGUE, fail_text, now=_utcnow())
+        if {f["character_quest_id"] for f in result.failures} != set(ids):
+            raise HTTPException(status_code=409, detail=MSG_CHOICE_QUEST_NOT_TAKEN)
+        return result
+    if current is None or current == to_id:
         raise HTTPException(status_code=409, detail=MSG_CHOICE_ALREADY_MADE)
     graph = await quest_stages.stage_graph(session, quest_id)
     target = graph.by_id.get(to_id) if graph is not None and to_id is not None else None
     if target is None:
-        raise HTTPException(status_code=403, detail=MSG_OPTION_UNAVAILABLE)
-    # FEAT-221 decision 19: a party row moves the whole run (rows claimed in ascending id order — of two
-    # concurrent different choices the first claim wins everything, the other gets 409)
+        raise HTTPException(status_code=409, detail=MSG_CHOICE_CHANGED)
+    # FEAT-221 decision 19: a party row moves the whole run (ascending ids — of two concurrent choices the first
+    # claim wins everything, the other gets 409)
     moved = await quest_party.stage_mirror_rows(session, cq_id, current)
     for row_id, _row_char in moved:
         if not await quest_stages.enter_stage(session, row_id, current, to_id, quest_stages.VIA_DIALOGUE,
                                               choice_text=option_text, npc_id=npc_id, stage_title=target.title):
-            # lost the claim: a fresh read (new transaction) tells an identical concurrent click from another choice
-            await session.rollback()
-            if await _current_stage_fresh(session, cq_id) == to_id:
-                return [], None
             raise HTTPException(status_code=409, detail=MSG_CHOICE_ALREADY_MADE)
-    transitions = [quest_stages.stage_transition(row_char, row_id, quest_id, target, quest_stages.VIA_DIALOGUE)
-                   for row_id, row_char in moved]
-    transitions += await quest_stages.advance_stages(session, [r[0] for r in moved], {int(quest_id): graph})
-    await session.commit()
-    state = await check_quest_completable(session, int(character_id), int(quest_id))
-    title = (await ctx.quest_infos([quest_id]))[quest_id][0] or ""
-    own = [t for t in transitions if int(t["character_quest_id"]) == int(cq_id)]
-    stage_title = own[-1]["stage_title"]
-    notice = {
-        "quest_id": int(quest_id), "quest_title": title, "stage_id": own[-1]["stage_id"],
-        "stage_title": stage_title, "ready": bool(state and state.get("all_completed")),
-        "message": MSG_QUEST_UPDATE_STAGE.format(title=title, stage=stage_title),
-    }
-    return transitions, notice
+    result.to_stage_id = to_id
+    result.transitions = [quest_stages.stage_transition(row_char, row_id, quest_id, target, quest_stages.VIA_DIALOGUE)
+                          for row_id, row_char in moved]
+    result.transitions += await quest_stages.advance_stages(session, [r[0] for r in moved], {int(quest_id): graph})
+    return result
 
 
-async def _apply_fail_effect(session: AsyncSession, ctx: "quest_requirements.RequirementContext", npc_id: int,
-                             effect: dict, active: Tuple[int, Optional[int]],
-                             failures_out: Optional[list]) -> dict:
-    """FEAT-221 §3.2.2: the `quest_fail` answer — fail claim of the character's row (+ the rest of its party
-    run), one commit. 409 «Выбор уже сделан» (stage not among `from_stage_ids`) / «Задание не взято» (lost the
-    claim: already failed / turned in)."""
-    quest_id, _to, froms = _effect_ids(effect)
-    cq_id, current = active
-    if froms and current not in froms:
-        raise HTTPException(status_code=409, detail=MSG_CHOICE_ALREADY_MADE)
-    fail_text = (effect.get("fail_text") or "").strip()
-    if not fail_text:
-        npc_name = (await session.execute(
-            text("SELECT name FROM characters WHERE id = :id"), {"id": int(npc_id)})).scalar()
-        fail_text = MSG_DIALOGUE_FAIL_DEFAULT.format(npc=npc_name or DIALOGUE_NPC_FALLBACK_NAME)
-    ids = await quest_party.run_rows(session, cq_id)
-    if int(cq_id) not in ids:
-        ids.append(int(cq_id))
-    failures = await quest_failure.fail_rows(session, ids, quest_failure.REASON_DIALOGUE, fail_text, now=_utcnow())
-    if not any(f["character_quest_id"] == int(cq_id) for f in failures):
-        await session.rollback()
-        raise HTTPException(status_code=409, detail=MSG_CHOICE_QUEST_NOT_TAKEN)
-    await session.commit()
-    if failures_out is not None:
-        failures_out.extend(failures)
-    title = (await ctx.quest_infos([quest_id]))[quest_id][0] or ""
-    return {
-        "quest_id": int(quest_id), "quest_title": title, "stage_id": None, "stage_title": "", "ready": False,
-        "failed": True,
-        "message": MSG_QUEST_UPDATE_FAILED.format(title=title, reason=quest_failure.reason_text(fail_text)),
-    }
+async def option_effect_notice(session: AsyncSession, character_id: int, result: EffectResult) -> dict:
+    """The `QuestUpdateNotice` of an applied effect (after the commit; read only)."""
+    title = (await session.execute(
+        text("SELECT title FROM quests WHERE id = :q"), {"q": result.quest_id})).scalar() or ""
+    notice = {"quest_id": result.quest_id, "quest_title": title, "stage_id": None, "stage_title": "", "ready": False}
+    if result.failures:
+        own = next(f for f in result.failures if f["character_quest_id"] == int(result.cq_id))
+        return {**notice, "failed": True, "message": MSG_QUEST_UPDATE_FAILED.format(
+            title=title, reason=quest_failure.reason_text(own["fail_text"]))}
+    last = [t for t in result.transitions if int(t["character_quest_id"]) == int(result.cq_id)][-1]
+    state = await check_quest_completable(session, int(character_id), result.quest_id)
+    return {**notice, "stage_id": last["stage_id"], "stage_title": last["stage_title"],
+            "ready": bool(state and state.get("all_completed")),
+            "message": MSG_QUEST_UPDATE_STAGE.format(title=title, stage=last["stage_title"])}
 
 
 def new_claim_key() -> str:
@@ -11035,6 +11046,10 @@ def _objective_matches(objective_type: str, obj_target_id, target_id, meta: dict
     # FEAT-237: checked here — BEFORE the party branch of `_advance_matching_objectives` — so an unselected
     # objective never advances nor mirrors to the party; the length / intent checks below stay (defence in depth).
     if objective_type in POST_SELECTED_OBJECTIVE_TYPES and not _post_objective_selected(objective_id, meta):
+        return False
+    # FEAT-257: a counted conversation names the objectives it was about — a stage opened meanwhile is not closed
+    if objective_type == "talk_to" and isinstance(meta, dict) and "quest_objective_ids" in meta \
+            and not _post_objective_selected(objective_id, meta):
         return False
     if objective_type == "kill_mob_tier":
         target_ok = obj_target_id is None or MOB_TIER_CODES.get(meta.get("tier")) == obj_target_id

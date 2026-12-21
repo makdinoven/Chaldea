@@ -2149,6 +2149,42 @@ class PostNpcPurpose(Base):
     )
 
 
+class PostQuestChoice(Base):
+    """FEAT-257 (migration 091): the quest decision a post made («Решение: <житель>»), one row per post.
+
+    Written inside the post's own commit. ``option_text`` is private (the author only); ``answer_*`` / ``action_*``
+    are a snapshot of the answer node, so a later tree save cannot lose a gift.
+    action_state: none | pending (a gift still owed, retried by the sweep) | manual (a button) | done | failed.
+    reaction_state: pending | ai | ready | none — the once-only claim of the NPC's public answer
+    (``reaction_post_id``). No FKs (posts are hard-deleted; the row outlives them)."""
+    __tablename__ = "post_quest_choices"
+    __table_args__ = (
+        Index('ix_pqc_char_npc', 'character_id', 'npc_id', 'created_at'),
+        Index('ix_pqc_reaction', 'reaction_state', 'created_at'),
+        Index('ix_pqc_action', 'action_state', 'action_next_at'),
+    )
+
+    post_id = Column(Integer, primary_key=True, autoincrement=False)
+    character_id = Column(Integer, nullable=False)
+    npc_id = Column(Integer, nullable=False)
+    quest_id = Column(BigInteger, nullable=False)
+    character_quest_id = Column(BigInteger, nullable=False)
+    effect = Column(String(20), nullable=False)          # quest_set_stage | quest_fail
+    from_stage_id = Column(BigInteger, nullable=True)
+    to_stage_id = Column(BigInteger, nullable=True)
+    option_text = Column(String(500), nullable=False)
+    answer_text = Column(Text, nullable=True)
+    answer_claim_key = Column(CLAIM_KEY_TYPE, nullable=True)
+    action_type = Column(String(30), nullable=True)
+    action_data = Column(JSON(none_as_null=True), nullable=True)
+    action_state = Column(String(10), nullable=False)
+    action_attempts = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    action_next_at = Column(DateTime, nullable=True)
+    reaction_state = Column(String(10), nullable=False)
+    reaction_post_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False)
+
+
 class NpcAiReply(Base):
     """FEAT-246: one row per (source post, NPC) — the claim of the background pipeline, its result
     (``reply_post_id``, buttons snapshot, offered quest), spend log and audit for complaints.
@@ -2181,6 +2217,7 @@ class NpcAiReply(Base):
     __table_args__ = (
         UniqueConstraint('source_post_id', 'npc_id', name='uq_nair_src_npc'),
         Index('ix_nair_reply_post', 'reply_post_id'),
+        Index('ix_nair_char_npc', 'character_id', 'npc_id', 'id'),  # FEAT-257: the pair's newest reply
         Index('ix_nair_npc_created', 'npc_id', 'created_at'),
         Index('ix_nair_created', 'created_at'),
     )
@@ -2307,7 +2344,7 @@ class NpcAiPinnedFact(Base):
     npc_id = Column(Integer, nullable=False)
     fact = Column(String(300), nullable=False)
     fact_hash = Column(CHAR(40), nullable=False)     # sha1 of the fact text (dedup)
-    source = Column(String(8), nullable=False)       # 'quest' | 'admin'
+    source = Column(String(8), nullable=False)       # 'quest' | 'admin' | 'choice' (FEAT-257)
     quest_id = Column(BigInteger, nullable=True)
     stage_id = Column(BigInteger, nullable=True)
     created_by_user_id = Column(Integer, nullable=True)

@@ -29,6 +29,7 @@ from quest219_sqlite import (  # noqa: E402,F401
     CHAR, HERB, MOB, NPC, NPC_B, OTHER_CHAR, Network, bag, completed, db, event_loop, scalar, status, turn_in,
     user,
 )
+from feat257_helpers import decide  # noqa: E402
 from stage220_helpers import (  # noqa: E402
     amulet_objectives, amulet_stages, batch, choose, cond, create_quest, create_tree, get_dialogue, kill, obj,
     refused, staged_ids, texts,
@@ -421,15 +422,14 @@ class TestDialogueFail:
         cq = (await crud.accept_quest(db, qid, CHAR)).id
         root, _ids, options = await self._tree(db, _fail_effect(qid, "Вы утаили письмо"))
         assert "Оставить письмо себе" in texts(await get_dialogue(db))
-        notify = AsyncMock(return_value=None)
-        with patch.object(main.quest_notify, "notify_failures", notify):
-            node = await choose(db, root, options["Оставить письмо себе"])
+        spies = []
+        node = await decide(db, options["Оставить письмо себе"], spies_out=spies)
         update = node["quest_update"]
         assert update["failed"] is True and update["message"].endswith("провалено: Вы утаили письмо")
         assert await _row(db, cq) == ("failed", "dialogue", "Вы утаили письмо")
-        assert [f["character_quest_id"] for f in notify.await_args.args[0]] == [cq]
+        assert [f["character_quest_id"] for f in spies[0].failures.await_args.args[0]] == [cq]
         assert "Оставить письмо себе" not in texts(await get_dialogue(db))  # hidden now
-        assert await refused(choose(db, root, options["Оставить письмо себе"])) == (409, "Задание не взято")
+        assert await refused(decide(db, options["Оставить письмо себе"])) == (409, "Задание не взято")
 
     async def test_default_text_and_from_stages(self, db):
         qid = await create_quest(db, amulet_stages(), amulet_objectives())
@@ -440,7 +440,7 @@ class TestDialogueFail:
         await batch(db, [kill(), kill()])
         assert "Оставить письмо себе" in texts(await get_dialogue(db))
         with patch.object(main.quest_notify, "notify_failures", AsyncMock(return_value=None)):
-            await choose(db, root, options["Оставить письмо себе"])
+            await decide(db, options["Оставить письмо себе"])
         assert await _row(db, cq) == ("failed", "dialogue", "Провалено в разговоре с «Наставник»")
 
 

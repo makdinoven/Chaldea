@@ -44,6 +44,7 @@ from quest219_sqlite import (  # noqa: E402,F401
     CHAR, HERB, LOC_A, LOC_B, NPC, NPC_B, OTHER_CHAR, OTHER_USER, REGION_A, REGION_B, USER, Network, bag,
     completed, db, event_loop, gold, scalar, status, turn_in, user,
 )
+from feat257_helpers import decide  # noqa: E402
 from stage220_helpers import (  # noqa: E402
     INJECTION, amulet_objectives, amulet_stages, batch, choose, cond, create_quest, create_tree, current, edit,
     get_dialogue, kill, obj, refused, staged_ids, texts, tick_custom,
@@ -286,7 +287,7 @@ class TestOverdueEverywhere:
                                                                        "to_stage_id": stages["Выгода"]}}]}])
         await _expire(db, cq)
         with patch.object(quest_notify, "notify_failures", AsyncMock(return_value=None)):
-            assert await refused(choose(db, root, options["Продать"])) == (409, "Задание не взято")
+            assert await refused(decide(db, options["Продать"], click=False)) == (409, "Задание не взято")
         assert await current(db, cq) == stages["Развилка"]
         assert (await _row(db, cq))[:2] == ("failed", "timeout")
 
@@ -742,13 +743,13 @@ class TestQuestFailEffect:
         root, _ids, options = await create_tree(db, _fail_tree(qid, frm=[stages["Развилка"]]))
         assert "Оставить себе" not in texts(await get_dialogue(db))
         with patch.object(quest_notify, "notify_failures", AsyncMock(return_value=None)):
-            code, _detail = await refused(choose(db, root, options["Оставить себе"]))
+            code, _detail = await refused(decide(db, options["Оставить себе"]))
         assert code == 409 and await status(db, cq) == "active"
 
     async def test_not_taken_is_409(self, db):
         qid = await _timed(db)
         root, _ids, options = await create_tree(db, _fail_tree(qid))
-        assert await refused(choose(db, root, options["Оставить себе"])) == (409, "Задание не взято")
+        assert await refused(decide(db, options["Оставить себе"])) == (409, "Задание не взято")
 
     async def test_overdue_row_reports_the_timeout_not_the_dialogue(self, db):
         qid = await _timed(db)
@@ -756,7 +757,7 @@ class TestQuestFailEffect:
         root, _ids, options = await create_tree(db, _fail_tree(qid, "Украл"))
         await _expire(db, cq)
         with patch.object(quest_notify, "notify_failures", AsyncMock(return_value=None)):
-            assert await refused(choose(db, root, options["Оставить себе"])) == (409, "Задание не взято")
+            assert await refused(decide(db, options["Оставить себе"], click=False)) == (409, "Задание не взято")
         assert (await _row(db, cq))[:2] == ("failed", "timeout")
 
     async def test_injection_like_text_is_stored_verbatim(self, db):
@@ -764,25 +765,24 @@ class TestQuestFailEffect:
         cq = (await crud.accept_quest(db, qid, CHAR)).id
         root, _ids, options = await create_tree(db, _fail_tree(qid, INJECTION))
         with patch.object(quest_notify, "notify_failures", AsyncMock(return_value=None)):
-            node = await choose(db, root, options["Оставить себе"])
+            node = await decide(db, options["Оставить себе"])
         assert node["quest_update"]["failed"] is True
         assert await _row(db, cq) == ("failed", "dialogue", INJECTION)
         assert await scalar(db, "SELECT COUNT(*) FROM quest_stages") == 0  # nothing dropped / executed
 
-    async def test_without_character_id_is_400(self, db):
+    async def test_a_click_without_character_id_is_refused(self, db):
         qid = await _timed(db)
         await crud.accept_quest(db, qid, CHAR)
         root, _ids, options = await create_tree(db, _fail_tree(qid))
-        code, _ = await refused(main.choose_dialogue_option(
+        assert await refused(main.choose_dialogue_option(
             NPC, root, schemas.DialogueChooseRequest(option_id=options["Оставить себе"]), session=db,
-            current_user=user()))
-        assert code == 400
+            current_user=user())) == (409, main.MSG_CHOICE_BY_POST)
 
     async def test_foreign_character_is_403(self, db):
         qid = await _timed(db)
         cq = (await crud.accept_quest(db, qid, CHAR)).id
         root, _ids, options = await create_tree(db, _fail_tree(qid))
-        code, _ = await refused(choose(db, root, options["Оставить себе"], uid=OTHER_USER))
+        code, _ = await refused(decide(db, options["Оставить себе"], uid=OTHER_USER, click=False))
         assert code == 403 and await status(db, cq) == "active"
 
 

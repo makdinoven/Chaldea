@@ -29,6 +29,7 @@ from quest219_sqlite import (  # noqa: E402,F401
     CHAR, HERB, NPC, OTHER_CHAR, OTHER_USER, USER, Network, bag, db, event_loop, gold, scalar, status, turn_in,
     user, xp,
 )
+from feat257_helpers import decide  # noqa: E402
 from stage220_helpers import (  # noqa: E402
     amulet_objectives, amulet_stages, batch, choose, create_quest, create_tree, current, effect, kill, obj,
     refused, staged_ids, tick_custom,
@@ -331,11 +332,11 @@ class TestMirror:
             {"npc_text": "Кому амулет?", "is_root": True, "sort_order": 0, "options": [
                 {"text": "Продать", "next_node_id": None, "sort_order": 0,
                  "quest_effect": effect(qid, stages["Выгода"], [stages["Развилка"]])}]}])
-        node = await choose(db, root, options["Продать"], character_id=OTHER_CHAR, uid=OTHER_USER)
+        node = await decide(db, options["Продать"], char=OTHER_CHAR, uid=OTHER_USER)
         assert node["quest_update"]["stage_title"] == "Выгода"
         assert {await current(db, c) for c in cqs.values()} == {stages["Выгода"]}
-        # the leader clicking the same (already made) choice is a no-op, a different one is 409
-        assert (await choose(db, root, options["Продать"]))["quest_update"] is None
+        # the leader is late: the run has decided, his post is refused whole
+        assert await refused(decide(db, options["Продать"])) == (409, "Выбор уже сделан")
 
     async def test_admin_stage_move_moves_the_run(self, db):
         qid = await create_quest(db, amulet_stages(), amulet_objectives(), is_party=True)
@@ -352,7 +353,7 @@ class TestMirror:
                 {"text": "Украсть", "next_node_id": None, "sort_order": 0,
                  "quest_effect": {"type": "quest_fail", "quest_id": qid, "fail_text": "Вы украли амулет"}}]}])
         with patch.object(main.quest_notify, "notify_failures", AsyncMock(return_value=None)):
-            node = await choose(db, root, options["Украсть"], character_id=OTHER_CHAR, uid=OTHER_USER)
+            node = await decide(db, options["Украсть"], char=OTHER_CHAR, uid=OTHER_USER)
         assert node["quest_update"]["failed"] is True
         assert {v[1:] for v in (await _rows(db, qid)).values()} == {("failed", "dialogue")}
         assert await _run_status(db, qid) == "failed"

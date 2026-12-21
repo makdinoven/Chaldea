@@ -119,6 +119,13 @@ class TestBuilder:
         assert [a["key"] for a in caps.actions("auction")] == ["quests", "trade", "bank", "quartermaster"]
         env.probe.assert_awaited_once_with(BANKER, CHAR, "Bearer t")
 
+    def test_an_offered_quest_replaces_the_quests_button(self):
+        """FEAT-257: a reply that offers a quest shows its card, not the whole list."""
+        caps = npc_capabilities.NpcCapabilities.__new__(npc_capabilities.NpcCapabilities)
+        object.__setattr__(caps, "purposes", ["chat", "quests", "trade"])
+        assert [a["key"] for a in caps.actions("quests")] == ["quests", "trade"]
+        assert [a["key"] for a in caps.actions("quests", offered=True)] == ["trade"]
+
     @pytest.mark.asyncio
     async def test_quartermaster_silent_is_state_only(self, env):
         env.probe.return_value = "silent"

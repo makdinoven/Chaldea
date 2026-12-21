@@ -37,11 +37,13 @@ import npc_ai_context
 import npc_ai_prompts as prompts
 import npc_ai_state
 import npc_capabilities
+import npc_offers
+import quest_choices
 import quest_lead_notify
 import quest_leads
 from config import settings
 from database import async_session
-from npc_purposes import NPC_PURPOSES, PURPOSE_CHAT
+from npc_purposes import NPC_PURPOSES, PURPOSE_CHAT, PURPOSE_QUESTS
 from rabbitmq_publisher import publish_notification
 from schemas import PostCreate
 
@@ -57,6 +59,7 @@ NPC_AI_EFFORT = "low"
 REASON_MAX = 255
 STALE_PENDING_AFTER = timedelta(minutes=10)   # a reply takes ≤ ~2 min; older pending = lost to a restart
 REASON_STALE = "stale"
+MSG_TALK_UNANSWERED = "{npc} готов рассказать о деле {titles} — откройте разговор"   # FEAT-257
 
 STATUS_PENDING, STATUS_DONE, STATUS_FAILED, STATUS_SKIPPED = "pending", "done", "failed", "skipped"
 
@@ -294,25 +297,43 @@ def build_system(static_text: str, style: Optional[str] = None) -> list:
 
 
 async def generate_reply(row_id: int, model: str, ctx: npc_ai_context.NpcAiContext, style: Optional[str] = None):
-    """(text without the tags, quest number or None, retried problem or None, rumour quest id or None).
+    """(text without the tags, quest number or None, retried problem or None, rumour quest id or None, untagged).
     Raises ``_Fail``. FEAT-249 stage 2: ``[зацепка N]`` is stripped like ``[задание N]``; N is NOT validated
-    here (the caller maps it through ``ctx.rumour_for``)."""
+    here (the caller maps it through ``ctx.rumour_for``).
+    FEAT-257: with quests to offer the last line must name the offered one (0 = none). The one retry covers all
+    problems together; if only that line stays wrong, the good text is published anyway with ``untagged`` = True
+    (which quest it means is unknown, so the player gets the full list)."""
     system = build_system(ctx.static_text, style)
     messages = [{"role": "user", "content": ctx.user_text}]
     retried = None
+    kept = None  # (text, rumour) of a reply that is fine except for its quest line
+    titles = {q.number: q.title for q in ctx.offerable}
     for attempt in range(2):
-        resp = await _create(model, NPC_AI_MAX_TOKENS, system, messages)
+        try:
+            resp = await _create(model, NPC_AI_MAX_TOKENS, system, messages)
+        except Exception:
+            if kept is None:
+                raise
+            logger.warning("npc_ai: row %s — the retry failed, the first text is published", row_id)
+            return kept[0], None, retried, kept[1], True
         await _account(row_id, model, resp.usage)
-        if resp.stop_reason == "refusal":
-            raise _Fail("refusal")
-        if resp.stop_reason == "max_tokens":
-            raise _Fail("max_tokens")
+        if resp.stop_reason in ("refusal", "max_tokens"):
+            if kept is not None:
+                return kept[0], None, retried, kept[1], True
+            raise _Fail(resp.stop_reason)
         raw = _response_text(resp)
         body, number, rumour = prompts.split_tags(raw)
-        problem = prompts.validate(body, ctx.character_sex)
-        if not problem:
-            return body, number, retried, rumour
+        body = prompts.strip_stray_quest_tags(body)
+        text_problem = prompts.validate(body, ctx.character_sex)
+        tag_problem = prompts.offer_tag_problem(number, titles, body, ctx.purpose == PURPOSE_QUESTS)
+        if not text_problem and not tag_problem:
+            return body, number, retried, rumour, False
+        if not text_problem and kept is None:
+            kept = (body, rumour)
+        problem = "; ".join(p for p in (text_problem, tag_problem) if p)
         if attempt == 1:
+            if kept is not None:
+                return kept[0], None, retried, kept[1], True
             raise _Fail(f"validation: {problem}")
         retried = problem[:120]
         messages = messages + [{"role": "assistant", "content": raw},
@@ -349,17 +370,21 @@ async def rewrite_memory(row_id: int, model: str, ctx: npc_ai_context.NpcAiConte
 # --------------------------------------------------------------------------------------------------- one reply
 
 async def _reply_one(*, post_id: int, npc_id: int, character_id: int, user_id: Optional[int], location_id: int,
-                     purpose: str, authorization: Optional[str]) -> None:
+                     purpose: str, authorization: Optional[str], decision=None,
+                     talked: Optional[list] = None) -> bool:
+    """One NPC's reply. True = its post is published (or another run owns this reply); False = there is none, and the
+    caller falls back (FEAT-257: the ready line of a decision, the «откройте разговор» notice of a counted talk)."""
     purpose = purpose if purpose in NPC_PURPOSES else PURPOSE_CHAT
     row_id = await _claim(post_id=post_id, npc_id=npc_id, character_id=character_id, user_id=user_id,
                           location_id=location_id, purpose=purpose)
     if row_id is None:
-        return
+        return True
+    outcome: dict = {}
     try:
         async with _npc_lock(npc_id), _global_semaphore():
             await _reply_locked(row_id=row_id, post_id=post_id, npc_id=npc_id, character_id=character_id,
                                 user_id=user_id, location_id=location_id, purpose=purpose,
-                                authorization=authorization)
+                                authorization=authorization, decision=decision, talked=talked, outcome=outcome)
     except _Fail as fail:
         logger.info("npc_ai: post %s npc %s → %s (%s)", post_id, npc_id, fail.status, fail.reason)
         await _safe_finish(row_id, fail.status, fail.reason)
@@ -369,6 +394,7 @@ async def _reply_one(*, post_id: int, npc_id: int, character_id: int, user_id: O
     except Exception as exc:  # API errors, DB errors — never propagate
         logger.exception("npc_ai: post %s npc %s failed", post_id, npc_id)
         await _safe_finish(row_id, STATUS_FAILED, f"error: {type(exc).__name__}")
+    return bool(outcome.get("published"))
 
 
 async def _safe_finish(row_id: int, status: str, reason: str) -> None:
@@ -379,7 +405,8 @@ async def _safe_finish(row_id: int, status: str, reason: str) -> None:
 
 
 async def _reply_locked(*, row_id: int, post_id: int, npc_id: int, character_id: int, user_id: Optional[int],
-                        location_id: int, purpose: str, authorization: Optional[str]) -> None:
+                        location_id: int, purpose: str, authorization: Optional[str], decision=None,
+                        talked: Optional[list] = None, outcome: Optional[dict] = None) -> None:
     async with async_session() as s:
         status = await npc_ai_state.get_status(s)
         if not status.api_key_configured:
@@ -398,28 +425,41 @@ async def _reply_locked(*, row_id: int, post_id: int, npc_id: int, character_id:
         source = await npc_ai_context.load_post(s, post_id)
         if source is None:
             raise _Fail("post_gone", STATUS_SKIPPED)
+        if decision is not None:  # FEAT-257: re-read — the gift may be given, the sweep may have answered already
+            decision = await quest_choices.load_row(s, post_id)
+            if decision is None or decision.reaction_state != quest_choices.REACTION_PENDING:
+                raise _Fail("reaction_taken", STATUS_SKIPPED)
         caps = await npc_capabilities.build(s, npc_id, character_id, authorization)
         if purpose not in caps.purposes:  # stale UI / crafted request → just a talk
             purpose = PURPOSE_CHAT
         ctx = await npc_ai_context.build(s, npc=npc, character_id=character_id, location_id=location_id,
-                                         source_post=source, purpose=purpose)
+                                         source_post=source, purpose=purpose, decision=decision, talked=talked)
         model = status.settings.model
         style = status.settings.style
         old_note = (await s.execute(npc_ai_context.SQL_MEMORY, {"cid": character_id, "npc": npc_id})).scalar()
 
-    body, number, retried, rumour_id = await generate_reply(row_id, model, ctx, style)
+    body, number, retried, rumour_id, untagged = await generate_reply(row_id, model, ctx, style)
     offered = None if ctx.refused else ctx.quest_id_for(number)
     rumour = None if ctx.refused else ctx.rumour_for(rumour_id)  # an id outside this reply's list is ignored
-    actions = [] if ctx.refused else caps.actions(purpose)
+    actions = [] if ctx.refused else caps.actions(purpose, offered=offered is not None)
 
     async with async_session() as s:
         if await npc_ai_context.load_post(s, post_id) is None:  # deleted while we were thinking
             raise _Fail("post_gone", STATUS_SKIPPED)
-        reply = await crud.create_post(s, PostCreate(character_id=npc_id, location_id=location_id,
-                                                     content=prompts.reply_to_html(body), post_type="regular"),
-                                       count_as_written=False)
+        try:
+            reply = await crud.create_post(
+                s, PostCreate(character_id=npc_id, location_id=location_id, content=prompts.reply_to_html(body),
+                              post_type="regular"),
+                count_as_written=False,
+                # FEAT-257: one public reaction per decision — a reply later than the ready line is dropped
+                before_commit=quest_choices.reaction_claim(post_id, quest_choices.REACTION_AI)
+                if decision is not None else None)
+        except quest_choices.ReactionTaken:
+            raise _Fail("reaction_taken", STATUS_SKIPPED)
         reply_post_id = int(reply.id)
-    await _finish(row_id, STATUS_DONE, None, reply_post_id=reply_post_id, offered_quest_id=offered,
+    if outcome is not None:
+        outcome["published"] = True
+    await _finish(row_id, STATUS_DONE, npc_offers.REASON_OFFER_UNTAGGED if untagged else None, reply_post_id=reply_post_id, offered_quest_id=offered,
                   actions=actions, purpose=purpose, retried=retried)
     logger.info("npc_ai: post %s npc %s → done, reply %s, quest %s, rumour %s, retried=%s", post_id, npc_id,
                 reply_post_id, offered, rumour.quest_id if rumour else None, bool(retried))
@@ -461,15 +501,57 @@ async def _record_rumour_lead(character_id: int, rumour, npc_id: int, row_id: in
 
 async def handle_post(*, post_id: int, character_id: int, user_id: Optional[int], location_id: int,
                       npc_ids: List[int], purposes: Optional[Dict[int, str]] = None,
-                      authorization: Optional[str] = None) -> None:
-    """Background task (added LAST after a post with an ``npc_dialogue`` gate). Never raises."""
+                      authorization: Optional[str] = None, choice_post_id: Optional[int] = None,
+                      talked: Optional[list] = None) -> None:
+    """Background task (added LAST after a post with an ``npc_dialogue`` gate or a decision). Never raises.
+
+    FEAT-257: ``choice_post_id`` = this post made a decision (its NPC is among ``npc_ids``): that NPC reacts exactly
+    once — by an AI reply, else (no AI, no key, any failure) by the ready line of the chosen branch. ``talked`` = the
+    counted `talk_to` objectives: if an NPC that answers by AI stays silent, the author is told to open the window."""
+    if not npc_ids:
+        return
     try:
-        if not npc_ids or not npc_ai_state.api_key_configured():
-            return  # feature off: no rows at all
+        decision = None
+        if choice_post_id is not None:
+            async with async_session() as s:
+                decision = await quest_choices.load_row(s, choice_post_id)
+        # feature off: no reply rows at all
+        enabled = set(await _ai_targets(npc_ids)) if npc_ai_state.api_key_configured() else set()
         purposes = purposes or {}
-        for npc_id in await _ai_targets(npc_ids):  # sequential, in target order
-            await _reply_one(post_id=post_id, npc_id=npc_id, character_id=character_id, user_id=user_id,
-                             location_id=location_id, purpose=purposes.get(npc_id) or PURPOSE_CHAT,
-                             authorization=authorization)
     except Exception:
         logger.exception("npc_ai: handle_post %s failed", post_id)
+        return  # the sweep gives the ready line of a decision
+    for npc_id in npc_ids:  # sequential, in target order
+        try:
+            own_decision = decision if decision is not None and decision.npc_id == int(npc_id) else None
+            own_talks = [t for t in talked or [] if int(t.npc_id) == int(npc_id)]
+            published = False
+            if npc_id in enabled:
+                published = await _reply_one(
+                    post_id=post_id, npc_id=npc_id, character_id=character_id, user_id=user_id,
+                    location_id=location_id, purpose=purposes.get(npc_id) or PURPOSE_CHAT,
+                    authorization=authorization, decision=own_decision, talked=own_talks)
+            if published:
+                continue
+            if own_decision is not None:
+                await quest_choices.ready_reaction(int(choice_post_id))
+            if own_talks and npc_id in enabled:
+                await _notify_talk_unanswered(user_id, own_talks)
+        except Exception:
+            logger.exception("npc_ai: handle_post %s npc %s failed", post_id, npc_id)
+
+
+async def _notify_talk_unanswered(user_id: Optional[int], talks: list) -> None:
+    """FEAT-257: the conversation counted, but the NPC could not answer — its text is in the dialogue window. Silent
+    when the whole feature is off: the page has opened the window itself then (`talk_progress.ai_replies` false)."""
+    if not user_id:
+        return
+    async with async_session() as s:
+        if not await npc_ai_state.feature_available(s):
+            return
+    titles = ", ".join(f"«{t}»" for t in dict.fromkeys(t.quest_title for t in talks))
+    try:
+        await publish_notification(int(user_id), MSG_TALK_UNANSWERED.format(npc=talks[0].npc_name, titles=titles),
+                                   category="world")
+    except Exception as exc:
+        logger.warning("npc_ai: talk notice failed (%s)", type(exc).__name__)

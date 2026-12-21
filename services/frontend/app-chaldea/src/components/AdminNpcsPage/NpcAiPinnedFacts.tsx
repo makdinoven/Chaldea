@@ -103,7 +103,9 @@ const NpcAiPinnedFacts = ({ npcId, canEdit }: NpcAiPinnedFactsProps) => {
                 <span className="text-white/90 text-sm break-words">{r.fact}</span>
                 <span className="text-white/40 text-xs break-words">
                   {r.character_name || `Персонаж #${r.character_id}`} ·{' '}
-                  {r.source === 'quest' ? `задание «${r.quest_title ?? `#${r.quest_id}`}»` : 'вручную'}
+                  {r.source === 'admin'
+                    ? 'вручную'
+                    : `${r.source === 'choice' ? 'решение в задании' : 'задание'} «${r.quest_title ?? `#${r.quest_id}`}»`}
                 </span>
               </div>
               {canEdit && (

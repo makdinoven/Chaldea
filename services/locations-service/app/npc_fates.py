@@ -116,6 +116,7 @@ def _in(prefix: str, ids: Iterable) -> tuple:
 WORLD_EFFECT_KEYS = ("die", "move_location_id", "hide", "bio_append", "deactivate_content")
 PIN_SOURCE_QUEST = "quest"
 PIN_SOURCE_ADMIN = "admin"
+PIN_SOURCE_CHOICE = "choice"  # FEAT-257: a decision made at a fork
 
 
 def has_world_effect(rule: dict) -> bool:
@@ -145,11 +146,23 @@ async def pin_fact(session: AsyncSession, *, character_id: int, npc_id: int, fac
 
 
 async def pinned_facts_for(session: AsyncSession, character_id: int, npc_id: int) -> List[str]:
-    """The pinned lines of one (character, NPC) pair, oldest first (<= NPC_PINNED_FACTS_PER_PAIR_MAX)."""
-    rows = await _optional_rows(session, (
-        "SELECT fact FROM npc_ai_pinned_facts WHERE character_id = :c AND npc_id = :n ORDER BY id LIMIT :lim"),
-        {"c": int(character_id), "n": int(npc_id), "lim": schemas.NPC_PINNED_FACTS_PER_PAIR_MAX})
-    return [r[0] for r in rows or []]
+    """The pinned lines of one (character, NPC) pair, oldest first (<= NPC_PINNED_FACTS_PER_PAIR_MAX). FEAT-257:
+    the newest NPC_PINNED_FACTS_ADMIN_RESERVED admin lines always, the rest of the places go to the newest of all
+    the other lines — so a fresh decision reaches the AI however old the acquaintance is."""
+    pair = {"c": int(character_id), "n": int(npc_id)}
+    admin = await _optional_rows(session, (
+        "SELECT id, fact FROM npc_ai_pinned_facts WHERE character_id = :c AND npc_id = :n AND source = :src "
+        "ORDER BY id DESC LIMIT :lim"),
+        {**pair, "src": PIN_SOURCE_ADMIN, "lim": schemas.NPC_PINNED_FACTS_ADMIN_RESERVED})
+    newest = await _optional_rows(session, (
+        "SELECT id, fact FROM npc_ai_pinned_facts WHERE character_id = :c AND npc_id = :n "
+        "ORDER BY id DESC LIMIT :lim"), {**pair, "lim": schemas.NPC_PINNED_FACTS_PER_PAIR_MAX})
+    picked = {int(r[0]): r[1] for r in admin or []}
+    for row in newest or []:
+        if len(picked) >= schemas.NPC_PINNED_FACTS_PER_PAIR_MAX:
+            break
+        picked.setdefault(int(row[0]), row[1])
+    return [picked[i] for i in sorted(picked)]
 
 
 def fate_key(quest_id: int, npc_id: int) -> str:

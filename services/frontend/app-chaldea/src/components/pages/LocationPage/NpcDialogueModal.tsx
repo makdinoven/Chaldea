@@ -15,10 +15,9 @@ import {
   DIALOGUE_CHOICE_STALE_MESSAGES,
   QUEST_UPDATED_EVENT,
   type DialogueOptionView,
-  type QuestUpdateEventDetail,
-  type QuestUpdateNotice,
   type TurnInOffer,
 } from '../../../types/quests';
+import { useLocationInteraction } from './LocationInteractionContext';
 
 /* ── Types ── */
 
@@ -54,8 +53,8 @@ interface DialogueNode {
   deliveries?: DeliveryOffer[];
   /** FEAT-219: quests the own character hands in at this NPC (GET only) */
   turn_ins?: TurnInOffer[];
-  /** FEAT-220: `choose` only — the chosen answer moved a quest to another stage */
-  quest_update?: QuestUpdateNotice | null;
+  /** FEAT-257: GET dialogue only — the conversation about the newest decision can be continued */
+  after_choice?: { quest_title: string } | null;
 }
 
 /** FEAT-218 §3.2 — answer of POST …/dialogue/{node}/action */
@@ -91,7 +90,12 @@ interface NpcDialogueModalProps {
   onClose: () => void;
   /** FEAT-218: `open_shop` — the parent closes the dialogue and opens this NPC's shop */
   onOpenShop?: () => void;
+  /** FEAT-257: a decision was put into the composer — the parent closes every NPC window */
+  onChoicePicked?: () => void;
 }
+
+/** FEAT-257: 409 of an action whose node is no longer reachable — the conversation starts over */
+const NODE_UNREACHABLE_MESSAGE = 'Разговор изменился';
 
 /** One-off gifts: after a success (or «already received») the button stays disabled. */
 const ONCE_ACTIONS = new Set(['give_item', 'give_gold', 'give_xp']);
@@ -115,15 +119,6 @@ const isStaleChoice = (err: unknown): boolean => {
   return status === 403 && DIALOGUE_CHOICE_STALE_MESSAGES.some((m) => detail.startsWith(m));
 };
 
-/** FEAT-220: the text of a branch notice (the server's message, else built from the titles) */
-const noticeText = (notice: QuestUpdateNotice): string => {
-  if (notice.message) return notice.message;
-  const quest = notice.quest_title ? `Задание «${notice.quest_title}»` : 'Задание';
-  if (notice.failed) return `${quest} провалено`;
-  if (notice.ready) return `${quest}: можно сдать`;
-  return notice.stage_title ? `${quest}: новый этап — «${notice.stage_title}»` : `${quest} обновлено`;
-};
-
 const num = (data: Record<string, unknown> | null, key: string): number | null => {
   const v = data?.[key];
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
@@ -131,7 +126,7 @@ const num = (data: Record<string, unknown> | null, key: string): number | null =
 
 /* ── Component ── */
 
-const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: NpcDialogueModalProps) => {
+const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop, onChoicePicked }: NpcDialogueModalProps) => {
   const [currentNode, setCurrentNode] = useState<DialogueNode | null>(null);
   const [deliveries, setDeliveries] = useState<DeliveryOffer[]>([]);
   const [turnIns, setTurnIns] = useState<TurnInOffer[]>([]);
@@ -142,8 +137,10 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
   const [deliveringId, setDeliveringId] = useState<number | null>(null);
   // nodes whose one-off gift is already taken (this session)
   const [claimedNodes, setClaimedNodes] = useState<Set<number>>(new Set());
-  // FEAT-220: the last branch notice («новый этап» / «можно сдать»), shown above the answers
-  const [questNotice, setQuestNotice] = useState<QuestUpdateNotice | null>(null);
+  // FEAT-257: «Продолжить разговор о решении»
+  const [resuming, setResuming] = useState(false);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const { pickQuestChoice } = useLocationInteraction();
   const characterId = useAppSelector((state) => state.user.character?.id) as number | null;
   const currentLocationId = useAppSelector((state) => state.user.character?.current_location?.id) as number | undefined;
   const dispatch = useAppDispatch();
@@ -178,26 +175,55 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
     startDialogue();
   }, [startDialogue]);
 
-  /** FEAT-220: a branch choice moved a quest — toast, notice, refresh the journal and the turn-ins */
-  const handleQuestUpdate = (notice: QuestUpdateNotice) => {
-    // FEAT-221: the answer failed the quest (`quest_fail`) — a red toast and notice
-    if (notice.failed) toast.error(noticeText(notice), { duration: 7000 });
-    else toast.success(noticeText(notice), { duration: 6000 });
-    setQuestNotice(notice);
-    const detail: QuestUpdateEventDetail = {
-      character_id: characterId ?? undefined,
-      quest_id: notice.quest_id,
-      kind: notice.failed ? 'failed' : notice.ready ? 'ready' : 'stage',
-    };
-    window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail }));
-    void reloadTurnIns();
+  /** FEAT-257: an answer that moves a quest goes into the composer; the post applies it, never `choose` */
+  const handlePickDecision = (option: DialogueOption) => {
+    if (!option.option_key || !option.quest_id) {
+      toast.error('Не удалось подготовить решение — начните разговор заново');
+      void startDialogue();
+      return;
+    }
+    if (!pickQuestChoice) {
+      toast.error('Решение принимается в посте — откройте страницу локации');
+      return;
+    }
+    const picked = pickQuestChoice({
+      npcId,
+      npcName,
+      questId: option.quest_id,
+      questTitle: option.quest_title ?? 'без названия',
+      optionKey: option.option_key,
+      text: option.text,
+    });
+    if (!picked) return; // the reason is already shown
+    if (onChoicePicked) onChoicePicked();
+    else onClose();
+  };
+
+  /** FEAT-257: the NPC's answer to the newest decision, word for word, with its answers and action */
+  const handleResume = async () => {
+    if (!characterId || resuming) return;
+    setResuming(true);
+    setResumeError(null);
+    try {
+      const res = await axios.get<DialogueNode>(`${BASE_URL}/locations/npcs/${npcId}/dialogue/after-choice`, {
+        params: { character_id: characterId },
+      });
+      setCurrentNode(res.data);
+    } catch (err) {
+      setResumeError(apiErrorMessage(err, 'Не удалось продолжить разговор о решении'));
+    } finally {
+      setResuming(false);
+    }
   };
 
   const handleChooseOption = async (option: DialogueOption) => {
     if (!currentNode || choosing || option.locked) return;
+    if (option.by_post) {
+      handlePickDecision(option);
+      return;
+    }
     setChoosing(true);
     setFadeIn(false);
-    setQuestNotice(null);
 
     try {
       const res = await axios.post<DialogueNode>(
@@ -206,7 +232,6 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
         // the activity lock, the answer's conditions and applies its quest branch for this character.
         characterId ? { option_id: option.id, character_id: characterId } : { option_id: option.id },
       );
-      if (res.data.quest_update) handleQuestUpdate(res.data.quest_update);
       setTimeout(() => {
         setCurrentNode(res.data);
         setFadeIn(true);
@@ -306,8 +331,16 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
         dispatch(getMe());
       }
     } catch (err) {
-      // 409 «Вы уже получили это» → the gift button stays disabled
-      if (ONCE_ACTIONS.has(actionType) && axios.isAxiosError(err) && err.response?.status === 409) {
+      // FEAT-257: the node left the conversation (tree saved, quest moved) — nothing was given
+      if (errorDetail(err).startsWith(NODE_UNREACHABLE_MESSAGE)) {
+        setFadeIn(false);
+        void startDialogue();
+      } else if (
+        // 409 «Вы уже получили это» → the gift button stays disabled
+        ONCE_ACTIONS.has(actionType) &&
+        axios.isAxiosError(err) &&
+        err.response?.status === 409
+      ) {
         markClaimed(currentNode.id);
       }
       toast.error(apiErrorMessage(err, 'Не удалось выполнить действие'));
@@ -531,29 +564,41 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
             </div>
           )}
 
-          {/* FEAT-220: the branch the last answer took */}
-          {questNotice && (
-            <div
-              role="status"
-              className={`flex items-start gap-2.5 px-4 py-3 rounded-card border transition-opacity duration-300 ease-in-out ${
-                questNotice.failed ? 'border-site-red/40 bg-site-red/[0.07]' : 'border-site-blue/30 bg-site-blue/[0.06]'
-              } ${fadeIn ? 'opacity-100' : 'opacity-0'}`}
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" className={`w-5 h-5 shrink-0 mt-px ${questNotice.failed ? 'text-site-red' : 'text-site-blue'}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
-              </svg>
-              <div className="flex flex-col gap-0.5 min-w-0">
-                <span className={`text-sm break-words ${questNotice.failed ? 'text-site-red' : 'text-site-blue'}`}>
-                  {noticeText(questNotice)}
+          {/* FEAT-257: back to the answer the last decision brought */}
+          {characterId && currentNode.after_choice && (
+            <div className={`flex flex-col gap-1 transition-opacity duration-300 ease-in-out ${fadeIn ? 'opacity-100' : 'opacity-0'}`}>
+              <button
+                type="button"
+                onClick={() => void handleResume()}
+                disabled={resuming || choosing}
+                className="
+                  w-full text-left px-4 py-3 rounded-card
+                  border border-site-blue/40 bg-site-blue/[0.07]
+                  text-site-blue text-sm sm:text-base font-medium
+                  hover:bg-site-blue/[0.14] hover:border-site-blue/70
+                  disabled:opacity-50 disabled:cursor-not-allowed
+                  transition-all duration-200 ease-site break-words
+                "
+              >
+                {resuming ? 'Вспоминаем разговор…' : 'Продолжить разговор о решении'}
+                {currentNode.after_choice.quest_title && (
+                  <span className="block text-xs text-white/50 font-normal break-words">
+                    Задание «{currentNode.after_choice.quest_title}»
+                  </span>
+                )}
+              </button>
+              {resumeError && (
+                <span role="alert" className="flex flex-wrap items-center gap-x-2 text-xs text-site-red break-words pl-1">
+                  <span className="min-w-0 break-words">{resumeError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleResume()}
+                    className="min-h-[32px] text-site-blue hover:text-white transition-colors duration-200 ease-site underline underline-offset-2"
+                  >
+                    Повторить
+                  </button>
                 </span>
-                <span className="text-white/50 text-xs">
-                  {questNotice.failed
-                    ? 'Задание перенесено в «Проваленные» — там видно, когда его можно взять снова.'
-                    : questNotice.ready
-                      ? 'Задание готово к сдаче — подробности в журнале.'
-                      : 'Журнал заданий обновлён.'}
-                </span>
-              </div>
+              )}
             </div>
           )}
 
@@ -647,7 +692,13 @@ const NpcDialogueModal = ({ npcId, npcName, npcAvatar, onClose, onOpenShop }: Np
                       transition-all duration-200 ease-site
                     "
                   >
+                    {option.by_post ? '⚖ ' : ''}
                     {option.text}
+                    {option.by_post && (
+                      <span className="block text-xs text-gold/80 break-words">
+                        Решение{option.quest_title ? ` по заданию «${option.quest_title}»` : ''} — принимается постом
+                      </span>
+                    )}
                   </button>
                 ),
               )

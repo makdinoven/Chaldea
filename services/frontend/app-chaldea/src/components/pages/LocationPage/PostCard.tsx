@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
 import { Post, Player } from './types';
 import type { SkillMark } from './types';
+import type { NpcTalkEntry } from './useNpcTalkStates';
+import type { OwnChoiceText } from './useOwnChoiceTexts';
 import { resourceLabel } from './PostActionsPicker/skillChips';
 import PlayerActionsMenu from './PlayerActionsMenu';
 import AiReplyPanel from './AiReplyPanel';
@@ -45,6 +47,14 @@ interface PostCardProps {
   npcNames?: Record<number, string>;
   /** FEAT-246: a button under an AI reply — open the NPC window on this action. */
   onOpenNpcAction?: (npcId: number, action: string) => void;
+  /** FEAT-257: the exact words of the decision — passed only for the current character's own post. */
+  ownChoice?: OwnChoiceText;
+  onRetryOwnChoice?: () => void;
+  /** FEAT-257: `talk-state` of the NPC behind an AI reply to the current character. */
+  npcTalk?: NpcTalkEntry;
+  onRetryNpcTalk?: (npcId: number) => void;
+  /** FEAT-257: the NPC's newest AI reply to the current character. */
+  isNewestNpcReply?: boolean;
 }
 
 
@@ -194,6 +204,11 @@ const PostCard = ({
   onShowHistory,
   npcNames,
   onOpenNpcAction,
+  ownChoice,
+  onRetryOwnChoice,
+  npcTalk,
+  onRetryNpcTalk,
+  isNewestNpcReply = false,
 }: PostCardProps) => {
   const permissions = useAppSelector(selectPermissions);
   const isLiked = currentCharacterId !== null && post.liked_by.includes(currentCharacterId);
@@ -597,13 +612,54 @@ const PostCard = ({
         </div>
       )}
 
+      {/* FEAT-257: a decision taken in this post — the NPC for everyone, the exact words for the author. */}
+      {post.choice_mark && (
+        <div className="flex flex-col items-start gap-1 min-w-0">
+          <span
+            title="В этом посте персонаж принял решение по заданию"
+            className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-full border border-gold/30 bg-gold/[0.06] text-[11px] text-gold/90 break-words"
+          >
+            <span aria-hidden="true">⚖</span>
+            <span className="min-w-0 break-words">
+              Решение: {post.choice_mark.npc_name ?? npcNames?.[post.choice_mark.npc_id] ?? 'житель'}
+            </span>
+          </span>
+          {isAuthor && ownChoice?.status === 'loading' && (
+            <span className="pl-2.5 text-[11px] text-white/40">Загружаем ваше решение…</span>
+          )}
+          {isAuthor && ownChoice?.status === 'ok' && (
+            <span className="max-w-full pl-2.5 text-[11px] text-white/60 break-words" title="Видите только вы">
+              «{ownChoice.text}» <span className="text-white/40">· {ownChoice.questTitle}</span>
+            </span>
+          )}
+          {isAuthor && ownChoice?.status === 'error' && (
+            <span className="flex flex-wrap items-center gap-x-2 max-w-full pl-2.5 text-[11px] text-site-red break-words">
+              <span className="min-w-0 break-words">Не удалось загрузить ваше решение: {ownChoice.error}</span>
+              {onRetryOwnChoice && (
+                <button
+                  type="button"
+                  onClick={onRetryOwnChoice}
+                  className="min-h-[28px] text-site-blue hover:text-white transition-colors duration-200 ease-site underline underline-offset-2"
+                >
+                  Повторить
+                </button>
+              )}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* FEAT-246: what the addressed character can do with this AI reply. */}
       {showAiActions && aiReply && currentCharacterId !== null && (
         <AiReplyPanel
           mark={aiReply}
           npcId={post.character_id}
+          npcName={post.character_name}
           isCharacterHere={isCharacterHere}
           onOpenNpcAction={onOpenNpcAction}
+          talk={npcTalk}
+          onRetryTalk={onRetryNpcTalk}
+          isNewestReply={isNewestNpcReply}
         />
       )}
 

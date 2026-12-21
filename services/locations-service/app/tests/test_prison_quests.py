@@ -256,6 +256,7 @@ def _action(session, npc_location, action_type, data):
     with patch("main.verify_character_ownership", new_callable=AsyncMock), \
             patch("crud.get_npc_location", AsyncMock(return_value=npc_location)), \
             patch("crud.get_dialogue_node", AsyncMock(return_value=node)), \
+            patch("quest_choices.reachable_node", AsyncMock(return_value=(True, None))), \
             patch("main._require_npc_gate", new_callable=AsyncMock), \
             patch("main.check_not_in_battle", new_callable=AsyncMock), \
             patch("main._action_give_quest", give), \

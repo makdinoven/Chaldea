@@ -37,6 +37,7 @@ import quest_escort  # FEAT-253
 import quest_world
 import quest_leads  # FEAT-249
 import quest_letters  # FEAT-249 stage 3
+import quest_choices  # FEAT-257
 import movement_feed  # FEAT-250
 import movement_notify  # FEAT-250
 import quest_pools  # FEAT-230
@@ -47,6 +48,7 @@ import npc_capabilities  # FEAT-246
 import npc_ai  # FEAT-246
 import npc_ai_prompts  # FEAT-246
 import npc_ai_state  # FEAT-246
+import npc_offers  # FEAT-257
 from npc_purposes import purpose_label  # FEAT-246
 import account_links  # FEAT-239
 import world_alerts  # FEAT-231
@@ -1355,7 +1357,8 @@ async def update_location_neighbors(
 # POSTS
 # --------------------------------------------------------------------
 def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int = 0, skill_count: int = 0,
-                          quest_chips: Optional[list] = None, letter_open: bool = False) -> None:
+                          quest_chips: Optional[list] = None, letter_open: bool = False,
+                          choice: bool = False) -> None:
     """FEAT-145 v2: every gate needs at least one target, and the post must be
     long enough for the summed per-target cost (floored at the 300 minimum).
 
@@ -1369,7 +1372,8 @@ def _validate_intent_post(char_count: int, gate_list: list, quest_min_chars: int
     crud.validate_gate_shape(gate_list)
     required = crud.required_symbols_for_post(
         gate_list, quest_min_chars + post_skills.SKILL_GATE_SYMBOL_COST * max(0, int(skill_count or 0))
-        + (quest_letters.LETTER_OPEN_SYMBOL_COST if letter_open else 0),  # FEAT-249 stage 3 «Вскрыть письмо»
+        + (quest_letters.LETTER_OPEN_SYMBOL_COST if letter_open else 0)  # FEAT-249 stage 3 «Вскрыть письмо»
+        + (quest_choices.QUEST_CHOICE_SYMBOL_COST if choice else 0),  # FEAT-257 «Решение»
         quest_chips)
     if char_count < required:
         if quest_min_chars:
@@ -1447,12 +1451,141 @@ async def _with_letter_marks(session: AsyncSession, response, letter_quest_id: O
     if letter_quest_id is None:
         return response
     post_id = response["id"] if isinstance(response, dict) else response.id
-    marks = (await quest_letters.letter_marks_for_posts(session, [post_id])).get(int(post_id), [])
+    try:
+        marks = (await quest_letters.letter_marks_for_posts(session, [post_id])).get(int(post_id), [])
+    except Exception as exc:  # the post is saved: a missing plate must not fail the request
+        logger.warning("letter marks of post %s failed: %s", post_id, type(exc).__name__)
+        marks = []
     if not marks:
         return response
     data = response if isinstance(response, dict) else schemas.PostResponse.from_orm(response).dict()
     data["letter_marks"] = marks
     return data
+
+
+def _with_fields(response, fields: dict):
+    """FEAT-257: extra fields of a just-created post's response (untouched without any)."""
+    if not fields:
+        return response
+    data = response if isinstance(response, dict) else schemas.PostResponse.from_orm(response).dict()
+    data.update(fields)
+    return data
+
+
+async def _recover_session(session: AsyncSession, post) -> None:
+    """FEAT-257: after a failed best-effort step the session is usable again, and so is the saved post."""
+    try:
+        await session.rollback()
+        await session.refresh(post)
+    except Exception as exc:
+        logger.warning("the session was not recovered after a post: %s", type(exc).__name__)
+
+
+async def _refresh_quests_for_post(session: AsyncSession, character_id: int, quest_choice, gate_list: list) -> None:
+    """FEAT-257: a post that decides something or addresses an NPC sees the quests as they are now (overdue /
+    doomed ones failed first). A failure here never fails the post."""
+    if quest_choice is None and not _npc_dialogue_targets(gate_list):
+        return
+    try:
+        await _refresh_quests(session, character_id)
+    except Exception as exc:
+        logger.warning("quest refresh before a post of %s failed: %s", character_id, type(exc).__name__)
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+
+
+async def _check_quest_choice(session: AsyncSession, character_id: int, location_id: int, quest_choice,
+                              gate_list: list) -> None:
+    """FEAT-257: the decision of a new post, before anything is spent (`quest_choices.check_for_post`; the prisoner
+    rule of FEAT-248 first)."""
+    if quest_choice is None:
+        return
+    await check_not_locked_for_quest(
+        session, character_id, lambda: crud.get_npc_location(session, int(quest_choice.npc_id)))
+    await quest_choices.check_for_post(session, character_id, location_id, quest_choice,
+                                       _npc_dialogue_targets(gate_list))
+
+
+async def _talks_for_post(session: AsyncSession, character_id: int, location_id: int, gate_list: list) -> list:
+    """FEAT-257: the `talk_to` objectives this post will count, as they are before it. Never fails the post."""
+    targets = _npc_dialogue_targets(gate_list)
+    if not targets:
+        return []
+    try:
+        return await quest_choices.talks_for_post(session, character_id, location_id, targets)
+    except Exception as exc:
+        logger.warning("talk_to of a post by %s not read: %s", character_id, type(exc).__name__)
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        return []
+
+
+async def _count_talks(character_id: int, location_id: int, talks: list) -> list:
+    """FEAT-257: count the conversations in an own session (the receipts are shared by a post and the dialogue
+    window). Errors are logged — opening the window still counts. Returns the counted ones."""
+    if not talks:
+        return []
+    transitions: list = []
+    counted: list = []
+    try:
+        async with async_session() as own_session:
+            counted = await quest_choices.count_talks(own_session, character_id, location_id, talks, transitions)
+    except Exception as exc:
+        logger.warning("talk_to of character %s not counted: %s", character_id, type(exc).__name__)
+    if transitions:
+        await quest_notify.notify_transitions(transitions)
+    return counted
+
+
+async def _count_dialogue_talk(session: AsyncSession, character_id: int, npc_id: int, location_id: int) -> None:
+    """FEAT-257: opening the dialogue window counts the `talk_to` objectives — once per gate, never fails the window."""
+    try:
+        talks = await quest_choices.open_talks(session, character_id, npc_id)
+    except Exception as exc:
+        logger.warning("talk_to of character %s not read: %s", character_id, type(exc).__name__)
+        await session.rollback()
+        return
+    await _count_talks(character_id, location_id, talks)
+
+
+async def _talk_fields(session: AsyncSession, counted: list, post) -> dict:
+    """FEAT-257: `talk_progress` of the create response."""
+    if not counted:
+        return {}
+    ai: dict = {}
+    try:
+        available = await npc_ai_state.feature_available(session)
+        for npc_id in {t.npc_id for t in counted}:
+            ai[npc_id] = available and await npc_capabilities._npc_ai_enabled(session, npc_id)
+    except Exception as exc:
+        logger.warning("ai flags of a post's NPCs not read: %s", type(exc).__name__)
+        await _recover_session(session, post)
+    return {"talk_progress": [{"npc_id": t.npc_id, "npc_name": t.npc_name, "quest_id": t.quest_id,
+                               "quest_title": t.quest_title, "ai_replies": bool(ai.get(t.npc_id))} for t in counted]}
+
+
+async def _settle_quest_choice(session: AsyncSession, applier, character_id: int, post) -> dict:
+    """FEAT-257: after the commit of a decision post — the gift, the notifications, the response fields. The post and
+    the decision are final by now, so nothing here may fail the request."""
+    if applier is None or applier.effect is None:
+        return {}
+    effect, post_id = applier.effect, int(post.id)
+    fields = {"choice_gift": (await quest_choices.deliver_gift(post_id)).as_choice_gift()}
+    try:
+        if effect.transitions:
+            await quest_notify.notify_transitions(effect.transitions)
+        if effect.failures:
+            await quest_notify.notify_failures(effect.failures)
+        fields["choice_mark"] = (await quest_choices.choice_marks_for_posts(session, [post_id])).get(post_id)
+        fields["quest_update"] = await crud.option_effect_notice(session, character_id, effect)
+    except Exception as exc:
+        logger.warning("the response of decision post %s is incomplete: %s", post_id, type(exc).__name__)
+        await _recover_session(session, post)
+    return fields
 
 
 def _with_skill_marks(response, plan):
@@ -1492,16 +1625,23 @@ def _check_npc_purposes(npc_purposes, gate_list: list) -> None:
 
 
 def _schedule_npc_ai(background_tasks: BackgroundTasks, *, post_id: int, character_id: int, user_id,
-                     location_id: int, gate_list: list, npc_purposes, authorization: Optional[str]) -> None:
+                     location_id: int, gate_list: list, npc_purposes, authorization: Optional[str],
+                     quest_choice=None, talked: Optional[list] = None) -> None:
     """FEAT-246 §3.5: the AI-reply task, added LAST (after XP / quest tasks) and only for a post that addresses
-    NPCs with `npc_dialogue`. Everything else (AI-enabled filter, switch, fuse) is decided inside the task."""
+    NPCs with `npc_dialogue` or (FEAT-257) makes a decision — then the chosen NPC reacts first. Everything else
+    (AI-enabled filter, switch, fuse, the ready line) is decided inside the task."""
     targets = _npc_dialogue_targets(gate_list)
+    extra: dict = {"talked": list(talked)} if talked else {}
+    if quest_choice is not None:
+        chosen = int(quest_choice.npc_id)
+        targets = [chosen] + [t for t in targets if t != chosen]
+        extra["choice_post_id"] = int(post_id)
     if not targets:
         return
     background_tasks.add_task(
         npc_ai.handle_post, post_id=int(post_id), character_id=int(character_id),
         user_id=int(user_id) if user_id else None, location_id=int(location_id), npc_ids=targets,
-        purposes={int(p.npc_id): p.purpose for p in npc_purposes or []}, authorization=authorization)
+        purposes={int(p.npc_id): p.purpose for p in npc_purposes or []}, authorization=authorization, **extra)
 
 
 def _with_npc_purposes(response, npc_purposes):
@@ -1514,6 +1654,7 @@ def _with_npc_purposes(response, npc_purposes):
     return data
 
 
+OWN_CHOICES_MAX_POSTS = 100
 MSG_NPC_GATE = "Нужен пост-намерение «Диалог с НПС» с этим персонажем"
 MSG_NPC_DIALOGUE_GATE = "Нужен пост-намерение «Диалог с НПС» с этим персонажем, чтобы заговорить"
 
@@ -1664,6 +1805,8 @@ async def create_new_post(
         getattr(post_data, "targets", []),
         getattr(post_data, "gates", []),
     )
+    quest_choice = getattr(post_data, "quest_choice", None)  # FEAT-257
+    await _refresh_quests_for_post(session, post_data.character_id, quest_choice, gate_list)
     # FEAT-237: quest objectives this post is written for (eligibility + required intents), then the budget.
     quest_selected = await _select_post_quests(
         session, post_data.character_id, post_data.location_id,
@@ -1675,8 +1818,10 @@ async def create_new_post(
     # FEAT-249 stage 3: «Вскрыть письмо» — the character's own sealed letter (checked before anything is spent)
     letter_quest_id = await quest_letters.check_sealed(
         session, post_data.character_id, getattr(post_data, "open_letter_quest_id", None))
+    await _check_quest_choice(session, post_data.character_id, post_data.location_id, quest_choice, gate_list)
     _validate_intent_post(char_count, gate_list, _quest_min_chars(quest_selected), len(skill_uses),
-                          quest_selected, letter_open=letter_quest_id is not None)
+                          quest_selected, letter_open=letter_quest_id is not None,
+                          choice=quest_choice is not None)
     # FEAT-211 3.12: caravan targets must stand in this location right now.
     await crud.validate_caravan_targets(session, gate_list, post_data.location_id)
     # FEAT-237 3.3.1: player / NPC interaction targets must stand on this location.
@@ -1685,10 +1830,17 @@ async def create_new_post(
     # FEAT-238: plan the skills (ownership, cooldown, targets), then lock the post counter and cast.
     skill_plan = await post_skills.plan_skill_uses(
         session, post_data.character_id, post_data.location_id, skill_uses)
+    # FEAT-257: the conversations this post counts — as the quests stand before it (and before its decision)
+    talks = await _talks_for_post(session, post_data.character_id, post_data.location_id, gate_list)
+    if quest_choice is not None:
+        # FEAT-257: end the read-only transaction, so the hook re-checks the decision on a fresh MySQL snapshot. It
+        # must happen BEFORE the cast: `execute_plan` holds the post-counter lock until the post commit.
+        await session.commit()
     await post_skills.execute_plan(session, skill_plan)
 
-    result = await _create_written_post(session, post_data, skill_plan,
-                                        quest_letters.opener(post_data.character_id, letter_quest_id))
+    choice_applier = quest_choices.choice_applier(post_data.character_id, quest_choice)
+    result = await _create_written_post(session, post_data, skill_plan, quest_choices.compose_hooks(
+        quest_letters.opener(post_data.character_id, letter_quest_id), choice_applier))
 
     # Grant the action gates this intent post unlocks (FEAT-145).
     if gate_list:
@@ -1700,11 +1852,16 @@ async def create_new_post(
                 result.id, gate_list,
             )
         except Exception as e:
-            logger.warning(f"create_action_gates failed for post {result.id}: {e}")
+            logger.warning(f"create_action_gates failed for post: {type(e).__name__}")
+            await _recover_session(session, result)
     # FEAT-237: record the claimed objectives (a failure keeps the post, but those objectives get no event)
     post_id = result.id
     quest_recorded = await crud.record_post_quest_objectives(
         session, post_id, post_data.character_id, quest_selected, post_obj=result)
+    # FEAT-257: counted before the response — the AI task and the page's first refetch see the new stage
+    talked = await _count_talks(post_data.character_id, post_data.location_id, talks)
+    choice_fields = {**await _talk_fields(session, talked, result),
+                     **await _settle_quest_choice(session, choice_applier, post_data.character_id, result)}
 
     # Calculate XP and schedule background award + log
     char_count, xp = crud.calculate_post_xp(post_data.content)
@@ -1748,13 +1905,15 @@ async def create_new_post(
     # FEAT-246: the AI-reply task — last
     _schedule_npc_ai(background_tasks, post_id=post_id, character_id=post_data.character_id,
                      user_id=current_user.id, location_id=post_data.location_id, gate_list=gate_list,
-                     npc_purposes=npc_purposes, authorization=authorization)
+                     npc_purposes=npc_purposes, authorization=authorization, quest_choice=quest_choice,
+                     talked=talked)
 
     # FEAT-249 source 1: inline (the frontend refetches the markers right after this response), capped, own session
     await _record_seen_lead(post_data.character_id, post_data.location_id)
 
-    return _with_npc_purposes(await _with_letter_marks(session, _with_skill_marks(
-        _with_quest_marks(result, quest_selected, quest_recorded), skill_plan), letter_quest_id), npc_purposes)
+    return _with_fields(_with_npc_purposes(await _with_letter_marks(session, _with_skill_marks(
+        _with_quest_marks(result, quest_selected, quest_recorded), skill_plan), letter_quest_id), npc_purposes),
+        choice_fields)
 
 @router.get("/posts/latest", response_model=List[schemas.LatestPostResponse])
 async def get_latest_posts(
@@ -1773,6 +1932,25 @@ async def get_latest_posts(
 @router.get("/{location_id}/posts/", response_model=List[schemas.PostResponse])
 async def get_posts_in_location(location_id: int, session: AsyncSession = Depends(get_db)):
     return await crud.get_posts_by_location(session, location_id)
+
+
+@router.get("/posts/quest-choices", response_model=List[schemas.OwnPostChoice])
+async def get_own_quest_choices(
+    character_id: int = Query(..., ge=1),
+    post_ids: str = Query(..., max_length=1500, description="id постов через запятую"),
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-257: the exact decisions of the character's own posts («Решение: …»). Owner / staff only — the public
+    `choice_mark` of the feed names the NPC alone."""
+    try:
+        ids = [int(p) for p in post_ids.split(",") if p.strip()]
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Неверный список постов")
+    if len(ids) > OWN_CHOICES_MAX_POSTS:
+        raise HTTPException(status_code=422, detail=f"Не больше {OWN_CHOICES_MAX_POSTS} постов за раз")
+    await visibility.require_private_access(session, character_id, current_user)
+    return await quest_choices.own_choices(session, character_id, ids)
 
 
 @router.get("/posts/character-stats", response_model=schemas.CharacterPostStatsResponse)
@@ -2176,6 +2354,8 @@ async def move_and_post(
         getattr(movement, "targets", []),
         getattr(movement, "gates", []),
     )
+    mp_choice = getattr(movement, "quest_choice", None)  # FEAT-257
+    await _refresh_quests_for_post(session, movement.character_id, mp_choice, mp_gates)
     # FEAT-237 (Q3 default): quest objectives of the DESTINATION — the post is written there.
     mp_quests = await _select_post_quests(
         session, movement.character_id, destination_location_id,
@@ -2187,8 +2367,10 @@ async def move_and_post(
     # FEAT-249 stage 3: «Вскрыть письмо» (checked before anything is spent)
     mp_letter_quest_id = await quest_letters.check_sealed(
         session, movement.character_id, getattr(movement, "open_letter_quest_id", None))
+    # FEAT-257: a decision needs the character next to the NPC already — it cannot be posted with a move (409)
+    await _check_quest_choice(session, movement.character_id, destination_location_id, mp_choice, mp_gates)
     _validate_intent_post(plain_char_count, mp_gates, _quest_min_chars(mp_quests), len(mp_skill_uses),
-                          mp_quests, letter_open=mp_letter_quest_id is not None)
+                          mp_quests, letter_open=mp_letter_quest_id is not None, choice=mp_choice is not None)
     # FEAT-211 3.12: a caravan target must stand in the destination location.
     await crud.validate_caravan_targets(session, mp_gates, destination_location_id)
     # FEAT-237 3.3.1: player / NPC interaction targets must stand in the destination location.
@@ -2197,6 +2379,10 @@ async def move_and_post(
     # FEAT-238: skills — targets must stand in the DESTINATION; cast right before the post insert.
     mp_skill_plan = await post_skills.plan_skill_uses(
         session, movement.character_id, destination_location_id, mp_skill_uses)
+    # FEAT-257: the conversations this post counts — as the quests stand before it
+    mp_talks = await _talks_for_post(session, movement.character_id, destination_location_id, mp_gates)
+    if mp_choice is not None:
+        await session.commit()  # FEAT-257: a fresh snapshot for the hook, before the counter lock (see /posts/)
     await post_skills.execute_plan(session, mp_skill_plan)
 
     # 5. Создаём пост для новой локации (destination_location_id)
@@ -2207,8 +2393,9 @@ async def move_and_post(
         "post_type": "gated" if mp_gates else "regular",
     }
     post_in = schemas.PostCreate(**payload)
-    new_post = await _create_written_post(session, post_in, mp_skill_plan,
-                                          quest_letters.opener(movement.character_id, mp_letter_quest_id))
+    mp_choice_applier = quest_choices.choice_applier(movement.character_id, mp_choice)
+    new_post = await _create_written_post(session, post_in, mp_skill_plan, quest_choices.compose_hooks(
+        quest_letters.opener(movement.character_id, mp_letter_quest_id), mp_choice_applier))
 
     # 5.1. Пост отправлен — живой черновик локации уходит в архив «дописанным»
     # (FEAT-156). `create_post` уже закоммитил строку, поэтому бухгалтерия
@@ -2219,7 +2406,8 @@ async def move_and_post(
             session, movement.character_id, destination_location_id, movement.content,
         )
     except Exception as e:
-        logger.warning(f"archive_draft_on_post failed for post {new_post.id}: {e}")
+        logger.warning(f"archive_draft_on_post failed for post: {type(e).__name__}")
+        await _recover_session(session, new_post)
 
     # Grant the action gates this intent post unlocks (FEAT-145).
     if mp_gates:
@@ -2231,7 +2419,8 @@ async def move_and_post(
                 new_post.id, mp_gates,
             )
         except Exception as e:
-            logger.warning(f"create_action_gates failed for post {new_post.id}: {e}")
+            logger.warning(f"create_action_gates failed for post: {type(e).__name__}")
+            await _recover_session(session, new_post)
     # FEAT-237: record the claimed objectives (a failure keeps the post, but those objectives get no event)
     new_post_id = new_post.id
     mp_quests_recorded = await crud.record_post_quest_objectives(
@@ -2242,8 +2431,11 @@ async def move_and_post(
     # FEAT-198: a post in the jail is not a move — character-service would refuse it (409, jailed),
     # so update_location is skipped; otherwise a guard encounter may come back with the move.
     # FEAT-202: a prison move is a real move — update_location is called (it re-checks the subtree).
+    # FEAT-257: the same for any post written where the character already stands — nothing would change there, and
+    # a failed call must not turn a saved post (and its decision) into an error.
+    in_place = current_location is not None and int(current_location) == destination_location_id
     law_arrival = NO_LAW_ARRIVAL
-    if post_outcome != POST_IN_PLACE:
+    if post_outcome != POST_IN_PLACE and not in_place:
         law_arrival = await _update_character_location(
             movement.character_id, destination_location_id, "move",
         )
@@ -2258,15 +2450,20 @@ async def move_and_post(
             )
 
     # 7. Списываем выносливость (вызываем эндпоинт consume_stamina в Attributes‑service)
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        consume_url = f"{settings.ATTRIBUTES_SERVICE_URL}/attributes/{movement.character_id}/consume_stamina"
-        consume_resp = await client.post(
-            consume_url,
-            json={"amount": movement_cost},
-            headers=_internal_token_headers(),
-        )
-        if consume_resp.status_code != 200:
-            raise HTTPException(status_code=500, detail="Не удалось списать выносливость за переход")
+    if not in_place:  # FEAT-257: a post without a move costs nothing
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            consume_url = f"{settings.ATTRIBUTES_SERVICE_URL}/attributes/{movement.character_id}/consume_stamina"
+            consume_resp = await client.post(
+                consume_url,
+                json={"amount": movement_cost},
+                headers=_internal_token_headers(),
+            )
+            if consume_resp.status_code != 200:
+                raise HTTPException(status_code=500, detail="Не удалось списать выносливость за переход")
+    # FEAT-257: the conversations of this post, then what its decision brings
+    mp_talked = await _count_talks(movement.character_id, destination_location_id, mp_talks)
+    mp_choice_fields = {**await _talk_fields(session, mp_talked, new_post), **await _settle_quest_choice(
+        session, mp_choice_applier, movement.character_id, new_post)}
 
     # 7.5. Fire-and-forget: track location visit for battle pass
     if settings.BATTLEPASS_SERVICE_URL:
@@ -2305,7 +2502,12 @@ async def move_and_post(
     dest_loc = dest_result.scalars().first()
     location_name = dest_loc.name if dest_loc else f"локация #{destination_location_id}"
     if dest_loc:
-        fav_user_ids = await crud.get_favorite_user_ids(session, destination_location_id)
+        try:
+            fav_user_ids = await crud.get_favorite_user_ids(session, destination_location_id)
+        except Exception as e:  # the post is saved: a lost notification must not fail the request
+            logger.warning(f"favourites of location {destination_location_id} not read: {type(e).__name__}")
+            await _recover_session(session, new_post)
+            fav_user_ids = []
         author_user_id = current_user.id
         for uid in fav_user_ids:
             if uid != author_user_id:
@@ -2371,14 +2573,15 @@ async def move_and_post(
     # FEAT-246: the AI-reply task — last
     _schedule_npc_ai(background_tasks, post_id=new_post_id, character_id=movement.character_id,
                      user_id=current_user.id, location_id=destination_location_id, gate_list=mp_gates,
-                     npc_purposes=mp_npc_purposes, authorization=authorization)
+                     npc_purposes=mp_npc_purposes, authorization=authorization, quest_choice=mp_choice,
+                     talked=mp_talked)
 
     # FEAT-249 source 1: the location page writes every post through this route — same inline, capped hook
     await _record_seen_lead(movement.character_id, destination_location_id)
 
-    return _with_npc_purposes(await _with_letter_marks(session, _with_skill_marks(
+    return _with_fields(_with_npc_purposes(await _with_letter_marks(session, _with_skill_marks(
         _with_quest_marks(_post_response(new_post, law_arrival), mp_quests, mp_quests_recorded), mp_skill_plan),
-        mp_letter_quest_id), mp_npc_purposes)
+        mp_letter_quest_id), mp_npc_purposes), mp_choice_fields)
 
 
 @router.post("/{destination_location_id}/quick_move", response_model=schemas.QuickMoveResponse)
@@ -3436,7 +3639,12 @@ async def get_npc_dialogue(
         if current_user is not None and await _owns_character(session, character_id, current_user.id):
             # FEAT-221: overdue / doomed quests fail before the talk counts and the options are filtered
             await _refresh_quests(session, character_id)
-            await _auto_progress_quest(session, character_id, "talk_to", 1, npc_id)
+            # FEAT-257: once per dialogue gate — the post that opened it may have counted already. An NPC without a
+            # location has no gate and keeps the plain event.
+            if npc_loc is None:
+                await _auto_progress_quest(session, character_id, "talk_to", 1, npc_id)
+            else:
+                await _count_dialogue_talk(session, character_id, npc_id, int(npc_loc))
             # FEAT-220: `talk_to` committed in its own session — end this read snapshot so the deliveries,
             # turn-ins and option conditions below see it (a stage it finished changes the options)
             await session.commit()
@@ -3444,6 +3652,11 @@ async def get_npc_dialogue(
             node_data["deliveries"] = await crud.get_npc_deliveries(session, character_id, npc_id)
             # FEAT-219 §3.2: quests turned in at this NPC (own character only)
             node_data["turn_ins"] = await crud.get_npc_turn_in_offers(session, character_id, npc_id)
+            # FEAT-257: «Продолжить разговор о решении» (GET …/dialogue/after-choice)
+            decided = await quest_choices.after_choice(session, character_id, npc_id)
+            if decided is not None:
+                node_data["after_choice"] = {
+                    "quest_title": await quest_choices.quest_title(session, decided.quest_id)}
     # FEAT-220 §3.3: options with conditions / a branch — per character (hidden or locked), none without one
     return await crud.filter_dialogue_options(session, node_data, character_id, npc_id)
 
@@ -3723,6 +3936,58 @@ async def get_npc_capabilities(
     )
 
 
+async def _choices_blocked_reason(session: AsyncSession, npc_id: int, character_id: int) -> Optional[str]:
+    """FEAT-257: why a decision cannot be posted to this NPC right now (Russian), None = it can."""
+    try:
+        await check_not_locked_for_quest(session, character_id, lambda: crud.get_npc_location(session, npc_id))
+        await quest_choices.require_near_npc(session, character_id, npc_id)
+        await reputation_read.require_npc_tier(session, character_id, npc_id)
+    except HTTPException as exc:
+        return str(exc.detail)
+    return None
+
+
+@router.get("/npcs/{npc_id}/talk-state", response_model=schemas.TalkStateResponse)
+async def get_npc_talk_state(
+    npc_id: int,
+    character_id: int = Query(..., ge=1),
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-257: the decisions this character can make by a post to this NPC (the buttons under an AI reply, the
+    composer chip). Owner / staff only. No dialogue gate needed: the post itself may open it.
+    `choices_blocked_reason` = why such a post would be refused now. That an answer fails the quest is not told."""
+    await visibility.require_private_access(session, character_id, current_user)
+    npc = await quest_choices.npc_state(session, npc_id)
+    if npc is None:
+        raise HTTPException(status_code=404, detail="Житель не найден")
+    if await _owns_character(session, character_id, current_user.id):
+        await _refresh_quests(session, character_id)
+    walk = await quest_choices.walk_tree(session, npc_id, character_id)
+    choices = walk.choices if walk is not None else []
+    return {
+        "npc_id": npc_id, "npc_name": npc["name"],
+        "choices": [{"option_key": c.option_key, "quest_id": c.quest_id, "quest_title": c.quest_title,
+                     "text": c.text} for c in choices],
+        "choices_blocked_reason": await _choices_blocked_reason(session, npc_id, character_id) if choices else None,
+        "offer": await npc_offers.offer_state(session, npc_id, character_id),
+    }
+
+
+@router.get("/npcs/{npc_id}/dialogue/after-choice", response_model=schemas.DialogueNodeResponse)
+async def get_after_choice_dialogue(
+    npc_id: int,
+    character_id: int = Query(..., ge=1),
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(get_current_user_via_http),
+):
+    """FEAT-257: the NPC's answer to the newest decision this character made by a post — its exact text, plain
+    answers and action. Owner / staff only, with an open `npc_dialogue` gate. 404 «Продолжать нечего …»."""
+    await visibility.require_private_access(session, character_id, current_user)
+    await _require_npc_gate(session, character_id, npc_id, MSG_NPC_DIALOGUE_GATE)
+    return await quest_choices.after_choice_node(session, character_id, npc_id)
+
+
 @router.get("/npcs/{npc_id}/dialogue-quest-ids")
 async def get_npc_dialogue_quest_ids(
     npc_id: int,
@@ -3751,11 +4016,12 @@ async def choose_dialogue_option(
     FEAT-198: an optional `character_id` closes the activity-lock gap (jail, guard encounter,
     dungeon, ...) — when sent, ownership is verified and a locked character gets 409.
 
-    FEAT-220: plain answers keep the behaviour above. An answer with conditions / a branch effect needs
-    `character_id` (400 «Выберите персонажа»), the `npc_dialogue` intent post + NPC reputation tier (403), its
-    conditions re-checked server-side (403 «Этот ответ сейчас недоступен») and applies `quest_set_stage` (409
-    «Задание не взято» / «Выбор уже сделан»; a repeated click on a made choice is a no-op) before the next node
-    is built — so its options already see the new stage. The next node's options are filtered per character.
+    FEAT-220: plain answers keep the behaviour above. An answer with conditions needs `character_id` (400
+    «Выберите персонажа»), the `npc_dialogue` intent post + NPC reputation tier (403) and its conditions re-checked
+    server-side (403 «Этот ответ сейчас недоступен»). The next node's options are filtered per character.
+
+    FEAT-257: an answer that moves or fails a quest is a decision — it is made only by a post (`quest_choice` of
+    the publishing routes). Here it is always 409 and nothing is applied.
     """
     if body.character_id is not None:
         await verify_character_ownership(session, body.character_id, current_user.id)
@@ -3777,24 +4043,18 @@ async def choose_dialogue_option(
     if not selected:
         raise HTTPException(status_code=400, detail="Вариант ответа не найден в этом узле")
 
-    # plain values: the effect may roll the session back (expiring ORM objects)
-    next_node_id, option_text = selected.next_node_id, selected.text
+    next_node_id = selected.next_node_id
     logic = crud.option_logic(selected)
+    if logic is not None and logic["effect"] is not None:
+        raise HTTPException(status_code=409, detail=MSG_CHOICE_BY_POST)
     if next_node_id is not None and not await crud.get_dialogue_node(session, next_node_id, npc_id=npc_id):
         raise HTTPException(status_code=404, detail="Следующий узел диалога не найден")
 
-    quest_update = None
     if logic is not None:
         if body.character_id is None:
             raise HTTPException(status_code=400, detail=crud.MSG_CHOOSE_NEED_CHARACTER)
         await _require_npc_gate(session, body.character_id, npc_id)
-        failures: list = []  # FEAT-221 `quest_fail`
-        transitions, quest_update = await crud.apply_dialogue_option(
-            session, body.character_id, npc_id, option_text, logic, failures_out=failures)
-        if transitions:
-            await quest_notify.notify_transitions(transitions)  # after the commit (errors swallowed inside)
-        if failures:
-            await quest_notify.notify_failures(failures)
+        await crud.check_option_conditions(session, body.character_id, npc_id, logic)
 
     # If next_node_id is None, conversation ends
     if next_node_id is None:
@@ -3805,7 +4065,7 @@ async def choose_dialogue_option(
             "action_data": None,
             "options": [],
             "is_end": True,
-            "quest_update": quest_update,
+            "quest_update": None,  # an effect never happens here any more; the key stays for the clients
         }
 
     next_node = await crud.get_dialogue_node(session, next_node_id, npc_id=npc_id)
@@ -3814,7 +4074,7 @@ async def choose_dialogue_option(
 
     data = await crud.filter_dialogue_options(
         session, crud._build_node_response(next_node, with_logic=True), body.character_id, npc_id)
-    data["quest_update"] = quest_update
+    data["quest_update"] = None
     return data
 
 
@@ -3823,6 +4083,8 @@ async def choose_dialogue_option(
 # --------------------------------------------------------------------
 DIALOGUE_ACTION_TIMEOUT = 10.0
 MSG_NODE_NOT_FOUND = "Узел диалога не найден"
+MSG_NODE_UNREACHABLE = "Разговор изменился — начните его заново"  # FEAT-257
+MSG_CHOICE_BY_POST = "Это решение принимают в посте: выберите вариант ещё раз, и он появится в редакторе поста"
 MSG_ACTION_MISCONFIGURED = "Действие реплики настроено неверно — сообщите администрации"
 MSG_ACTION_RETRY = "Не удалось выполнить действие, попробуйте ещё раз"
 MSG_ITEM_GIFT_RETRY = "Не удалось выдать предмет, попробуйте ещё раз"
@@ -3861,6 +4123,7 @@ async def _action_give_quest(session, character_id: int, npc_id: int, data: dict
                               {"q": quest_id, "n": npc_id})).first() is None:
         raise HTTPException(status_code=400, detail=MSG_ACTION_MISCONFIGURED)
     await _require_in_pool(session, quest_id, character_id)  # FEAT-230: a rotated-out quest is not given today
+    await npc_offers.require_offered(session, npc_id, character_id, quest_id)  # FEAT-257: one offer at a time
     cq = await crud.accept_quest(session, quest_id, character_id)
     # FEAT-229: items issued at accept
     issued = quest_courier.issued_message(await quest_courier.deliver_issue(session, character_id, cq.id))
@@ -4065,6 +4328,30 @@ async def _action_start_battle(session, character_id: int, npc_loc, node_id: int
     return {"message": "Бой начался!", "battle_id": int(resp.json()["battle_id"]), "location_id": int(npc_loc)}
 
 
+async def _after_choice_gift(row: "quest_choices.ChoiceRow") -> dict:
+    """FEAT-257: the gift button of the answer to a decision — the same exactly-once delivery as after the post."""
+    gift = await quest_choices.deliver_gift(row.post_id)
+    if gift.given:
+        return {"message": gift.message, **gift.extra}
+    if gift.state == quest_choices.ACTION_PENDING:
+        raise HTTPException(status_code=502, detail=MSG_ITEM_GIFT_RETRY)
+    if gift.state == quest_choices.ACTION_FAILED:
+        raise HTTPException(status_code=400, detail=gift.message or quest_choices.MSG_GIFT_FAILED)
+    raise HTTPException(status_code=409, detail=crud.MSG_GIFT_ALREADY_TAKEN)
+
+
+async def _once_after_choice(session: AsyncSession, row: "quest_choices.ChoiceRow", run) -> dict:
+    """FEAT-257: a teleport / heal after a decision works once; a failed call gives the attempt back."""
+    if not await quest_choices.claim_manual(session, row.post_id):
+        raise HTTPException(status_code=409, detail=crud.MSG_GIFT_ALREADY_TAKEN)
+    try:
+        return await run()
+    except Exception:
+        await session.rollback()
+        await quest_choices.release_manual(session, row.post_id)
+        raise
+
+
 @router.post("/npcs/{npc_id}/dialogue/{node_id}/action", response_model=schemas.DialogueActionResponse)
 async def run_dialogue_action(
     npc_id: int,
@@ -4079,7 +4366,12 @@ async def run_dialogue_action(
     of this NPC (404) -> it has a valid action (400) -> `npc_dialogue` gate + NPC reputation tier (403) ->
     not in a battle (409). One-off gifts (item / gold / xp) are claimed once per character per node
     (`dialogue_node_claims`, keyed by the node's `claim_key`, which survives tree re-saves).
-    `open_shop` has no server effect (the shop routes keep their own checks)."""
+    `open_shop` has no server effect (the shop routes keep their own checks).
+
+    FEAT-257: the character must be able to stand at the node — in the conversation from the root, or in the one that
+    continues their newest decision (409 «Разговор изменился …»). At the answer node of that decision a gift goes
+    through `quest_choices.deliver_gift` (a prisoner gets it too: it is part of the decision), a teleport / heal
+    works once, a fight only while the quest is active."""
     character_id = body.character_id
     await verify_character_ownership(session, character_id, current_user.id)
     # FEAT-248: a prisoner may only take a quest (`give_quest`) from an NPC inside their prison
@@ -4094,17 +4386,33 @@ async def run_dialogue_action(
         action, data = schemas.normalize_dialogue_action(node.action_type, node.action_data)
     except ValueError:
         raise HTTPException(status_code=400, detail=MSG_ACTION_MISCONFIGURED)
-    if prisoner and action != "give_quest":
-        await check_not_activity_locked(session, character_id)
     claim_key = str(node.claim_key)
     await _require_npc_gate(session, character_id, npc_id, MSG_NPC_DIALOGUE_GATE)
+    reachable, decision = await quest_choices.reachable_node(session, character_id, npc_id, node_id)
+    if not reachable or (decision is not None and decision.action_type != action):
+        raise HTTPException(status_code=409, detail=MSG_NODE_UNREACHABLE)
+    owed_gift = decision is not None and action in quest_choices.GIFT_ACTIONS
+    if prisoner and action != "give_quest" and not owed_gift:
+        await check_not_activity_locked(session, character_id)
     try:
         await check_not_in_battle(session, character_id, "Действие недоступно во время боя")
     except HTTPException as exc:
         raise HTTPException(status_code=409, detail=exc.detail)
     npc_loc = await crud.get_npc_location(session, npc_id)
+    if decision is not None and action == "start_battle" \
+            and not await quest_choices.quest_is_active(session, decision.character_quest_id):
+        raise HTTPException(status_code=409, detail=MSG_NODE_UNREACHABLE)
 
-    if action == "open_shop":
+    if owed_gift:
+        await session.commit()  # the delivery works in its own session
+        result = await _after_choice_gift(decision)
+    elif decision is not None and action == "teleport":
+        result = await _once_after_choice(
+            session, decision, lambda: _action_teleport(session, character_id, npc_id, data))
+    elif decision is not None and action == "heal":
+        result = await _once_after_choice(
+            session, decision, lambda: _action_heal(session, character_id, npc_id, npc_loc, data))
+    elif action == "open_shop":
         result = {"message": "Откройте магазин НПС"}
     elif action == "give_quest":
         result = await _action_give_quest(session, character_id, npc_id, data)
@@ -5402,6 +5710,8 @@ async def get_npc_quests(
     await visibility.require_private_access(session, character_id, current_user)
     await _refresh_quests(session, character_id)  # FEAT-221: overdue / doomed rows fail first
     cards = await crud.get_available_quests_for_npc(session, npc_id, character_id)
+    # FEAT-257: a resident who answers by AI shows only the quests taken and the one he offers
+    cards = npc_offers.filter_cards(cards, await npc_offers.offer_state(session, npc_id, character_id, cards))
     await _record_hint_leads(current_user, character_id, npc_id=npc_id, cards=cards)  # FEAT-249 source 7
     return cards
 
@@ -5432,6 +5742,10 @@ async def accept_quest(
         await _require_source_take(session, await crud.get_quest_by_id(session, quest_id), body.character_id,
                                    body.board_id)
     await _require_in_pool(session, quest_id, body.character_id)  # FEAT-230
+    quest = await crud.get_quest_by_id(session, quest_id)
+    if quest is not None and quest.npc_id is not None \
+            and (quest.source_type or schemas.QUEST_SOURCE_NPC) == schemas.QUEST_SOURCE_NPC:
+        await npc_offers.require_offered(session, quest.npc_id, body.character_id, quest_id)  # FEAT-257
     return await _accept_and_notify(session, quest_id, body.character_id)
 
 

@@ -150,14 +150,14 @@ async def path(db, cq_id):
     """[(stage_id, via, closed)] oldest first."""
     return [(int(r[0]), r[1], bool(r[2])) for r in (await db.execute(text(
         "SELECT stage_id, via, completed_at IS NOT NULL FROM character_quest_stages "
-        "WHERE character_quest_id = :c ORDER BY entered_at, id"), {"c": cq_id})).fetchall()]
+        "WHERE character_quest_id = :c ORDER BY id"), {"c": cq_id})).fetchall()]
 
 
 async def history(db, cq_id):
     """[(stage_id, via, choice_text, npc_id)] oldest first."""
     return [tuple(r) for r in (await db.execute(text(
         "SELECT stage_id, via, choice_text, npc_id FROM character_quest_stages WHERE character_quest_id = :c "
-        "ORDER BY entered_at, id"), {"c": cq_id})).fetchall()]
+        "ORDER BY id"), {"c": cq_id})).fetchall()]
 
 
 async def tick_custom(db, cq_id, objective_id, out=None):

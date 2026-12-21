@@ -80,6 +80,7 @@ _MODELS = (models.Quest, models.QuestSourcePool, models.QuestObjective, models.C
            models.QuestRewardGrant, models.QuestEventReceipt, models.QuestPrerequisite, models.QuestRewardOption,
            # FEAT-220: stages / stage path; dialogue options are scanned for quest references
            models.QuestStage, models.CharacterQuestStage, models.DialogueTree, models.DialogueNode, models.DialogueOption,
+           models.PostQuestChoice,  # FEAT-257: read by every dialogue
            # FEAT-221: party runs
            models.QuestPartyRun,
            # FEAT-223: item links, per-character discoveries, the note-take ledger

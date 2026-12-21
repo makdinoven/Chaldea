@@ -28,6 +28,7 @@ from quest219_sqlite import (  # noqa: E402,F401  (db / event_loop are fixtures)
     CHAR, HERB, MOB, NPC, NPC_B, OTHER_CHAR, RING, START_XP, SWORD, USER, Network, bag, db, event_loop, gold,
     option, scalar, status, turn_in, user, xp,
 )
+from feat257_helpers import decide  # noqa: E402
 from stage220_helpers import (  # noqa: E402
     accept, amulet_objectives, amulet_stages, batch, choose, cond, create_amulet, create_quest, create_tree,
     current, edit, effect, history, journal, kill, obj, path, progress, refused, stage, staged_ids,
@@ -348,9 +349,9 @@ class TestEndings:
         _tree, ids, opts = await create_tree(db, [{"npc_text": "?", "is_root": True, "options": [
             {"text": "Продать", "quest_effect": effect(qid, sids["Выгода"], [sids["Развилка"]])},
             {"text": "Вернуть", "quest_effect": effect(qid, sids["Верность"], [sids["Развилка"], sids["Выгода"]])}]}])
-        await choose(db, ids[0], opts["Продать"])
+        await decide(db, opts["Продать"])
         await turn_in(db, qid)
-        assert await refused(choose(db, ids[0], opts["Вернуть"])) == (409, "Задание не взято")
+        assert await refused(decide(db, opts["Вернуть"])) == (409, "Задание не взято")
         assert await status(db, cq) == "completed"
         assert await scalar(db, "SELECT ending_stage_id FROM character_quests WHERE id = :c", c=cq) == sids["Выгода"]
 
@@ -381,7 +382,7 @@ class TestJournalAndHistory:
         qid, cq, sids, _ = await _amulet_at_fork(db)
         _tree, ids, opts = await create_tree(db, [{"npc_text": "?", "is_root": True, "options": [
             {"text": "Хочу продать амулет", "quest_effect": effect(qid, sids["Выгода"], [sids["Развилка"]])}]}])
-        await choose(db, ids[0], opts["Хочу продать амулет"])
+        await decide(db, opts["Хочу продать амулет"])
         entry = (await journal(db))[qid]
         assert [(p["title"], p["choice_text"]) for p in entry["past_stages"]] == [
             ("Находка", None), ("Развилка", "Хочу продать амулет")]

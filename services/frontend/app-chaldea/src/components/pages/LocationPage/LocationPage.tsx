@@ -60,16 +60,41 @@ import NpcProfileModal from './NpcProfileModal';
 import { fetchLocationLastIds, onNpcAiReply } from '../../../api/npcAi';
 import type { QuickMoveResponse } from '../../../types/locationMovements';
 import MovementFeed from './MovementFeed';
-import type { NpcPurposeIn } from '../../../types/npcAi';
+import type {
+  ChoiceGift,
+  NpcPurposeIn,
+  PendingQuestChoice,
+  QuestChoiceIn,
+  TalkProgress,
+} from '../../../types/npcAi';
+import usePendingQuestChoice from './usePendingQuestChoice';
+import useOwnChoiceTexts from './useOwnChoiceTexts';
+import useNpcTalkStates from './useNpcTalkStates';
 import { fetchNpcMarkers, fetchQuestLetters } from '../../../api/questLeads';
 import type { NpcMarker, QuestLetterSummary } from '../../../types/questLeads';
-import { QUEST_UPDATED_EVENT } from '../../../types/quests';
+import {
+  QUEST_UPDATED_EVENT,
+  type QuestUpdateEventDetail,
+  type QuestUpdateNotice,
+} from '../../../types/quests';
 
 /** FEAT-198/203: the law outcome of an entry (move_and_post PostResponse; quick_move — QuickMoveResponse). */
 interface LawArrivalResponse {
   law_encounter?: unknown;
   law_slipped?: boolean | null;
 }
+
+/** Answer of `move_and_post`: FEAT-257 adds what the decision and the conversation brought. */
+interface CreatePostResponse extends LawArrivalResponse {
+  quest_update?: QuestUpdateNotice | null;
+  choice_gift?: ChoiceGift | null;
+  talk_progress?: TalkProgress[];
+}
+
+/** FEAT-257: the purpose key that opens an NPC's dialogue window (`NpcProfileModal` `initialAction`). */
+const DIALOGUE_ACTION = 'chat';
+const CHOICE_NOT_HERE_TEXT = 'Решение можно принять, только когда вы рядом с жителем';
+const CHOICE_LOCKED_TEXT = 'Сейчас вы не можете писать посты — решение придётся отложить';
 
 const LAW_SLIPPED_TOAST = 'Вы проскользнули мимо стражи';
 
@@ -241,7 +266,8 @@ const LocationPage = () => {
         axios.isAxiosError(err) && err.response?.status === 404
           ? 'Локация не найдена'
           : 'Не удалось загрузить данные локации';
-      setError(message);
+      // A failed re-read keeps the page: an error screen would unmount the composer with its text and chips.
+      if (loadedLocationIdRef.current !== locationId) setError(message);
       toast.error(message);
     } finally {
       setLoading(false);
@@ -440,6 +466,52 @@ const LocationPage = () => {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [locationId, fetchLocationData, bumpMovements]);
+
+  // --- FEAT-257: decisions through a post ---
+  const {
+    choice: pendingChoice,
+    problem: pendingChoiceProblem,
+    checking: pendingChoiceChecking,
+    pick: pickPendingChoice,
+    remove: removePendingChoice,
+    settle: settlePendingChoice,
+    recheck: recheckPendingChoice,
+  } = usePendingQuestChoice(viewerCharacterId, locationId);
+  const { texts: ownChoiceTexts, retry: retryOwnChoiceTexts } = useOwnChoiceTexts(
+    location?.posts,
+    viewerCharacterId,
+  );
+  /** Grows when the NPCs' `talk-state` may have changed (see LocationInteractionContext). */
+  const [talkStateVersion, setTalkStateVersion] = useState(0);
+  const bumpTalkState = useCallback(() => setTalkStateVersion((v) => v + 1), []);
+  useEffect(() => {
+    const offReply = onNpcAiReply(bumpTalkState);
+    window.addEventListener(QUEST_UPDATED_EVENT, bumpTalkState);
+    return () => {
+      offReply();
+      window.removeEventListener(QUEST_UPDATED_EVENT, bumpTalkState);
+    };
+  }, [bumpTalkState]);
+  /** npc id -> post id of its newest AI reply to the active character. */
+  const newestReplyByNpc = useMemo(() => {
+    const newest: Record<number, number> = {};
+    (location?.posts ?? []).forEach((p) => {
+      if (!p.ai_reply || viewerCharacterId === null || p.ai_reply.character_id !== viewerCharacterId) return;
+      newest[p.character_id] = Math.max(newest[p.character_id] ?? 0, p.post_id);
+    });
+    return newest;
+  }, [location?.posts, viewerCharacterId]);
+  // Asked only where the buttons can work: the character stands on this location.
+  const characterStandsHere = location !== null && character?.current_location?.id === location.id;
+  const talkNpcIds = useMemo(
+    () => (characterStandsHere ? Object.keys(newestReplyByNpc).map(Number) : []),
+    [characterStandsHere, newestReplyByNpc],
+  );
+  const { states: talkStates, retry: retryTalkState } = useNpcTalkStates(
+    talkNpcIds,
+    viewerCharacterId,
+    talkStateVersion,
+  );
 
   // «{Имя} обдумывает ответ…» after the player's post to NPCs that answer by themselves.
   const [awaitedReplies, setAwaitedReplies] = useState<AwaitedReply[]>([]);
@@ -977,6 +1049,44 @@ const LocationPage = () => {
     [combatTargets, location, dungeonsAtLocation, caravansHere, otherPlayers],
   );
 
+  /** FEAT-257: what the published post brought — branch notice, gift, conversations that counted. */
+  const announcePostResults = useCallback(
+    (data: CreatePostResponse) => {
+      const notice = data?.quest_update ?? null;
+      const gift = data?.choice_gift ?? null;
+      const talks = Array.isArray(data?.talk_progress) ? data.talk_progress : [];
+      // No toast for `notice`: the server push already announces the new stage / failure.
+      if (gift?.message) {
+        if (gift.pending) toast(gift.message, { icon: '⏳', duration: 7000 });
+        else toast.success(gift.message, { duration: 6000 });
+        dispatch(getMe());
+      }
+      if (notice || talks.length > 0) {
+        const detail: QuestUpdateEventDetail = {
+          character_id: character?.id ?? undefined,
+          ...(notice
+            ? { quest_id: notice.quest_id, kind: notice.failed ? 'failed' : notice.ready ? 'ready' : 'stage' }
+            : {}),
+        };
+        window.dispatchEvent(new CustomEvent(QUEST_UPDATED_EVENT, { detail }));
+      }
+      // NPCs with AI answer by a post; the others tell their part in the dialogue window.
+      const silent = talks.filter((t) => !t.ai_replies);
+      if (silent.length === 0) return;
+      const openedId = silent[0].npc_id;
+      openNpcAction(openedId, DIALOGUE_ACTION);
+      silent
+        .filter((t) => t.npc_id !== openedId)
+        .forEach((t) =>
+          toast(`${t.npc_name ?? 'Житель'} готов рассказать о деле «${t.quest_title}» — откройте разговор`, {
+            icon: '💬',
+            duration: 7000,
+          }),
+        );
+    },
+    [character?.id, dispatch, openNpcAction],
+  );
+
   const handleSubmitPost = useCallback(
     async (
       content: string,
@@ -985,9 +1095,15 @@ const LocationPage = () => {
       skillUses: PostSkillUse[] = [],
       npcPurposes: NpcPurposeIn[] = [],
       openLetterQuestId: number | null = null,
+      questChoice: PendingQuestChoice | null = null,
     ) => {
+      const choiceBody: QuestChoiceIn | null = questChoice && {
+        npc_id: questChoice.npcId,
+        quest_id: questChoice.questId,
+        option_key: questChoice.optionKey,
+      };
       try {
-        const { data } = await axios.post<LawArrivalResponse>(
+        const { data } = await axios.post<CreatePostResponse>(
           `${BASE_URL}/locations/${locationId}/move_and_post`,
           {
             character_id: character?.id,
@@ -1000,6 +1116,8 @@ const LocationPage = () => {
             npc_purposes: npcPurposes,
             // FEAT-249 stage 3: «Вскрыть письмо»
             ...(openLetterQuestId !== null ? { open_letter_quest_id: openLetterQuestId } : {}),
+            // FEAT-257: «Решение: <имя>»
+            ...(choiceBody ? { quest_choice: choiceBody } : {}),
           },
         );
         // FEAT-198: the guards met the character on arrival — the refreshed
@@ -1021,6 +1139,9 @@ const LocationPage = () => {
           if (!stopped) dispatch(getMe());
         }
         toast.success('Пост отправлен');
+        if (questChoice) settlePendingChoice(questChoice);
+        announcePostResults(data);
+        bumpTalkState();
         await fetchLocationData();
         refreshMovementsAfterOwnMove(); // FEAT-250
         refetchGates();
@@ -1029,22 +1150,26 @@ const LocationPage = () => {
         if (openLetterQuestId !== null) refetchLetters();
         void loadNpcMarkers(); // FEAT-249: the post may have made a giver «known» here
       } catch (err) {
-        const message =
-          axios.isAxiosError(err) && err.response?.data?.detail
-            ? err.response.data.detail
-            : 'Не удалось отправить пост';
-        toast.error(message);
+        toast.error(apiErrorMessage(err, 'Не удалось отправить пост'));
         // A quest may have changed stage / expired while the post was written —
         // refresh the chips so the next attempt offers only what is still valid.
         if (questObjectiveIds.length > 0) refetchQuestOptions();
         // FEAT-238: mana / cooldown / targets may have changed — refresh the skill chips.
         if (skillUses.length > 0) refetchSkillOptions();
         if (openLetterQuestId !== null) refetchLetters();
+        // FEAT-257: is the decision still offered? The feed is re-read too — the answer may have been
+        // lost after the post was saved. The chip itself stays; it only turns red.
+        if (questChoice) {
+          void recheckPendingChoice();
+          void fetchLocationData();
+          refetchGates();
+          bumpTalkState();
+        }
         // Rethrow so PostCreateForm can tell failure from success and keep the text.
         throw err;
       }
     },
-    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions, refetchSkillOptions, refetchLetters, loadNpcMarkers, refreshMovementsAfterOwnMove]
+    [locationId, character?.id, character?.current_location?.id, location, dispatch, fetchLocationData, refetchGates, refetchQuestOptions, refetchSkillOptions, refetchLetters, loadNpcMarkers, refreshMovementsAfterOwnMove, settlePendingChoice, recheckPendingChoice, announcePostResults, bumpTalkState]
   );
 
   // --- NPC post submit (admin only) ---
@@ -1146,6 +1271,23 @@ const LocationPage = () => {
     prisonLocationIds.has(location.id);
   const jailPostingAllowed =
     inJail && !inBattle && !isGathering && (isCharacterHere || prisonMoveAllowed);
+  /**
+   * FEAT-257: a decision from the dialogue window / an AI reply goes into the composer.
+   * `false` = there is no composer to put it into; the reason is shown.
+   */
+  const choiceRefusal =
+    actionsLocked && !jailPostingAllowed ? CHOICE_LOCKED_TEXT : !isCharacterHere ? CHOICE_NOT_HERE_TEXT : null;
+  const pickQuestChoice = useCallback(
+    (choice: PendingQuestChoice): boolean => {
+      if (choiceRefusal) {
+        toast.error(choiceRefusal);
+        return false;
+      }
+      pickPendingChoice(choice);
+      return true;
+    },
+    [choiceRefusal, pickPendingChoice],
+  );
   /** The neighbour move UI (post-to-move / quick move) is usable. */
   const moveUiAllowed = !actionsLocked || (inJail && prisonMoveAllowed);
 
@@ -1229,8 +1371,10 @@ const LocationPage = () => {
       squadInvitePartyId,
       squadMemberIds,
       onSquadChanged,
+      pickQuestChoice,
+      talkStateVersion,
     }),
-    [gateStatus, refetchGates, squadInvitePartyId, squadMemberIds, onSquadChanged],
+    [gateStatus, refetchGates, squadInvitePartyId, squadMemberIds, onSquadChanged, pickQuestChoice, talkStateVersion],
   );
 
   // --- Loading state ---
@@ -1654,6 +1798,12 @@ const LocationPage = () => {
                   skillOptionsError={skillOptionsError}
                   onRetrySkillOptions={refetchSkillOptions}
                   sealedLetters={sealedLetters}
+                  questChoice={pendingChoice}
+                  questChoiceProblem={pendingChoiceProblem}
+                  questChoiceChecking={pendingChoiceChecking}
+                  onRemoveQuestChoice={removePendingChoice}
+                  onRecheckQuestChoice={() => void recheckPendingChoice()}
+                  openDialogueNpcIds={gateStatus.npc_dialogue ?? []}
                   onAwaitNpcReplies={handleAwaitNpcReplies}
                   disabled={
                     (actionsLocked && !jailPostingAllowed) ||
@@ -1715,6 +1865,11 @@ const LocationPage = () => {
                   onShowHistory={(p) => setHistoryPostId(p.post_id)}
                   npcNames={npcNames}
                   onOpenNpcAction={openNpcAction}
+                  ownChoice={ownChoiceTexts[post.post_id]}
+                  onRetryOwnChoice={retryOwnChoiceTexts}
+                  npcTalk={characterStandsHere ? talkStates[post.character_id] : undefined}
+                  onRetryNpcTalk={retryTalkState}
+                  isNewestNpcReply={newestReplyByNpc[post.character_id] === post.post_id}
                 />
               ))}
             </div>

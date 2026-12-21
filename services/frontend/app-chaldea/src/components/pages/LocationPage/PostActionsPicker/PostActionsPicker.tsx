@@ -31,7 +31,11 @@ import {
 } from './questChips';
 import { skillChipLabel, skillCostText, skillEffectHint, targetsForSkill } from './skillChips';
 import type { NpcCapabilitiesResponse } from '../../../../types/npcAi';
-import { NPC_PURPOSE_CHAT } from '../../../../types/npcAi';
+import {
+  NPC_PURPOSE_CHAT,
+  QUEST_CHOICE_SYMBOL_COST,
+  type PendingQuestChoice,
+} from '../../../../types/npcAi';
 import { LETTER_OPEN_SYMBOL_COST, type QuestLetterSummary } from '../../../../types/questLeads';
 
 /** FEAT-246: the capabilities of one addressed NPC, as the composer loaded them. */
@@ -94,6 +98,14 @@ export interface PostActionsPickerProps {
   sealedLetters?: QuestLetterSummary[];
   selectedLetterId?: number | null;
   onSelectLetter?: (questId: number | null) => void;
+  /** FEAT-257: the decision this post carries (picked in a conversation, not here). */
+  questChoice?: PendingQuestChoice | null;
+  /** FEAT-257: why this decision cannot be published now — the chip turns red. */
+  questChoiceBlocker?: string | null;
+  onRemoveQuestChoice?: () => void;
+  /** Ask the server again whether the decision is available; absent = nothing to ask. */
+  onRecheckQuestChoice?: () => void;
+  questChoiceChecking?: boolean;
   /**
    * FEAT-246, create mode only: capabilities of each selected «Диалог с НПС» target.
    * Omitted → no «Цель обращения» select (edit mode: the purpose cannot change after publication).
@@ -163,6 +175,11 @@ const PostActionsPicker = ({
   sealedLetters = [],
   selectedLetterId = null,
   onSelectLetter,
+  questChoice = null,
+  questChoiceBlocker = null,
+  onRemoveQuestChoice,
+  onRecheckQuestChoice,
+  questChoiceChecking = false,
   npcPurposeStates,
   npcPurposes = {},
   onSetNpcPurpose,
@@ -301,6 +318,7 @@ const PostActionsPicker = ({
     .filter((x): x is { use: PostSkillUse; opt: PostSkillOption } => x.opt !== undefined);
   const selectedLetter = sealedLetters.find((l) => l.quest_id === selectedLetterId) ?? null;
   const nothingChosen =
+    questChoice === null &&
     selectedLetter === null &&
     selectedGateChips.length === 0 &&
     selectedQuests.length === 0 &&
@@ -380,6 +398,18 @@ const PostActionsPicker = ({
           </span>
         ))}
 
+        {questChoice && (
+          <span
+            className={`${CHIP_BASE} pr-0.5 ${
+              questChoiceBlocker
+                ? 'border-site-red/60 bg-site-red/10 text-site-red'
+                : 'chip-outline chip-outline-active'
+            }`}
+          >
+            ⚖ Решение: {questChoice.npcName}
+            {onRemoveQuestChoice && removeBtn(`решение — ${questChoice.npcName}`, onRemoveQuestChoice)}
+          </span>
+        )}
         {selectedQuests.map((o) => (
           <span key={`q-${o.objective_id}`} className={`${CHIP_BASE} pr-0.5 chip-outline chip-outline-active`}>
             📜 {o.quest_title}
@@ -427,6 +457,36 @@ const PostActionsPicker = ({
           </button>
         )}
       </div>
+
+      {/* FEAT-257: the exact words — on the author's own screen only. */}
+      {questChoice && (
+        <div
+          className={`flex flex-col gap-1 pl-3 border-l-2 text-xs min-w-0 ${
+            questChoiceBlocker ? 'border-site-red/60' : 'border-gold/50'
+          }`}
+        >
+          <span className="text-white/85 break-words">«{questChoice.text}»</span>
+          <span className="text-[11px] text-white/45 break-words">
+            Задание «{questChoice.questTitle}» · {QUEST_CHOICE_SYMBOL_COST} симв. Этот текст видите только вы; решение
+            вступит в силу вместе с постом.
+          </span>
+          {questChoiceBlocker && (
+            <span role="alert" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-site-red break-words">
+              <span className="min-w-0 break-words">{questChoiceBlocker}</span>
+              {onRecheckQuestChoice && (
+                <button
+                  type="button"
+                  onClick={onRecheckQuestChoice}
+                  disabled={disabled || questChoiceChecking}
+                  className="min-h-[32px] text-site-blue hover:text-white transition-colors duration-200 ease-site underline underline-offset-2 disabled:opacity-50"
+                >
+                  {questChoiceChecking ? 'Проверяем…' : 'Проверить снова'}
+                </button>
+              )}
+            </span>
+          )}
+        </div>
+      )}
 
       {questOptionsError && (
         <div className="flex flex-wrap items-center gap-2 text-xs text-site-red break-words">

@@ -18,6 +18,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import crud
+import npc_offers
 import fame_read
 import npc_fates  # FEAT-252: pinned memory lines
 import quest_leads
@@ -42,6 +43,10 @@ QUEST_GOALS_MAX = 5
 DONE_RECENT_DAYS = 14
 DONE_MAX = 3
 QUESTS_MAX = 8
+AFFAIRS_MAX = 3           # FEAT-257: <дела_скитальца>
+AFFAIR_TEXTS_MAX = 2
+AFFAIR_TEXT_MAX = 600
+DECISION_ANSWER_MAX = 1500
 RECENT_POSTS = 6
 RECENT_POST_MAX = 600
 SOURCE_POST_MAX = 4000
@@ -82,6 +87,19 @@ SQL_ACTIVE_GOALS = text(
     "FROM quest_objectives o LEFT JOIN character_quest_progress p "
     "ON p.objective_id = o.id AND p.character_quest_id = :cqid "
     "WHERE o.quest_id = :qid AND (o.stage_id IS NULL OR o.stage_id = :stage) ORDER BY o.sort_order, o.id")
+# FEAT-257: active quests whose current stage has an objective aimed at this NPC (whoever gave the quest)
+SQL_ACTIVE_ABOUT_NPC = text(
+    "SELECT DISTINCT cq.quest_id FROM character_quests cq JOIN quest_objectives o ON o.quest_id = cq.quest_id "
+    "JOIN quests q ON q.id = cq.quest_id "
+    "WHERE cq.character_id = :cid AND cq.status = 'active' "
+    "AND (o.stage_id IS NULL OR o.stage_id = cq.current_stage_id) "
+    "AND ((o.objective_type = 'talk_to' AND o.target_id = :npc) "
+    "  OR (o.objective_type = 'deliver' AND COALESCE(o.target_npc_id, q.npc_id) = :npc)) ORDER BY cq.quest_id")
+SQL_ACTIVE_STAGE = text(
+    "SELECT q.title, s.title, s.description FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
+    "LEFT JOIN quest_stages s ON s.id = cq.current_stage_id "
+    "WHERE cq.character_id = :cid AND cq.status = 'active' AND cq.quest_id = :qid ORDER BY cq.id LIMIT 1")
+SQL_STAGE = text("SELECT title, description FROM quest_stages WHERE id = :id")
 SQL_DONE_FROM_NPC = text(
     "SELECT q.title FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
     "WHERE cq.character_id = :cid AND cq.status = 'completed' AND q.npc_id = :npc AND cq.completed_at >= :since "
@@ -189,8 +207,12 @@ def _offer_line(q: OfferableQuest) -> str:
     return line
 
 
-def format_quests(offerable: List[OfferableQuest], active: List[str], done: Optional[List[str]] = None) -> str:
+def format_quests(offerable: List[OfferableQuest], active: List[str], done: Optional[List[str]] = None,
+                  current: Optional[int] = None) -> str:
+    """``current`` (FEAT-257) = the quest id this NPC is offering already (the only one the player can take now)."""
     lines = [_offer_line(q) for q in offerable]
+    lines += [f"сейчас ты уже предлагаешь ему [З{q.number}] «{neutralize(q.title)}», он его ещё не взял"
+              for q in offerable if q.quest_id == current]
     lines += [f"в работе у скитальца: {neutralize(a)}" for a in active]
     lines += [f"уже выполнил и сдал тебе (работа принята, награда выдана): «{neutralize(t)}»" for t in (done or [])]
     if not lines:
@@ -252,13 +274,61 @@ def format_reputation(rep: dict) -> str:
     return "<репутация>\n" + body + "\n</репутация>"
 
 
+def _stage_text(title: Optional[str], description: Optional[str]) -> str:
+    about = clip(crud.strip_html_tags(description or ""), QUEST_DESC_MAX)
+    return neutralize(": ".join(x for x in (title or "", about) if x))
+
+
+def format_decision(*, quest_title: str, option_text: str, answer_text: Optional[str], failed: bool,
+                    stage_title: Optional[str], stage_description: Optional[str], handed: Optional[str]) -> str:
+    """FEAT-257: the <решение> block — built only from the stored decision, no other branch is ever read."""
+    lines = [f"Дело: «{neutralize(quest_title)}»", f"Что он решил (своими словами): {neutralize(option_text)}"]
+    if answer_text and answer_text.strip():
+        lines.append(f"Твой ответ: {neutralize(clip(post_plain_text(answer_text), DECISION_ANSWER_MAX))}")
+    if failed:
+        lines.append("После этого решения дело для него провалено")
+    elif stage_title or stage_description:
+        lines.append(f"К чему это привело: {_stage_text(stage_title, stage_description)}")
+    if handed:
+        lines.append(f"Ты уже передал ему: {neutralize(handed)}")
+    return "<решение>\n" + "\n".join(lines) + "\n</решение>"
+
+
+@dataclass
+class Affair:
+    """FEAT-257: a quest of the character in which this NPC takes part (the giver may be somebody else)."""
+    title: str
+    talked_objective: Optional[str] = None       # this very post counted «поговорить» — with the stage BEFORE it
+    talked_stage: Optional[str] = None
+    now: str = ""
+    texts: List[str] = field(default_factory=list)
+    must_decide: bool = False
+
+
+def format_affairs(affairs: List[Affair]) -> str:
+    if not affairs:
+        return ""
+    lines = []
+    for a in affairs:
+        lines.append(f"«{neutralize(a.title)}»")
+        if a.talked_objective is not None:
+            lines.append("  за этим он сейчас и пришёл к тебе: "
+                         + "; ".join(x for x in (neutralize(a.talked_objective), a.talked_stage) if x))
+        if a.now:
+            lines.append(f"  сейчас: {a.now}")
+        lines += [f"  что ты можешь об этом рассказать: {neutralize(t)}" for t in a.texts]
+        if a.must_decide:
+            lines.append("  он должен сам принять решение по этому делу — не решай за него и не подсказывай выбор")
+    return "<дела_скитальца>\n" + "\n".join(lines) + "\n</дела_скитальца>"
+
+
 PLAYER_SEX_LABELS = {"male": "мужчина", "female": "женщина"}
 
 
 def format_user(*, character_name: str, location_name: str, npc_name: str, purpose: str, memory: Optional[str],
                 reputation: dict, quests_block: str, recent: List[dict], source_text: str,
                 character_sex: Optional[str] = None, rumours_block: str = "",
-                pinned: Optional[List[str]] = None) -> str:
+                pinned: Optional[List[str]] = None, affairs_block: str = "", decision_block: str = "") -> str:
     recent_lines = [f"— {neutralize(p['author'] or 'кто-то')}: {neutralize(p['text'])}" for p in reversed(recent)]
     parts = [
         f"<собеседник>\nСкиталец «{neutralize(character_name)}»"
@@ -272,6 +342,8 @@ def format_user(*, character_name: str, location_name: str, npc_name: str, purpo
          + "\nЭто правда о вас двоих — не противоречь этому.\n</твёрдые_факты_о_собеседнике>") if pinned else "",
         format_reputation(reputation),
         quests_block,
+        affairs_block,
+        decision_block,
         rumours_block,
         "<недавние_посты>\n" + ("\n".join(recent_lines) or "тихо, никто ничего не писал") + "\n</недавние_посты>",
         f"Пост скитальца «{neutralize(character_name)}» на локации «{neutralize(location_name)}»:\n"
@@ -318,16 +390,24 @@ async def _example_lines(session: AsyncSession, npc_id: int) -> List[str]:
 async def _offerable_quests(session: AsyncSession, npc_id: int, character_id: int) -> List[OfferableQuest]:
     """Quests this NPC can give this character NOW (status available, no locked reason) — the read the
     ``/npcs/{id}/quests`` endpoint does, without ``_refresh_quests``."""
-    cards = await crud.get_available_quests_for_npc(session, npc_id, character_id)
+    cards = [c for c in await crud.get_available_quests_for_npc(session, npc_id, character_id)
+             if c.get("player_status") == "available" and not c.get("locked_reason")]
+    if len(cards) > QUESTS_MAX:
+        # FEAT-257: one offer at a time — quests never offered to this character go first, then the longest unheard
+        # (display order inside), so every quest gets its turn; the current offer always stays in the list
+        history = await npc_offers.offer_history(session, npc_id, character_id)
+        cards.sort(key=lambda c: history.get(int(c["id"]), 0))
+        current = npc_offers.current_offer(history)
+        shown = cards[:QUESTS_MAX]
+        if current not in [int(c["id"]) for c in shown]:
+            shown[-1:] = [c for c in cards if int(c["id"]) == current] or shown[-1:]
+        cards = shown
     out: List[OfferableQuest] = []
     for card in cards:
-        if card.get("player_status") == "available" and not card.get("locked_reason"):
-            goals = [crud.strip_html_tags(o.get("description") or "") for o in (card.get("objectives") or [])]
-            out.append(OfferableQuest(len(out) + 1, int(card["id"]), card.get("title") or "",
-                                      crud.strip_html_tags(card.get("description") or ""),
-                                      [g for g in goals if g][:QUEST_GOALS_MAX]))
-            if len(out) >= QUESTS_MAX:
-                break
+        goals = [crud.strip_html_tags(o.get("description") or "") for o in (card.get("objectives") or [])]
+        out.append(OfferableQuest(len(out) + 1, int(card["id"]), card.get("title") or "",
+                                  crud.strip_html_tags(card.get("description") or ""),
+                                  [g for g in goals if g][:QUEST_GOALS_MAX]))
     return out
 
 
@@ -356,6 +436,73 @@ async def _done_from_npc(session: AsyncSession, npc_id: int, character_id: int) 
     rows = (await session.execute(SQL_DONE_FROM_NPC, {"cid": character_id, "npc": npc_id, "since": since,
                                                       "lim": DONE_MAX})).fetchall()
     return [r[0] for r in rows]
+
+
+async def load_affairs(session: AsyncSession, npc_id: int, character_id: int, talked: list) -> List[Affair]:
+    """FEAT-257: at most AFFAIRS_MAX active quests that concern this NPC — those this post has just talked about
+    (`quest_choices.Talk` rows, the stage as it was before), those with an objective aimed at him, those his
+    dialogue tree speaks of. Never raises (a failure → no block)."""
+    try:
+        import quest_choices  # lazy: quest_choices imports crud, not this module — kept out of the import cycle
+        walk = await quest_choices.walk_tree(session, npc_id, character_id)
+        texts = walk.quest_texts if walk is not None else {}
+        deciding = {c.quest_id for c in walk.choices} if walk is not None else set()
+        by_quest = {}
+        for t in talked or []:
+            by_quest.setdefault(int(t.quest_id), t)
+        aimed = [int(r[0]) for r in (await session.execute(
+            SQL_ACTIVE_ABOUT_NPC, {"cid": character_id, "npc": npc_id})).fetchall()]
+        order: List[int] = []
+        for quest_id in [*by_quest, *aimed, *texts, *sorted(deciding)]:
+            if quest_id not in order:
+                order.append(quest_id)
+        out: List[Affair] = []
+        for quest_id in order:
+            row = (await session.execute(SQL_ACTIVE_STAGE, {"cid": character_id, "qid": quest_id})).first()
+            talk = by_quest.get(quest_id)
+            if row is None and talk is None:
+                continue  # completed / failed: its answers are not about a current affair
+            out.append(Affair(
+                title=(row[0] if row is not None else talk.quest_title) or "",
+                talked_objective=clip(crud.strip_html_tags(talk.objective_text), 160) if talk is not None else None,
+                talked_stage=_stage_text(talk.stage_title, talk.stage_description) if talk is not None else None,
+                now=_stage_text(row[1], row[2]) if row is not None else "",
+                texts=[clip(post_plain_text(t), AFFAIR_TEXT_MAX) for t in texts.get(quest_id, [])[:AFFAIR_TEXTS_MAX]],
+                must_decide=quest_id in deciding))
+            if len(out) >= AFFAIRS_MAX:
+                break
+        return out
+    except Exception as exc:
+        logger.warning("npc_ai affairs failed (character %s, npc %s): %s", character_id, npc_id, type(exc).__name__)
+        return []
+
+
+async def _handed_over(session: AsyncSession, decision) -> Optional[str]:
+    """What the NPC gave with the answer (delivered or on its way)."""
+    data = decision.action_data or {}
+    if decision.action_state not in ("done", "pending"):
+        return None
+    if decision.action_type == "give_item":
+        item_id = int(data["item_id"])
+        name = (await crud.get_item_infos(session, [item_id])).get(item_id, (None, None))[0]
+        return f"«{name}»" if name else None
+    if decision.action_type == "give_gold":
+        return "деньги"
+    return None
+
+
+async def decision_block(session: AsyncSession, decision) -> str:
+    """The <решение> block of a stored decision (`quest_choices.ChoiceRow`), "" without one."""
+    if decision is None:
+        return ""
+    title = (await session.execute(text("SELECT title FROM quests WHERE id = :q"), {"q": decision.quest_id})).scalar()
+    stage = None
+    if decision.to_stage_id is not None:
+        stage = (await session.execute(SQL_STAGE, {"id": decision.to_stage_id})).first()
+    return format_decision(
+        quest_title=title or "", option_text=decision.option_text, answer_text=decision.answer_text,
+        failed=decision.effect == "quest_fail", stage_title=stage[0] if stage else None,
+        stage_description=stage[1] if stage else None, handed=await _handed_over(session, decision))
 
 
 async def fetch_law_summary(character_id: int, region_id: Optional[int]) -> Optional[dict]:
@@ -411,8 +558,9 @@ async def load_reputation(session: AsyncSession, character_id: int, npc: dict, r
 
 
 async def build(session: AsyncSession, *, npc: dict, character_id: int, location_id: int, source_post: dict,
-                purpose: str) -> NpcAiContext:
-    """Assemble the whole context of one reply. ``npc`` = :func:`load_npc` row."""
+                purpose: str, decision=None, talked: Optional[list] = None) -> NpcAiContext:
+    """Assemble the whole context of one reply. ``npc`` = :func:`load_npc` row. FEAT-257: ``decision`` = the stored
+    decision this post told THIS NPC (`quest_choices.ChoiceRow`), ``talked`` = the `talk_to` objectives it counted."""
     npc_id = int(npc["id"])
     now = _utcnow()
     character = (await session.execute(SQL_CHARACTER, {"id": character_id})).mappings().first() or {}
@@ -430,9 +578,13 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
     reputation = await load_reputation(session, character_id, npc, region_id)
     refused = bool(reputation.get("refused"))
     offerable = [] if refused else await _offerable_quests(session, npc_id, character_id)
+    current = npc_offers.current_offer(  # FEAT-257: the offer the player still sees as the only one
+        await npc_offers.offer_history(session, npc_id, character_id)) if offerable else None
     rumours = [] if refused else await load_rumours(session, character_id, npc)
     active = await _active_from_npc(session, npc_id, character_id)
     done = await _done_from_npc(session, npc_id, character_id)
+    affairs = await load_affairs(session, npc_id, character_id, talked or [])  # FEAT-257
+    decided = await decision_block(session, decision)
     memory_row = (await session.execute(SQL_MEMORY, {"cid": character_id, "npc": npc_id})).first()
     pinned = await npc_fates.pinned_facts_for(session, character_id, npc_id)  # FEAT-252
     recent_rows = (await session.execute(SQL_RECENT_POSTS, {
@@ -444,8 +596,9 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
         character_sex=character_sex,
         character_name=character_name, location_name=location["name"], npc_name=npc["name"], purpose=purpose,
         memory=memory_row[0] if memory_row else None, reputation=reputation,
-        quests_block=format_quests(offerable, active, done), recent=recent,
+        quests_block=format_quests(offerable, active, done, current), recent=recent,
         rumours_block=format_rumours(rumours), pinned=pinned,
+        affairs_block=format_affairs(affairs), decision_block=decided,
         source_text=clip(post_plain_text(source_post.get("content")), SOURCE_POST_MAX))
     return NpcAiContext(npc_id=npc_id, npc_name=npc["name"], location_id=location_id,
                         location_name=location["name"], character_name=character_name, purpose=purpose,

@@ -31,6 +31,7 @@ from quest219_sqlite import (  # noqa: E402,F401  (db / event_loop are fixtures)
     CHAR, HERB, LOC_A, NPC, NPC_B, NPC_UNPLACED, OTHER_CHAR, REGION_A, REGION_B, RING, SWORD, bag, completed, db,
     event_loop, quest, scalar, user,
 )
+from feat257_helpers import decide  # noqa: E402
 from stage220_helpers import (  # noqa: E402
     INJECTION, accept, batch, choose, cond, create_amulet, create_quest, create_tree, current, dialogue_patches,
     effect, get_dialogue, kill, obj, refused, stage, staged_ids, texts,
@@ -372,7 +373,7 @@ class TestChooseGate:
 
     async def test_branch_not_applicable_is_409_not_silently_ignored(self, db):
         _t, ids, opts = await self._setup(db)  # on Находка, the branch is from Развилка
-        assert await refused(choose(db, ids[0], opts["Ветка с замком"])) == (409, "Выбор уже сделан")
+        assert await refused(decide(db, opts["Ветка с замком"])) == (409, "Выбор уже сделан")
 
     async def test_activity_lock_applies_to_every_answer_with_a_character(self, db):
         _t, ids, opts = await self._setup(db)

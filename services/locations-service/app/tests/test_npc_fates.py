@@ -845,15 +845,28 @@ class TestPinnedInAiContext:
         await fdb.commit()
         assert len(await _pins(fdb)) == 3
 
-    async def test_cap_ten_oldest_first_per_pair(self, fdb):
-        for i in range(12):
+    async def test_cap_newest_kept_and_shown_oldest_first_per_pair(self, fdb):
+        cap = schemas.NPC_PINNED_FACTS_PER_PAIR_MAX
+        for i in range(cap + 2):
             await npc_fates.pin_fact(fdb, character_id=CHAR, npc_id=NPC, fact=f"Факт {i:02d}", source="admin")
         await npc_fates.pin_fact(fdb, character_id=OTHER_CHAR, npc_id=NPC, fact="Чужой факт", source="admin")
         await fdb.commit()
         facts = await npc_fates.pinned_facts_for(fdb, CHAR, NPC)
-        assert facts == [f"Факт {i:02d}" for i in range(schemas.NPC_PINNED_FACTS_PER_PAIR_MAX)]
+        assert facts == [f"Факт {i:02d}" for i in range(2, cap + 2)]
         assert await npc_fates.pinned_facts_for(fdb, OTHER_CHAR, NPC) == ["Чужой факт"]
         assert await npc_fates.pinned_facts_for(fdb, CHAR, NPC_B) == []
+
+    async def test_quest_lines_never_push_out_the_reserved_admin_ones(self, fdb):
+        """FEAT-257: every decision pins a line, so the newest admin lines keep their places."""
+        cap, reserved = schemas.NPC_PINNED_FACTS_PER_PAIR_MAX, schemas.NPC_PINNED_FACTS_ADMIN_RESERVED
+        for i in range(reserved + 2):
+            await npc_fates.pin_fact(fdb, character_id=CHAR, npc_id=NPC, fact=f"Админ {i:02d}", source="admin")
+        for i in range(cap + 3):
+            await npc_fates.pin_fact(fdb, character_id=CHAR, npc_id=NPC, fact=f"Выбор {i:02d}", source="quest")
+        await fdb.commit()
+        assert await npc_fates.pinned_facts_for(fdb, CHAR, NPC) == (
+            [f"Админ {i:02d}" for i in range(2, reserved + 2)]
+            + [f"Выбор {i:02d}" for i in range(3 + reserved, cap + 3)])
 
     async def test_missing_table_reads_as_none(self, db):
         assert await npc_fates.pinned_facts_for(db, CHAR, NPC) == []
@@ -894,7 +907,7 @@ class TestPinnedThroughThePipeline:
     async def test_memory_rewrite_never_touches_pinned_lines(self, env):
         await _pinned_table(env)
         before = await rows(env.F, "SELECT * FROM npc_ai_pinned_facts")
-        client = env.use(resp(GOOD_REPLY), resp(GOOD_MEMORY))
+        client = env.use(resp(GOOD_REPLY + "\n[задание 0]"), resp(GOOD_MEMORY))
         pid = await _source(env)
         await _run(env, pid)
         assert "Теперь он мой супруг" in client.calls[0].kwargs["messages"][0]["content"]

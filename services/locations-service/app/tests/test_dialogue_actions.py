@@ -80,7 +80,8 @@ _MODELS = (models.Quest, models.QuestSourcePool, models.QuestObjective, models.C
            # FEAT-219: read by the player quest crud (requirements, reward options)
            models.QuestPrerequisite, models.QuestRewardOption,
            # FEAT-220: stages / stage path; dialogue options are scanned for quest references
-           models.QuestStage, models.CharacterQuestStage)
+           models.QuestStage, models.CharacterQuestStage,
+           models.PostQuestChoice)  # FEAT-257: read by every dialogue
 
 
 @pytest.fixture()

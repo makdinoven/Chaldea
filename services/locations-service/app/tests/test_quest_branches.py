@@ -13,6 +13,7 @@
 
 import os
 import sys
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -25,11 +26,13 @@ import crud  # noqa: E402
 import main  # noqa: E402
 import quest_notify  # noqa: E402
 import quest_requirements as qr  # noqa: E402
+import quest_stages  # noqa: E402
 from quest219_sqlite import (  # noqa: E402,F401  (db / event_loop are fixtures)
     CHAR, HERB, NPC, NPC_B, Network, bag, db, event_loop, gold, scalar, status, turn_in, xp,
 )
+from feat257_helpers import decide  # noqa: E402
 from stage220_helpers import (  # noqa: E402
-    INJECTION, accept, batch, choose, cond, create_amulet, create_quest, create_tree, current, effect, get_dialogue,
+    INJECTION, accept, batch, cond, create_amulet, create_quest, create_tree, current, effect, get_dialogue,
     history, journal, kill, obj, path, refused, stage, staged_ids, texts, tick_custom,
 )
 
@@ -68,24 +71,24 @@ class TestBranchEffect:
     async def test_choice_is_recorded_with_the_answer_and_the_npc(self, db):
         qid, cq, sids, _ = await _setup(db)
         _t, ids, opts = await _tree(db, qid, sids)
-        notify = AsyncMock(return_value=None)
-        result = await choose(db, ids[0], opts["Я принёс амулет"], notify=notify)
+        spies = []
+        result = await decide(db, opts["Я принёс амулет"], spies_out=spies)
         assert result["quest_update"] == {
             "quest_id": qid, "quest_title": TITLE, "stage_id": sids["Верность"], "stage_title": "Верность",
             "ready": False, "message": f"Задание «{TITLE}»: новый этап — «Верность»"}
         assert (await history(db, cq))[-1] == (sids["Верность"], "dialogue", "Я принёс амулет", NPC)
         assert await path(db, cq) == [(sids["Находка"], "start", True), (sids["Развилка"], "objectives", True),
                                       (sids["Верность"], "dialogue", False)]
-        notify.assert_awaited_once()
+        spies[0].transitions.assert_awaited_once()
 
     @pytest.mark.real_quest_notify
     async def test_jump_to_an_empty_ending_is_ready_and_announced_as_ready(self, db):
         qid, cq, sids, _ = await _setup(db)
         _t, ids, opts = await _tree(db, qid, sids)
-        notify = AsyncMock(return_value=None)
-        result = await choose(db, ids[0], opts["Хочу продать амулет"], notify=notify)
+        spies = []
+        result = await decide(db, opts["Хочу продать амулет"], spies_out=spies)
         assert result["quest_update"]["ready"] is True
-        (sent,), _ = notify.await_args
+        (sent,), _ = spies[0].transitions.await_args
         messages = await quest_notify.build_transition_messages(db, sent)
         assert [(m["kind"], m["message"]) for m in messages] == [("ready", f"Задание «{TITLE}» можно сдать")]
         assert (await crud.check_quest_completable(db, CHAR, qid))["all_completed"] is True
@@ -93,22 +96,39 @@ class TestBranchEffect:
     async def test_jump_back_to_retry_and_choose_again(self, db):
         qid, cq, sids, _ = await _setup(db)
         _t, ids, opts = await _tree(db, qid, sids)
-        await choose(db, ids[0], opts["Хочу продать амулет"])
+        await decide(db, opts["Хочу продать амулет"])
         assert "Передумал" in texts(await get_dialogue(db))
-        await choose(db, ids[0], opts["Передумал"])
+        await decide(db, opts["Передумал"])
         assert await current(db, cq) == sids["Развилка"]
-        await choose(db, ids[0], opts["Я принёс амулет"])
+        await decide(db, opts["Я принёс амулет"])
         assert [h[0] for h in await history(db, cq)][-3:] == [sids["Выгода"], sids["Развилка"], sids["Верность"]]
         entry = (await journal(db))[qid]
         assert [p["choice_text"] for p in entry["past_stages"]] == [None, "Хочу продать амулет", "Передумал",
                                                                    "Я принёс амулет"]
         assert entry["current_stage"]["number"] == 5  # position on the own path, not in the stage list
 
+    async def test_the_path_survives_a_clock_stepping_back(self, db, monkeypatch):
+        """The host clock may be corrected backwards (seen: -1 s): the path is the order of entering, not of the clock."""
+        times = iter(datetime(2026, 12, 21, 12, 0, 59) - timedelta(seconds=i) for i in range(1000))
+        monkeypatch.setattr(quest_stages, "_utcnow", lambda: next(times))
+        qid, cq, sids, _ = await _setup(db)
+        _t, ids, opts = await _tree(db, qid, sids)
+        await decide(db, opts["Хочу продать амулет"])
+        assert await quest_stages._history_stage_ids(db, cq) == [sids["Выгода"], sids["Развилка"], sids["Находка"]]
+        await decide(db, opts["Передумал"])
+        await decide(db, opts["Я принёс амулет"])
+        path_ = (await quest_stages.stage_paths(db, [cq]))[cq]
+        assert [p["title"] for p in path_] == ["Находка", "Развилка", "Выгода", "Развилка", "Верность"]
+        assert path_[0]["entered_at"] > path_[-1]["entered_at"]
+        entry = (await journal(db))[qid]
+        assert [p["choice_text"] for p in entry["past_stages"]] == [None, "Хочу продать амулет", "Передумал",
+                                                                   "Я принёс амулет"]
+
     async def test_effect_without_from_stages_applies_from_any_stage(self, db):
         qid, cq, sids, _ = await _setup(db, at_fork=False)
         _t, ids, opts = await create_tree(db, [{"npc_text": "?", "is_root": True, "options": [
             {"text": "Короткий путь", "quest_effect": effect(qid, sids["Выгода"])}]}])
-        result = await choose(db, ids[0], opts["Короткий путь"])
+        result = await decide(db, opts["Короткий путь"])
         assert result["quest_update"]["stage_title"] == "Выгода" and await current(db, cq) == sids["Выгода"]
         assert "Короткий путь" not in texts(await get_dialogue(db))  # current == target -> hidden
 
@@ -123,7 +143,7 @@ class TestBranchEffect:
         assert await current(db, cq) == sids["Развилка"]
         _t, ids, opts = await create_tree(db, [{"npc_text": "?", "is_root": True, "options": [
             {"text": "В путь", "quest_effect": effect(qid, sids["Сбор"], [sids["Развилка"]])}]}])
-        result = await choose(db, ids[0], opts["В путь"])
+        result = await decide(db, opts["В путь"])
         assert await current(db, cq) == sids["Финал"]
         assert result["quest_update"]["stage_title"] == "Финал"  # where the player ended up
         assert [h[1] for h in await history(db, cq)][-2:] == ["dialogue", "objectives"]
@@ -139,14 +159,14 @@ class TestBranchEffect:
                          {"e": '{"type": "quest_set_stage", "quest_id": %d, "to_stage_id": %d}' % (qid, foreign)})
         await db.commit()
         assert "Ход" not in texts(await get_dialogue(db))
-        assert await refused(choose(db, ids[0], opts["Ход"])) == (409, "Выбор уже сделан")
+        assert await refused(decide(db, opts["Ход"])) == (409, crud.MSG_CHOICE_CHANGED)
 
-    async def test_deleted_target_is_403(self, db):
+    async def test_deleted_target_is_refused(self, db):
         qid, cq, sids, _ = await _setup(db)
         _t, ids, opts = await _tree(db, qid, sids)
         await db.execute(text("DELETE FROM quest_stages WHERE id = :s"), {"s": sids["Верность"]})
         await db.commit()
-        assert await refused(choose(db, ids[0], opts["Я принёс амулет"])) == (403, "Этот ответ сейчас недоступен")
+        assert await refused(decide(db, opts["Я принёс амулет"])) == (409, crud.MSG_CHOICE_CHANGED)
         assert await current(db, cq) == sids["Развилка"]
 
     async def test_conditions_and_effect_on_one_answer(self, db):
@@ -157,30 +177,29 @@ class TestBranchEffect:
         node = await get_dialogue(db)
         locked = next(o for o in node["options"] if o["text"] == "Отдать за меч")
         assert (locked["locked"], locked["locked_reason"]) == (True, "Нужно: предмет «Трава» ×3")
-        assert await refused(choose(db, ids[0], opts["Отдать за меч"])) == (
-            403, "Этот ответ сейчас недоступен — Нужно: предмет «Трава» ×3")
+        assert await refused(decide(db, opts["Отдать за меч"])) == (409, crud.MSG_CHOICE_CHANGED)
         assert await current(db, cq) == sids["Развилка"]
         await bag(db, HERB, 3)
-        await choose(db, ids[0], opts["Отдать за меч"])
+        await decide(db, opts["Отдать за меч"])
         assert await current(db, cq) == sids["Выгода"]
 
-    async def test_double_click_after_the_condition_stopped_holding_is_not_an_error(self, db):
+    async def test_repeated_decision_after_the_condition_stopped_holding(self, db):
         qid, cq, sids, _ = await _setup(db)
         _t, ids, opts = await _tree(db, qid, sids, extra=[
             {"text": "Отдать траву", "conditions": [cond("has_item", item_id=HERB)],
              "quest_effect": effect(qid, sids["Выгода"], [sids["Развилка"]])}])
         await bag(db, HERB, 1)
-        await choose(db, ids[0], opts["Отдать траву"])
+        await decide(db, opts["Отдать траву"])
         await db.execute(text("DELETE FROM character_inventory"))
         await db.commit()
-        again = await choose(db, ids[0], opts["Отдать траву"])  # «выбор зафиксирован»
-        assert again["quest_update"] is None and await current(db, cq) == sids["Выгода"]
+        assert await refused(decide(db, opts["Отдать траву"])) == (409, "Выбор уже сделан")
+        assert await current(db, cq) == sids["Выгода"]
 
     async def test_injection_like_answer_text_is_stored_verbatim(self, db):
         qid, cq, sids, _ = await _setup(db)
         _t, ids, opts = await _tree(db, qid, sids, extra=[
             {"text": INJECTION, "quest_effect": effect(qid, sids["Выгода"], [sids["Развилка"]])}])
-        await choose(db, ids[0], opts[INJECTION])
+        await decide(db, opts[INJECTION])
         assert (await history(db, cq))[-1][2] == INJECTION
         assert await scalar(db, "SELECT COUNT(*) FROM quest_stages") == 4
 
@@ -190,7 +209,7 @@ class TestEpilogue:
     async def test_quest_ending_condition_after_the_turn_in(self, db):
         qid, cq, sids, _ = await _setup(db)
         _t, ids, opts = await _tree(db, qid, sids)
-        await choose(db, ids[0], opts["Хочу продать амулет"])
+        await decide(db, opts["Хочу продать амулет"])
         assert "Слышал, ты продал амулет…" not in texts(await get_dialogue(db))
         await turn_in(db, qid)
         root = await get_dialogue(db)
@@ -200,40 +219,53 @@ class TestEpilogue:
 
 # ═══════════════════════════════════════════════════════════════════════════════════ races (real sessions)
 
+def _after_the_first_read(action):
+    """`RequirementContext.active_quests` that runs `action()` once, right after the early check of the post has read
+    the quest: the post transaction meets a changed world. (SQLite has one writer; the race of two OPEN transactions
+    was run on MySQL, a lost claim is forced in test_quest_choice_post.py.)"""
+    original, fired = qr.RequirementContext.active_quests, []
+
+    async def _read(ctx):
+        result = await original(ctx)
+        if not fired:
+            fired.append(1)
+            await action()
+        return result
+    return patch.object(qr.RequirementContext, "active_quests", _read), fired
+
+
 class TestRaces:
 
     async def test_admin_move_between_read_and_claim(self, db):
         qid, cq, sids, _ = await _setup(db)
         _t, ids, opts = await _tree(db, qid, sids)
         Session = db.info["sessionmaker"]
-        original = qr.RequirementContext.active_quests
 
-        async def read_then_admin_moves(ctx):
-            result = await original(ctx)
+        async def admin_moves():
             async with Session() as other:
                 await crud.admin_move_to_stage(other, cq, sids["Верность"])
-            return result
 
-        with patch.object(qr.RequirementContext, "active_quests", read_then_admin_moves):
-            assert await refused(choose(db, ids[0], opts["Хочу продать амулет"])) == (409, "Выбор уже сделан")
+        patched, fired = _after_the_first_read(admin_moves)
+        with patched:
+            assert await refused(decide(db, opts["Хочу продать амулет"], click=False)) == (409, "Выбор уже сделан")
+        assert fired
         assert await current(db, cq) == sids["Верность"]
         assert [h[1] for h in await history(db, cq)].count("dialogue") == 0
 
     async def test_turn_in_wins_then_the_branch_is_refused(self, db):
         qid, cq, sids, _ = await _setup(db)
         _t, ids, opts = await _tree(db, qid, sids)
-        await choose(db, ids[0], opts["Хочу продать амулет"])
+        await decide(db, opts["Хочу продать амулет"])
         Session = db.info["sessionmaker"]
-        original = qr.RequirementContext.active_quests
 
-        async def read_then_turn_in(ctx):
-            result = await original(ctx)
+        async def turned_in():
             async with Session() as other:
                 await turn_in(other, qid)
-            return result
 
-        with patch.object(qr.RequirementContext, "active_quests", read_then_turn_in):
-            assert await refused(choose(db, ids[0], opts["Передумал"])) == (409, "Выбор уже сделан")
+        patched, fired = _after_the_first_read(turned_in)
+        with patched:
+            assert await refused(decide(db, opts["Передумал"], click=False)) == (409, "Задание не взято")
+        assert fired
         assert await status(db, cq) == "completed" and await gold(db) == 190
         assert await scalar(db, "SELECT ending_stage_id FROM character_quests WHERE id = :c", c=cq) == sids["Выгода"]
         assert [h[1] for h in await history(db, cq)].count("dialogue") == 1

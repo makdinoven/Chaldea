@@ -24,6 +24,7 @@ import crud  # noqa: E402
 import main  # noqa: E402
 import quest_requirements as qr  # noqa: E402
 import schemas  # noqa: E402
+from feat257_helpers import decide  # noqa: E402
 from quest219_sqlite import (  # noqa: E402,F401  (db / event_loop are fixtures)
     CHAR, NPC, OTHER_CHAR, SWORD, USER, bag, completed, db, event_loop, quest, scalar, user,
 )
@@ -111,7 +112,7 @@ async def _stage(db, cq):
 async def _history(db, cq):
     return [tuple(r) for r in (await db.execute(text(
         "SELECT stage_id, via, choice_text, npc_id FROM character_quest_stages WHERE character_quest_id = :c "
-        "ORDER BY entered_at, id"), {"c": cq})).fetchall()]
+        "ORDER BY id"), {"c": cq})).fetchall()]
 
 
 async def _eval(db, *conditions, character_id=CHAR):
@@ -226,58 +227,59 @@ class TestChooseBranch:
     async def test_branch_moves_the_stage_once_and_the_next_node_sees_it(self, db):
         cq = await _to_fork(db)
         root, nxt, opts = await _tree(db)
-        notify = AsyncMock(return_value=None)
-        result = await _choose(db, root, opts["Хочу продать амулет"], notify=notify)
+        spies = []
+        result = await decide(db, opts["Хочу продать амулет"], spies_out=spies)
         assert await _stage(db, cq) == S_PROFIT
         assert (await _history(db, cq))[-1] == (S_PROFIT, "dialogue", "Хочу продать амулет", NPC)
-        assert result["id"] == nxt and _texts(result) == ["Сколько дашь?"]
+        after = await main.get_after_choice_dialogue(NPC, character_id=CHAR, session=db, current_user=user())
+        assert after["id"] == nxt and _texts(after) == ["Сколько дашь?"]  # the conversation goes on from the answer
         assert result["quest_update"] == {
             "quest_id": Q, "quest_title": QUEST_TITLE, "stage_id": S_PROFIT, "stage_title": "Выгода",
             "ready": True, "message": f"Задание «{QUEST_TITLE}»: новый этап — «Выгода»"}
-        (transitions,), _ = notify.await_args
+        (transitions,), _ = spies[0].transitions.await_args
         assert [(t["kind"], t["stage_id"], t["via"]) for t in transitions] == [("stage", S_PROFIT, "dialogue")]
         # the made choice disappears from the root
         assert "Я принёс амулет" not in _texts(await _get(db))
         assert "Хочу продать амулет" not in _texts(await _get(db))
 
-    async def test_double_click_is_a_no_op(self, db):
+    async def test_the_same_decision_twice_is_409_and_moves_nothing(self, db):
         cq = await _to_fork(db)
         root, nxt, opts = await _tree(db)
-        await _choose(db, root, opts["Хочу продать амулет"])
+        await decide(db, opts["Хочу продать амулет"])
         rows = len(await _history(db, cq))
-        notify = AsyncMock(return_value=None)
-        again = await _choose(db, root, opts["Хочу продать амулет"], notify=notify)
-        assert again["id"] == nxt and again["quest_update"] is None
+        spies = []
+        with pytest.raises(HTTPException) as exc:
+            await decide(db, opts["Хочу продать амулет"], spies_out=spies)
+        assert (exc.value.status_code, exc.value.detail) == (409, "Выбор уже сделан")
         assert len(await _history(db, cq)) == rows and await _stage(db, cq) == S_PROFIT
-        notify.assert_not_awaited()
+        spies[0].transitions.assert_not_awaited()
 
     async def test_the_other_branch_after_a_choice_is_409(self, db):
         cq = await _to_fork(db)
         root, _nxt, opts = await _tree(db)
-        await _choose(db, root, opts["Хочу продать амулет"])
-        assert await _refused(_choose(db, root, opts["Я принёс амулет"])) == (409, "Выбор уже сделан")
+        await decide(db, opts["Хочу продать амулет"])
+        assert await _refused(decide(db, opts["Я принёс амулет"])) == (409, "Выбор уже сделан")
         assert await _stage(db, cq) == S_PROFIT
 
     async def test_branch_ending_with_objectives_is_not_ready(self, db):
         cq = await _to_fork(db)
         root, _nxt, opts = await _tree(db)
-        result = await _choose(db, root, opts["Я принёс амулет"])
-        assert result["is_end"] is True and result["npc_text"] == "Диалог завершён."
+        result = await decide(db, opts["Я принёс амулет"])
         assert result["quest_update"]["ready"] is False and await _stage(db, cq) == S_LOYAL
 
     async def test_quest_not_taken_is_409(self, db):
         await _staged_quest(db)
         root, _nxt, opts = await _tree(db)
-        assert await _refused(_choose(db, root, opts["Я принёс амулет"])) == (409, "Задание не взято")
+        assert await _refused(decide(db, opts["Я принёс амулет"])) == (409, "Задание не взято")
 
     async def test_not_on_the_from_stage_is_409(self, db):
         await _staged_quest(db)
         cq = await _accept(db)
         root, _nxt, opts = await _tree(db)
-        assert await _refused(_choose(db, root, opts["Я принёс амулет"])) == (409, "Выбор уже сделан")
+        assert await _refused(decide(db, opts["Я принёс амулет"])) == (409, "Выбор уже сделан")
         assert await _history(db, cq) == [(51, "start", None, None)]
 
-    async def test_lost_claim_vs_identical_concurrent_click(self, db):
+    async def test_lost_claim_of_a_stale_read(self, db):
         cq = await _to_fork(db)
         root, nxt, opts = await _tree(db)
         stale = AsyncMock(return_value={Q: (cq, S_FORK)})  # this request read the fork before the other won
@@ -285,9 +287,9 @@ class TestChooseBranch:
                          {"s": S_LOYAL, "c": cq})
         await db.commit()
         with patch.object(qr.RequirementContext, "active_quests", stale):
-            assert await _refused(_choose(db, root, opts["Хочу продать амулет"])) == (409, "Выбор уже сделан")
-            same = await _choose(db, root, opts["Я принёс амулет"])  # the other click was this very choice
-        assert same["quest_update"] is None and await _stage(db, cq) == S_LOYAL
+            assert await _refused(decide(db, opts["Хочу продать амулет"])) == (409, "Выбор уже сделан")
+            assert await _refused(decide(db, opts["Я принёс амулет"])) == (409, "Выбор уже сделан")
+        assert await _stage(db, cq) == S_LOYAL
 
 
 class TestChooseChecks:
@@ -295,13 +297,16 @@ class TestChooseChecks:
     async def test_conditional_answer_needs_a_character(self, db):
         await _to_fork(db)
         root, _nxt, opts = await _tree(db)
+        # a decision never happens by a click, with or without a character
         assert await _refused(_choose(db, root, opts["Хочу продать амулет"], character_id=None)) == (
-            400, "Выберите персонажа")
+            409, main.MSG_CHOICE_BY_POST)
+        await db.execute(text("UPDATE dialogue_options SET show_locked = 0 WHERE id = :o"), {"o": opts["Покажу меч"]})
+        assert await _refused(_choose(db, root, opts["Покажу меч"], character_id=None)) == (400, "Выберите персонажа")
 
     async def test_conditional_answer_needs_the_npc_gate(self, db):
         cq = await _to_fork(db)
         root, _nxt, opts = await _tree(db)
-        status, _detail = await _refused(_choose(db, root, opts["Хочу продать амулет"], gate=False))
+        status, _detail = await _refused(_choose(db, root, opts["Что делать с амулетом?"], gate=False))
         assert status == 403 and await _stage(db, cq) == S_FORK
 
     async def test_plain_answer_keeps_no_gate(self, db):

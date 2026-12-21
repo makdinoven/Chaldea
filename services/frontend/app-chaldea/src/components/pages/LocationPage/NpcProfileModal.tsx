@@ -309,6 +309,8 @@ const NpcProfileModal = ({ npcId, onClose, isCharacterHere = false, initialActio
         npcName={npc.name}
         npcAvatar={npc.avatar}
         onClose={closeSub(setDialogueOpen)}
+        // FEAT-257: a decision went into the composer — close everything above the page
+        onChoicePicked={onClose}
         // FEAT-218: the dialogue action «Открыть магазин» swaps the dialogue for this NPC's shop
         onOpenShop={() => {
           setDialogueOpen(false);

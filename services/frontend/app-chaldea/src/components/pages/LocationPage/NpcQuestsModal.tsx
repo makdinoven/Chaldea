@@ -4,6 +4,8 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 import { BASE_URL } from '../../../api/api';
 import { apiErrorMessage } from '../../../api/errors';
+import { fetchNpcTalkState } from '../../../api/npcAi';
+import type { TalkStateOffer } from '../../../types/npcAi';
 import { useAppSelector } from '../../../redux/store';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import QuestRewardChips, { QuestShadowChip, QuestTitleChips } from '../../CommonComponents/QuestRewardChips';
@@ -124,6 +126,10 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
   const [accepting, setAccepting] = useState<number | null>(null);
   const [dialogueQuestIds, setDialogueQuestIds] = useState<Set<number>>(new Set());
   const [turnIns, setTurnIns] = useState<TurnInOffer[]>([]);
+  /** FEAT-257: which quests the NPC gives now — `single` = only the one he named in his reply */
+  const [offer, setOffer] = useState<TalkStateOffer | null>(null);
+  const [questsError, setQuestsError] = useState<string | null>(null);
+  const [offerError, setOfferError] = useState<string | null>(null);
   // FEAT-221: a party quest asks first, then shows who joined and who was skipped
   const [partyConfirm, setPartyConfirm] = useState<Quest | null>(null);
   const [partyResult, setPartyResult] = useState<PartyAcceptOutcome | null>(null);
@@ -132,7 +138,7 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
 
   const fetchData = useCallback(async () => {
     try {
-      const [questsRes, dqRes, turnInsRes] = await Promise.allSettled([
+      const [questsRes, dqRes, turnInsRes, talkRes] = await Promise.allSettled([
         axios.get<Quest[]>(`${BASE_URL}/locations/npcs/${npcId}/quests`, {
           params: characterId ? { character_id: characterId } : {},
         }),
@@ -143,12 +149,22 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
               params: { character_id: characterId },
             })
           : Promise.resolve({ data: [] as TurnInOffer[] }),
+        characterId ? fetchNpcTalkState(npcId, characterId) : Promise.resolve(null),
       ]);
 
       if (questsRes.status === 'fulfilled') {
         setQuests(questsRes.value.data);
+        setQuestsError(null);
       } else {
-        toast.error(apiErrorMessage(questsRes.reason, 'Не удалось загрузить задания'));
+        setQuestsError(apiErrorMessage(questsRes.reason, 'ошибка сервера'));
+      }
+
+      if (talkRes.status === 'fulfilled') {
+        setOffer(talkRes.value?.offer ?? null);
+        setOfferError(null);
+      } else {
+        setOffer(null);
+        setOfferError(apiErrorMessage(talkRes.reason, 'ошибка сервера'));
       }
 
       if (dqRes.status === 'fulfilled') {
@@ -316,13 +332,41 @@ const NpcQuestsModal = ({ npcId, npcName, npcAvatar, onClose }: NpcQuestsModalPr
 
       <div className="space-y-3">
         {!loading && <QuestRotationHint quests={quests} />}
+        {/* FEAT-257: an NPC who answers by himself gives one quest at a time */}
+        {!loading && offer?.mode === 'single' && (offer.pending || offer.quest_id !== null || (offer.hint && quests.length + turnIns.length > 0)) && (
+          <p className="px-3 py-2 rounded-[10px] border border-site-blue/30 bg-site-blue/[0.06] text-xs text-white/70 break-words">
+            {offer.pending
+              ? 'Житель ещё обдумывает ответ на ваш пост — предложение может измениться.'
+              : offer.quest_id !== null
+                ? 'Житель предлагает одно дело за раз. Нужна другая работа — спросите о ней в новом посте.'
+                : offer.hint}
+          </p>
+        )}
+        {!loading &&
+          [
+            questsError && `Не удалось загрузить задания: ${questsError}`,
+            offerError && `Не удалось узнать, что предлагает житель: ${offerError}`,
+          ]
+            .filter((message): message is string => Boolean(message))
+            .map((message) => (
+              <p key={message} role="alert" className="flex flex-wrap items-center gap-x-2 text-sm text-site-red break-words">
+                <span className="min-w-0 break-words">{message}</span>
+                <button
+                  type="button"
+                  onClick={() => void fetchData()}
+                  className="min-h-[32px] text-xs text-site-blue hover:text-white transition-colors duration-200 ease-site underline underline-offset-2"
+                >
+                  Повторить
+                </button>
+              </p>
+            ))}
         {loading ? (
           <div className="flex items-center justify-center py-12">
             <div className="w-8 h-8 border-4 border-white/30 border-t-gold rounded-full animate-spin" />
           </div>
-        ) : quests.length === 0 && turnIns.length === 0 ? (
-          <p className="text-center text-white/50 text-sm py-8">
-            Нет доступных заданий
+        ) : questsError ? null : quests.length === 0 && turnIns.length === 0 ? (
+          <p className="text-center text-white/50 text-sm py-8 break-words">
+            {offer?.hint ?? 'Нет доступных заданий'}
           </p>
         ) : (
           quests.map((quest) => {
