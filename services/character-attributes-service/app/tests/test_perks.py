@@ -544,7 +544,7 @@ class TestCheckCondition:
         condition = {"type": "character_level", "stat": None, "operator": ">=", "value": 10}
         assert check_condition(condition, None, None, 15) is True
         assert check_condition(condition, None, None, 5) is False
-        assert check_condition(condition, None, None, None) is False
+        assert check_condition(condition, None, None, None) is None
 
     def test_quest_returns_false(self):
         """Quest condition type always returns False (not implemented)."""
@@ -1100,3 +1100,48 @@ class TestReconcileDecidesBeforeWriting:
 
         assert order == ["gold", "write"]
         assert {p["name"] for p in result["granted"]} == {"Знания правят миром", "Богач"}
+
+
+class TestReconcileUnknownKeepsPerk:
+    """No answer from another service must neither take a perk away nor grant one."""
+
+    CONDITIONS = [
+        [{"type": "character_level", "operator": ">=", "value": 5}],
+        [{"type": "gold_balance", "operator": ">=", "value": 10}],
+        [{"type": "quest", "stat": "quest_id", "operator": "==", "value": 7}],
+    ]
+
+    def _reconcile(self, db, character_id, level, gold=None, quest=None):
+        from perk_evaluator import reconcile_perks
+        with patch("perk_evaluator._fetch_character_level", return_value=level), \
+                patch("perk_evaluator._fetch_gold_balance", return_value=gold), \
+                patch("perk_evaluator._fetch_quest_completed", return_value=quest):
+            return reconcile_perks(db, character_id)
+
+    @pytest.mark.parametrize("conditions", CONDITIONS)
+    def test_held_perk_and_its_bonus_stay(self, db_session, conditions):
+        attr = _create_attributes(db_session, character_id=310)
+        _create_perk_in_db(db_session, conditions=conditions,
+                           bonuses={"flat": {"health": 1}, "percent": {}, "contextual": {}, "passive": {}})
+        assert len(self._reconcile(db_session, 310, 12, 50, True)["granted"]) == 1
+        db_session.refresh(attr)
+        before = (attr.health, attr.max_health)
+
+        assert self._reconcile(db_session, 310, None) == {"granted": [], "revoked": []}
+        db_session.refresh(attr)
+        assert (attr.health, attr.max_health) == before
+
+        # a real answer still revokes
+        assert len(self._reconcile(db_session, 310, 1, 0, False)["revoked"]) == 1
+
+    @pytest.mark.parametrize("conditions", CONDITIONS)
+    def test_unknown_never_grants(self, db_session, conditions):
+        _create_attributes(db_session, character_id=311)
+        _create_perk_in_db(db_session, conditions=conditions)
+        assert self._reconcile(db_session, 311, None)["granted"] == []
+
+    def test_certain_failure_revokes_despite_another_unknown(self, db_session):
+        _create_attributes(db_session, character_id=312)
+        _create_perk_in_db(db_session, conditions=self.CONDITIONS[0] + self.CONDITIONS[1])
+        assert len(self._reconcile(db_session, 312, 12, 50)["granted"]) == 1
+        assert len(self._reconcile(db_session, 312, None, 0)["revoked"]) == 1

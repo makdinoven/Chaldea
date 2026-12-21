@@ -4,6 +4,7 @@ import asyncio
 import threading
 from typing import Optional
 from fastapi import FastAPI, Depends, HTTPException, APIRouter
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 import models, schemas, crud
@@ -834,7 +835,9 @@ async def upgrade_attributes(
     # (FEAT-143 dynamic perks). Non-fatal.
     try:
         from perk_evaluator import reconcile_perks
-        reconcile_perks(db, character_id)
+        # In a worker thread: the check asks character-service, which calls back
+        # into this service. On the event loop that froze both until the timeout.
+        await run_in_threadpool(reconcile_perks, db, character_id)
     except Exception as e:
         logger.error(f"Ошибка reconcile-perks после апгрейда {character_id}: {e}")
 

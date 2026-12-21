@@ -122,7 +122,7 @@ class TestFetchQuestCompletedSendsTheToken:
         completed" to every caller of this function."""
         calls = _patch_httpx_get(monkeypatch, _Resp(401, {"detail": "нет"}))
 
-        assert perk_evaluator._fetch_quest_completed(11, 5) is False
+        assert perk_evaluator._fetch_quest_completed(11, 5) is None
 
         assert calls[0][1]["headers"]["X-Internal-Token"] == TOKEN
 

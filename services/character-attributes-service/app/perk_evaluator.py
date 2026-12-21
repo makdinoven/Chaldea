@@ -95,8 +95,9 @@ def _fetch_gold_balance(character_id: int) -> int | None:
     return None
 
 
-def _fetch_quest_completed(character_id: int, quest_id: int) -> bool:
-    """Check if character completed a specific quest via locations-service."""
+def _fetch_quest_completed(character_id: int, quest_id: int) -> bool | None:
+    """Check if character completed a specific quest via locations-service.
+    None when the service gave no answer."""
     from config import settings
     import httpx
 
@@ -112,7 +113,7 @@ def _fetch_quest_completed(character_id: int, quest_id: int) -> bool:
             return resp.json().get("completed", False)
     except Exception as e:
         logger.warning(f"Failed to check quest completion for character {character_id}, quest {quest_id}: {e}")
-    return False
+    return None
 
 
 
@@ -123,9 +124,12 @@ def check_condition(
     character_level: int | None,
     character_id: int = None,
     db: Session = None,
-) -> bool:
+) -> bool | None:
     """
     Check a single perk condition against character state.
+
+    None (falsy) = unknown: another service gave no answer. It never grants a
+    perk, and `reconcile_perks` must not take one away because of it.
 
     Condition types:
       - cumulative_stat: compare cumulative_stats.<stat> with value
@@ -162,7 +166,7 @@ def check_condition(
 
     elif ctype == "character_level":
         if character_level is None:
-            return False
+            return None
         return compare(character_level, operator, value)
 
     elif ctype == "quest":
@@ -210,7 +214,7 @@ def check_condition(
             return False
         balance = _fetch_gold_balance(character_id)
         if balance is None:
-            return False
+            return None
         return compare(balance, operator, value)
 
     elif ctype == "admin_grant":
@@ -359,7 +363,8 @@ def reconcile_perks(db: Session, character_id: int) -> dict:
     Monotonic conditions (cumulative_stat, character_level, quest) only ever grow,
     so once met the perk stays active. State conditions (attribute from gear,
     gold_balance) flip the perk on/off. Admin-granted perks (is_custom=True) and
-    admin_grant-only perks are left untouched.
+    admin_grant-only perks are left untouched. A perk whose outcome is unknown
+    (another service did not answer) keeps its current state.
 
     Returns {"granted": [...], "revoked": [...]}.
     """
@@ -416,8 +421,10 @@ def reconcile_perks(db: Session, character_id: int) -> dict:
         if held_cp is not None and held_cp.is_custom:
             continue
 
-        all_met = all(
-            check_condition(
+        unknown = False
+        all_met = True
+        for c in conditions:
+            met = check_condition(
                 c,
                 cumulative_stats,
                 attributes,
@@ -425,8 +432,13 @@ def reconcile_perks(db: Session, character_id: int) -> dict:
                 character_id=character_id,
                 db=db,
             )
-            for c in conditions
-        )
+            if met is None:
+                unknown = True
+            elif not met:
+                all_met = False
+                break
+        if all_met and unknown:
+            continue
 
         if all_met != (held_cp is not None):
             flips.append((perk, held_cp, all_met))
