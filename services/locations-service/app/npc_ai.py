@@ -323,7 +323,7 @@ async def generate_reply(row_id: int, model: str, ctx: npc_ai_context.NpcAiConte
             raise _Fail(resp.stop_reason)
         raw = _response_text(resp)
         body, number, rumour = prompts.split_tags(raw)
-        body = prompts.strip_stray_quest_tags(body)
+        body = prompts.strip_markup(prompts.strip_stray_quest_tags(body))
         text_problem = prompts.validate(body, ctx.character_sex)
         tag_problem = prompts.offer_tag_problem(number, titles, body, ctx.purpose == PURPOSE_QUESTS)
         if not text_problem and not tag_problem:

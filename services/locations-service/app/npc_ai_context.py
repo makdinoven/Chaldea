@@ -11,7 +11,7 @@ later quest stages, what a quest keeps secret from this very NPC (`quest_secrets
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import httpx
 from sqlalchemy import bindparam, text
@@ -135,8 +135,25 @@ SQL_ACTIVE_STAGE = text(
 SQL_OBJECTIVE_STAGES = text("SELECT id, stage_id FROM quest_objectives WHERE id IN :ids").bindparams(
     bindparam("ids", expanding=True))
 SQL_STAGE = text("SELECT title, description FROM quest_stages WHERE id = :id")
+# FEAT-260: matters the NPC has already taken part in — the active takes and those completed lately
+SQL_PART_TAKES = text(
+    "SELECT cq.id, cq.quest_id, cq.status, cq.current_stage_id, q.title, q.npc_id, q.turn_in_mode, "
+    "COALESCE(q.turn_in_npc_id, q.npc_id) AS taker_id FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
+    "WHERE cq.character_id = :cid AND (cq.status = 'active' OR (cq.status = 'completed' AND cq.completed_at >= :since)) "
+    "ORDER BY cq.completed_at DESC, cq.id DESC")
+SQL_PART_OBJECTIVES = text(
+    "SELECT cq.id, o.objective_type, o.target_id, COALESCE(o.target_npc_id, q.npc_id), o.params, o.description, "
+    "o.stage_id, COALESCE(p.is_completed, 0) FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
+    "JOIN quest_objectives o ON o.quest_id = cq.quest_id "
+    "LEFT JOIN character_quest_progress p ON p.objective_id = o.id AND p.character_quest_id = cq.id "
+    "WHERE cq.id IN :ids AND o.objective_type IN ('talk_to', 'deliver', 'rp_post') "
+    "ORDER BY cq.id, o.sort_order, o.id").bindparams(bindparam("ids", expanding=True))
+SQL_PART_PATH = text(
+    "SELECT p.character_quest_id, p.id, p.stage_id, s.title, s.description FROM character_quest_stages p "
+    "JOIN quest_stages s ON s.id = p.stage_id WHERE p.character_quest_id IN :ids ORDER BY p.id").bindparams(
+    bindparam("ids", expanding=True))
 SQL_DONE_FROM_NPC = text(
-    "SELECT q.title FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
+    "SELECT q.title, q.id FROM character_quests cq JOIN quests q ON q.id = cq.quest_id "
     "WHERE cq.character_id = :cid AND cq.status = 'completed' AND q.npc_id = :npc AND cq.completed_at >= :since "
     "ORDER BY cq.completed_at DESC LIMIT :lim")
 
@@ -371,6 +388,12 @@ class Affair:
     wants: List[str] = field(default_factory=list)   # unfinished posts he still has to write to this NPC
     texts: List[str] = field(default_factory=list)
     must_decide: bool = False
+    # FEAT-260: a matter he took part in earlier — nothing after his own last stage is told
+    past: bool = False
+    happened: List[str] = field(default_factory=list)  # his own completed objectives
+    accepted: bool = False                       # completed and given / taken in by him (as in <задания>)
+    unseen: bool = False                         # what came after his part is unknown to him
+    quest_id: Optional[int] = None
 
 
 def format_affairs(affairs: List[Affair]) -> str:
@@ -381,7 +404,14 @@ def format_affairs(affairs: List[Affair]) -> str:
         lines.append(f"«{neutralize(a.title)}»" + (f" — {neutralize(a.given)}" if a.given else ""))
         if a.about:
             lines.append(f"  суть дела: {neutralize(a.about)}")
+        if a.past:
+            lines.append("  это было раньше, ты это помнишь; сегодня он пришёл не обязательно из-за этого")
         lines += [f"  уже позади: {p}" for p in a.passed]
+        lines += [f"  это с тобой уже случилось: {neutralize(h)}" for h in a.happened]
+        if a.accepted:
+            lines.append("  он всё выполнил, работа принята, награда выдана")
+        elif a.unseen:
+            lines.append("  что было с этим делом дальше, ты не знаешь — не выдумывай, можешь спросить")
         if a.talked_objective is not None:
             lines.append("  за этим он сейчас и пришёл к тебе: "
                          + "; ".join(x for x in (neutralize(a.talked_objective), a.talked_stage) if x))
@@ -518,11 +548,12 @@ async def _active_from_npc(session: AsyncSession, npc_id: int, character_id: int
     return out
 
 
-async def _done_from_npc(session: AsyncSession, npc_id: int, character_id: int) -> List[str]:
+async def _done_from_npc(session: AsyncSession, npc_id: int, character_id: int) -> List[Tuple[int, str]]:
+    """[(quest_id, title)]"""
     since = _utcnow() - timedelta(days=DONE_RECENT_DAYS)
     rows = (await session.execute(SQL_DONE_FROM_NPC, {"cid": character_id, "npc": npc_id, "since": since,
                                                       "lim": DONE_MAX})).fetchall()
-    return [r[0] for r in rows]
+    return [(int(r[1]), r[0]) for r in rows]
 
 
 def _objective_text(value: Optional[str]) -> str:
@@ -550,6 +581,72 @@ async def _quests_about(session: AsyncSession, npc_id: int, character_id: int, p
     return sorted(ids, key=lambda quest_id: (quest_id in own, quest_id))
 
 
+@dataclass
+class PastMatter:
+    """FEAT-260: one take of a quest in which the NPC has already played his part."""
+    quest_id: int
+    title: str
+    own: bool                       # he gave the quest out
+    finished: bool
+    accepted: bool
+    whole: bool                     # it was turned in to him: he saw the end
+    path: List[tuple]               # (title, description, stage_id) up to his own last stage, newest first
+    happened: List[str]
+    order: tuple
+
+
+async def _past_matters(session: AsyncSession, npc_id: int, character_id: int,
+                        secrets: "quest_secrets.NpcSecrets") -> List[PastMatter]:
+    """Quests where an objective aimed at this NPC (talk_to, deliver, rp_post «Диалог с НПС») belongs to a stage the
+    character has left, or is completed already; plus finished quests turned in to him. The active ones first (his own
+    last, the latest contact first), then those completed within DONE_RECENT_DAYS. A stage hidden from him doesn't count
+    and isn't shown."""
+    takes, seen = [], set()
+    for t in (await session.execute(SQL_PART_TAKES, {
+            "cid": character_id, "since": _utcnow() - timedelta(days=DONE_RECENT_DAYS)})).mappings().fetchall():
+        key = (int(t["quest_id"]), t["status"])
+        if secrets.knows(key[0]) and key not in seen:  # the newest completion of a repeatable
+            seen.add(key)
+            takes.append(t)
+    if not takes:
+        return []
+    ids = {"ids": sorted(int(t["id"]) for t in takes)}
+    objectives: Dict[int, list] = {}
+    for cq_id, kind, target_id, recipient_id, raw, description, stage_id, completed in (await session.execute(
+            SQL_PART_OBJECTIVES, ids)).fetchall():
+        if kind == "rp_post":
+            params = crud._objective_params(raw)
+            aimed = params.get("intent") == "npc_dialogue" and str(params.get("intent_target_id")) == str(npc_id)
+        else:
+            aimed = (target_id if kind == "talk_to" else recipient_id) == npc_id
+        if aimed:
+            objectives.setdefault(int(cq_id), []).append((description, stage_id, bool(completed)))
+    paths: Dict[int, list] = {}
+    for cq_id, *row in (await session.execute(SQL_PART_PATH, ids)).fetchall():
+        paths.setdefault(int(cq_id), []).append(row)
+
+    out: List[PastMatter] = []
+    for t in takes:
+        quest_id, finished = int(t["quest_id"]), t["status"] == "completed"
+        path = paths.get(int(t["id"]), [])
+        left = {int(p[1]) for p in path if finished or p[1] != t["current_stage_id"]}
+        mine = [(description, stage_id, completed) for description, stage_id, completed in objectives.get(int(t["id"]), [])
+                if (completed or (stage_id is not None and int(stage_id) in left))
+                and not secrets.stage_hidden(quest_id, stage_id)]
+        whole = finished and t["turn_in_mode"] == "npc" and t["taker_id"] == npc_id
+        if not mine and not whole:
+            continue
+        stages = {int(stage_id) for _d, stage_id, _c in mine if stage_id is not None}
+        last = len(path) if whole else max((i + 1 for i, p in enumerate(path) if int(p[1]) in stages), default=0)
+        own = t["npc_id"] == npc_id
+        out.append(PastMatter(
+            quest_id=quest_id, title=t["title"] or "", own=own, finished=finished, whole=whole,
+            accepted=finished and (own or whole), path=[(p[2], p[3], p[1]) for p in path[:last]][::-1],
+            happened=[o for o in dict.fromkeys(_objective_text(d) for d, _s, completed in mine if completed) if o],
+            order=(finished, False, 0) if finished else (finished, own, -int(path[last - 1][0]) if last else 0)))
+    return sorted(out, key=lambda m: m.order)  # stable: the finished ones stay newest first
+
+
 def _given_text(quest, npc_id: int) -> str:
     """Who handed the quest out, addressed to the NPC who reads it."""
     source = quest["source_type"]
@@ -565,15 +662,18 @@ def _given_text(quest, npc_id: int) -> str:
 
 
 async def _affair_facts(session: AsyncSession, npc_id: int, character_id: int, quest_id: int, told: set,
-                        secrets: "quest_secrets.NpcSecrets" = quest_secrets.NONE) -> dict:
+                        secrets: "quest_secrets.NpcSecrets" = quest_secrets.NONE,
+                        path: Optional[List[tuple]] = None) -> dict:
     """What makes the NPC recognise his part: the card of the quest and the stages already behind this character
-    (``told`` = stage texts shown elsewhere in the block). Never a future stage or an option."""
+    (``told`` = stage texts shown elsewhere in the block; ``path`` = the stages to tell instead of the active take's,
+    newest first). Never a future stage or an option."""
     quest = (await session.execute(SQL_AFFAIR_QUEST, {"qid": quest_id})).mappings().first()
     if quest is None:
         return {}
     passed: List[str] = []
-    for title, description, stage_id in (await session.execute(
-            SQL_PASSED_STAGES, {"cid": character_id, "qid": quest_id})).fetchall():
+    if path is None:
+        path = (await session.execute(SQL_PASSED_STAGES, {"cid": character_id, "qid": quest_id})).fetchall()
+    for title, description, stage_id in path:
         if secrets.stage_hidden(quest_id, stage_id):
             continue
         full = _stage_text(title, description)
@@ -594,7 +694,8 @@ async def load_affairs(session: AsyncSession, npc_id: int, character_id: int, ta
     before the post), those with an objective aimed at him, those his dialogue tree speaks of. Never raises (a
     failure → no block). Each one carries the quest's own card and the passed stages, so the NPC recognises his own part
     in a quest somebody else handed out. FEAT-260 ``secrets``: a quest he does not know is absent, whatever leads to
-    him; a stage hidden from him leaves no trace (its text, goals, the chips and talks of it)."""
+    him; a stage hidden from him leaves no trace (its text, goals, the chips and talks of it).
+    After the current matters come the past ones (`_past_matters`): his part in them, nothing that came later."""
     try:
         import quest_choices  # lazy: quest_choices imports crud, not this module — kept out of the import cycle
         walk = await quest_choices.walk_tree(session, npc_id, character_id)
@@ -610,8 +711,11 @@ async def load_affairs(session: AsyncSession, npc_id: int, character_id: int, ta
             by_quest.setdefault(int(t.quest_id), []).append(t)
         posts = await _posts_for_npc(session, npc_id, character_id)
         aimed = await _quests_about(session, npc_id, character_id, posts)
+        past = await _past_matters(session, npc_id, character_id, secrets)
+        # his tree still speaks of a quest that has moved on without him: his lines stay, the current stage is not told
+        moved_on = {m.quest_id for m in past if not m.finished} - set(by_quest) - set(aimed) - deciding
         order: List[int] = []
-        for quest_id in [*by_quest, *aimed, *texts, *sorted(deciding)]:
+        for quest_id in [*by_quest, *aimed, *(q for q in texts if q not in moved_on), *sorted(deciding)]:
             if quest_id not in order and secrets.knows(quest_id):
                 order.append(quest_id)
         out: List[Affair] = []
@@ -635,6 +739,21 @@ async def load_affairs(session: AsyncSession, npc_id: int, character_id: int, ta
                 must_decide=quest_id in deciding and not hidden_now))
             if len(out) >= AFFAIRS_MAX:
                 break
+        shown = set(order)
+        for m in past:
+            if len(out) >= AFFAIRS_MAX:
+                break
+            if m.quest_id in shown:
+                continue
+            shown.add(m.quest_id)
+            facts = await _affair_facts(session, npc_id, character_id, m.quest_id, set(), secrets, m.path)
+            if m.finished:
+                facts["turn_in"] = False
+            out.append(Affair(
+                **facts, title=m.title, past=True, happened=m.happened[:AFFAIR_TEXTS_MAX], accepted=m.accepted,
+                unseen=not m.own and not m.whole, quest_id=m.quest_id,
+                texts=[] if m.finished else [clip(post_plain_text(t), AFFAIR_TEXT_MAX)
+                                             for t in texts.get(m.quest_id, [])[:AFFAIR_TEXTS_MAX]]))
         return out
     except Exception as exc:
         logger.warning("npc_ai affairs failed (character %s, npc %s): %s", character_id, npc_id, type(exc).__name__)
@@ -760,6 +879,8 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
         came_for = [t for t in came_for or [] if int(t.quest_id) != int(decision.quest_id)]
     affairs = await load_affairs(session, npc_id, character_id, talked or [], came_for, secrets)  # FEAT-257
     affairs_block = format_affairs(affairs)
+    told = {a.quest_id for a in affairs if a.accepted}  # the same finished work isn't listed twice
+    done = [title for quest_id, title in done if quest_id not in told]
     decided = await decision_block(session, decision, secrets)
     handed = list(handed or [])
     handover_block = format_hand_overs(handed, await quest_handover.owed_to(session, character_id, npc_id), secrets)

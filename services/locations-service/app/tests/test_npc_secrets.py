@@ -229,6 +229,144 @@ class TestHiddenStages:
             assert leak not in everything, leak
 
 
+class TestPastMatters:
+    """Prod 2026-12-21, quest 891: Ализа took the notebook as a pledge, the quest went on to somebody else, her first
+    answer failed (no memory) and the next post without a chip met «про тетрадь я первый раз слышу»."""
+
+    PLEDGE, LATER = "Тетрадь лежит у неё под стойкой", "Аделина прячет тетрадь в погреб"
+    NOW = "сейчас он и пришёл"
+
+    async def _alisa(self, db, *, kind="chip", title="Тетрадь", last=None):
+        aimed = {"chip": obj("rp_post", 0, description="Оставить тетрадь в залог", count=1, params={
+                     "min_chars": 300, "intent": "npc_dialogue", "intent_target_id": NPC_B}),
+                 "talk": obj("talk_to", 0, target=NPC_B, description="Оставить тетрадь в залог")}[kind]
+        w = await taken(db, aimed, last or obj("custom", 1), title=title, description=ABOUT, stages=[
+            stage("Залог", next_index=1, sort_order=0, description=self.PLEDGE),
+            stage("Погреб", next_index=2, sort_order=1, description=self.LATER),
+            stage("Развязка", True, sort_order=2, description="Никто не должен знать")])
+        w.stages, w.objectives = await staged_ids(db, w.qid)
+        return w
+
+    async def _first(self, db, env, w, npc=NPC_B, chip="Оставить тетрадь в залог"):
+        """The post with the chip counts, its answer fails: no memory is written."""
+        await ai_on(db, npc)
+        _d, ai, _n = await publish(db, gates=[talk_gate(npc)], chars=1500, chips=[w.objectives[chip]] if chip else [])
+        client = env.use(RuntimeError("no answer"))
+        await env.run(ai)
+        assert len(client.calls) == 1 and await scalar(db, "SELECT COUNT(*) FROM npc_ai_memories") == 0
+        await db.rollback()
+
+    async def _finish(self, db, w, days=1):
+        from datetime import timedelta
+        await execute(db, "UPDATE character_quests SET status = 'completed', completed_at = :t, ending_stage_id = :s, "
+                          "current_stage_id = NULL WHERE id = :c",
+                      t=(crud._utcnow() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S"),
+                      s=w.stages["Развязка"], c=w.cq)
+
+    async def test_the_second_post_without_a_chip(self, db, env):
+        w = await self._alisa(db)
+        await self._first(db, env, w)
+        assert await current(db, w.cq) == w.stages["Погреб"]
+        prompt, everything = await answer(db, env)
+        block = tail(prompt, "дела_скитальца")
+        assert "«Тетрадь»" in block and ABOUT in block and self.PLEDGE in block
+        assert "это с тобой уже случилось: Оставить тетрадь в залог" in block and "ты не знаешь" in block
+        assert self.NOW not in block and npc_ai_prompts.BUSINESS_LABEL not in prompt
+        for leak in (self.LATER, "Погреб", "Развязка", "Никто не должен знать", "  сейчас:"):
+            assert leak not in everything, leak
+        assert everything.count(self.PLEDGE) == 2  # the memory rewrite is told as well
+
+    async def test_a_talk_objective_works_the_same(self, db, env):
+        w = await self._alisa(db, kind="talk")
+        await self._first(db, env, w, chip=None)
+        prompt, everything = await answer(db, env)
+        assert self.PLEDGE in tail(prompt, "дела_скитальца") and self.LATER not in everything
+
+    async def test_done_on_the_current_stage(self, db, env):
+        """Two chips on one stage: his is done, the other one keeps the quest there."""
+        chips = [obj("rp_post", 0, description=d, count=1, params={
+            "min_chars": 300, "intent": "npc_dialogue", "intent_target_id": n}) for d, n in (("Его", NPC_B), ("Чужая", NPC))]
+        w = await taken(db, *chips, stages=[stage("Залог", True, sort_order=0, description=self.PLEDGE)], title="Два дела")
+        w.stages, w.objectives = await staged_ids(db, w.qid)
+        await self._first(db, env, w, chip="Его")
+        block = tail((await answer(db, env))[0], "дела_скитальца")
+        assert "уже случилось: Его" in block and self.PLEDGE in block and "Чужая" not in block
+
+    async def test_not_yet_met_not_told(self, db, env):
+        w = await self._alisa(db, last=obj("rp_post", 1, description="Допросить", count=1, params={
+            "min_chars": 300, "intent": "npc_dialogue", "intent_target_id": NPC}))
+        prompt, _all = await answer(db, env, npc=NPC)  # the giver, aimed at on the NEXT stage only
+        assert "Допросить" not in prompt and self.LATER not in prompt
+        assert await current(db, w.cq) == w.stages["Залог"]
+
+    async def test_a_skipped_objective_is_not_called_done(self, db, env):
+        """The stage was left without him (an admin or a decision moved it): he knows the matter, not a visit."""
+        w = await self._alisa(db)
+        await self._first(db, env, w)
+        await execute(db, "UPDATE character_quest_progress SET is_completed = 0")
+        block = tail((await answer(db, env))[0], "дела_скитальца")
+        assert self.PLEDGE in block and "уже случилось" not in block
+
+    async def test_secrets(self, db, env):
+        w = await self._alisa(db)
+        await self._first(db, env, w)
+        for mark_ in (unaware(), unaware(NPC_B, w.stages["Развязка"]), hide(NPC_B, w.stages["Залог"])):
+            await mark(db, w.qid, mark_)
+            _p, everything = await answer(db, env)
+            for leak in ("Тетрадь", ABOUT, "Залог", "в залог"):
+                assert leak not in everything, (leak, mark_)
+        await mark(db, w.qid, unaware(NPC_B, w.stages["Залог"]))  # reached: he knows his part
+        assert self.PLEDGE in (await answer(db, env))[0]
+
+    async def test_completed_lately_and_long_ago(self, db, env):
+        w = await self._alisa(db)
+        await self._first(db, env, w)
+        await self._finish(db, w, days=13)
+        prompt, everything = await answer(db, env)
+        block = tail(prompt, "дела_скитальца")
+        assert self.PLEDGE in block and self.LATER not in everything and "Развязка" not in everything
+        assert "награда выдана" not in block  # neither gave it nor took it in: he does not know the end
+        await mark(db, w.qid, unaware())
+        assert "Тетрадь" not in (await answer(db, env))[1]
+        await mark(db, w.qid)
+        await self._finish(db, w, days=15)
+        await execute(db, "DELETE FROM npc_ai_memories")
+        assert "Тетрадь" not in (await answer(db, env))[1]
+
+    async def test_completed_and_given_by_him_is_listed_once(self, db, env):
+        w = await self._alisa(db)
+        await self._first(db, env, w)
+        await self._finish(db, w)
+        await execute(db, "UPDATE quests SET npc_id = :n WHERE id = :q", n=NPC_B, q=w.qid)
+        prompt, _all = await answer(db, env)
+        assert prompt.count("«Тетрадь»") == 1 and "работа принята, награда выдана" in tail(prompt, "дела_скитальца")
+        # no part of his own in it: the short line of <задания> stays
+        await execute(db, "UPDATE quest_objectives SET params = NULL")
+        prompt, _all = await answer(db, env)
+        assert prompt.count("«Тетрадь»") == 1 and "«Тетрадь»" in tail(prompt, "задания")
+
+    async def test_turned_in_to_him_he_saw_the_end(self, db, env):
+        w = await self._alisa(db)
+        await self._first(db, env, w)
+        await self._finish(db, w)
+        await execute(db, "UPDATE quests SET turn_in_mode = 'npc', turn_in_npc_id = :n WHERE id = :q", n=NPC_B, q=w.qid)
+        block = tail((await answer(db, env))[0], "дела_скитальца")
+        assert self.LATER in block and "награда выдана" in block and "ты не знаешь" not in block
+
+    async def test_the_limit_and_the_order(self, db, env):
+        old = await self._alisa(db, title="Законченное")
+        await self._first(db, env, old)
+        await self._finish(db, old)
+        for title in ("Прошлое А", "Прошлое Б"):
+            await self._first(db, env, await self._alisa(db, title=title))
+        block = tail((await answer(db, env))[0], "дела_скитальца")
+        assert block.index("«Прошлое Б»") < block.index("«Прошлое А»") < block.index("«Законченное»")
+        await self._alisa(db, title="Текущее")
+        block = tail((await answer(db, env))[0], "дела_скитальца")
+        assert block.index("«Текущее»") < block.index("«Прошлое Б»") < block.index("«Прошлое А»")
+        assert "«Законченное»" not in block
+
+
 # ------------------------------------------------------------------------------------------------- admin
 
 async def _view(db, qid):

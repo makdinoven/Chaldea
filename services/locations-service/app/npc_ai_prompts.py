@@ -375,6 +375,14 @@ def _gender_guess(text: str, player_sex: Optional[str]) -> bool:
     return bool(re.search(rf"\b({words})\b", text, re.I))
 
 
+def strip_markup(text: str) -> str:
+    """Drop Markdown marks of a reply instead of paying for a retry: emphasis, code and heading signs go, a list
+    hyphen at the start of a line becomes a dialogue dash. The words stay as they are."""
+    text = re.sub(r"^([ \t]*)[-•*][ \t]+", r"\1— ", text, flags=re.M)
+    text = re.sub(r"^[ \t]*#+[ \t]*", "", text, flags=re.M)
+    return re.sub(r"[#*`~]", "", text).strip()
+
+
 def validate(text: str, player_sex: Optional[str] = None) -> str:
     """Return a problem description or '' if the reply passes the cheap checks (prototype checks + pilot ones).
     Call on the text with the quest tag already stripped."""

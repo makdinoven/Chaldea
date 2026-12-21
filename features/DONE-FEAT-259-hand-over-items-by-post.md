@@ -279,6 +279,8 @@ Localhost, own tab, character 764, temporary NPCs without AI and temporary quest
 
 [LOG] 2026-12-21 — PM: ревью PASS, полный прогон 7623 без падений; мелочи ревью исправлены, фича закрыта
 
+[LOG] 2026-12-21 — PM: живая проверка на проде пройдена; оформление (звёздочки, дефисы списка) в ответах ИИ теперь убирается, а не отбраковывает ответ
+
 ---
 
 ## 7. Completion Summary (filled by PM on close — in Russian)
