@@ -2357,6 +2357,54 @@ class NpcAiPinnedFact(Base):
     created_at = Column(DateTime, nullable=False)
 
 
+class NpcKnowledgeTopic(Base):
+    """FEAT-261 (migration 094): the directory of crafts (``kind`` 'craft') and lore organisations ('organization')
+    an NPC can be tagged with. Not factions (a player mechanic)."""
+    __tablename__ = "npc_knowledge_topics"
+    __table_args__ = (UniqueConstraint('kind', 'name', name='uq_nkt_kind_name'),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    kind = Column(String(12), nullable=False)
+    name = Column(String(100), nullable=False)
+    sort_order = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    created_at = Column(DateTime, nullable=False)
+
+
+class NpcKnowledgeCard(Base):
+    """FEAT-261 (migration 094): a short text an AI resident knows — layer world (target 0) / country / region /
+    craft / organisation (``target_id`` = Countries.id / Regions.id / topic id; no polymorphic FK, a card of a gone
+    target is ignored). Only approved cards reach the AI; ``title`` is an admin label (never sent)."""
+    __tablename__ = "npc_knowledge_cards"
+    __table_args__ = (
+        UniqueConstraint('layer', 'target_id', 'title', name='uq_nkc_target_title'),
+        Index('ix_nkc_pick', 'layer', 'target_id', 'approved'),
+    )
+
+    id = Column(BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True)
+    layer = Column(String(12), nullable=False)
+    target_id = Column(BigInteger, nullable=False, default=0, server_default=text("0"))
+    title = Column(String(100), nullable=False)
+    text = Column(String(800), nullable=False)  # shadows sqlalchemy.text below: string server defaults
+    source_note = Column(Text, nullable=True)
+    approved = Column(Boolean, nullable=False, default=False, server_default="0")
+    approved_by_user_id = Column(Integer, nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    sort_order = Column(Integer, nullable=False, default=0, server_default="0")
+    updated_by_user_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+
+
+class NpcKnowledgeTag(Base):
+    """FEAT-261 (migration 094): an NPC's craft (≤1) / organisation (≤3) — ``npc_id`` = characters.id (no FK)."""
+    __tablename__ = "npc_knowledge_tags"
+    __table_args__ = (Index('ix_nktag_topic', 'topic_id'),)
+
+    npc_id = Column(Integer, primary_key=True, autoincrement=False)
+    topic_id = Column(Integer, ForeignKey('npc_knowledge_topics.id', ondelete="CASCADE", name='fk_nktag_topic'),
+                      primary_key=True, autoincrement=False)
+
+
 class QuestEscort(Base):
     """FEAT-253 (migration 089): one attempt of an ``escort_npc`` objective («Сопроводить жителя»).
 

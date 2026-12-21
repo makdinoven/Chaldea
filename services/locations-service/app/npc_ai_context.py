@@ -21,6 +21,7 @@ import crud
 import npc_offers
 import fame_read
 import npc_fates  # FEAT-252: pinned memory lines
+import npc_knowledge  # FEAT-261: knowledge cards + acquaintances
 import quest_handover  # FEAT-259
 import quest_secrets  # FEAT-260
 import quest_leads
@@ -67,7 +68,7 @@ SQL_NEIGHBORS = text(
     "SELECT l.name, l.description FROM LocationNeighbors n JOIN Locations l ON l.id = n.neighbor_id "
     "WHERE n.location_id = :id ORDER BY l.sort_order, l.id LIMIT :lim")
 SQL_NEARBY_NPCS = text(
-    "SELECT name, npc_role, biography FROM characters "
+    "SELECT id, name, npc_role, biography FROM characters "
     "WHERE is_npc = 1 AND current_location_id = :loc AND id <> :npc AND npc_status = 'alive' "
     "AND (npc_role IS NULL OR npc_role <> 'mob') AND (unconscious_until IS NULL OR unconscious_until < :now) "
     "ORDER BY (npc_role = 'guard'), id LIMIT :lim")
@@ -226,12 +227,14 @@ def _block(title: str, lines: List[str]) -> str:
 
 
 def format_static(npc: dict, location: dict, neighbors: List[dict], nearby: List[dict],
-                  example_lines: List[str], romance_text: str) -> str:
+                  example_lines: List[str], romance_text: str, craft: Optional[str] = None) -> str:
     """system[2]: the NPC itself and its surroundings (stable between replies → cached). Admin-written texts,
-    still neutralised (a stray «<» must not open a block)."""
+    still neutralised (a stray «<» must not open a block). FEAT-261 ``craft``: the NPC's craft from the knowledge
+    directory, added after the role label only when it differs."""
     role = ROLE_LABELS.get(npc.get("npc_role") or "", "")
+    craft = neutralize(craft) if craft and craft.strip().lower() != role.lower() else ""
     head = ", ".join(x for x in (SEX_LABELS.get(npc.get("sex") or "", ""),
-                                 f"{npc['age']} лет" if npc.get("age") else "", role) if x)
+                                 f"{npc['age']} лет" if npc.get("age") else "", role, craft) if x)
     parts = [
         f"Ты: {neutralize(npc['name'])}" + (f" ({head})." if head else "."),
         _block("Биография", [neutralize(clip(crud.strip_html_tags(npc.get("biography") or ""), BIO_MAX))]),
@@ -863,7 +866,12 @@ async def build(session: AsyncSession, *, npc: dict, character_id: int, location
         SQL_NEARBY_NPCS, {"loc": location_id, "npc": npc_id, "now": now, "lim": NEARBY_NPCS_MAX})).mappings().all()]
     examples = await _example_lines(session, npc_id)
     _key, romance_text = romance_attitude(npc.get("npc_romance"), npc.get("age"), character.get("age"))
-    static_text = format_static(npc, location, neighbors, nearby, examples, romance_text)
+    # FEAT-261: knowledge cards + acquaintances — per NPC, the same for every player (the post matters only with
+    # more than NPC_ACQ_MAX acquaintances); an acquaintance standing nearby is not repeated in «Жители рядом»
+    knowledge = await npc_knowledge.load(session, npc, location_id, source_post.get("content") or "")
+    nearby = [n for n in nearby if int(n["id"]) not in knowledge.nearby_ids]
+    static_text = npc_knowledge.append_to_static(
+        format_static(npc, location, neighbors, nearby, examples, romance_text, craft=knowledge.craft_name), knowledge)
 
     secrets = await quest_secrets.load(session, npc_id, character_id)  # FEAT-260
     region_id = await reputation_read.location_region(session, location_id)

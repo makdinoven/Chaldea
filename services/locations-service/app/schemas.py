@@ -5720,12 +5720,230 @@ class NpcAiPinnedFactRead(BaseModel):
     quest_title: Optional[str] = None
     created_by_user_id: Optional[int] = None
     created_at: Optional[datetime] = None
+    # FEAT-261: a row about another resident = an acquaintance (given to the AI always, to every player)
+    counterpart_is_npc: bool = False
+    mutual: bool = False                       # the other resident has a line about this one too
+    counterpart_dead: bool = False             # an NPC counterpart who is dead («умер(ла)» badge)
+    counterpart_location: Optional[str] = None
 
 
 class NpcAiPinnedFactCreate(BaseModel):
     npc_id: conint(ge=1)
-    character_id: conint(ge=1)
+    character_id: conint(ge=1)               # a player character, or (FEAT-261) another resident
     fact: constr(strip_whitespace=True, min_length=1, max_length=NPC_PINNED_FACT_MAX)
+    # FEAT-261: «взаимно» — the other resident gets his own line about this one (NPC counterparts only)
+    mutual: bool = False
+    mutual_fact: Optional[constr(strip_whitespace=True, max_length=NPC_PINNED_FACT_MAX)] = None
+
+
+# ============================================================
+# FEAT-261: what AI residents know — knowledge cards by layer, crafts / organisations, acquaintances
+# ============================================================
+
+NPC_KNOWLEDGE_LAYER_WORLD = "world"
+NPC_KNOWLEDGE_LAYER_COUNTRY = "country"
+NPC_KNOWLEDGE_LAYER_REGION = "region"
+NPC_KNOWLEDGE_LAYER_CRAFT = "craft"
+NPC_KNOWLEDGE_LAYER_ORGANIZATION = "organization"
+NPC_KNOWLEDGE_LAYERS = (NPC_KNOWLEDGE_LAYER_WORLD, NPC_KNOWLEDGE_LAYER_COUNTRY, NPC_KNOWLEDGE_LAYER_REGION,
+                        NPC_KNOWLEDGE_LAYER_CRAFT, NPC_KNOWLEDGE_LAYER_ORGANIZATION)
+NPC_KNOWLEDGE_TOPIC_KINDS = (NPC_KNOWLEDGE_LAYER_CRAFT, NPC_KNOWLEDGE_LAYER_ORGANIZATION)
+NPC_KNOWLEDGE_CARD_MAX = 800        # chars of one card's text (validated on save)
+NPC_KNOWLEDGE_NPC_MAX = 4000        # chars of card text one NPC gets (a card that does not fit is skipped whole)
+NPC_KNOWLEDGE_TITLE_MAX = 100
+NPC_KNOWLEDGE_TOPIC_NAME_MAX = 100
+NPC_ORGANIZATIONS_MAX = 3
+NPC_ACQ_MAX = 8                     # acquaintances in one reply
+NPC_ACQ_LINES_MAX = 2               # the newest lines about one acquaintance
+NPC_ACQ_TOTAL_MAX = 3000            # chars of the whole <знакомые> block (whole entries skipped)
+NPC_KNOWLEDGE_BULK_MAX = 500        # items of one bulk upload (topics + cards + npc_tags)
+NPC_KNOWLEDGE_PAGE_SIZE = 50
+NPC_KNOWLEDGE_CHARS_PER_TOKEN = 3   # Russian text, rough estimate for the preview
+
+
+class NpcKnowledgeTopicCreate(BaseModel):
+    kind: Literal["craft", "organization"]
+    name: constr(strip_whitespace=True, min_length=1, max_length=NPC_KNOWLEDGE_TOPIC_NAME_MAX)
+    sort_order: int = 0
+
+
+class NpcKnowledgeTopicUpdate(BaseModel):
+    """The kind is fixed (tags and cards depend on it)."""
+    name: Optional[constr(strip_whitespace=True, min_length=1, max_length=NPC_KNOWLEDGE_TOPIC_NAME_MAX)] = None
+    sort_order: Optional[int] = None
+
+
+class NpcKnowledgeTopicRead(BaseModel):
+    id: int
+    kind: str
+    name: str
+    sort_order: int = 0
+    npc_count: int = 0
+    card_count: int = 0
+    created_at: Optional[datetime] = None
+
+
+class NpcKnowledgeCardCreate(BaseModel):
+    layer: Literal["world", "country", "region", "craft", "organization"]
+    target_id: conint(ge=0) = 0
+    title: constr(strip_whitespace=True, min_length=1, max_length=NPC_KNOWLEDGE_TITLE_MAX)
+    text: constr(strip_whitespace=True, min_length=1, max_length=NPC_KNOWLEDGE_CARD_MAX)
+    source_note: Optional[constr(max_length=5000)] = None
+    sort_order: int = 0
+
+
+class NpcKnowledgeCardUpdate(BaseModel):
+    """Only the given fields change; a new text / layer / target sends the card back to draft."""
+    layer: Optional[Literal["world", "country", "region", "craft", "organization"]] = None
+    target_id: Optional[conint(ge=0)] = None
+    title: Optional[constr(strip_whitespace=True, min_length=1, max_length=NPC_KNOWLEDGE_TITLE_MAX)] = None
+    text: Optional[constr(strip_whitespace=True, min_length=1, max_length=NPC_KNOWLEDGE_CARD_MAX)] = None
+    source_note: Optional[constr(max_length=5000)] = None
+    sort_order: Optional[int] = None
+
+
+class NpcKnowledgeCardApprove(BaseModel):
+    approved: bool
+
+
+class NpcKnowledgeCardRead(BaseModel):
+    id: int
+    layer: str
+    target_id: int
+    target_name: Optional[str] = None
+    target_missing: bool = False
+    title: str
+    text: str
+    chars: int
+    source_note: Optional[str] = None
+    approved: bool
+    approved_by_user_id: Optional[int] = None
+    approved_at: Optional[datetime] = None
+    sort_order: int = 0
+    updated_by_user_id: Optional[int] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class NpcKnowledgeCardList(BaseModel):
+    items: List[NpcKnowledgeCardRead]
+    total: int
+    page: int
+    page_size: int
+
+
+class NpcKnowledgeTagsUpdate(BaseModel):
+    craft_topic_id: Optional[conint(ge=1)] = None
+    organization_topic_ids: conlist(conint(ge=1), max_items=NPC_ORGANIZATIONS_MAX) = []
+
+
+class NpcKnowledgeTagsRead(BaseModel):
+    npc_id: int
+    craft_topic_id: Optional[int] = None
+    craft_name: Optional[str] = None
+    organization_topic_ids: List[int] = []
+    organization_names: List[str] = []
+
+
+class NpcKnowledgePreviewCard(BaseModel):
+    id: int
+    layer: str
+    title: str
+    chars: int
+    approved: bool
+    included: bool
+    reason: Optional[str] = None
+
+
+class NpcKnowledgePreviewAcquaintance(BaseModel):
+    counterpart_id: int
+    name: str
+    lines: List[str]
+    dead: bool = False
+    nearby: bool = False
+    included: bool
+    reason: Optional[str] = None
+
+
+class NpcKnowledgeSecretQuest(BaseModel):
+    id: int
+    title: str
+
+
+class NpcKnowledgePreview(BaseModel):
+    npc_id: int
+    header: Optional[str] = None
+    region_name: Optional[str] = None
+    country_name: Optional[str] = None
+    craft_name: Optional[str] = None
+    organization_names: List[str] = []
+    cards: List[NpcKnowledgePreviewCard] = []
+    acquaintances: List[NpcKnowledgePreviewAcquaintance] = []
+    wip_region: bool = False
+    hidden_country: bool = False
+    notes: List[str] = []
+    secret_quests: List[NpcKnowledgeSecretQuest] = []
+    knowledge_chars: int = 0
+    acquaintance_chars: int = 0
+    budget: int = NPC_KNOWLEDGE_NPC_MAX
+    acquaintance_budget: int = NPC_ACQ_TOTAL_MAX
+    est_tokens: int = 0
+    text: str = ""                              # exactly what is appended to the resident's prompt
+
+
+class NpcKnowledgeBulkTopic(BaseModel):
+    kind: Literal["craft", "organization"]
+    name: constr(strip_whitespace=True, min_length=1, max_length=NPC_KNOWLEDGE_TOPIC_NAME_MAX)
+    sort_order: Optional[int] = None
+
+
+class NpcKnowledgeBulkCard(BaseModel):
+    """The target by id or by its exact name (a country / region / topic of the card's layer); world: neither."""
+    layer: Literal["world", "country", "region", "craft", "organization"]
+    target_id: Optional[conint(ge=0)] = None
+    target_name: Optional[constr(strip_whitespace=True, max_length=255)] = None
+    title: constr(strip_whitespace=True, min_length=1, max_length=NPC_KNOWLEDGE_TITLE_MAX)
+    text: constr(strip_whitespace=True, min_length=1, max_length=NPC_KNOWLEDGE_CARD_MAX)
+    source_note: Optional[constr(max_length=5000)] = None
+    sort_order: Optional[int] = None
+
+
+class NpcKnowledgeBulkNpcTags(BaseModel):
+    """Sets the NPC's tags completely (like PUT): the craft by id or name, the organisations by ids or names."""
+    npc_id: conint(ge=1)
+    craft_topic_id: Optional[conint(ge=1)] = None
+    craft_name: Optional[constr(strip_whitespace=True, max_length=NPC_KNOWLEDGE_TOPIC_NAME_MAX)] = None
+    organization_topic_ids: List[conint(ge=1)] = []
+    organization_names: List[constr(strip_whitespace=True, max_length=NPC_KNOWLEDGE_TOPIC_NAME_MAX)] = []
+
+
+class NpcKnowledgeBulkRequest(BaseModel):
+    dry_run: bool = True
+    topics: List[NpcKnowledgeBulkTopic] = []
+    cards: List[NpcKnowledgeBulkCard] = []
+    npc_tags: List[NpcKnowledgeBulkNpcTags] = []
+
+    @root_validator(skip_on_failure=True)
+    def _size(cls, values):
+        total = len(values.get("topics") or []) + len(values.get("cards") or []) + len(values.get("npc_tags") or [])
+        if total > NPC_KNOWLEDGE_BULK_MAX:
+            raise ValueError(f"Не больше {NPC_KNOWLEDGE_BULK_MAX} записей за одну загрузку")
+        return values
+
+
+class NpcKnowledgeBulkError(BaseModel):
+    section: str                               # 'topics' | 'cards' | 'npc_tags'
+    index: int
+    message: str
+
+
+class NpcKnowledgeBulkResult(BaseModel):
+    dry_run: bool
+    written: bool
+    created: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    errors: List[NpcKnowledgeBulkError] = []
 
 
 # ------------------------------------------------------------------------------------------------ FEAT-249 stage 3

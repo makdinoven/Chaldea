@@ -2632,3 +2632,171 @@ class TestBattlesManagePermission:
         db.add(models.UserPermission(user_id=mod.id, permission_id=28, granted=False))
         db.commit()
         assert BATTLES_MANAGE not in get_effective_permissions(db, mod)
+
+
+# ---------------------------------------------------------------------------
+# FEAT-261: npc_knowledge:read / update / approve (migration 0040)
+# ---------------------------------------------------------------------------
+#
+# Seeded explicitly (CLAUDE.md §10.13): TestAdminAutoPermissions never reads
+# the migration tree, so the new `permissions` rows are not covered by it.
+# Approve is Admin only (owner decision 2026-12-22).
+
+NPC_KNOWLEDGE_PERMISSIONS = [
+    ("npc_knowledge", "read"),
+    ("npc_knowledge", "update"),
+    ("npc_knowledge", "approve"),
+]
+
+# Mirrors ROLE_ACTIONS from migration 0040. Admin (4) gets all automatically.
+NPC_KNOWLEDGE_ROLE_ACTIONS = {
+    3: ["read", "update"],  # Moderator
+    2: ["read", "update"],  # Editor
+}
+
+
+def _seed_npc_knowledge_permissions(db):
+    """Seed npc_knowledge:* and their role grants (mirrors 0040)."""
+    perm_objects = []
+    for module, action in NPC_KNOWLEDGE_PERMISSIONS:
+        perm = models.Permission(module=module, action=action,
+                                 description=f"NPC knowledge: {action}")
+        db.add(perm)
+        perm_objects.append(perm)
+    db.flush()
+    for perm in perm_objects:
+        for role_id, actions in NPC_KNOWLEDGE_ROLE_ACTIONS.items():
+            if perm.action in actions:
+                db.add(models.RolePermission(role_id=role_id, permission_id=perm.id))
+    db.commit()
+    return perm_objects
+
+
+@pytest.fixture()
+def rbac_db_with_npc_knowledge(rbac_db):
+    """Base RBAC seed + npc_knowledge:* (0040)."""
+    _seed_npc_knowledge_permissions(rbac_db)
+    return rbac_db
+
+
+def _load_migration_0040():
+    import importlib.util
+    from pathlib import Path
+    path = (Path(__file__).resolve().parents[1] / "alembic" / "versions"
+            / "0040_npc_knowledge_perms.py")
+    spec = importlib.util.spec_from_file_location("mig_0040", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    return mig
+
+
+def _npc_knowledge_rows(db):
+    perms = db.query(models.Permission).filter(
+        models.Permission.module == "npc_knowledge").order_by(models.Permission.id).all()
+    ids = [p.id for p in perms]
+    grants = db.query(models.RolePermission).filter(
+        models.RolePermission.permission_id.in_(ids)).all() if ids else []
+    by_action = {p.id: p.action for p in perms}
+    return (sorted(p.action for p in perms),
+            sorted((g.role_id, by_action[g.permission_id]) for g in grants))
+
+
+NPC_KNOWLEDGE_GRANTS = sorted([(3, "read"), (3, "update"), (2, "read"), (2, "update")])
+NPC_KNOWLEDGE_ACTIONS = ["approve", "read", "update"]
+
+
+class TestNpcKnowledgePermissions:
+    """FEAT-261: the «Знания жителей» admin page."""
+
+    def test_seed_mirrors_the_migration(self):
+        mig = _load_migration_0040()
+        assert [(m, a) for m, a, _ in mig.PERMISSIONS] == NPC_KNOWLEDGE_PERMISSIONS
+        assert mig.ROLE_ACTIONS == NPC_KNOWLEDGE_ROLE_ACTIONS
+        assert mig.revision == "0040" and mig.down_revision == "0039"
+        assert len(mig.revision) <= 32
+
+    def test_admin_gets_all_three(self, rbac_db_with_npc_knowledge):
+        db = rbac_db_with_npc_knowledge
+        admin = _make_user(db, id=910, username="nkadmin", email="nkadmin@test.com",
+                           role_id=4, role_str="admin")
+        perms = get_effective_permissions(db, admin)
+        for _m, action in NPC_KNOWLEDGE_PERMISSIONS:
+            assert f"npc_knowledge:{action}" in perms
+        assert len(perms) == 11  # 8 base + 3 npc_knowledge:*
+
+    def test_moderator_reads_and_updates_but_does_not_approve(self, rbac_db_with_npc_knowledge):
+        db = rbac_db_with_npc_knowledge
+        mod = _make_user(db, id=911, username="nkmod", email="nkmod@test.com",
+                         role_id=3, role_str="moderator")
+        perms = get_effective_permissions(db, mod)
+        assert "npc_knowledge:read" in perms and "npc_knowledge:update" in perms
+        assert "npc_knowledge:approve" not in perms
+        assert len(perms) == 6  # 4 base items:* + 2
+
+    def test_editor_reads_and_updates_but_does_not_approve(self, rbac_db_with_npc_knowledge):
+        db = rbac_db_with_npc_knowledge
+        editor = _make_user(db, id=912, username="nked", email="nked@test.com",
+                            role_id=2, role_str="editor")
+        perms = get_effective_permissions(db, editor)
+        assert "npc_knowledge:read" in perms and "npc_knowledge:update" in perms
+        assert "npc_knowledge:approve" not in perms
+        assert len(perms) == 4  # 2 base *:read + 2
+
+    def test_user_gets_none(self, rbac_db_with_npc_knowledge):
+        db = rbac_db_with_npc_knowledge
+        user = _make_user(db, id=913, username="nkuser", email="nkuser@test.com",
+                          role_id=1, role_str="user")
+        assert get_effective_permissions(db, user) == []
+
+    def test_require_permission_matrix(self, rbac_db_with_npc_knowledge):
+        db = rbac_db_with_npc_knowledge
+        admin = _make_user(db, id=914, username="nkadmin2", email="nkadmin2@test.com",
+                           role_id=4, role_str="admin")
+        mod = _make_user(db, id=915, username="nkmod2", email="nkmod2@test.com",
+                         role_id=3, role_str="moderator")
+        editor = _make_user(db, id=916, username="nked2", email="nked2@test.com",
+                            role_id=2, role_str="editor")
+        user = _make_user(db, id=917, username="nkuser2", email="nkuser2@test.com",
+                          role_id=1, role_str="user")
+        for perm in ("npc_knowledge:read", "npc_knowledge:update", "npc_knowledge:approve"):
+            require_permission(db, admin, perm)
+        for staff in (mod, editor):
+            require_permission(db, staff, "npc_knowledge:read")
+            require_permission(db, staff, "npc_knowledge:update")
+            with pytest.raises(HTTPException) as exc_info:
+                require_permission(db, staff, "npc_knowledge:approve")
+            assert exc_info.value.status_code == 403
+        for perm in ("npc_knowledge:read", "npc_knowledge:update", "npc_knowledge:approve"):
+            with pytest.raises(HTTPException) as exc_info:
+                require_permission(db, user, perm)
+            assert exc_info.value.status_code == 403
+
+    def test_approve_can_be_granted_per_person(self, rbac_db_with_npc_knowledge):
+        db = rbac_db_with_npc_knowledge
+        perm = db.query(models.Permission).filter(
+            models.Permission.module == "npc_knowledge",
+            models.Permission.action == "approve").one()
+        mod = _make_user(db, id=918, username="nkmod3", email="nkmod3@test.com",
+                         role_id=3, role_str="moderator")
+        db.add(models.UserPermission(user_id=mod.id, permission_id=perm.id, granted=True))
+        db.commit()
+        assert "npc_knowledge:approve" in get_effective_permissions(db, mod)
+
+    # -- the real migration code, executed on SQLite --------------------------
+
+    def test_migration_upgrade_is_idempotent(self, rbac_db):
+        mig = _load_migration_0040()
+        _run_0036(mig, rbac_db, "upgrade")
+        _run_0036(mig, rbac_db, "upgrade")
+        actions, grants = _npc_knowledge_rows(rbac_db)
+        assert actions == NPC_KNOWLEDGE_ACTIONS
+        assert grants == NPC_KNOWLEDGE_GRANTS
+
+    def test_migration_downgrade_then_upgrade(self, rbac_db):
+        mig = _load_migration_0040()
+        _run_0036(mig, rbac_db, "upgrade")
+        _run_0036(mig, rbac_db, "downgrade")
+        assert _npc_knowledge_rows(rbac_db) == ([], [])
+        assert rbac_db.query(models.Permission).count() == 8  # the base seed is untouched
+        _run_0036(mig, rbac_db, "upgrade")
+        assert _npc_knowledge_rows(rbac_db) == (NPC_KNOWLEDGE_ACTIONS, NPC_KNOWLEDGE_GRANTS)

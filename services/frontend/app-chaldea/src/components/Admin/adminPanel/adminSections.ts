@@ -137,6 +137,12 @@ export const ADMIN_SECTIONS: AdminSection[] = [
     keywords: ['ии', 'ai', 'нейросеть', 'житель', 'нпс', 'npc', 'ответ', 'лимит', 'расход', 'предохранитель', 'модель'],
   },
   {
+    id: 'npc-knowledge', label: 'Знания жителей', route: '/admin/npc-knowledge', group: 'quests', icon: '🧠',
+    module: 'npc_knowledge', permission: 'npc_knowledge:read',
+    description: 'Что ИИ-жители знают о мире, стране, крае, ремесле и организациях: памятки и справочник',
+    keywords: ['знания', 'памятка', 'ии', 'ai', 'житель', 'нпс', 'npc', 'ремесло', 'организация', 'орден', 'лор', 'справочник'],
+  },
+  {
     id: 'personal-quests', label: 'Персональные задания', route: '/admin/personal-quests', group: 'quests', icon: '✉️',
     module: 'quests', permission: 'quests:assign',
     description: 'Сюжетные задания от ГМа: создание, выдача персонажам, журнал выдач',

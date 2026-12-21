@@ -296,4 +296,22 @@ export interface NpcAiPinnedFact {
   quest_title: string | null;
   created_by_user_id: number | null;
   created_at: string | null;
+  /** FEAT-261: the line is about another resident (an acquaintance), not a player character */
+  counterpart_is_npc?: boolean;
+  /** FEAT-261: that resident has a line about this one too */
+  mutual?: boolean;
+  /** FEAT-261: where the acquaintance usually is */
+  counterpart_location?: string | null;
+  /** FEAT-261: the acquaintance died (kept — the resident remembers the dead) */
+  counterpart_dead?: boolean;
+}
+
+/** FEAT-261 — body of POST /admin/npc-ai/pinned. `mutual` only for a resident counterpart. */
+export interface NpcAiPinnedFactCreate {
+  npc_id: number;
+  character_id: number;
+  fact: string;
+  mutual?: boolean;
+  /** What the counterpart knows about this resident (required with `mutual`) */
+  mutual_fact?: string | null;
 }

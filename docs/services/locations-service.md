@@ -3043,3 +3043,33 @@ resume, npc_id, stage_id}` (`held` — сколько в сумке; `resume` �
 - **ИИ-жители**: `stage_path` в промпт не попадает ни для скрытых, ни для открытых заданий (`npc_ai_context._offerable_quests` копирует только названные поля).
 - **Ограничение**: если в задании есть этап-развилка и, кроме того, ответ диалога уводит с обычного этапа до неё, путь показывает обычный маршрут; такому заданию показ можно выключить.
 - **Тесты**: `test_quest_stage_path.py`.
+
+## Знания ИИ-жителей и знакомства (FEAT-261, миграция 094)
+
+- **Таблицы** (`094_npc_knowledge`, модуль `npc_knowledge.py`):
+  - `npc_knowledge_topics` (`id, kind 'craft'|'organization', name ≤100, sort_order, created_at`, UNIQUE `(kind, name)`) — справочник ремёсел и организаций (не фракции).
+  - `npc_knowledge_cards` (`id, layer 'world'|'country'|'region'|'craft'|'organization', target_id` — 0 для мира / `Countries.id` / `Regions.id` / id справочника, `title ≤100` — только для админки, `text ≤800`, `source_note`, `approved`, `approved_by_user_id/at`, `sort_order`, `updated_by_user_id`, `created_at`, `updated_at`; UNIQUE `(layer, target_id, title)`, индекс `ix_nkc_pick`). Полиморфного FK нет: памятка удалённой цели не выдаётся и в списке помечена `target_missing`.
+  - `npc_knowledge_tags` (`npc_id, topic_id`, PK обоих; FK на справочник с CASCADE, индекс `ix_nktag_topic`) — ремесло (≤1) и организации (≤3) жителя. `npc_role` не меняется.
+- **В промпте** (`npc_ai_context.build` → `npc_knowledge.load` + `append_to_static`): после `</контекст>` в статичном (кэшируемом, одинаковом для всех игроков) блоке:
+  - `<знания>` — заголовок «Ты живёшь: край «…», страна «…».», затем только одобренные памятки в порядке край → страна → мир → ремесло → организации (внутри слоя `sort_order, id`). Общий объём ≤ `NPC_KNOWLEDGE_NPC_MAX` = 4000 знаков, не влезшая памятка пропускается целиком. Край с «WORK IN PROGRESS» в названии: его памятки не выдаются, в заголовке только страна. Скрытая страна (моря) — обычная цель. Нет локации — только мир, ремесло, организации. Нет ни одной памятки — блока нет.
+  - `<знакомые>` — строки `npc_ai_pinned_facts`, где `character_id` — другой житель (не моб): имя, роль (+ремесло), «обычно: «локация», край (если другой)», «сейчас рядом», 150 знаков биографии, 2 новейшие строки. Погибшие остаются с пометкой «умер(ла)» / «погиб(ла): {bio_append судьбы}» (если их убила применённая судьба жителя). Не больше 8 (если больше: названные в посте → стоящие рядом → самые давние), всего ≤ 3000 знаков. Знакомый, стоящий рядом, не повторяется в «Жители рядом».
+  - Ремесло дописывается в строку «Ты: …» после роли, если отличается от неё.
+- **RULES**: игра «Fall of Gods», мир Эйдонэя; источники знаний — в том числе `<знания>` и `<знакомые>`; чего нет — честное «не знаю», лор не выдумывать; из `<знания>` один-два факта к вопросу.
+- **Админ API** (`/locations/admin/npc-knowledge`, права `npc_knowledge:read/update/approve`; одобряет только Admin):
+
+| Метод / путь | Право | Примечание |
+|---|---|---|
+| GET `/topics?kind=` | read | со счётчиками `npc_count`, `card_count` |
+| POST `/topics`, PUT `/topics/{id}` | update | вид не меняется; 409 дубль |
+| DELETE `/topics/{id}` | update | 409, если есть памятки |
+| GET `/cards?layer=&target_id=&approved=&q=&page=&page_size=` | read | `{items, total, page, page_size}` |
+| POST `/cards`, PUT `/cards/{id}` | update | новая — черновик; смена текста / слоя / цели → черновик; 404 цель, 409 дубль названия |
+| PUT `/cards/{id}/approve` `{approved}` | approve | |
+| DELETE `/cards/{id}` | update | 204 |
+| GET / PUT `/npcs/{id}/tags` `{craft_topic_id, organization_topic_ids[≤3]}` | read / update | 404 не житель, 400 моб / не тот вид |
+| GET `/npcs/{id}/preview?include_drafts=` | read | `text` — ровно то, что дописывается в промпт (на текущей локации, без поста); причины пропуска, заметки, `secret_quests` (задания с FEAT-260 отметками для жителя), `est_tokens` |
+| POST `/bulk` `{dry_run (по умолчанию true), topics[], cards[], npc_tags[]}` | update | ≤500 записей; цель памятки по `target_id` или точному `target_name`; upsert по `(layer, target, title)`; всегда черновики (одобренная с тем же текстом остаётся одобренной); любая ошибка → ничего не записано; `{dry_run, written, created, updated, unchanged, errors[{section, index, message}]}`; теги жителя задаются целиком |
+
+- **Знакомства**: `POST /locations/admin/npc-ai/pinned` принимает жителя в `character_id` (400 — сам себя / моб), `mutual` + `mutual_fact` пишет обратную строку второму жителю в той же транзакции (для игрока — 400). В `NpcAiPinnedFactRead` новые поля `counterpart_is_npc`, `mutual`, `counterpart_dead`, `counterpart_location`. Строки об игроках работают как раньше.
+- **Тайны**: памятки и знакомства — знание жителя для всех игроков, фильтру FEAT-260 не подчиняются; тайны заданий туда не писать (предупреждение в админке, `secret_quests` в предпросмотре).
+- **Тесты**: `test_npc_knowledge_smoke.py`, `test_npc_knowledge.py` (QA).

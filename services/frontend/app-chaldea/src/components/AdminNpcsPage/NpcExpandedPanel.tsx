@@ -98,7 +98,7 @@ const NpcExpandedPanel = ({
       case 'fence':
         return <FenceSettingsPanel npcId={npc.id} onDirtyChange={onDirtyChange} />;
       case 'ai_memory':
-        return <NpcAiMemoryPanel npcId={npc.id} onDirtyChange={onDirtyChange} />;
+        return <NpcAiMemoryPanel npcId={npc.id} npcName={npc.name} onDirtyChange={onDirtyChange} />;
       default:
         return null;
     }

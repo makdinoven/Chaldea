@@ -255,7 +255,7 @@ class TestMigration090:
             revs.add(mod.revision)
             down = mod.down_revision
             downs.update(d for d in (down if isinstance(down, (tuple, list)) else (down,)) if d)
-        assert revs - downs == {"093_quest_npc_secrets"}  # FEAT-260 moved the head
+        assert revs - downs == {"094_npc_knowledge"}  # FEAT-261 moved the head
 
     def test_up_down_up_on_sqlite(self, tmp_path):
         engine = create_engine(f"sqlite:///{tmp_path / 'm090.db'}")

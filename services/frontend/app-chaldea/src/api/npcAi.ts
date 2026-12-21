@@ -4,6 +4,7 @@ import type {
   LastPostIdResponse,
   NpcAiMemory,
   NpcAiPinnedFact,
+  NpcAiPinnedFactCreate,
   NpcAiRepliesPage,
   NpcAiRepliesQuery,
   NpcAiReplyEventData,
@@ -158,8 +159,8 @@ export const fetchNpcAiPinned = async (npcId: number): Promise<NpcAiPinnedFact[]
   (await axios.get<NpcAiPinnedFact[]>(`${ADMIN}/pinned`, { params: { npc_id: npcId } })).data;
 
 /** FEAT-252: pin a line about a player character (npcs:update) */
-export const addNpcAiPinned = async (npcId: number, characterId: number, fact: string): Promise<NpcAiPinnedFact> =>
-  (await axios.post<NpcAiPinnedFact>(`${ADMIN}/pinned`, { npc_id: npcId, character_id: characterId, fact })).data;
+export const addNpcAiPinned = async (body: NpcAiPinnedFactCreate): Promise<NpcAiPinnedFact> =>
+  (await axios.post<NpcAiPinnedFact>(`${ADMIN}/pinned`, body)).data;
 
 /** FEAT-252: unpin a line (npcs:update) */
 export const deleteNpcAiPinned = async (factId: number): Promise<void> => {

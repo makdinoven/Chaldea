@@ -795,30 +795,64 @@ async def attention_rows(session: AsyncSession) -> List[dict]:
 MSG_PIN_TARGET = "Житель или персонаж не найден"
 MSG_PIN_NOT_FOUND = "Строка памяти не найдена"
 MSG_PIN_DUPLICATE = "Такая строка уже закреплена"
+MSG_PIN_SELF = "Житель не может знать сам себя"            # FEAT-261
+MSG_PIN_MOB = "Моб не может быть знакомым"
+MSG_PIN_MUTUAL_PLAYER = "«Взаимно» — только для знакомства двух жителей"
+MSG_PIN_MUTUAL_FACT = "Напишите, что второй житель знает об этом"
 
 
 async def list_pinned(session: AsyncSession, npc_id: int) -> List[dict]:
+    """FEAT-261: rows about another resident are acquaintances (``counterpart_is_npc``); ``mutual`` = that resident
+    has a line about this one too."""
     rows = (await session.execute(text(
         "SELECT p.id, p.character_id, c.name, p.npc_id, p.fact, p.source, p.quest_id, q.title, p.created_by_user_id, "
-        "p.created_at FROM npc_ai_pinned_facts p LEFT JOIN characters c ON c.id = p.character_id "
+        "p.created_at, c.is_npc, l.name, c.npc_status, EXISTS (SELECT 1 FROM npc_ai_pinned_facts r "
+        "WHERE r.character_id = p.npc_id AND r.npc_id = p.character_id) "
+        "FROM npc_ai_pinned_facts p LEFT JOIN characters c ON c.id = p.character_id "
+        "LEFT JOIN Locations l ON l.id = c.current_location_id "
         "LEFT JOIN quests q ON q.id = p.quest_id WHERE p.npc_id = :n ORDER BY p.character_id, p.id"),
         {"n": int(npc_id)})).fetchall()
-    return [{"id": int(r[0]), "character_id": int(r[1]), "character_name": r[2], "npc_id": int(r[3]), "fact": r[4],
-             "source": r[5], "quest_id": int(r[6]) if r[6] is not None else None, "quest_title": r[7],
-             "created_by_user_id": r[8], "created_at": _as_datetime(r[9])} for r in rows]
+    out = []
+    for r in rows:
+        is_npc = bool(r[10])
+        out.append({"id": int(r[0]), "character_id": int(r[1]), "character_name": r[2], "npc_id": int(r[3]),
+                    "fact": r[4], "source": r[5], "quest_id": int(r[6]) if r[6] is not None else None,
+                    "quest_title": r[7], "created_by_user_id": r[8], "created_at": _as_datetime(r[9]),
+                    "counterpart_is_npc": is_npc, "mutual": is_npc and bool(r[13]),
+                    "counterpart_dead": is_npc and (r[12] or "alive") != "alive",
+                    "counterpart_location": r[11]})
+    return out
 
 
-async def admin_pin(session: AsyncSession, npc_id: int, character_id: int, fact: str, user_id: int) -> dict:
+async def admin_pin(session: AsyncSession, npc_id: int, character_id: int, fact: str, user_id: int,
+                    mutual: bool = False, mutual_fact: Optional[str] = None) -> dict:
+    """A line of the NPC about a player character (as before) or, FEAT-261, about another resident (an
+    acquaintance: not himself, not a mob). ``mutual``: the other resident gets ``mutual_fact`` about this one in the
+    same transaction (a duplicate there is silently ignored)."""
     npc_ok = (await session.execute(text("SELECT 1 FROM characters WHERE id = :id AND is_npc = 1"),
                                     {"id": int(npc_id)})).first()
-    char_ok = (await session.execute(text("SELECT 1 FROM characters WHERE id = :id AND is_npc = 0"),
-                                     {"id": int(character_id)})).first()
-    if not npc_ok or not char_ok:
+    other = (await session.execute(text("SELECT is_npc, npc_role FROM characters WHERE id = :id"),
+                                   {"id": int(character_id)})).first()
+    if not npc_ok or other is None:
         raise HTTPException(status_code=404, detail=MSG_PIN_TARGET)
+    counterpart_npc = bool(other[0])
+    if counterpart_npc:
+        if int(character_id) == int(npc_id):
+            raise HTTPException(status_code=400, detail=MSG_PIN_SELF)
+        if (other[1] or "") == "mob":
+            raise HTTPException(status_code=400, detail=MSG_PIN_MOB)
+    elif mutual:
+        raise HTTPException(status_code=400, detail=MSG_PIN_MUTUAL_PLAYER)
+    reverse = (mutual_fact or "").strip()
+    if mutual and not reverse:
+        raise HTTPException(status_code=400, detail=MSG_PIN_MUTUAL_FACT)
     if not await pin_fact(session, character_id=character_id, npc_id=npc_id, fact=fact, source=PIN_SOURCE_ADMIN,
                           user_id=user_id):
         await session.rollback()
         raise HTTPException(status_code=409, detail=MSG_PIN_DUPLICATE)
+    if mutual:
+        await pin_fact(session, character_id=npc_id, npc_id=character_id, fact=reverse, source=PIN_SOURCE_ADMIN,
+                       user_id=user_id)
     await session.commit()
     for row in await list_pinned(session, npc_id):
         if row["character_id"] == int(character_id) and row["fact"] == fact.strip():

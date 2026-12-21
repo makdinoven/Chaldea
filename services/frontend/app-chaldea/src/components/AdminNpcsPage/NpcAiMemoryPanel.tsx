@@ -9,6 +9,7 @@ import { hasPermission } from '../../utils/permissions';
 import { useDirtyReport } from '../Admin/ExpandableList/useDirtyReport';
 import ConfirmDialog from '../pages/LocationPage/ConfirmDialog';
 import NpcAiPinnedFacts from './NpcAiPinnedFacts';
+import NpcKnowledgeSection from './NpcKnowledgeSection';
 
 /*
   FEAT-246 — «Память ИИ» of an NPC: one note per character, written by the NPC
@@ -19,6 +20,7 @@ import NpcAiPinnedFacts from './NpcAiPinnedFacts';
 
 interface NpcAiMemoryPanelProps {
   npcId: number;
+  npcName?: string;
   onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -28,9 +30,15 @@ const formatDate = (iso: string | null): string => {
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('ru-RU');
 };
 
-const NpcAiMemoryPanel = ({ npcId, onDirtyChange }: NpcAiMemoryPanelProps) => {
+const NpcAiMemoryPanel = ({ npcId, npcName, onDirtyChange }: NpcAiMemoryPanelProps) => {
   const permissions = useAppSelector(selectPermissions);
   const canEdit = hasPermission(permissions, 'npcs:update');
+  // FEAT-261: craft / organisations / «what the resident will know»
+  const canReadKnowledge = hasPermission(permissions, 'npc_knowledge:read');
+  const canEditKnowledge = hasPermission(permissions, 'npc_knowledge:update');
+  const [knowledgeDirty, setKnowledgeDirty] = useState(false);
+  const [secretQuests, setSecretQuests] = useState<{ id: number; title: string }[]>([]);
+  const [knowledgeReload, setKnowledgeReload] = useState(0);
 
   const [items, setItems] = useState<NpcAiMemory[]>([]);
   const [loading, setLoading] = useState(true);
@@ -42,7 +50,7 @@ const NpcAiMemoryPanel = ({ npcId, onDirtyChange }: NpcAiMemoryPanelProps) => {
   const [deleting, setDeleting] = useState(false);
 
   const editedOriginal = items.find((m) => m.character_id === editingId)?.note ?? '';
-  useDirtyReport(editingId !== null && draft !== editedOriginal, onDirtyChange);
+  useDirtyReport((editingId !== null && draft !== editedOriginal) || knowledgeDirty, onDirtyChange);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -210,7 +218,24 @@ const NpcAiMemoryPanel = ({ npcId, onDirtyChange }: NpcAiMemoryPanelProps) => {
       </div>
 
       {/* FEAT-252: durable lines the AI rewrite never touches */}
-      <NpcAiPinnedFacts npcId={npcId} canEdit={canEdit} />
+      <NpcAiPinnedFacts
+        npcId={npcId}
+        npcName={npcName}
+        canEdit={canEdit}
+        secretQuests={secretQuests}
+        onChanged={() => setKnowledgeReload((k) => k + 1)}
+      />
+
+      {/* FEAT-261: knowledge cards by layer, craft, organisations, preview */}
+      {canReadKnowledge && (
+        <NpcKnowledgeSection
+          npcId={npcId}
+          canEdit={canEditKnowledge}
+          reloadKey={knowledgeReload}
+          onSecretQuests={setSecretQuests}
+          onDirtyChange={setKnowledgeDirty}
+        />
+      )}
 
       {confirmId !== null && (
         <ConfirmDialog

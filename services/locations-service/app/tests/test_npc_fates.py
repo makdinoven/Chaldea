@@ -810,7 +810,9 @@ class TestAdminPinned:
     @pytest.mark.parametrize("payload, code", [
         ({"npc_id": 4242, "character_id": CHAR, "fact": "x"}, 404),
         ({"npc_id": CHAR, "character_id": OTHER_CHAR, "fact": "x"}, 404),     # a player is not an NPC
-        ({"npc_id": NPC, "character_id": NPC_B, "fact": "x"}, 404),           # an NPC is not a player character
+        # FEAT-261: another resident is an allowed counterpart (an acquaintance), but not the resident himself
+        ({"npc_id": NPC, "character_id": NPC, "fact": "x"}, 400),
+        ({"npc_id": NPC, "character_id": CHAR, "fact": "x", "mutual": True, "mutual_fact": "y"}, 400),  # player
         ({"npc_id": NPC, "character_id": CHAR, "fact": "я" * 301}, 422),
         ({"npc_id": NPC, "character_id": CHAR, "fact": "   "}, 422),
         ({"npc_id": 0, "character_id": CHAR, "fact": "x"}, 422),

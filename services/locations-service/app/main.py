@@ -54,6 +54,7 @@ from npc_purposes import purpose_label  # FEAT-246
 import account_links  # FEAT-239
 import world_alerts  # FEAT-231
 import npc_fates  # FEAT-252
+import npc_knowledge  # FEAT-261
 from database import get_db, async_session
 from fastapi.middleware.cors import CORSMiddleware
 from auth_http import (
@@ -3950,8 +3951,11 @@ async def admin_add_npc_ai_pinned(
     session: AsyncSession = Depends(get_db),
     current_user: UserRead = Depends(require_permission("npcs:update")),
 ):
-    """FEAT-252: pin a line (≤300) — 404 unknown NPC / player character, 409 the same line already pinned."""
-    return await npc_fates.admin_pin(session, body.npc_id, body.character_id, body.fact, current_user.id)
+    """FEAT-252: pin a line (≤300) — 404 unknown NPC / character, 409 the same line already pinned. FEAT-261: the
+    counterpart may be another resident (an acquaintance; 400 himself / a mob); ``mutual`` + ``mutual_fact`` pins the
+    reverse line too (residents only)."""
+    return await npc_fates.admin_pin(session, body.npc_id, body.character_id, body.fact, current_user.id,
+                                     mutual=body.mutual, mutual_fact=body.mutual_fact)
 
 
 @router.delete("/admin/npc-ai/pinned/{fact_id}", status_code=204)
@@ -3963,6 +3967,151 @@ async def admin_delete_npc_ai_pinned(
     """FEAT-252: unpin a line (404 when it does not exist)."""
     await npc_fates.admin_unpin(session, fact_id)
     return Response(status_code=204)
+
+
+# ------------------------------------------------------------------ FEAT-261: «Знания жителей» (knowledge cards)
+
+@router.get("/admin/npc-knowledge/topics", response_model=List[schemas.NpcKnowledgeTopicRead])
+async def admin_list_npc_knowledge_topics(
+    kind: Optional[Literal["craft", "organization"]] = Query(None),
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:read")),
+):
+    """FEAT-261: the craft / organisation directory with usage counts (NPCs tagged, cards)."""
+    return await npc_knowledge.list_topics(session, kind)
+
+
+@router.post("/admin/npc-knowledge/topics", response_model=schemas.NpcKnowledgeTopicRead, status_code=201)
+async def admin_create_npc_knowledge_topic(
+    body: schemas.NpcKnowledgeTopicCreate,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:update")),
+):
+    """FEAT-261: 409 when the same kind + name exists."""
+    return await npc_knowledge.create_topic(session, body)
+
+
+@router.put("/admin/npc-knowledge/topics/{topic_id}", response_model=schemas.NpcKnowledgeTopicRead)
+async def admin_update_npc_knowledge_topic(
+    topic_id: int,
+    body: schemas.NpcKnowledgeTopicUpdate,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:update")),
+):
+    """FEAT-261: rename / reorder (the kind is fixed); 404 / 409."""
+    return await npc_knowledge.update_topic(session, topic_id, body)
+
+
+@router.delete("/admin/npc-knowledge/topics/{topic_id}", status_code=204)
+async def admin_delete_npc_knowledge_topic(
+    topic_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:update")),
+):
+    """FEAT-261: 409 while the topic has cards; its NPC tags go with it."""
+    await npc_knowledge.delete_topic(session, topic_id)
+    return Response(status_code=204)
+
+
+@router.get("/admin/npc-knowledge/cards", response_model=schemas.NpcKnowledgeCardList)
+async def admin_list_npc_knowledge_cards(
+    layer: Optional[Literal["world", "country", "region", "craft", "organization"]] = Query(None),
+    target_id: Optional[int] = Query(None, ge=0),
+    approved: Optional[bool] = Query(None),
+    q: Optional[str] = Query(None, max_length=100),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(schemas.NPC_KNOWLEDGE_PAGE_SIZE, ge=1, le=200),
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:read")),
+):
+    """FEAT-261: cards with their target name (``target_missing`` when the country / region / topic is gone)."""
+    return await npc_knowledge.list_cards(session, layer=layer, target_id=target_id, approved=approved, q=q,
+                                          page=page, page_size=page_size)
+
+
+@router.post("/admin/npc-knowledge/cards", response_model=schemas.NpcKnowledgeCardRead, status_code=201)
+async def admin_create_npc_knowledge_card(
+    body: schemas.NpcKnowledgeCardCreate,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:update")),
+):
+    """FEAT-261: a new card is always a draft; 404 unknown target, 409 the same title at this target."""
+    return await npc_knowledge.create_card(session, body, current_user.id)
+
+
+@router.put("/admin/npc-knowledge/cards/{card_id}", response_model=schemas.NpcKnowledgeCardRead)
+async def admin_update_npc_knowledge_card(
+    card_id: int,
+    body: schemas.NpcKnowledgeCardUpdate,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:update")),
+):
+    """FEAT-261: a new text / layer / target sends the card back to draft."""
+    return await npc_knowledge.update_card(session, card_id, body, current_user.id)
+
+
+@router.put("/admin/npc-knowledge/cards/{card_id}/approve", response_model=schemas.NpcKnowledgeCardRead)
+async def admin_approve_npc_knowledge_card(
+    card_id: int,
+    body: schemas.NpcKnowledgeCardApprove,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:approve")),
+):
+    """FEAT-261: approve (the AI gets the card) / back to draft — Admin only (owner decision 2026-12-22)."""
+    return await npc_knowledge.approve_card(session, card_id, body.approved, current_user.id)
+
+
+@router.delete("/admin/npc-knowledge/cards/{card_id}", status_code=204)
+async def admin_delete_npc_knowledge_card(
+    card_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:update")),
+):
+    await npc_knowledge.delete_card(session, card_id)
+    return Response(status_code=204)
+
+
+@router.get("/admin/npc-knowledge/npcs/{npc_id}/tags", response_model=schemas.NpcKnowledgeTagsRead)
+async def admin_get_npc_knowledge_tags(
+    npc_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:read")),
+):
+    """FEAT-261: the NPC's craft and organisations."""
+    return await npc_knowledge.get_tags(session, npc_id)
+
+
+@router.put("/admin/npc-knowledge/npcs/{npc_id}/tags", response_model=schemas.NpcKnowledgeTagsRead)
+async def admin_put_npc_knowledge_tags(
+    npc_id: int,
+    body: schemas.NpcKnowledgeTagsUpdate,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:update")),
+):
+    """FEAT-261: replace the craft (≤1) and organisations (≤3); 404 not an NPC, 400 a mob / wrong kinds."""
+    return await npc_knowledge.set_tags(session, npc_id, body)
+
+
+@router.get("/admin/npc-knowledge/npcs/{npc_id}/preview", response_model=schemas.NpcKnowledgePreview)
+async def admin_preview_npc_knowledge(
+    npc_id: int,
+    include_drafts: bool = Query(False),
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:read")),
+):
+    """FEAT-261: «Что будет знать житель» — ``text`` is exactly what is appended to his prompt (built by the same
+    loader as a reply, at his current location, without a post)."""
+    return await npc_knowledge.preview(session, npc_id, include_drafts)
+
+
+@router.post("/admin/npc-knowledge/bulk", response_model=schemas.NpcKnowledgeBulkResult)
+async def admin_bulk_npc_knowledge(
+    body: schemas.NpcKnowledgeBulkRequest,
+    session: AsyncSession = Depends(get_db),
+    current_user: UserRead = Depends(require_permission("npc_knowledge:update")),
+):
+    """FEAT-261: upload topics / cards (always drafts) / NPC tags, ≤500 items; all-or-nothing; ``dry_run``."""
+    return await npc_knowledge.bulk(session, body, current_user.id)
 
 
 @router.get("/{location_id}/posts/last-id", response_model=schemas.LastPostIdResponse)
