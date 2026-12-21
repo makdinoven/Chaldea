@@ -56,7 +56,7 @@ const ATTRIBUTE_STAT_OPTIONS: { value: string; label: string }[] = [
   { value: "strength", label: "Сила" },
   { value: "agility", label: "Ловкость" },
   { value: "intelligence", label: "Интеллект" },
-  { value: "endurance", label: "Выносливость" },
+  { value: "endurance", label: "Живучесть" },
   { value: "charisma", label: "Харизма" },
   { value: "luck", label: "Удача" },
   { value: "stealth", label: "Скрытность" },

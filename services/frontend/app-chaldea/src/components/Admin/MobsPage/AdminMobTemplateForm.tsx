@@ -29,7 +29,7 @@ const STAT_KEYS = [
   { key: 'strength', label: 'Сила' },
   { key: 'agility', label: 'Ловкость' },
   { key: 'intelligence', label: 'Интеллект' },
-  { key: 'endurance', label: 'Выносливость' },
+  { key: 'endurance', label: 'Живучесть' },
   { key: 'health', label: 'Здоровье' },
   { key: 'mana', label: 'Мана' },
   { key: 'energy', label: 'Энергия' },

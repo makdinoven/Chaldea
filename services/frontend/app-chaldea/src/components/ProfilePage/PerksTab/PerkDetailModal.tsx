@@ -48,7 +48,7 @@ const BONUS_KEY_LABELS: Record<string, string> = {
   strength: 'силе',
   agility: 'ловкости',
   intelligence: 'интеллекту',
-  endurance: 'выносливости',
+  endurance: 'живучести',
   charisma: 'харизме',
   luck: 'удаче',
   stealth: 'скрытности',
@@ -70,6 +70,12 @@ const BONUS_KEY_LABELS: Record<string, string> = {
   res_crushing: 'сопр. дробящему',
   res_piercing: 'сопр. колющему',
   res_magic: 'сопр. магии',
+  // the names the attributes service really uses
+  res_watering: 'сопр. воде',
+  res_catting: 'сопр. режущему',
+  res_sainting: 'сопр. святости',
+  res_damning: 'сопр. тьме',
+  res_effects: 'сопр. эффектам',
 };
 
 const CONDITION_DESCRIPTIONS: Record<string, (value: number) => string> = {
@@ -102,7 +108,7 @@ const CONDITION_DESCRIPTIONS: Record<string, (value: number) => string> = {
   strength: (v) => `Сила ${v}+`,
   agility: (v) => `Ловкость ${v}+`,
   intelligence: (v) => `Интеллект ${v}+`,
-  endurance: (v) => `Выносливость ${v}+`,
+  endurance: (v) => `Живучесть ${v}+`,
   charisma: (v) => `Харизма ${v}+`,
   luck: (v) => `Удача ${v}+`,
   stealth: (v) => `Скрытность ${v}+`,

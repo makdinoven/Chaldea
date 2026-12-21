@@ -49,7 +49,7 @@ const SECTIONS: { title: string; fields: { key: keyof CharacterAttributes; label
       { key: 'strength', label: 'Сила' },
       { key: 'agility', label: 'Ловкость' },
       { key: 'intelligence', label: 'Интеллект' },
-      { key: 'endurance', label: 'Выносливость' },
+      { key: 'endurance', label: 'Живучесть' },
       { key: 'charisma', label: 'Харизма' },
       { key: 'luck', label: 'Удача' },
       { key: 'stealth', label: 'Скрытность' },

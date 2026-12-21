@@ -19,7 +19,7 @@ const TIER_STYLE: Record<string, { label: string; color: string }> = {
 const STAT_LABELS: Record<string, string> = {
   strength: 'Сила',
   agility: 'Ловкость',
-  endurance: 'Выносливость',
+  endurance: 'Живучесть',
   intelligence: 'Интеллект',
   wisdom: 'Мудрость',
   luck: 'Удача',

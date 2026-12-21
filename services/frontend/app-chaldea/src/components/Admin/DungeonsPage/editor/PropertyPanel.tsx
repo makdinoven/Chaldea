@@ -82,7 +82,7 @@ const STAT_CHECK_OPTIONS = [
   { value: 'strength', label: 'Сила' },
   { value: 'agility', label: 'Ловкость' },
   { value: 'intelligence', label: 'Интеллект' },
-  { value: 'endurance', label: 'Выносливость' },
+  { value: 'endurance', label: 'Живучесть' },
   { value: 'charisma', label: 'Харизма' },
   { value: 'luck', label: 'Удача' },
 ];
