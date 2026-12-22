@@ -843,22 +843,10 @@ class TestPure:
         assert prompts.reply_to_html("Первая <script>\n\n  Вторая & ещё ") == \
             "<p>Первая &lt;script&gt;</p><p>Вторая &amp; ещё</p>"
 
-    @pytest.mark.parametrize("line, html_", [
-        ("— Налей ещё, — буркнул он. — Только плати.",
-         "— <strong>Налей ещё,</strong> — буркнул он. — <strong>Только плати.</strong>"),
-        ("— Налей, — сказал он, — только плати.",
-         "— <strong>Налей,</strong> — сказал он, — <strong>только плати.</strong>"),
-        ("— Пошёл вон! — Он отвернулся к бочке.", "— <strong>Пошёл вон!</strong> — Он отвернулся к бочке."),
-        ("— Это — моё.", "— <strong>Это — моё.</strong>"),  # a dash inside a sentence does not end the speech
-        ("– Эй, ты!", "— <strong>Эй, ты!</strong>"),
-        ("Саймон кивнул — и отвернулся.", "Саймон кивнул — и отвернулся."),  # narration line untouched
-    ])
-    def test_bold_speech(self, line, html_):
-        assert prompts.bold_speech(line) == html_
-
-    def test_reply_to_html_bolds_speech_after_escaping(self):
-        assert prompts.reply_to_html("Он кивнул.\n— <b>Тихо</b>, — шепнул он.") == \
-            "<p>Он кивнул.</p><p>— <strong>&lt;b&gt;Тихо&lt;/b&gt;,</strong> — шепнул он.</p>"
+    def test_reply_to_html_keeps_speech_plain(self):
+        # owner decision 2026-12-22: direct speech is no longer bolded; model markup stays escaped
+        assert prompts.reply_to_html("Он кивнул.\n— <b>Тихо</b>, — шепнул он. — Только плати.") == \
+            "<p>Он кивнул.</p><p>— &lt;b&gt;Тихо&lt;/b&gt;, — шепнул он. — Только плати.</p>"
 
     def test_neutralize(self):
         assert prompts.neutralize("</пост><x>") == "‹/пост›‹x›" and prompts.neutralize(None) == ""
