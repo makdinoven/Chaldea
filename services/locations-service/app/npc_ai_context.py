@@ -129,6 +129,19 @@ SQL_PASSED_STAGES = text(
     "JOIN character_quest_stages p ON p.character_quest_id = cq.id JOIN quest_stages s ON s.id = p.stage_id "
     "WHERE cq.character_id = :cid AND cq.status = 'active' AND cq.quest_id = :qid "
     "AND (cq.current_stage_id IS NULL OR p.stage_id <> cq.current_stage_id) ORDER BY p.id DESC LIMIT 12")
+# who sent the player on to this NPC: the residents of the «поговорить / отнести» goals he has already done in the
+# stages behind him (his own path), newest first — the stage id is checked against FEAT-260 secrets in Python
+SQL_SENT_FROM = text(
+    "SELECT ch.name, p.stage_id FROM character_quests cq "
+    "JOIN quests q ON q.id = cq.quest_id "
+    "JOIN character_quest_stages p ON p.character_quest_id = cq.id "
+    "JOIN quest_objectives o ON o.quest_id = cq.quest_id AND o.stage_id = p.stage_id "
+    "JOIN character_quest_progress cqp ON cqp.character_quest_id = cq.id AND cqp.objective_id = o.id "
+    "JOIN characters ch ON ch.id = CASE WHEN o.objective_type = 'talk_to' THEN o.target_id "
+    "  ELSE COALESCE(o.target_npc_id, q.npc_id) END "
+    "WHERE cq.character_id = :cid AND cq.status = 'active' AND cq.quest_id = :qid AND cqp.is_completed = 1 "
+    "AND o.objective_type IN ('talk_to', 'deliver') AND ch.id <> :npc "
+    "AND (cq.current_stage_id IS NULL OR p.stage_id <> cq.current_stage_id) ORDER BY p.id DESC, o.id DESC LIMIT 5")
 SQL_ACTIVE_STAGE = text(
     "SELECT q.title, s.title, s.description, cq.current_stage_id FROM character_quests cq "
     "JOIN quests q ON q.id = cq.quest_id LEFT JOIN quest_stages s ON s.id = cq.current_stage_id "
@@ -382,6 +395,7 @@ class Affair:
     """FEAT-257: a quest of the character in which this NPC takes part (the giver may be somebody else)."""
     title: str
     given: str = ""                              # who handed it out
+    sent_from: str = ""                          # the resident he dealt with on the last step before this NPC
     about: str = ""                              # the quest description, as on the card at accept
     passed: List[str] = field(default_factory=list)  # the last stages behind him, oldest first
     turn_in: bool = False                        # it is turned in to this NPC
@@ -407,6 +421,9 @@ def format_affairs(affairs: List[Affair]) -> str:
         lines.append(f"«{neutralize(a.title)}»" + (f" — {neutralize(a.given)}" if a.given else ""))
         if a.about:
             lines.append(f"  суть дела: {neutralize(a.about)}")
+        if a.sent_from:
+            lines.append(f"  перед тобой по этому делу он был у такого жителя: {neutralize(a.sent_from)} — "
+                         "от него он к тебе и пришёл")
         if a.past:
             lines.append("  это было раньше, ты это помнишь; сегодня он пришёл не обязательно из-за этого")
         lines += [f"  уже позади: {p}" for p in a.passed]
@@ -674,8 +691,16 @@ async def _affair_facts(session: AsyncSession, npc_id: int, character_id: int, q
     if quest is None:
         return {}
     passed: List[str] = []
+    sent_from = ""
     if path is None:
         path = (await session.execute(SQL_PASSED_STAGES, {"cid": character_id, "qid": quest_id})).fetchall()
+        # an active quest: the resident of his last done «поговорить / отнести» goal sent him on (not the giver
+        # himself — he is named above; not a stage hidden from this NPC)
+        for name, stage_id in (await session.execute(
+                SQL_SENT_FROM, {"cid": character_id, "qid": quest_id, "npc": npc_id})).fetchall():
+            if name and not secrets.stage_hidden(quest_id, stage_id):
+                sent_from = "" if name == quest["giver"] else name
+                break
     for title, description, stage_id in path:
         if secrets.stage_hidden(quest_id, stage_id):
             continue
@@ -684,6 +709,7 @@ async def _affair_facts(session: AsyncSession, npc_id: int, character_id: int, q
         if line and full not in told and line not in passed and len(passed) < AFFAIR_PASSED_MAX:
             passed.append(line)
     return {"given": _given_text(quest, npc_id),
+            "sent_from": sent_from,
             "about": clip(post_plain_text(quest["description"]), AFFAIR_ABOUT_MAX),
             "passed": passed[::-1],
             "turn_in": quest["turn_in_mode"] == "npc" and (quest["turn_in_npc_id"] or quest["npc_id"]) == npc_id}

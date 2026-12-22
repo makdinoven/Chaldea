@@ -29,7 +29,7 @@ from feat257_helpers import (  # noqa: E402
 )
 from npc_ai_helpers import GOOD_MEMORY, GOOD_REPLY, resp  # noqa: E402
 from quest219_sqlite import (  # noqa: E402,F401  (event_loop is a fixture)
-    CHAR, LOC_A, LOC_B, MOB, NPC, NPC_B, SWORD, USER, event_loop, scalar,
+    CHAR, LOC_A, LOC_B, MOB, NPC, NPC_B, NPC_UNPLACED, SWORD, USER, event_loop, scalar,
 )
 from stage220_helpers import (  # noqa: E402
     accept, create_quest, create_tree, effect, obj, stage, staged_ids,
@@ -561,6 +561,37 @@ class TestHisOwnPart:
         assert "Всё в блоке <дела_скитальца> — правда" in rules and "Дела важнее памяти" in rules
         memory = client.calls[-1].kwargs                                # the rewrite sees the same facts and its rule
         assert self.ABOUT in memory["messages"][0]["content"] and "старой заметке — убери" in memory["system"][0]["text"]
+
+    async def _sent_on(self, db):
+        """Given by NPC_B; stage 1 «поговорить» with NPC_UNPLACED is done, now he comes to NPC (stage 2)."""
+        qid = await self._letter(db, objectives=[
+            obj("talk_to", 0, target=NPC_UNPLACED, description="Спросить у сторожа"),
+            obj("rp_post", 1, description="Рассказать Наставнику о письме",
+                params={"intent": "npc_dialogue", "intent_target_id": NPC})])
+        await self._second_stage(db, qid)
+        cq = await scalar(db, "SELECT id FROM character_quests WHERE quest_id = :q", q=qid)
+        first = await scalar(db, "SELECT id FROM quest_objectives WHERE quest_id = :q AND objective_type = 'talk_to'",
+                             q=qid)
+        if await scalar(db, "SELECT COUNT(*) FROM character_quest_progress WHERE character_quest_id = :c "
+                            "AND objective_id = :o", c=cq, o=first):
+            await execute(db, "UPDATE character_quest_progress SET current_count = 1, is_completed = 1 "
+                              "WHERE character_quest_id = :c AND objective_id = :o", c=cq, o=first)
+        else:
+            await execute(db, "INSERT INTO character_quest_progress (character_quest_id, objective_id, current_count, "
+                              "is_completed) VALUES (:c, :o, 1, 1)", c=cq, o=first)
+        return qid
+
+    async def test_he_knows_who_sent_the_player_on(self, db, env):
+        await self._sent_on(db)
+        _c, prompt = await self._run(db, env)
+        sender = await scalar(db, "SELECT name FROM characters WHERE id = :n", n=NPC_UNPLACED)
+        block = prompt.split("<дела_скитальца>")[1]
+        assert f"перед тобой по этому делу он был у такого жителя: {sender} — от него он к тебе и пришёл" in block
+
+    async def test_no_sender_line_without_a_done_talk(self, db, env):
+        await self._second_stage(db, await self._letter(db))
+        _c, prompt = await self._run(db, env)
+        assert "перед тобой по этому делу" not in prompt
 
     async def test_sizes_are_limited(self, db, env):
         qid = await self._letter(db, description="<p>" + "щ" * 5000 + "</p>")
