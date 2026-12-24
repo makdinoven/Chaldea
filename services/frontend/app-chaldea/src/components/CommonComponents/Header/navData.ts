@@ -60,7 +60,6 @@ export const navItems: NavItem[] = [
         title: 'МАГАЗИН',
         links: [
           { label: 'Персонаж', path: '/shop/character' },
-          { label: 'Рулетки', path: '/shop/roulette' },
           { label: 'Валюта', path: '/shop/currency' },
           { label: 'Гачи', path: '/shop/gacha' },
         ],

@@ -33,7 +33,7 @@ const Layout = () => {
   // Reflect the unread message count in the browser tab title.
   useEffect(() => {
     if (!baseTitleRef.current) {
-      baseTitleRef.current = document.title.replace(/^\(\d+\)\s*/, '') || 'Chaldea';
+      baseTitleRef.current = document.title.replace(/^\(\d+\)\s*/, '') || 'Fall of Gods';
     }
     document.title = totalUnread > 0
       ? `(${totalUnread}) ${baseTitleRef.current}`

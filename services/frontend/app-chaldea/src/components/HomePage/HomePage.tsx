@@ -29,7 +29,7 @@ export default function HomePage() {
         <SectionTitle label="Живая лента">
           <span className="flex items-center gap-[7px] text-[11px] tracking-[0.08em] text-white/50">
             <span className="h-[7px] w-[7px] rounded-full bg-stat-energy animate-pulse" />
-            Онлайн
+            <span className="hidden min-[400px]:inline">Онлайн</span>
           </span>
           <Link to="/feed" className="site-link whitespace-nowrap text-[11px] tracking-[0.08em] text-white/70">
             Вся лента →

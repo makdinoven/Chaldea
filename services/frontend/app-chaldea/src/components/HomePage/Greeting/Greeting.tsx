@@ -68,9 +68,8 @@ const GameDate = () => {
   );
 };
 
-/** FEAT-262 (A): «Добрый вечер, Ашари» on the left, today in Эйдонэя on the right */
+/** FEAT-262 (A): «Добрый вечер, <account nickname>» on the left, today's game date on the right */
 const Greeting = () => {
-  const characterName = useAppSelector((state) => state.user.character?.name ?? null);
   const username = useAppSelector((state) => state.user.username);
   const [hour, setHour] = useState(() => new Date().getHours());
 
@@ -79,7 +78,8 @@ const Greeting = () => {
     return () => clearInterval(id);
   }, []);
 
-  const name = characterName || username;
+  // The greeting addresses the player (account nickname), not the character.
+  const name = username;
 
   return (
     <section className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
