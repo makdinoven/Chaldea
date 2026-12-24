@@ -48,6 +48,8 @@ import AdminClassTreePage from "../AdminClassTreeEditor/AdminClassTreePage";
 import AdminModerationPage from "../AdminModerationPage/AdminModerationPage";
 import AdminNpcsPage from "../AdminNpcsPage/AdminNpcsPage";
 import NpcAiAdminPage from "../Admin/NpcAiAdminPage/NpcAiAdminPage";
+import ConsultantAdminPage from "../Admin/ConsultantAdminPage/ConsultantAdminPage";
+import ConsultantPage from "../ConsultantPage/ConsultantPage";
 import NpcKnowledgePage from "../Admin/NpcKnowledgePage/NpcKnowledgePage";
 import AdminPersonalQuestsPage from "../Admin/PersonalQuestsPage/AdminPersonalQuestsPage";
 import AdminWorldPage from "../Admin/WorldPage/AdminWorldPage";
@@ -314,6 +316,11 @@ const App = () => {
                 <NpcKnowledgePage />
               </ProtectedRoute>
             } />
+            <Route path="admin/consultant" element={
+              <ProtectedRoute requiredPermission="npcs:read">
+                <ConsultantAdminPage />
+              </ProtectedRoute>
+            } />
             <Route path="admin/personal-quests" element={
               <ProtectedRoute requiredPermission="quests:assign">
                 <AdminPersonalQuestsPage />
@@ -473,6 +480,7 @@ const App = () => {
             />
             <Route
               path="location/:locationId/battle3d/:battleId"
+            <Route path="consultant" element={<ConsultantPage />} />
               element={<BattlePage />}
             />
             <Route

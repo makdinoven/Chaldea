@@ -137,6 +137,12 @@ export const ADMIN_SECTIONS: AdminSection[] = [
     keywords: ['ии', 'ai', 'нейросеть', 'житель', 'нпс', 'npc', 'ответ', 'лимит', 'расход', 'предохранитель', 'модель'],
   },
   {
+    id: 'consultant', label: 'Консультант', route: '/admin/consultant', group: 'quests', icon: '💬', module: 'npcs',
+    permission: 'npcs:read',
+    description: 'ИИ-помощник игроков по Архиву и Технобуку: выключатель, лимит вопросов в день, журнал',
+    keywords: ['консультант', 'ии', 'ai', 'нейросеть', 'помощник', 'вопрос', 'лимит', 'архив', 'технобук', 'расход'],
+  },
+  {
     id: 'npc-knowledge', label: 'Знания жителей', route: '/admin/npc-knowledge', group: 'quests', icon: '🧠',
     module: 'npc_knowledge', permission: 'npc_knowledge:read',
     description: 'Что ИИ-жители знают о мире, стране, крае, ремесле и организациях: памятки и справочник',

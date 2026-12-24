@@ -3075,3 +3075,53 @@ resume, npc_id, stage_id}` (`held` — сколько в сумке; `resume` �
 - **Знакомства**: `POST /locations/admin/npc-ai/pinned` принимает жителя в `character_id` (400 — сам себя / моб), `mutual` + `mutual_fact` пишет обратную строку второму жителю в той же транзакции (для игрока — 400). В `NpcAiPinnedFactRead` новые поля `counterpart_is_npc`, `mutual`, `counterpart_dead`, `counterpart_location`. Строки об игроках работают как раньше.
 - **Тайны**: памятки и знакомства — знание жителя для всех игроков, фильтру FEAT-260 не подчиняются; тайны заданий туда не писать (предупреждение в админке, `secret_quests` в предпросмотре).
 - **Тесты**: `test_npc_knowledge_smoke.py`, `test_npc_knowledge.py` (QA).
+
+## Консультант — ИИ-помощник по Архиву и Руководству (FEAT-267, миграция 095)
+
+Files: `app/consultant.py` (routes, limit, prompt, model call), `app/consultant_search.py` (retrieval). Router is
+included before the main `/locations` router (like `episodes`).
+
+**Reuses the AI residents' stack (FEAT-246/247):** model = `npc_ai_settings.model`, its key (`OPENROUTER_API_KEY` /
+`ANTHROPIC_API_KEY`), the call goes through `npc_ai._create` (same OpenRouter/Anthropic dispatch, same error
+normalisation), every call's cost is added to the shared monthly `npc_ai_spend` (the residents' fuse caps the
+consultant too) and to the question row; a `consultant: question N model M tokens … cost=$…` log line per call.
+No new provider, no new key.
+
+**Retrieval (no new infrastructure):** `archive_articles` + `game_rules` (all three sections) are read once into an
+in-process index, rebuilt when the count / last `updated_at` of either table changes (one cheap signature query per
+question). HTML → plain text → ~700-char paragraph passages → tokens (lowercase, «ё»→«е», RU stop words, light
+suffix stripping + 7-char prefix). Articles ranked by BM25 (title ×3 + title bonus); top ≤4 within 35 % of the best;
+the most relevant passages of each (+ the following ones while the share lasts), total ≤ 7000 chars. URLs:
+Archive → `/archive/{slug}`, Guide → `/guide/{section}/{id}`. READ-ONLY: never writes the Archive / Guide.
+
+**Prompt:** constant system prompt (RU only, answer briefly in own words from the sources only, one-line quote only
+for exact wording, honest «нет в источниках» + Технобук / тикет, game/site topics only, injection & off-topic →
+polite refusal, never «Халдея/Chaldea», Эйдонэя named only when the sources are about it (it is one facet, not the whole world), money = марки only, no links / markdown, last line
+`[источники: 1, 3]` or `[источники: нет]`). Sources and the question go ONLY in the user message, inside
+`<источники>` / `<вопрос>` blocks with `<>` neutralised. Output cleaning: the tag → the list of REAL articles that
+were given (unknown numbers dropped; no tag → all given), markdown links / URLs / bold stripped, ≤ 2000 chars.
+Cost guard: `max_tokens` 700 (+ OpenRouter reasoning headroom 1500, effort low), 40 s timeout, ≤ 3 calls at once.
+
+**Endpoints** (login required: `get_current_user_via_http`):
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/locations/consultant/ask` | `{question}` 3..500 (trimmed) → `{answer, sources:[{title,url,kind}], remaining_today, counted}`. 503 «Консультант отдыхает» (switch off / no key / fuse), 429 limit, 502 model failure («Вопрос не засчитан»). Nothing relevant found → 200 honest answer, no model call, `counted=false` |
+| GET | `/locations/consultant/status` | `{enabled, daily_limit, used_today, remaining_today, next_reset_at, seconds_until_reset}` |
+| GET | `/locations/consultant/history?limit=20` (≤50) | the caller's own `done` / `no_sources` Q&As, newest first |
+| GET | `/locations/admin/consultant/settings` | `npcs:read`; switch, limit, availability, key boolean (never the key), today's stats |
+| PUT | `/locations/admin/consultant/settings` | strict admin; `{enabled?, daily_limit? 0..50}` |
+| GET | `/locations/admin/consultant/questions?limit=30` | `npcs:read`; spend log (status, reason, tokens, cost; no answers) |
+
+**Daily limit:** Kyiv calendar day (`Europe/Kyiv`, DST-aware, like battle-pass `activities.py`). Atomic: a
+`consultant_usage (user_id, day)` row is ensured, then ONE `UPDATE … SET used = used + 1 WHERE used < :limit`
+reserves the slot BEFORE the model call; any failure (HTTP error, timeout, refusal, empty answer) gives it back
+(`used - 1`) and marks the row `failed`. Answers with no matching article do not call the model and are not
+counted, but are capped at `NO_SOURCES_DAILY_CAP` (10) per account and day (then 429), so the history table cannot be
+flooded. Nginx adds a per-IP abuse guard on `POST /locations/consultant/ask` (`daily_activity_limit`, 10 r/m).
+
+**Tables (migration `095_consultant`):** `consultant_settings` (singleton id 1: `enabled` 1, `daily_limit` 3, seeded),
+`consultant_usage` (PK user_id+day, `used`), `consultant_questions` (user_id, day, question, answer, sources JSON,
+status pending/done/no_sources/failed, reason, model, tokens, cost_usd, created/finished; index user_id+created_at).
+
+Frontend: `/consultant` (`components/ConsultantPage/`), admin `/admin/consultant` (tile «Консультант», `npcs:read`),
+home bento tile «Консультант». Tests: `app/tests/test_consultant.py`.

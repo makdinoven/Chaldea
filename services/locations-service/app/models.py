@@ -4,7 +4,7 @@ import uuid
 
 from sqlalchemy import (
     Column, Integer, String, ForeignKey, Text, Boolean, Enum, BigInteger, TIMESTAMP,
-    func, Float, JSON, text, UniqueConstraint, Index, DateTime, CHAR, Computed, SmallInteger, Numeric
+    func, Float, JSON, text, UniqueConstraint, Index, DateTime, CHAR, Computed, SmallInteger, Numeric, Date
 )
 from sqlalchemy.dialects import mysql
 from sqlalchemy.dialects.mysql import MEDIUMTEXT, TINYINT
@@ -2444,4 +2444,52 @@ class QuestEscort(Base):
         SmallInteger().with_variant(TINYINT(), "mysql"),
         Computed("CASE WHEN status IN ('starting', 'active') THEN 1 ELSE NULL END", persisted=True),
         nullable=True,
+    )
+
+
+# --------------------------------------------------------------------------------------------------- FEAT-267
+
+class ConsultantSettings(Base):
+    """FEAT-267: singleton (id 1) — the consultant's own switch and the daily question limit per account.
+    Model, key and the monthly spend fuse are shared with the AI residents (``npc_ai_settings`` / ``npc_ai_spend``)."""
+    __tablename__ = "consultant_settings"
+
+    id = Column(Integer, primary_key=True)
+    enabled = Column(Boolean, nullable=False, default=True, server_default=text('1'))
+    daily_limit = Column(Integer, nullable=False, default=3, server_default=text('3'))
+    updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), nullable=True)
+
+
+class ConsultantUsage(Base):
+    """FEAT-267: questions used by an account on one Kyiv calendar day. A slot is reserved with a conditional
+    ``UPDATE … SET used = used + 1 WHERE used < limit`` before the model call and given back if the call fails."""
+    __tablename__ = "consultant_usage"
+
+    user_id = Column(Integer, primary_key=True, autoincrement=False)
+    day = Column(Date, primary_key=True)
+    used = Column(Integer, nullable=False, default=0, server_default=text('0'))
+
+
+class ConsultantQuestion(Base):
+    """FEAT-267: one question of a player — the Q&A history (status 'done' / 'no_sources') and the spend log
+    (tokens / cost of every model call, failed ones included). status: 'pending' | 'done' | 'no_sources' | 'failed'."""
+    __tablename__ = "consultant_questions"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False)
+    day = Column(Date, nullable=False)
+    question = Column(Text, nullable=False)
+    answer = Column(Text, nullable=True)
+    sources = Column(JSON, nullable=True)                   # [{title, url, kind}]
+    status = Column(String(12), nullable=False)
+    reason = Column(String(255), nullable=True)
+    model = Column(String(40), nullable=True)
+    input_tokens = Column(Integer, nullable=False, default=0, server_default="0")
+    output_tokens = Column(Integer, nullable=False, default=0, server_default="0")
+    cost_usd = Column(Numeric(10, 6), nullable=False, default=0, server_default="0")
+    created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
+    finished_at = Column(TIMESTAMP, nullable=True)
+
+    __table_args__ = (
+        Index('ix_consq_user_created', 'user_id', 'created_at'),
     )
