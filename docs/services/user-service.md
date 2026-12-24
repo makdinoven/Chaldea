@@ -48,6 +48,8 @@ user-service/
 | PUT | `/users/me/privacy` | Частичное обновление тех же шести полей (только переданные). Недопустимое значение (или `null`) → **422** «Недопустимое значение настройки приватности», ничего не применяется. `friend_request_privacy` принимает только `all`/`nobody`, `show_online` — строго bool. Ответ — полный набор. Старый `PUT /users/me/message-privacy` работает как раньше | Да |
 | GET | `/users/me/editor-colors` | Цвета редактора постов (FEAT-254): `{saved_colors: ["#rrggbb", ...], last_color: "#rrggbb" \| null}`. Один набор на аккаунт | Да |
 | PUT | `/users/me/editor-colors` | Частичное обновление: `saved_colors` заменяет набор целиком (принимаются `#RRGGBB`, `#RGB`, без `#`, любой регистр → хранится `#rrggbb`; дубли убираются; > 24 уникальных или > 48 в запросе → 422), `last_color` — последний цвет (`null` очищает). Невалидный цвет → **422** «Некорректный цвет…», ничего не применяется. Колонки `users.editor_saved_colors` (TEXT, JSON) и `users.editor_last_color` (VARCHAR 7), миграция `0039` | Да |
+| GET | `/users/staff` | **FEAT-264:** публичный список страницы «Администрация». Пользователи с ролью уровня ≥ 20 (редактор, модератор, админ; через `users.role_id` → `roles.level`), кроме `staff_hidden`. Ответ — массив `{user_id, username, avatar, role, role_display_name, role_level, staff_duties, staff_order}`; почты, разрешений и `staff_hidden` **нет**. Порядок: `role_level` desc, `staff_order` asc, `username` asc; лимит 200 | Нет |
+| PUT | `/users/admin/staff/{user_id}` | **FEAT-264:** частичное обновление `{staff_duties?, staff_order?, staff_hidden?}` (строгие типы). `staff_duties` обрезается, пустое/`null` очищает, > 200 → **422**; `staff_order` 0–9999, иначе **422**; `staff_hidden: null` → **422**. Нет пользователя → 404; роль ниже редактора → **400** «Пользователь не входит в администрацию…». Ответ `{user_id, username, staff_duties, staff_order, staff_hidden}`. Проверка — `require_admin` (как управление ролями), отдельного разрешения нет. `GET /users/admin/list` теперь тоже отдаёт три поля | Админ |
 | GET | `/users/{user_id}/presence-visibility` | `{show_online: bool}`; 404, если пользователя нет. Используется notification-service для `/messenger/presence` | Нет |
 | POST | `/users/internal/{user_id}/activity/increment` | Начислить очки активности. **FEAT-169:** маршрут переехал с `/users/{user_id}/activity/increment` (старый путь удалён, отдаёт 404) под закрытый префикс `/users/internal/` и требует заголовок `X-Internal-Token`. `points` теперь валидируется: `Field(1, ge=1, le=100)` — раньше принимались отрицательные значения и очки можно было списать. Единственный вызывающий — notification-service после сообщения в чат | `X-Internal-Token` |
 | GET | `/users/internal/{user_id}/diamonds` | Баланс алмазов. **FEAT-170:** закрыт `X-Internal-Token`. Вызывающих в репозитории нет — маршрут закрыт, но не удалён | `X-Internal-Token` |
@@ -83,6 +85,9 @@ user-service/
 | show_online | Boolean, default true | Показывать ли онлайн-статус и `last_active_at` другим (0030) |
 | site_background_url | String(512), NULL | Личный фон всего сайта (настройки аккаунта, 0030) |
 | tokens_valid_after | DateTime, NULL | Пока NULL — legacy-токены без `sid` принимаются; ставится при «завершить остальные сеансы» и смене пароля (0031) |
+| staff_duties | String(200), NULL | «За что отвечает» на странице «Администрация» (0041) |
+| staff_order | Integer, default 0 | Порядок внутри группы роли, меньше — выше (0041) |
+| staff_hidden | Boolean, default false | Скрыть со страницы «Администрация» (0041) |
 
 ### user_sessions (миграция 0031)
 | Поле | Тип | Описание |

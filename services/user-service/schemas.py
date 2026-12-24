@@ -1,5 +1,5 @@
 from typing import Optional, List
-from pydantic import BaseModel, EmailStr, StrictBool, StrictStr, validator
+from pydantic import BaseModel, EmailStr, StrictBool, StrictInt, StrictStr, validator
 from datetime import datetime
 
 # Базовая схема пользователя
@@ -440,6 +440,10 @@ class AdminUserItem(BaseModel):
     registered_at: Optional[datetime] = None
     last_active_at: Optional[datetime] = None
     permissions: List[str] = []
+    # FEAT-264: staff profile, edited on the admin users page
+    staff_duties: Optional[str] = None
+    staff_order: int = 0
+    staff_hidden: bool = False
 
     class Config:
         orm_mode = True
@@ -545,6 +549,46 @@ class EditorColorsUpdate(BaseModel):
 class EditorColorsResponse(BaseModel):
     saved_colors: List[str]
     last_color: Optional[str] = None
+
+
+# ==================== STAFF («Администрация», FEAT-264) ====================
+
+class StaffMemberPublic(BaseModel):
+    """One card of the public «Администрация» page.
+
+    Public on purpose: no email, permissions, activity or any other private field.
+    Add a field here only if it is fine for an anonymous visitor to see it.
+    """
+
+    user_id: int
+    username: str
+    avatar: Optional[str] = None
+    role: str
+    role_display_name: Optional[str] = None
+    role_level: int
+    staff_duties: Optional[str] = None
+    staff_order: int = 0
+
+
+class StaffProfileUpdate(BaseModel):
+    """Partial update of a staff member's page entry (admin only).
+
+    Strict types so a bad value is rejected instead of coerced; ranges and
+    length are checked in the handler to give one Russian `detail` string.
+    `staff_duties: null` or blank clears the line.
+    """
+
+    staff_duties: Optional[StrictStr] = None
+    staff_order: Optional[StrictInt] = None
+    staff_hidden: Optional[StrictBool] = None
+
+
+class StaffProfileResponse(BaseModel):
+    user_id: int
+    username: str
+    staff_duties: Optional[str] = None
+    staff_order: int
+    staff_hidden: bool
 
 
 class PresenceVisibilityResponse(BaseModel):

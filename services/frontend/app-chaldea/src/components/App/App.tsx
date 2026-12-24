@@ -30,6 +30,7 @@ import GuideSectionPage from "../GuidePage/GuideSectionPage";
 import GuideRulePage from "../GuidePage/GuideRulePage";
 import RulesAdminPage from "../Admin/RulesAdminPage/RulesAdminPage";
 import RbacAdminPage from "../Admin/RbacAdminPage/RbacAdminPage";
+import AdministrationPage from "../AdministrationPage/AdministrationPage";
 import AdminRacesPage from "../Admin/AdminRaces/AdminRacesPage";
 import AdminOriginsPage from "../Admin/AdminOrigins/AdminOriginsPage";
 import UserProfilePage from "../UserProfilePage/UserProfilePage";
@@ -452,6 +453,7 @@ const App = () => {
                 <ChatHistoryPage />
               </ProtectedRoute>
             } />
+            <Route path="administration" element={<AdministrationPage />} />
             <Route path="players" element={<AllUsersPage />} />
             <Route path="players/online" element={<OnlineUsersPage />} />
             <Route path="profile" element={<ProfilePage />} />

@@ -1290,6 +1290,101 @@ def get_admin_users(db: Session = Depends(get_db)):
     return admins
 
 
+# ==================== STAFF («Администрация», FEAT-264) ====================
+
+# Roles at or above this level are staff (editor=20, moderator=50, admin=100).
+STAFF_MIN_ROLE_LEVEL = 20
+# Safety cap for the public list; the real team is a handful of people.
+STAFF_LIST_LIMIT = 200
+STAFF_DUTIES_MAX_LENGTH = 200
+STAFF_ORDER_MIN = 0
+STAFF_ORDER_MAX = 9999
+
+
+@router.get("/staff", response_model=List[schemas.StaffMemberPublic])
+def get_staff(db: Session = Depends(get_db)):
+    """Публичный список администрации: админы, модераторы и редакторы, кроме скрытых.
+
+    Без авторизации. Только публичные поля — без почты и разрешений. Порядок: по уровню
+    роли (сверху админы), затем по `staff_order`, затем по нику.
+    """
+    rows = (
+        db.query(models.User, models.Role)
+        .join(models.Role, models.User.role_id == models.Role.id)
+        .filter(models.Role.level >= STAFF_MIN_ROLE_LEVEL)
+        .filter(models.User.staff_hidden.is_(False))
+        .order_by(models.Role.level.desc(), models.User.staff_order.asc(), models.User.username.asc())
+        .limit(STAFF_LIST_LIMIT)
+        .all()
+    )
+    return [
+        schemas.StaffMemberPublic(
+            user_id=user.id,
+            username=user.username,
+            avatar=user.avatar,
+            role=role.name,
+            role_display_name=user.role_display_name,
+            role_level=role.level,
+            staff_duties=user.staff_duties,
+            staff_order=user.staff_order or 0,
+        )
+        for user, role in rows
+    ]
+
+
+@router.put("/admin/staff/{user_id}", response_model=schemas.StaffProfileResponse)
+def update_staff_profile(
+    user_id: int,
+    data: schemas.StaffProfileUpdate,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Изменить карточку сотрудника на странице «Администрация». Только для администраторов."""
+    require_admin(db, current_user)
+
+    user = db.query(models.User).filter(models.User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    role = db.query(models.Role).filter(models.Role.id == user.role_id).first() if user.role_id else None
+    if not role or role.level < STAFF_MIN_ROLE_LEVEL:
+        raise HTTPException(
+            status_code=400,
+            detail="Пользователь не входит в администрацию: сначала назначьте ему роль редактора или выше",
+        )
+
+    fields = data.dict(exclude_unset=True)
+    if "staff_duties" in fields:
+        duties = (fields["staff_duties"] or "").strip()
+        if len(duties) > STAFF_DUTIES_MAX_LENGTH:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Строка «За что отвечает» не должна превышать {STAFF_DUTIES_MAX_LENGTH} символов",
+            )
+        user.staff_duties = duties or None
+    if "staff_order" in fields:
+        order = fields["staff_order"]
+        if order is None or not (STAFF_ORDER_MIN <= order <= STAFF_ORDER_MAX):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Порядок должен быть целым числом от {STAFF_ORDER_MIN} до {STAFF_ORDER_MAX}",
+            )
+        user.staff_order = order
+    if "staff_hidden" in fields:
+        if fields["staff_hidden"] is None:
+            raise HTTPException(status_code=422, detail="Поле «Скрыть со страницы» должно быть да или нет")
+        user.staff_hidden = fields["staff_hidden"]
+
+    db.commit()
+    db.refresh(user)
+    return schemas.StaffProfileResponse(
+        user_id=user.id,
+        username=user.username,
+        staff_duties=user.staff_duties,
+        staff_order=user.staff_order or 0,
+        staff_hidden=bool(user.staff_hidden),
+    )
+
+
 # ==================== RBAC MANAGEMENT ====================
 
 @router.get("/roles", response_model=List[schemas.RoleResponse])
@@ -1609,6 +1704,9 @@ def admin_list_users(
             registered_at=user.registered_at,
             last_active_at=user.last_active_at,
             permissions=permissions,
+            staff_duties=user.staff_duties,
+            staff_order=user.staff_order or 0,
+            staff_hidden=bool(user.staff_hidden),
         ))
 
     return schemas.AdminUserListResponse(

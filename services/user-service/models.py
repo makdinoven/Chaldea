@@ -1,5 +1,5 @@
 from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text, Boolean, UniqueConstraint, Enum as SAEnum
-from sqlalchemy.sql import func, true
+from sqlalchemy.sql import func, true, false
 from datetime import datetime
 from database import Base
 
@@ -97,6 +97,12 @@ class User(Base):
     # they painted text with. One set per account, shared by all characters.
     editor_saved_colors = Column(Text, nullable=True)
     editor_last_color = Column(String(7), nullable=True)
+    # «Администрация» page (FEAT-264, migration 0041): what a staff member is
+    # responsible for, their manual order inside the role group, and whether
+    # they are hidden from the public page. Only meaningful for editor+ roles.
+    staff_duties = Column(String(200), nullable=True)
+    staff_order = Column(Integer, nullable=False, default=0, server_default="0")
+    staff_hidden = Column(Boolean, nullable=False, default=False, server_default=false())
 
 
 class UserSession(Base):

@@ -13,6 +13,10 @@ export interface AdminUserItem {
   registered_at: string;
   last_active_at: string | null;
   permissions: string[];
+  /** FEAT-264: entry on the public «Администрация» page */
+  staff_duties: string | null;
+  staff_order: number;
+  staff_hidden: boolean;
 }
 
 export interface AdminUserListResponse {

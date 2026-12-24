@@ -16,6 +16,16 @@ import type {
 import PermissionGrid from './PermissionGrid';
 import AdminPagination from '../AdminPagination/AdminPagination';
 import { formatServerDate } from '../../../utils/serverDate';
+import { updateStaffProfile, STAFF_DUTIES_MAX_LENGTH } from '../../../api/staff';
+
+/** Roles at or above this level appear on the public «Администрация» page (editor=20) */
+const STAFF_MIN_ROLE_LEVEL = 20;
+const STAFF_ORDER_MAX = 9999;
+
+const apiErrorDetail = (err: unknown): string | null => {
+  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  return typeof detail === 'string' ? detail : null;
+};
 
 const PAGE_SIZE = 20;
 
@@ -35,6 +45,11 @@ const UsersTab = () => {
   const [editRoleId, setEditRoleId] = useState<number | null>(null);
   const [editDisplayName, setEditDisplayName] = useState('');
   const [savingRole, setSavingRole] = useState(false);
+
+  const [editDuties, setEditDuties] = useState('');
+  const [editOrder, setEditOrder] = useState('0');
+  const [editHidden, setEditHidden] = useState(false);
+  const [savingStaff, setSavingStaff] = useState(false);
 
   const [userOverrideGrants, setUserOverrideGrants] = useState<Set<string>>(new Set());
   const [userOverrideRevokes, setUserOverrideRevokes] = useState<Set<string>>(new Set());
@@ -92,6 +107,9 @@ const UsersTab = () => {
     setExpandedUserId(user.id);
     setEditRoleId(user.role_id);
     setEditDisplayName(user.role_display_name || '');
+    setEditDuties(user.staff_duties || '');
+    setEditOrder(String(user.staff_order ?? 0));
+    setEditHidden(Boolean(user.staff_hidden));
     setLoadingPerms(true);
 
     try {
@@ -122,6 +140,45 @@ const UsersTab = () => {
       toast.error('Не удалось обновить роль');
     } finally {
       setSavingRole(false);
+    }
+  };
+
+  const isStaffUser = (user: AdminUserItem) => {
+    const role = roles.find((r) => r.id === user.role_id);
+    return Boolean(role && role.level >= STAFF_MIN_ROLE_LEVEL);
+  };
+
+  const handleSaveStaff = async () => {
+    if (expandedUserId == null) return;
+    const order = Number(editOrder);
+    if (!Number.isInteger(order) || order < 0 || order > STAFF_ORDER_MAX) {
+      toast.error(`Порядок должен быть целым числом от 0 до ${STAFF_ORDER_MAX}`);
+      return;
+    }
+    if (editDuties.trim().length > STAFF_DUTIES_MAX_LENGTH) {
+      toast.error(`Строка «За что отвечает» не должна превышать ${STAFF_DUTIES_MAX_LENGTH} символов`);
+      return;
+    }
+    setSavingStaff(true);
+    try {
+      const saved = await updateStaffProfile(expandedUserId, {
+        staff_duties: editDuties.trim() || null,
+        staff_order: order,
+        staff_hidden: editHidden,
+      });
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === saved.user_id
+            ? { ...u, staff_duties: saved.staff_duties, staff_order: saved.staff_order, staff_hidden: saved.staff_hidden }
+            : u,
+        ),
+      );
+      setEditDuties(saved.staff_duties || '');
+      toast.success('Карточка на странице «Администрация» сохранена');
+    } catch (err) {
+      toast.error(apiErrorDetail(err) || 'Не удалось сохранить карточку администрации');
+    } finally {
+      setSavingStaff(false);
     }
   };
 
@@ -324,6 +381,71 @@ const UsersTab = () => {
                               </button>
                             </div>
                           </div>
+
+                          {/* FEAT-264: entry on the public «Администрация» page */}
+                          {isStaffUser(user) && (
+                            <div>
+                              <h4 className="text-white text-sm font-medium uppercase tracking-wide mb-3">
+                                Страница «Администрация»
+                              </h4>
+                              <div className="flex flex-col gap-3">
+                                <div>
+                                  <label htmlFor={`staff-duties-${user.id}`} className="text-white/50 text-xs block mb-1">
+                                    За что отвечает
+                                  </label>
+                                  <textarea
+                                    id={`staff-duties-${user.id}`}
+                                    value={editDuties}
+                                    onChange={(e) => setEditDuties(e.target.value)}
+                                    maxLength={STAFF_DUTIES_MAX_LENGTH}
+                                    rows={2}
+                                    placeholder="Например: квесты Ороса и жалобы игроков"
+                                    className="input-underline w-full resize-y text-sm"
+                                  />
+                                  <p className="mt-1 text-right text-[11px] text-white/40">
+                                    {editDuties.length}/{STAFF_DUTIES_MAX_LENGTH}
+                                  </p>
+                                </div>
+                                <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                                  <div className="sm:w-32">
+                                    <label htmlFor={`staff-order-${user.id}`} className="text-white/50 text-xs block mb-1">
+                                      Порядок
+                                    </label>
+                                    <input
+                                      id={`staff-order-${user.id}`}
+                                      type="number"
+                                      inputMode="numeric"
+                                      min={0}
+                                      max={STAFF_ORDER_MAX}
+                                      step={1}
+                                      value={editOrder}
+                                      onChange={(e) => setEditOrder(e.target.value)}
+                                      className="input-underline w-full text-sm"
+                                    />
+                                  </div>
+                                  <label className="flex min-h-[40px] flex-1 cursor-pointer items-center gap-2 text-sm text-white/80">
+                                    <input
+                                      type="checkbox"
+                                      checked={editHidden}
+                                      onChange={(e) => setEditHidden(e.target.checked)}
+                                      className="h-4 w-4 accent-[#f0d95c]"
+                                    />
+                                    Скрыть со страницы
+                                  </label>
+                                  <button
+                                    onClick={handleSaveStaff}
+                                    disabled={savingStaff}
+                                    className="btn-blue text-sm px-4 py-2 whitespace-nowrap"
+                                  >
+                                    {savingStaff ? 'Сохранение...' : 'Сохранить карточку'}
+                                  </button>
+                                </div>
+                                <p className="text-[11px] text-white/40">
+                                  Меньший порядок — выше в своей группе; при равном порядке — по нику.
+                                </p>
+                              </div>
+                            </div>
+                          )}
 
                           {/* Permission overrides */}
                           <div>
