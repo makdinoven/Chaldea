@@ -86,6 +86,7 @@ import AdminPathEditorPage from "../AdminPathEditor/AdminPathEditorPage";
 import MessengerPage from "../Messenger/MessengerPage";
 import PostHistoryPage from "../pages/PostHistoryPage/PostHistoryPage";
 import AuctionPage from "../Auction/AuctionPage";
+import ShopPage from "../ShopPage/ShopPage";
 import TicketListPage from "../Tickets/TicketListPage";
 import TicketDetailPage from "../Tickets/TicketDetailPage";
 import AdminTicketsPage from "../Tickets/AdminTicketsPage";
@@ -434,6 +435,7 @@ const App = () => {
             <Route path="events" element={<EventsPage />} />
             <Route path="events/battle-pass" element={<BattlePassPage />} />
             <Route path="auction" element={<AuctionPage />} />
+            <Route path="shop" element={<ShopPage />} />
             <Route path="support" element={<TicketListPage />} />
             <Route path="support/:ticketId" element={<TicketDetailPage />} />
             <Route path="admin/tickets" element={
