@@ -267,6 +267,33 @@ class TestAssignRole:
         rbac_db.refresh(regular_user)
         assert regular_user.role_display_name == "Куратор контента"
 
+    def test_admin_ui_field_name_role_display_name_is_saved(self, admin_client, rbac_db, roles, regular_user):
+        """The admin UI sends the title as `role_display_name` — it must be saved, not silently dropped."""
+        mod_role = roles["moderator"]
+        resp = admin_client.put(
+            f"/users/{regular_user.id}/role",
+            json={"role_id": mod_role.id, "role_display_name": "Хранитель квестов"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["role_display_name"] == "Хранитель квестов"
+        rbac_db.refresh(regular_user)
+        assert regular_user.role_display_name == "Хранитель квестов"
+
+    def test_role_save_without_title_clears_it(self, admin_client, rbac_db, roles, regular_user):
+        """Saving a role with an empty title (null) clears a previously set custom title."""
+        mod_role = roles["moderator"]
+        admin_client.put(
+            f"/users/{regular_user.id}/role",
+            json={"role_id": mod_role.id, "role_display_name": "Временно"},
+        )
+        resp = admin_client.put(
+            f"/users/{regular_user.id}/role",
+            json={"role_id": mod_role.id, "role_display_name": None},
+        )
+        assert resp.status_code == 200
+        rbac_db.refresh(regular_user)
+        assert regular_user.role_display_name is None
+
     def test_last_admin_protection(self, admin_client, roles, admin_user):
         """Cannot demote the only admin — returns 409."""
         user_role = roles["user"]

@@ -1339,7 +1339,7 @@ def assign_user_role(
     # Update role
     user.role_id = new_role.id
     user.role = new_role.name  # Sync legacy string column
-    user.role_display_name = body.display_name
+    user.role_display_name = body.display_name if body.display_name is not None else body.role_display_name
 
     db.commit()
     db.refresh(user)

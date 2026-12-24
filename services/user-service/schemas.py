@@ -393,6 +393,8 @@ class PermissionsGroupedResponse(BaseModel):
 class RoleAssignRequest(BaseModel):
     role_id: int
     display_name: Optional[str] = None
+    # The admin UI sends the title as `role_display_name` (same name as on the user); accept both.
+    role_display_name: Optional[str] = None
 
 
 class UserRoleResponse(BaseModel):
