@@ -4249,10 +4249,29 @@ def purge_teleport_links_for_npc(db: Session, npc_id: int):
     ).delete(synchronize_session=False)
 
 
-def get_home_leaderboards(db: Session, limit: int = 3) -> dict:
+# The home «Символов за сутки» board counts the current calendar day in Kyiv (the project's day, like the daily
+# activities): at 00:00 Kyiv time everybody starts again from zero instead of a rolling 24h window.
+LEADERBOARD_DAY_TZ = "Europe/Kyiv"
+
+
+def kyiv_day_start_utc(now=None):
+    """Start of today's Kyiv calendar day as a naive UTC datetime (character_logs.created_at is naive UTC).
+    DST-aware: 22:00 UTC in winter, 21:00 UTC in summer."""
+    from datetime import datetime, time, timezone
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo(LEADERBOARD_DAY_TZ)
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    local_midnight = datetime.combine(now.astimezone(tz).date(), time.min, tzinfo=tz)
+    return local_midnight.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def get_home_leaderboards(db: Session, limit: int = 3, now=None) -> dict:
     """
     Top-N players for the home-page mini-stats block, three boards:
-      - symbols_daily: characters written in roleplay posts in the last 24h
+      - symbols_daily: characters written in roleplay posts today (Kyiv calendar day, reset at 00:00 Kyiv)
         (summed from character_logs.metadata.char_count, event_type='rp_post').
       - pvp: PvP wins all-time (character_cumulative_stats.pvp_wins).
       - pve: PvE points all-time = sum of defeated mob levels
@@ -4263,13 +4282,12 @@ def get_home_leaderboards(db: Session, limit: int = 3) -> dict:
     character-attributes-service but lives in the same MySQL DB — read directly
     here to keep this a single query per board (no cross-service HTTP fan-out).
     """
-    # 1. Symbols written in the last 24h. Portable SQL (runs on MySQL prod and
+    # 1. Symbols written since 00:00 Kyiv today. Portable SQL (runs on MySQL prod and
     #    SQLite tests): `json_extract` + `+ 0` coerces the JSON number in both
     #    dialects; the window bound is passed as a param (assumes app and DB
     #    share a clock — both run UTC in this deployment).
-    from datetime import datetime, timedelta
 
-    since = datetime.utcnow() - timedelta(hours=24)
+    since = kyiv_day_start_utc(now)
     symbols_rows = db.execute(
         sa_text("""
             SELECT cl.character_id,

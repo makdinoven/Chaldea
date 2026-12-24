@@ -2,8 +2,8 @@
 Tests for the home-page mini-stats leaderboards (GET /characters/home-leaderboards).
 
 Covers:
-1. symbols_daily — sums character_logs.metadata.char_count for rp_post in the last
-   24h, orders desc, ignores posts older than the window.
+1. symbols_daily — sums character_logs.metadata.char_count for rp_post since 00:00 Kyiv
+   today (calendar day, reset at midnight), orders desc, ignores yesterday's posts.
 2. pvp — orders by character_cumulative_stats.pvp_wins desc, omits zero rows.
 3. pve — orders by character_cumulative_stats.pve_points desc (level-weighted).
 4. NPCs are excluded from every board.
@@ -24,6 +24,7 @@ from main import app, get_db
 from fastapi.testclient import TestClient
 from sqlalchemy import text as sa_text
 import models
+import crud
 
 
 @pytest.fixture
@@ -69,13 +70,13 @@ def _make_char(session, cid, name, is_npc=False):
     ))
 
 
-def _add_post(session, cid, char_count, hours_ago):
+def _add_post(session, cid, char_count, hours_ago=None, at=None):
     session.add(models.CharacterLog(
         character_id=cid,
         event_type="rp_post",
         description="post",
         metadata_={"char_count": char_count},
-        created_at=datetime.utcnow() - timedelta(hours=hours_ago),
+        created_at=at if at is not None else datetime.utcnow() - timedelta(hours=hours_ago),
     ))
 
 
@@ -93,12 +94,13 @@ def _seed(session):
     _make_char(session, 3, "Вика")
     _make_char(session, 99, "МобНПС", is_npc=True)
 
-    # Symbols in the last 24h: Борис 1500, Алиса 500. Вика's post is 30h old.
-    _add_post(session, 1, 500, hours_ago=2)
-    _add_post(session, 2, 1000, hours_ago=3)
-    _add_post(session, 2, 500, hours_ago=1)
-    _add_post(session, 3, 9999, hours_ago=30)   # outside window → excluded
-    _add_post(session, 99, 8000, hours_ago=1)   # NPC → excluded
+    # Symbols today (Kyiv day): Борис 1500, Алиса 500. Вика posted a minute before the Kyiv midnight.
+    day = crud.kyiv_day_start_utc()
+    _add_post(session, 1, 500, at=day + timedelta(minutes=1))
+    _add_post(session, 2, 1000, at=day + timedelta(minutes=2))
+    _add_post(session, 2, 500, at=day + timedelta(minutes=3))
+    _add_post(session, 3, 9999, at=day - timedelta(minutes=1))   # yesterday in Kyiv → excluded
+    _add_post(session, 99, 8000, at=day + timedelta(minutes=1))   # NPC → excluded
 
     # PvP wins: Алиса 10, Борис 5. PvE points: Борис 250, Алиса 100.
     _set_stats(session, 1, pvp_wins=10, pve_points=100)
@@ -143,3 +145,29 @@ def test_leaderboards_empty(client, db_session):
     assert resp.status_code == 200
     data = resp.json()
     assert data == {"symbols_daily": [], "pvp": [], "pve": []}
+
+
+def test_kyiv_day_start_utc_winter_and_summer():
+    from datetime import timezone
+    # winter, Kyiv = UTC+2: 21:59 UTC on the 24th is still the 24th → day began 22:00 UTC on the 23rd
+    assert crud.kyiv_day_start_utc(datetime(2026, 12, 24, 21, 59, tzinfo=timezone.utc)) == datetime(2026, 12, 23, 22, 0)
+    # 22:00 UTC is already the 25th in Kyiv → a new day, the board starts from zero
+    assert crud.kyiv_day_start_utc(datetime(2026, 12, 24, 22, 0, tzinfo=timezone.utc)) == datetime(2026, 12, 24, 22, 0)
+    # summer, Kyiv = UTC+3
+    assert crud.kyiv_day_start_utc(datetime(2026, 7, 10, 12, 0)) == datetime(2026, 7, 9, 21, 0)
+
+
+def test_symbols_reset_at_kyiv_midnight(db_session):
+    _make_char(db_session, 1, "Алиса")
+    # 23:30 Kyiv on Dec 24 (21:30 UTC): counted on the 24th
+    _add_post(db_session, 1, 700, at=datetime(2026, 12, 24, 21, 30))
+    db_session.commit()
+    before = crud.get_home_leaderboards(db_session, now=datetime(2026, 12, 24, 21, 50))
+    assert [(e["name"], e["value"]) for e in before["symbols_daily"]] == [("Алиса", 700)]
+    # right after 00:00 Kyiv (22:00 UTC) the board is empty again
+    assert crud.get_home_leaderboards(db_session, now=datetime(2026, 12, 24, 22, 1))["symbols_daily"] == []
+    # 00:30 Kyiv on Dec 25 (22:30 UTC): only the new day's post counts
+    _add_post(db_session, 1, 40, at=datetime(2026, 12, 24, 22, 30))
+    db_session.commit()
+    after = crud.get_home_leaderboards(db_session, now=datetime(2026, 12, 24, 22, 40))
+    assert [(e["name"], e["value"]) for e in after["symbols_daily"]] == [("Алиса", 40)]

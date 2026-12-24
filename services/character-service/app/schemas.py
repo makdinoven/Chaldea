@@ -1765,7 +1765,7 @@ class LeaderboardEntry(BaseModel):
 
 
 class HomeLeaderboardsResponse(BaseModel):
-    symbols_daily: List[LeaderboardEntry]  # characters written in the last 24h
+    symbols_daily: List[LeaderboardEntry]  # characters written today (Kyiv calendar day)
     pvp: List[LeaderboardEntry]            # PvP wins (all-time)
     pve: List[LeaderboardEntry]            # PvE points = sum of defeated mob levels (all-time)
 
