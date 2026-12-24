@@ -2385,39 +2385,28 @@ async def get_posts_by_location(session: AsyncSession, location_id: int) -> list
     return result.scalars().all()
 
 
-async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> List[dict]:
-    """Return the N most recent roleplay posts across ALL locations, newest
-    first, enriched for the homepage activity widget.
+def _public_posts_query():
+    """The ONE visibility rule of the public post feeds (homepage widget ``/posts/latest`` and the full
+    ``/posts/feed`` page, FEAT-266): location posts joined to their location, ``(Post, location_name)`` rows.
 
-    Each entry is a ClientPost dict plus ``location_id`` / ``location_name``.
-    Author profiles are fetched concurrently (one Character-service call per
-    post — there is no batch endpoint), which is fine for the small ``limit``
-    the widget uses.
+    House posts (``house_posts``) and episode posts (``episode_posts``) live in their own tables, and deleted
+    posts are hard-deleted, so neither can surface here. Every location is public today; when hidden /
+    password-protected locations are introduced, add the visibility filter HERE (e.g.
+    ``.where(Location.is_hidden.is_(False))``) and both feeds pick it up."""
+    return select(Post, Location.name).join(Location, Post.location_id == Location.id)
 
-    NOTE (access model): today every location is public, so this is an
-    unfiltered ``created_at DESC`` query. When hidden / password-protected
-    locations (e.g. player homes) are introduced, add the visibility filter to
-    the ``WHERE`` clause below — e.g. ``.where(Location.is_hidden.is_(False))``
-    — so those posts never surface on the public homepage feed.
-    """
-    if limit < 1:
-        return []
 
-    result = await session.execute(
-        select(Post, Location.name)
-        .join(Location, Post.location_id == Location.id)
-        # --- future access-model filter goes here (see docstring) ---
-        .order_by(Post.created_at.desc(), Post.id.desc())
-        .limit(limit)
-    )
-    rows = result.all()
+async def _enrich_public_post_rows(session: AsyncSession, rows) -> List[dict]:
+    """``(Post, location_name)`` rows -> ``LatestPostResponse`` dicts, order preserved. Author profiles are
+    fetched concurrently (one Character-service call per post — there is no batch endpoint), which is fine for
+    the small page sizes the feeds allow (<= 50)."""
     if not rows:
         return []
 
     posts = [row[0] for row in rows]
     location_names = {row[0].id: row[1] for row in rows}
 
-    # Enrich author profiles concurrently (bounded by `limit`).
+    # Enrich author profiles concurrently (bounded by the page size).
     detailed_posts = list(await asyncio.gather(*(get_post_details(p) for p in posts)))
 
     # Batch-fetch likes for all surfaced posts.
@@ -2447,6 +2436,67 @@ async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> Lis
         detailed["ai_reply"] = ai_reply_map.get(post.id)
 
     return detailed_posts
+
+
+async def get_latest_posts_details(session: AsyncSession, limit: int = 5) -> List[dict]:
+    """Return the N most recent roleplay posts across ALL locations, newest
+    first, enriched for the homepage activity widget.
+
+    Each entry is a ClientPost dict plus ``location_id`` / ``location_name``.
+    Visibility: :func:`_public_posts_query` (shared with the ``/posts/feed`` page).
+    """
+    if limit < 1:
+        return []
+
+    result = await session.execute(
+        _public_posts_query()
+        .order_by(Post.created_at.desc(), Post.id.desc())
+        .limit(limit)
+    )
+    return await _enrich_public_post_rows(session, result.all())
+
+
+# FEAT-266: the full «Живая лента» page.
+FEED_DAYS_MIN, FEED_DAYS_MAX = 1, 7
+FEED_LIMIT_MIN, FEED_LIMIT_MAX = 1, 20  # each post fans out to character-service, keep public pages small
+FEED_AUTHORS = ("all", "players", "npc")
+# NPCs (and mobs) are rows of character-service ``characters`` with is_npc = 1 (shared DB, read directly).
+_NPC_AUTHOR_SQL = "posts.character_id IN (SELECT id FROM characters WHERE is_npc = 1)"
+
+
+async def get_posts_feed(
+    session: AsyncSession,
+    *,
+    days: int = FEED_DAYS_MAX,
+    before_id: Optional[int] = None,
+    limit: int = 20,
+    author: str = "all",
+    now: Optional[datetime] = None,
+) -> dict:
+    """FEAT-266: one page of the public post feed — posts of the last ``days`` days, newest first.
+
+    Keyset pagination on ``posts.id`` (``id < before_id``, ``ORDER BY id DESC``): ids are auto-increment and
+    ``created_at`` is the server's NOW() at insert, so id order IS time order, and a post published between two
+    page loads lands above the cursor — it never shifts the next page (no duplicates, no gaps). One extra row
+    is read to know whether another page exists. ``author``: all | players | npc (``characters.is_npc``).
+    Returns ``{"items": [...], "next_before_id": int | None, "has_more": bool}``."""
+    cutoff = (now or datetime.utcnow()) - timedelta(days=days)
+    query = _public_posts_query().where(Post.created_at >= cutoff)
+    if before_id is not None:
+        query = query.where(Post.id < before_id)
+    if author == "npc":
+        query = query.where(text(_NPC_AUTHOR_SQL))
+    elif author == "players":
+        query = query.where(text(f"NOT ({_NPC_AUTHOR_SQL})"))
+    rows = (await session.execute(query.order_by(Post.id.desc()).limit(limit + 1))).all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    items = await _enrich_public_post_rows(session, rows)
+    return {
+        "items": items,
+        "has_more": has_more,
+        "next_before_id": int(rows[-1][0].id) if has_more and rows else None,
+    }
 
 
 async def get_character_post_stats(session: AsyncSession, character_ids: List[int]) -> Dict[str, dict]:

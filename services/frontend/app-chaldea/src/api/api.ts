@@ -43,6 +43,34 @@ export const getLatestRoleplayPosts = async (
   return data;
 };
 
+/** FEAT-266: which authors the full feed shows — everyone, players only, or residents (NPCs) only. */
+export type PostsFeedAuthor = 'all' | 'players' | 'npc';
+
+/** FEAT-266: one page of GET /locations/posts/feed. `next_before_id` is the cursor for the next page. */
+export interface PostsFeedPage {
+  items: LatestRoleplayPost[];
+  has_more: boolean;
+  next_before_id: number | null;
+}
+
+/** FEAT-266: the full «Живая лента» — posts of the last `days` days (1–7), newest first, cursor-paged. */
+export const getPostsFeed = async (params: {
+  beforeId?: number | null;
+  limit?: number;
+  days?: number;
+  author?: PostsFeedAuthor;
+}): Promise<PostsFeedPage> => {
+  const { data } = await axios.get<PostsFeedPage>(`${BASE_URL}/locations/posts/feed`, {
+    params: {
+      limit: params.limit ?? 20,
+      days: params.days ?? 7,
+      author: params.author ?? 'all',
+      ...(params.beforeId ? { before_id: params.beforeId } : {}),
+    },
+  });
+  return data;
+};
+
 /**
  * Режим автобоя конкретного участника. `participant_id` обязателен: до
  * 2026-09-20 сервис держал один режим на всех, и переключение одним игроком

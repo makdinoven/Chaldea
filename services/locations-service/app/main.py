@@ -2010,6 +2010,20 @@ async def get_latest_posts(
     return await crud.get_latest_posts_details(session, limit)
 
 
+@router.get("/posts/feed", response_model=schemas.PostsFeedResponse)
+async def get_posts_feed(
+    days: int = Query(crud.FEED_DAYS_MAX, ge=crud.FEED_DAYS_MIN, le=crud.FEED_DAYS_MAX),
+    before_id: Optional[int] = Query(None, ge=1),
+    limit: int = Query(20, ge=crud.FEED_LIMIT_MIN, le=crud.FEED_LIMIT_MAX),
+    author: str = Query("all", regex="^(all|players|npc)$"),
+    session: AsyncSession = Depends(get_db),
+):
+    """FEAT-266: the full «Живая лента» page — every post of the last ``days`` days (1–7), newest first,
+    ``limit`` (1–20) per page, cursor ``before_id`` from the previous page's ``next_before_id``. Same
+    visibility as ``/posts/latest``. ``author``: all | players | npc. Public read (no auth)."""
+    return await crud.get_posts_feed(session, days=days, before_id=before_id, limit=limit, author=author)
+
+
 @router.get("/{location_id}/posts/", response_model=List[schemas.PostResponse])
 async def get_posts_in_location(location_id: int, session: AsyncSession = Depends(get_db)):
     return await crud.get_posts_by_location(session, location_id)

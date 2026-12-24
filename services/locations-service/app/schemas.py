@@ -1097,6 +1097,14 @@ class LatestPostResponse(ClientPost):
     location_name: str
 
 
+class PostsFeedResponse(BaseModel):
+    """FEAT-266: one page of the «Живая лента» page. ``next_before_id`` is the cursor for the next page
+    (``GET /locations/posts/feed?before_id=…``); None when ``has_more`` is false."""
+    items: List[LatestPostResponse]
+    has_more: bool
+    next_before_id: Optional[int] = None
+
+
 class LocationLootDrop(BaseModel):
     character_id: int
     item_id: int

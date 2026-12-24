@@ -1,0 +1,144 @@
+import DOMPurify from 'dompurify';
+import type { LatestRoleplayPost } from '../../../api/api';
+import { formatRelativeTime } from '../../../utils/serverDate';
+
+/**
+ * One roleplay post as a compact card: author panel, location plate, plain-text preview, likes and the
+ * «Сгенерировано ИИ» mark. Shared by the homepage «Живая лента» widget and the full /feed page (FEAT-266).
+ */
+
+export const getRarityColorClass = (rarity?: string | null): string => {
+  switch (rarity) {
+    case 'rare':
+      return 'text-rarity-rare';
+    case 'legendary':
+      return 'text-rarity-legendary';
+    default:
+      return 'text-rarity-common';
+  }
+};
+
+/** Sanitize post HTML down to plain text for a compact feed preview. */
+export const toPlainPreview = (html: string): string =>
+  DOMPurify.sanitize(html, { ALLOWED_TAGS: [], ALLOWED_ATTR: [] })
+    .replace(/\s+/g, ' ')
+    .trim();
+
+export interface RoleplayPostCardProps {
+  post: LatestRoleplayPost;
+  onOpen: (locationId: number) => void;
+}
+
+const RoleplayPostCard = ({ post, onOpen }: RoleplayPostCardProps) => {
+  const preview = toPlainPreview(post.content);
+
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(post.location_id)}
+      className="
+        w-full text-left bg-black/60 hover:bg-black/70 rounded-card
+        p-3 sm:p-4 flex gap-3 sm:gap-4 min-h-[150px] transition-colors
+        hover-gold-overlay focus:outline-none focus:ring-1 focus:ring-gold/50
+      "
+    >
+      {/* Left: avatar panel */}
+      <div className="flex flex-col items-center gap-1 shrink-0 w-[72px] sm:w-[96px]">
+        {post.character_title ? (
+          <span
+            className={`${getRarityColorClass(
+              post.character_title_rarity,
+            )} text-[9px] sm:text-[10px] text-center leading-tight w-full line-clamp-1`}
+          >
+            {post.character_title}
+          </span>
+        ) : (
+          <span className="text-[9px] sm:text-[10px] text-transparent select-none">
+            &nbsp;
+          </span>
+        )}
+
+        <div className="gold-outline relative w-11 h-11 sm:w-[52px] sm:h-[52px] rounded-full overflow-hidden bg-black/40">
+          {post.character_photo ? (
+            <img
+              src={post.character_photo}
+              alt={post.character_name ?? ''}
+              className="w-full h-full object-cover"
+            />
+          ) : (
+            <div className="w-full h-full flex items-center justify-center text-white/20">
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                className="w-6 h-6"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={1}
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"
+                />
+              </svg>
+            </div>
+          )}
+        </div>
+
+        <span className="text-white text-[10px] sm:text-xs font-medium text-center truncate w-full">
+          {post.character_name}
+        </span>
+        <span className="gold-text text-[9px] sm:text-[10px] font-medium">
+          LVL {post.character_level ?? '?'}
+        </span>
+      </div>
+
+      {/* Right: location plate + preview + meta */}
+      <div className="flex flex-col gap-1.5 flex-1 min-w-0">
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1 text-site-blue text-[11px] sm:text-xs font-medium min-w-0">
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              className="w-3 h-3 shrink-0"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={2}
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M17.657 16.657L13.414 20.9a2 2 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"
+              />
+              <path strokeLinecap="round" strokeLinejoin="round" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
+            </svg>
+            <span className="truncate">{post.location_name}</span>
+          </span>
+          <span className="text-white/40 text-[10px] sm:text-xs shrink-0">
+            {formatRelativeTime(post.created_at)}
+          </span>
+        </div>
+
+        <p className="text-white/80 text-xs sm:text-sm leading-relaxed line-clamp-3 break-words">
+          {preview || <span className="italic text-white/40">(без текста)</span>}
+        </p>
+
+        <div className="flex items-center gap-1 text-white/40 text-[10px] sm:text-xs mt-auto">
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            className="w-3.5 h-3.5"
+            viewBox="0 0 24 24"
+            fill="currentColor"
+          >
+            <path d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z" />
+          </svg>
+          <span>{post.likes_count}</span>
+          {/* FEAT-246: an NPC's AI-written reply is marked everywhere it is shown. */}
+          {post.ai_reply && <span className="ml-auto italic truncate">Сгенерировано ИИ</span>}
+        </div>
+      </div>
+    </button>
+  );
+};
+
+export default RoleplayPostCard;

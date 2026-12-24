@@ -8,6 +8,7 @@ import { fetchCurrencyForms } from "../../redux/slices/economySlice";
 
 import StartPage from "../StartPage/StartPage";
 import HomePage from "../HomePage/HomePage";
+import FeedPage from "../pages/FeedPage/FeedPage";
 import CreateCharacterPage from "../CreateCharacterPage/CreateCharacterPage";
 import RequestsPage from "../Admin/RequestsPage/RequestsPage";
 import Layout from "./Layout/Layout";
@@ -148,6 +149,7 @@ const App = () => {
           />
           <Route path="/*" element={<Layout />}>
             <Route path="home" element={<HomePage />} />
+            <Route path="feed" element={<FeedPage />} />
             <Route path="characters" element={<CharactersHubPage />} />
             <Route path="characters/list" element={<CharactersListPage />} />
             <Route path="createCharacter" element={<CreateCharacterPage />} />
