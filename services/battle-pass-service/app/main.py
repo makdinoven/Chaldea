@@ -14,6 +14,7 @@ from auth_http import (
     verify_internal_token,
 )
 import crud
+import activities
 import schemas
 
 logger = logging.getLogger(__name__)
@@ -528,3 +529,165 @@ async def admin_upsert_missions(
         )
         for m in missions
     ]
+
+
+# ===========================================================================
+# FEAT-265: daily activities — «Карты Таро» and the login calendar
+# Player routes: auth (account = user); the reward goes to the active character.
+# Admin routes: `activities:read` / `activities:update` (Admin only, user-service migration 0042).
+# ===========================================================================
+
+def _activity_http(exc: "activities.ActivityError") -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+def _month_or_400(month_key: str) -> str:
+    try:
+        return schemas.validate_month_key(month_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/battle-pass/activities/tarot", response_model=schemas.TarotStatusOut)
+async def tarot_status(
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(get_current_user_via_http),
+):
+    """Today's «Карты Таро» table. Before the pick only the number of face-down positions is returned —
+    the faces of the six cards never leave the server; after the pick only the chosen card."""
+    return await activities.tarot_status(db, user)
+
+
+@app.post("/battle-pass/activities/tarot/pick", response_model=schemas.TarotPickOut)
+async def tarot_pick(
+    body: schemas.TarotPickIn,
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(get_current_user_via_http),
+):
+    """Pick one of today's six face-down cards (position 0..5), once per Kyiv day per account."""
+    try:
+        return await activities.tarot_pick(db, user, body.position)
+    except activities.ActivityError as exc:
+        raise _activity_http(exc)
+
+
+@app.get("/battle-pass/activities/calendar", response_model=schemas.CalendarStatusOut)
+async def calendar_status(
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(get_current_user_via_http),
+):
+    """This month's 20 slots with the account's progress."""
+    return await activities.calendar_status(db, user)
+
+
+@app.get("/battle-pass/activities/daily-hints", response_model=schemas.DailyHintsOut)
+async def activities_daily_hints(
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(get_current_user_via_http),
+):
+    """For the /home hero: is today's calendar gift / Tarot pick still waiting? Read-only, never deals cards."""
+    return await activities.daily_hints(db, user)
+
+
+@app.post("/battle-pass/activities/calendar/claim", response_model=schemas.CalendarClaimOut)
+async def calendar_claim(
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(get_current_user_via_http),
+):
+    """Claim today's reward: opens the next slot in order (one per Kyiv day)."""
+    try:
+        return await activities.claim(db, user)
+    except activities.ActivityError as exc:
+        raise _activity_http(exc)
+
+
+@app.get("/battle-pass/admin/activities/tarot", response_model=schemas.TarotAdminOut)
+async def admin_tarot(
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("activities:read")),
+):
+    """All 22 arcana with weights, face images and reward sets, plus the card back."""
+    return await activities.admin_tarot(db)
+
+
+@app.put("/battle-pass/admin/activities/tarot/cards/{card_id}", response_model=schemas.TarotCardAdminOut)
+async def admin_update_tarot_card(
+    card_id: int,
+    body: schemas.TarotCardIn,
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("activities:update")),
+):
+    """Replace a card's name, weight, face image and reward set."""
+    try:
+        return await activities.update_tarot_card(db, card_id, body)
+    except activities.ActivityError as exc:
+        raise _activity_http(exc)
+
+
+@app.put("/battle-pass/admin/activities/tarot/back")
+async def admin_set_tarot_back(
+    body: schemas.TarotBackIn,
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("activities:update")),
+):
+    """Set (or clear) the card back image."""
+    return await activities.set_tarot_back(db, body.image_url)
+
+
+@app.get(
+    "/battle-pass/admin/activities/calendar/{month_key}",
+    response_model=schemas.CalendarAdminOut,
+)
+async def admin_get_calendar(
+    month_key: str,
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("activities:read")),
+):
+    return await activities.admin_calendar(db, _month_or_400(month_key))
+
+
+@app.put(
+    "/battle-pass/admin/activities/calendar/{month_key}",
+    response_model=schemas.CalendarAdminOut,
+)
+async def admin_put_calendar(
+    month_key: str,
+    body: schemas.CalendarPutIn,
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("activities:update")),
+):
+    """Replace all 20 slots of a month."""
+    try:
+        return await activities.put_calendar(db, _month_or_400(month_key), body.slots)
+    except activities.ActivityError as exc:
+        raise _activity_http(exc)
+
+
+@app.post(
+    "/battle-pass/admin/activities/calendar/{month_key}/copy-previous",
+    response_model=schemas.CalendarAdminOut,
+)
+async def admin_copy_previous_calendar(
+    month_key: str,
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("activities:update")),
+):
+    """Overwrite this month's slots with a copy of the previous month's."""
+    try:
+        return await activities.copy_previous_calendar(db, _month_or_400(month_key))
+    except activities.ActivityError as exc:
+        raise _activity_http(exc)
+
+
+@app.put(
+    "/battle-pass/admin/activities/calendar/{month_key}/theme",
+    response_model=schemas.CalendarThemePutOut,
+)
+async def admin_put_calendar_theme(
+    month_key: str,
+    body: schemas.CalendarThemeIn,
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("activities:update")),
+):
+    """Set the month's theme (title, flavour line, illustration); everything empty removes it."""
+    return await activities.put_calendar_theme(db, _month_or_400(month_key), body)

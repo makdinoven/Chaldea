@@ -97,6 +97,9 @@ import AdminTicketsPage from "../Tickets/AdminTicketsPage";
 import AdminTicketDetailPage from "../Tickets/AdminTicketDetailPage";
 import EventsPage from "../Events/EventsPage";
 import BattlePassPage from "../Events/BattlePass/BattlePassPage";
+import TarotPage from "../Events/Activities/TarotPage";
+import CalendarPage from "../Events/Activities/CalendarPage";
+import AdminActivitiesPage from "../Admin/AdminActivities/AdminActivitiesPage";
 import AdminDungeonList from "../Admin/DungeonsPage/AdminDungeonList";
 import AdminDungeonForm from "../Admin/DungeonsPage/AdminDungeonForm";
 import AdminDungeonDetail from "../Admin/DungeonsPage/AdminDungeonDetail";
@@ -445,6 +448,15 @@ const App = () => {
             <Route path="post-history/:characterId" element={<PostHistoryPage />} />
             <Route path="events" element={<EventsPage />} />
             <Route path="events/battle-pass" element={<BattlePassPage />} />
+            {/* FEAT-265: «Карты Таро» (replaced the daily roulette) + login calendar */}
+            <Route path="events/tarot" element={<TarotPage />} />
+            <Route path="events/roulette" element={<Navigate to="/events/tarot" replace />} />
+            <Route path="events/calendar" element={<CalendarPage />} />
+            <Route path="admin/activities" element={
+              <ProtectedRoute requiredPermission="activities:read">
+                <AdminActivitiesPage />
+              </ProtectedRoute>
+            } />
             {/* FEAT-262: the hub is called «Активности» to players; /events stays the canonical URL */}
             <Route path="activities" element={<Navigate to="/events" replace />} />
             <Route path="auction" element={<AuctionPage />} />

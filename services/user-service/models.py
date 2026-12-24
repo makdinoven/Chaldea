@@ -72,6 +72,9 @@ class User(Base):
     profile_style_settings = Column(Text, nullable=True)
     activity_points = Column(Integer, nullable=False, default=0, server_default="0")
     diamonds = Column(Integer, nullable=False, default=0, server_default="0")
+    # FEAT-265: future premium-shop currency («Донат-монеты», out-of-world, account level).
+    # Credited only through the idempotent ledger below (`donate_coin_ledger`).
+    donate_coins = Column(Integer, nullable=False, default=0, server_default="0")
     message_privacy = Column(
         SAEnum("all", "friends", "nobody", name="message_privacy_enum"),
         nullable=False,
@@ -212,3 +215,14 @@ class UserBlock(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "blocked_user_id", name="uq_user_block"),
     )
+
+class DonateCoinLedger(Base):
+    """FEAT-265: every change of `users.donate_coins`; `idempotency_key` makes a credit exactly-once."""
+    __tablename__ = "donate_coin_ledger"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    amount = Column(Integer, nullable=False)
+    reason = Column(String(64), nullable=False)
+    idempotency_key = Column(String(128), nullable=False, unique=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)

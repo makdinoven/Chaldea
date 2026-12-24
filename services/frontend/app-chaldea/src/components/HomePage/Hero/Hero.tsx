@@ -6,6 +6,7 @@ import Embers from './Embers';
 import WandererPortrait from './WandererPortrait';
 import JourneyDeeds from './JourneyDeeds';
 import useStandingPlace from './useStandingPlace';
+import DailyGiftHints from './DailyGiftHints';
 
 // The maps (and their region requests) load only when «Карта края» / «Карта города» is chosen
 const RegionMapPanel = lazy(() => import('./RegionMapPanel'));
@@ -113,8 +114,9 @@ const Hero = () => {
       <Glow />
       <Embers />
       <div className="relative z-10 grid grid-cols-1 gap-8 md:grid-cols-[40%_1fr] md:gap-0">
-        <div className="md:flex md:flex-col md:justify-center md:pr-8">
+        <div className="flex flex-col gap-4 md:justify-center md:pr-8">
           <WandererPortrait />
+          <DailyGiftHints />
         </div>
         {/* md+: the tab box is as tall as a full-width region map would be (see useTabBoxMinHeight), so the map fills
             the column edge to edge, the quest list gets the same room and switching tabs does not make the hero

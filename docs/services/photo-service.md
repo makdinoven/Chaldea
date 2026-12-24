@@ -44,6 +44,8 @@ photo-service/
 | POST | `/photo/change_item_image` | Изображение предмета: оригинал → `items.full_image`, иконка по `crop_x/crop_y/crop_width/crop_height` (пиксели оригинала, все четыре или ни одного) → `items.image` |
 | POST | `/photo/recrop_item_image` | Перевырезать иконку предмета из сохранённого `full_image` (404, если оригинала нет) |
 | POST | `/photo/upload_episode_image` | Картинка эпизода, его локации или мини-роли (FEAT-179): любой вошедший игрок, папка `episode_images/`, без записи в БД — URL сохраняет locations-service |
+| POST | `/photo/upload_tarot_image` | **FEAT-265:** лицо аркана (`kind=face`, `card_id` 0..21) или рубашка (`kind=back`) для «Карт Таро»; право `activities:update`, папка `tarot_images/`, без записи в БД — URL сохраняет battle-pass-service (принимает только URL с `/tarot_images/`) |
+| POST | `/photo/upload_calendar_image` | **FEAT-265:** картинка темы месяца календаря входов; право `activities:update`, папка `calendar_images/`, без записи в БД — URL сохраняет battle-pass-service (принимает только URL с `/calendar_images/`) |
 | POST | `/photo/recrop_user_avatar` | Новый кадр аватара пользователя из целой картинки (только свой) |
 | POST | `/photo/recrop_character_avatar` | Новый кадр аватара своего персонажа из целой картинки |
 | POST | `/photo/recrop_image` | Новый кадр картинки мини-роли или заявки на персонажа (папки `episode_images`, `character_avatar_drafts`); возвращает URL, ничего не пишет |

@@ -320,3 +320,310 @@ class MissionAdminOut(BaseModel):
 
 class MissionsGroupedOut(BaseModel):
     weeks: Dict[str, List[MissionAdminOut]] = {}
+
+
+# ---------- FEAT-265: daily activities (roulette + login calendar) ----------
+
+import re as _re  # noqa: E402
+
+from pydantic import root_validator  # noqa: E402
+
+from activities import (  # noqa: E402
+    CALENDAR_DEFAULT_MILESTONES, CALENDAR_IMAGE_MARK, CALENDAR_MAX_MARKS, CALENDAR_SLOTS, KIND_ITEM,
+    THEME_FLAVOR_MAX, THEME_TITLE_MAX, MAX_ITEM_QUANTITY, TAROT_IMAGE_MARK, TAROT_MAX_AMOUNT,
+    TAROT_MAX_REWARDS, TAROT_MAX_WEIGHT, TAROT_REWARD_KINDS,
+)
+
+MONTH_KEY_RE = _re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+class ActivityReward(BaseModel):
+    kind: str
+    item_id: Optional[int] = None
+    item_name: Optional[str] = None
+    item_image: Optional[str] = None
+    item_rarity: Optional[str] = None
+    item_type: Optional[str] = None
+    quantity: int = 0
+    marks: int = 0
+
+
+class TarotRewardIn(BaseModel):
+    kind: str
+    item_id: Optional[int] = None
+    amount: int
+
+    @root_validator(skip_on_failure=True)
+    def check_reward(cls, values):
+        kind = values.get("kind")
+        if kind not in TAROT_REWARD_KINDS:
+            raise ValueError("Неизвестный тип награды")
+        cap = TAROT_MAX_AMOUNT[kind]
+        amount = values.get("amount")
+        if amount is None or amount < 1 or amount > cap:
+            raise ValueError(f"Количество должно быть от 1 до {cap}")
+        if kind == KIND_ITEM:
+            if not values.get("item_id") or values["item_id"] < 1:
+                raise ValueError("Выберите предмет")
+        else:
+            values["item_id"] = None
+        return values
+
+
+def _check_tarot_image(v: Optional[str]) -> Optional[str]:
+    if v is None or v == "":
+        return None
+    if len(v) > 512 or not (v.startswith("https://") or v.startswith("http://")) or TAROT_IMAGE_MARK not in v:
+        raise ValueError("Изображение должно быть загружено через админку")
+    return v
+
+
+class TarotCardIn(BaseModel):
+    name: str
+    weight: int
+    image_url: Optional[str] = None
+    rewards: List[TarotRewardIn] = []
+
+    @validator("name")
+    def check_name(cls, v):
+        v = (v or "").strip()
+        if not v or len(v) > 64:
+            raise ValueError("Название — от 1 до 64 символов")
+        return v
+
+    @validator("weight")
+    def check_weight(cls, v):
+        if v < 0 or v > TAROT_MAX_WEIGHT:
+            raise ValueError(f"Вес — от 0 до {TAROT_MAX_WEIGHT}")
+        return v
+
+    @validator("image_url")
+    def check_image(cls, v):
+        return _check_tarot_image(v)
+
+    @validator("rewards")
+    def check_rewards(cls, v):
+        if len(v) > TAROT_MAX_REWARDS:
+            raise ValueError(f"Не больше {TAROT_MAX_REWARDS} наград на карту")
+        return v
+
+
+class TarotBackIn(BaseModel):
+    image_url: Optional[str] = None
+
+    @validator("image_url")
+    def check_image(cls, v):
+        return _check_tarot_image(v)
+
+
+class TarotPickIn(BaseModel):
+    position: int
+
+
+class TarotRewardOut(BaseModel):
+    kind: str
+    item_id: Optional[int] = None
+    item_name: Optional[str] = None
+    item_image: Optional[str] = None
+    item_rarity: Optional[str] = None
+    item_type: Optional[str] = None
+    amount: int
+
+
+class TarotPickedOut(BaseModel):
+    position: int
+    card_id: int
+    numeral: str
+    name: Optional[str] = None
+    image_url: Optional[str] = None
+    rewards: List[TarotRewardOut] = []
+    character_id: Optional[int] = None
+    character_name: Optional[str] = None
+    pending: bool = False
+
+
+class TarotStatusOut(BaseModel):
+    configured: bool
+    positions: int
+    back_image_url: Optional[str] = None
+    can_pick: bool
+    reason: Optional[str] = None
+    picked: Optional[TarotPickedOut] = None
+    day_key: str
+    character_id: Optional[int] = None
+    character_name: Optional[str] = None
+    next_reset_at: str
+    seconds_until_reset: int
+
+
+class TarotPickOut(BaseModel):
+    card: TarotPickedOut
+    retried: bool = False
+    next_reset_at: str
+    seconds_until_reset: int
+
+
+class TarotCardAdminOut(BaseModel):
+    id: int
+    numeral: str
+    name: str
+    weight: int
+    image_url: Optional[str] = None
+    rewards: List[TarotRewardOut] = []
+
+
+class TarotAdminOut(BaseModel):
+    back_image_url: Optional[str] = None
+    hand_size: int
+    eligible_count: int
+    cards: List[TarotCardAdminOut] = []
+
+
+class CalendarSlotOut(BaseModel):
+    slot: int
+    item_id: Optional[int] = None
+    item_name: Optional[str] = None
+    item_image: Optional[str] = None
+    item_rarity: Optional[str] = None
+    item_type: Optional[str] = None
+    quantity: int = 0
+    marks: int = 0
+    is_milestone: bool = False
+    state: Optional[str] = None  # claimed | pending | available | upcoming (player view only)
+
+
+class CalendarThemeOut(BaseModel):
+    title: Optional[str] = None
+    flavor: Optional[str] = None
+    image_url: Optional[str] = None
+
+
+class CalendarThemeIn(BaseModel):
+    """All optional; everything empty removes the month's theme."""
+    title: Optional[str] = None
+    flavor: Optional[str] = None
+    image_url: Optional[str] = None
+
+    @validator("title", "flavor", pre=True)
+    def strip_text(cls, v):
+        if v is None:
+            return None
+        v = str(v).strip()
+        return v or None
+
+    @validator("title")
+    def check_title(cls, v):
+        if v is not None and len(v) > THEME_TITLE_MAX:
+            raise ValueError(f"Название месяца — не больше {THEME_TITLE_MAX} символов")
+        return v
+
+    @validator("flavor")
+    def check_flavor(cls, v):
+        if v is not None and len(v) > THEME_FLAVOR_MAX:
+            raise ValueError(f"Подпись — не больше {THEME_FLAVOR_MAX} символов")
+        return v
+
+    @validator("image_url")
+    def check_image(cls, v):
+        if v is None or v == "":
+            return None
+        if len(v) > 512 or not v.startswith(("https://", "http://")) or CALENDAR_IMAGE_MARK not in v:
+            raise ValueError("Изображение должно быть загружено через админку")
+        return v
+
+
+class CalendarThemePutOut(BaseModel):
+    month_key: str
+    theme: Optional[CalendarThemeOut] = None
+
+
+class DailyHintsOut(BaseModel):
+    calendar_available: bool
+    tarot_available: bool
+    battle_pass_claimable: bool
+
+
+class CalendarStatusOut(BaseModel):
+    month_key: str
+    day_key: str
+    configured: bool
+    theme: Optional[CalendarThemeOut] = None
+    total_slots: int
+    slots: List[CalendarSlotOut] = []
+    claimed_count: int
+    next_slot: Optional[int] = None
+    can_claim: bool
+    reason: Optional[str] = None
+    claimed_today: bool
+    days_left_in_month: int
+    character_id: Optional[int] = None
+    character_name: Optional[str] = None
+    next_reset_at: str
+    seconds_until_reset: int
+
+
+class CalendarClaimOut(BaseModel):
+    slot: int
+    month_key: str
+    reward: ActivityReward
+    claimed_count: int
+    character_id: int
+    character_name: Optional[str] = None
+    next_reset_at: str
+    seconds_until_reset: int
+
+
+class CalendarSlotIn(BaseModel):
+    slot: int
+    item_id: Optional[int] = None
+    quantity: int = 0
+    marks: int = 0
+    # Omitted -> the default milestones (5/10/15/20).
+    is_milestone: Optional[bool] = None
+
+    @root_validator(skip_on_failure=True)
+    def check_slot(cls, values):
+        slot = values.get("slot")
+        if slot is None or slot < 1 or slot > CALENDAR_SLOTS:
+            raise ValueError(f"Номер слота должен быть от 1 до {CALENDAR_SLOTS}")
+        if values.get("is_milestone") is None:
+            values["is_milestone"] = slot in CALENDAR_DEFAULT_MILESTONES
+        item_id = values.get("item_id")
+        marks = values.get("marks") or 0
+        if marks < 0 or marks > CALENDAR_MAX_MARKS:
+            raise ValueError(f"Слот {slot}: марок может быть от 0 до {CALENDAR_MAX_MARKS}")
+        if item_id:
+            qty = values.get("quantity")
+            if qty is None or qty < 1 or qty > MAX_ITEM_QUANTITY:
+                raise ValueError(f"Слот {slot}: количество предметов должно быть от 1 до {MAX_ITEM_QUANTITY}")
+        else:
+            values["item_id"] = None
+            values["quantity"] = 0
+            if marks < 1:
+                raise ValueError(f"Слот {slot}: укажите предмет и/или марки")
+        values["marks"] = marks
+        return values
+
+
+class CalendarPutIn(BaseModel):
+    slots: List[CalendarSlotIn]
+
+    @validator("slots")
+    def check_all_slots(cls, v):
+        numbers = sorted(s.slot for s in v)
+        if numbers != list(range(1, CALENDAR_SLOTS + 1)):
+            raise ValueError(f"Нужно заполнить все {CALENDAR_SLOTS} слотов, каждый по одному разу")
+        return sorted(v, key=lambda s: s.slot)
+
+
+class CalendarAdminOut(BaseModel):
+    month_key: str
+    previous_month_key: str
+    slots: List[CalendarSlotOut] = []
+    theme: Optional[CalendarThemeOut] = None
+
+
+def validate_month_key(month_key: str) -> str:
+    if not MONTH_KEY_RE.match(month_key or ""):
+        raise ValueError("Месяц должен быть в формате ГГГГ-ММ")
+    return month_key

@@ -55,6 +55,7 @@ user-service/
 | GET | `/users/internal/{user_id}/diamonds` | Баланс алмазов. **FEAT-170:** закрыт `X-Internal-Token`. Вызывающих в репозитории нет — маршрут закрыт, но не удалён | `X-Internal-Token` |
 | POST | `/users/internal/{user_id}/diamonds/add` | Начислить алмазы (премиальная валюта, сумма не ограничена сверху). **FEAT-170:** закрыт `X-Internal-Token`. Единственный вызывающий — battle-pass-service (`crud.py` `_deliver_diamonds`) | `X-Internal-Token` |
 | POST | `/users/internal/{user_id}/diamonds/spend` | Списать алмазы. **FEAT-170:** закрыт `X-Internal-Token`. Вызывающих в репозитории нет — маршрут закрыт, но не удалён | `X-Internal-Token` |
+| POST | `/users/internal/{user_id}/donate-coins/credit` | **FEAT-265:** начислить донат-монеты (`users.donate_coins`, будущая валюта премиум-магазина). Тело `{amount 1..1 000 000, reason, idempotency_key}`; запись в `donate_coin_ledger` (UNIQUE ключ) — повтор с тем же ключом ничего не добавляет и отвечает `duplicate=true`, тот же ключ для другого аккаунта → 409. Баланс также в `/users/me` (`donate_coins`). Вызывающий — battle-pass-service («Карты Таро»). Миграция `0043` | `X-Internal-Token` |
 | POST | `/users/internal/{user_id}/cosmetics/unlock` | Разблокировать косметику (рамка / фон чата). **FEAT-170:** закрыт `X-Internal-Token`. Единственный вызывающий — battle-pass-service (`crud.py` `_deliver_cosmetic`) | `X-Internal-Token` |
 
 ### Internal-токен (FEAT-169, расширен в FEAT-170)

@@ -43,6 +43,13 @@ export default {
           DEFAULT: '#3b2f1c',
           muted: '#6b5a3e',
         },
+        // FEAT-265: paper banknote («марки» — the world has no coins), a muted green parchment note.
+        banknote: {
+          light: '#e4e8cc',
+          DEFAULT: '#c9d1a8',
+          dark: '#9aa67a',
+          ink: '#3e4a2a',
+        },
         rarity: {
           common: '#FFFFFF',
           rare: '#76A6BD',

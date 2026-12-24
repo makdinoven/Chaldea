@@ -1,5 +1,5 @@
 from sqlalchemy import (
-    Column, Integer, String, Boolean, DateTime, ForeignKey, UniqueConstraint, Index
+    Column, Integer, String, Boolean, Date, DateTime, ForeignKey, UniqueConstraint, Index, Text
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -156,4 +156,135 @@ class BpUserSnapshot(Base):
             "user_id", "season_id", "character_id", "snapshot_type",
             name="uq_user_season_char_type",
         ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# FEAT-265: daily activities («Активности»): «Карты Таро» (daily draw) and the login calendar.
+# Limits are per account (user_id); the prize goes to the account's active character.
+# A day is a calendar day in Europe/Kyiv (`day_key`), a month is its "YYYY-MM" (`month_key`).
+# ---------------------------------------------------------------------------
+
+class ActCalendarSlot(Base):
+    """The reward of one of the 20 slots of a month: an item x quantity and/or marks."""
+    __tablename__ = "act_calendar_slots"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    month_key = Column(String(7), nullable=False)  # "YYYY-MM"
+    slot = Column(Integer, nullable=False)  # 1..20
+    item_id = Column(Integer, nullable=True)
+    quantity = Column(Integer, nullable=False, default=0)
+    marks = Column(Integer, nullable=False, default=0)
+    # A milestone day is drawn bigger on the player page (defaults: slots 5/10/15/20; admin can toggle any).
+    is_milestone = Column(Boolean, nullable=False, default=False)
+
+    __table_args__ = (
+        UniqueConstraint("month_key", "slot", name="uq_calendar_month_slot"),
+    )
+
+
+class ActCalendarTheme(Base):
+    """Optional look of one month's calendar: a title («Месяц Инея»), a line of flavour, an illustration."""
+    __tablename__ = "act_calendar_themes"
+
+    month_key = Column(String(7), primary_key=True)  # "YYYY-MM"
+    title = Column(String(64), nullable=True)
+    flavor = Column(String(200), nullable=True)
+    image_url = Column(String(512), nullable=True)
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class ActCalendarClaim(Base):
+    """A claimed calendar slot: one per account per Kyiv day and one per (account, month, slot)."""
+    __tablename__ = "act_calendar_claims"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False)
+    month_key = Column(String(7), nullable=False)
+    slot = Column(Integer, nullable=False)
+    day_key = Column(Date, nullable=False)
+    character_id = Column(Integer, nullable=False)
+    item_id = Column(Integer, nullable=True)
+    quantity = Column(Integer, nullable=False, default=0)
+    marks = Column(Integer, nullable=False, default=0)
+    status = Column(String(10), nullable=False, default="pending")
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(String(255), nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+    granted_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "month_key", "slot", name="uq_calendar_user_month_slot"),
+        UniqueConstraint("user_id", "day_key", name="uq_calendar_user_day"),
+        Index("idx_calendar_user_status", "user_id", "status"),
+    )
+
+
+class ActTarotCard(Base):
+    """One of the 22 major arcana (id 0..21 = the arcana number, seeded by migration 0004)."""
+    __tablename__ = "act_tarot_cards"
+
+    id = Column(Integer, primary_key=True, autoincrement=False)
+    name = Column(String(64), nullable=False)
+    weight = Column(Integer, nullable=False, default=1)
+    image_url = Column(String(512), nullable=True)
+
+    rewards = relationship(
+        "ActTarotReward", back_populates="card", cascade="all, delete-orphan",
+        order_by="ActTarotReward.sort_order",
+    )
+
+
+class ActTarotReward(Base):
+    """One line of a card's reward set. `kind` is extensible: item / active_xp / marks / donate_coins.
+    `amount` is the item quantity for `item`, else the amount of XP / marks / coins."""
+    __tablename__ = "act_tarot_rewards"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    card_id = Column(Integer, ForeignKey("act_tarot_cards.id", ondelete="CASCADE"), nullable=False)
+    sort_order = Column(Integer, nullable=False, default=0)
+    kind = Column(String(20), nullable=False)
+    item_id = Column(Integer, nullable=True)
+    amount = Column(Integer, nullable=False)
+
+    card = relationship("ActTarotCard", back_populates="rewards")
+
+
+class ActTarotSettings(Base):
+    """Single row (id=1): the card back image."""
+    __tablename__ = "act_tarot_settings"
+
+    id = Column(Integer, primary_key=True, autoincrement=False)
+    back_image_url = Column(String(512), nullable=True)
+
+
+class ActTarotDraw(Base):
+    """The six cards an account drew for one Kyiv day (`uq_tarot_user_day`).
+
+    `card_ids` = the six arcana ids in position order ("3,17,0,9,21,5"), fixed on the first GET of the day.
+    `status`: drawn (no pick yet) -> pending (picked, rewards being delivered) -> granted.
+    `rewards_json` is a snapshot of the picked card's reward set at pick time; `xp_done` marks the
+    active-XP grant (written in the same transaction as the XP itself, so it is exactly-once).
+    """
+    __tablename__ = "act_tarot_draws"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False)
+    day_key = Column(Date, nullable=False)
+    card_ids = Column(String(64), nullable=False)
+    status = Column(String(10), nullable=False, default="drawn")
+    picked_position = Column(Integer, nullable=True)
+    picked_card_id = Column(Integer, nullable=True)
+    character_id = Column(Integer, nullable=True)
+    rewards_json = Column(Text, nullable=True)
+    xp_done = Column(Boolean, nullable=False, default=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(String(255), nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+    picked_at = Column(DateTime, nullable=True)
+    granted_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "day_key", name="uq_tarot_user_day"),
+        Index("idx_tarot_user_status", "user_id", "status"),
     )

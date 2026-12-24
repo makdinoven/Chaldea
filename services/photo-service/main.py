@@ -1098,6 +1098,65 @@ async def upload_cosmetic_background_image(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+TAROT_IMAGE_FOLDER = "tarot_images"
+TAROT_IMAGE_KINDS = {"face", "back"}
+
+
+@app.post("/photo/upload_tarot_image")
+async def upload_tarot_image(
+    file: UploadFile = File(...),
+    kind: str = Form(...),
+    card_id: Optional[int] = Form(None),
+    current_user=Depends(require_permission("activities:update")),
+):
+    """Face of a major arcana (`kind=face`, `card_id` 0..21) or the card back (`kind=back`) for the
+    «Карты Таро» daily draw (FEAT-265). Not tied to an entity here: battle-pass-service saves the URL
+    and only accepts URLs from this `tarot_images/` folder."""
+    if kind not in TAROT_IMAGE_KINDS:
+        raise HTTPException(status_code=400, detail="Неизвестный тип изображения")
+    if kind == "face" and (card_id is None or card_id < 0 or card_id > 21):
+        raise HTTPException(status_code=400, detail="Номер аркана должен быть от 0 до 21")
+    validate_image_mime(file)
+    try:
+        result = convert_to_webp(file.file)
+        suffix = f"{card_id}" if kind == "face" else "back"
+        unique_filename = f"tarot_{suffix}_{uuid4().hex}_{int(time.time())}{result.extension}"
+        image_url = upload_file_to_s3(
+            result.data, unique_filename, subdirectory=TAROT_IMAGE_FOLDER, content_type=result.content_type
+        )
+        return {"image_url": image_url}
+    except HTTPException:
+        raise
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+CALENDAR_IMAGE_FOLDER = "calendar_images"
+
+
+@app.post("/photo/upload_calendar_image")
+async def upload_calendar_image(
+    file: UploadFile = File(...),
+    current_user=Depends(require_permission("activities:update")),
+):
+    """Illustration of a month's login-calendar theme (FEAT-265). Not tied to an entity: battle-pass-service
+    saves the URL and only accepts URLs from this `calendar_images/` folder."""
+    validate_image_mime(file)
+    try:
+        result = convert_to_webp(file.file)
+        unique_filename = f"calendar_{uuid4().hex}_{int(time.time())}{result.extension}"
+        image_url = upload_file_to_s3(
+            result.data, unique_filename, subdirectory=CALENDAR_IMAGE_FOLDER, content_type=result.content_type
+        )
+        return {"image_url": image_url}
+    except HTTPException:
+        raise
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/photo/upload_episode_image")
 async def upload_episode_image(
     file: UploadFile = File(...),

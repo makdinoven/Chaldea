@@ -2800,3 +2800,109 @@ class TestNpcKnowledgePermissions:
         assert rbac_db.query(models.Permission).count() == 8  # the base seed is untouched
         _run_0036(mig, rbac_db, "upgrade")
         assert _npc_knowledge_rows(rbac_db) == (NPC_KNOWLEDGE_ACTIONS, NPC_KNOWLEDGE_GRANTS)
+
+
+# ===========================================================================
+# FEAT-265: activities:read / activities:update («Активности»: карты Таро, календарь входов)
+# Admin only — no role grants; the admin gets them through the "admin gets everything" rule.
+# ===========================================================================
+
+ACTIVITIES_PERMISSIONS = [("activities", "read"), ("activities", "update")]
+ACTIVITIES_ROLE_ACTIONS = {}
+
+
+def _seed_activities_permissions(db):
+    """Seed activities:* (mirrors 0042: no role grants)."""
+    perms = []
+    for module, action in ACTIVITIES_PERMISSIONS:
+        perm = models.Permission(module=module, action=action, description=f"Activities: {action}")
+        db.add(perm)
+        perms.append(perm)
+    db.commit()
+    return perms
+
+
+@pytest.fixture()
+def rbac_db_with_activities(rbac_db):
+    """Base RBAC seed + activities:* (0042)."""
+    _seed_activities_permissions(rbac_db)
+    return rbac_db
+
+
+def _load_migration_0042():
+    import importlib.util
+    from pathlib import Path
+    path = (Path(__file__).resolve().parents[1] / "alembic" / "versions"
+            / "0042_activities_perms.py")
+    spec = importlib.util.spec_from_file_location("mig_0042", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    return mig
+
+
+def _activities_rows(db):
+    perms = db.query(models.Permission).filter(
+        models.Permission.module == "activities").order_by(models.Permission.id).all()
+    ids = [p.id for p in perms]
+    grants = db.query(models.RolePermission).filter(
+        models.RolePermission.permission_id.in_(ids)).all() if ids else []
+    return sorted(p.action for p in perms), sorted(g.role_id for g in grants)
+
+
+class TestActivitiesPermissions:
+    """FEAT-265: the roulette / login calendar admin pages are Admin-only."""
+
+    def test_seed_mirrors_the_migration(self):
+        mig = _load_migration_0042()
+        assert [(m, a) for m, a, _ in mig.PERMISSIONS] == ACTIVITIES_PERMISSIONS
+        assert mig.ROLE_ACTIONS == ACTIVITIES_ROLE_ACTIONS
+        assert mig.revision == "0042" and mig.down_revision == "0041"
+        assert len(mig.revision) <= 32
+
+    def test_admin_gets_both(self, rbac_db_with_activities):
+        db = rbac_db_with_activities
+        admin = _make_user(db, id=930, username="actadmin", email="actadmin@test.com",
+                           role_id=4, role_str="admin")
+        perms = get_effective_permissions(db, admin)
+        assert "activities:read" in perms and "activities:update" in perms
+        assert len(perms) == 10  # 8 base + 2 activities:*
+
+    @pytest.mark.parametrize("role_id,role_str,base_count", [
+        (3, "moderator", 4), (2, "editor", 2), (1, "user", 0),
+    ])
+    def test_other_roles_get_none(self, rbac_db_with_activities, role_id, role_str, base_count):
+        db = rbac_db_with_activities
+        u = _make_user(db, id=940 + role_id, username=f"act{role_str}", email=f"act{role_str}@test.com",
+                       role_id=role_id, role_str=role_str)
+        perms = get_effective_permissions(db, u)
+        assert not any(p.startswith("activities:") for p in perms)
+        assert len(perms) == base_count
+        for perm in ("activities:read", "activities:update"):
+            with pytest.raises(HTTPException) as exc_info:
+                require_permission(db, u, perm)
+            assert exc_info.value.status_code == 403
+
+    def test_can_be_granted_per_person(self, rbac_db_with_activities):
+        db = rbac_db_with_activities
+        perm = db.query(models.Permission).filter(
+            models.Permission.module == "activities", models.Permission.action == "update").one()
+        mod = _make_user(db, id=950, username="actmod2", email="actmod2@test.com",
+                         role_id=3, role_str="moderator")
+        db.add(models.UserPermission(user_id=mod.id, permission_id=perm.id, granted=True))
+        db.commit()
+        assert "activities:update" in get_effective_permissions(db, mod)
+
+    def test_migration_upgrade_is_idempotent(self, rbac_db):
+        mig = _load_migration_0042()
+        _run_0036(mig, rbac_db, "upgrade")
+        _run_0036(mig, rbac_db, "upgrade")
+        assert _activities_rows(rbac_db) == (["read", "update"], [])
+
+    def test_migration_downgrade_then_upgrade(self, rbac_db):
+        mig = _load_migration_0042()
+        _run_0036(mig, rbac_db, "upgrade")
+        _run_0036(mig, rbac_db, "downgrade")
+        assert _activities_rows(rbac_db) == ([], [])
+        assert rbac_db.query(models.Permission).count() == 8
+        _run_0036(mig, rbac_db, "upgrade")
+        assert _activities_rows(rbac_db) == (["read", "update"], [])

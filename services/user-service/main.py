@@ -678,6 +678,7 @@ async def read_users_me(current_user: models.User = Depends(get_current_user), d
         "username": current_user.username,
         "avatar": current_user.avatar,
         "balance": current_user.balance,
+        "donate_coins": current_user.donate_coins or 0,
         "role": role_name,
         "role_display_name": current_user.role_display_name,
         "permissions": permissions,
@@ -2531,6 +2532,77 @@ def spend_user_diamonds(
     db.refresh(user)
 
     return DiamondResponse(user_id=user.id, diamonds=user.diamonds)
+
+
+# ==================== DONATE COINS (internal, FEAT-265) ====================
+
+DONATE_COINS_MAX_CREDIT = 1_000_000
+
+
+class DonateCoinCreditRequest(BaseModel):
+    amount: int
+    reason: str = Field(..., min_length=1, max_length=64)
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+
+
+class DonateCoinResponse(BaseModel):
+    user_id: int
+    donate_coins: int
+    duplicate: bool = False
+
+
+@router.post(
+    "/internal/{user_id}/donate-coins/credit",
+    response_model=DonateCoinResponse,
+    dependencies=[Depends(verify_internal_token)],
+)
+def credit_user_donate_coins(
+    user_id: int,
+    body: DonateCoinCreditRequest,
+    db: Session = Depends(get_db),
+):
+    """Начислить донат-монеты аккаунту. Внутренний эндпоинт (service-to-service).
+
+    FEAT-265: exactly-once — a repeat with the same `idempotency_key` adds nothing and answers
+    `duplicate=true`; the same key for another user → 409. Caller: battle-pass-service (Карты Таро).
+    """
+    if body.amount <= 0 or body.amount > DONATE_COINS_MAX_CREDIT:
+        raise HTTPException(status_code=400, detail=f"Сумма должна быть от 1 до {DONATE_COINS_MAX_CREDIT}")
+
+    def _existing():
+        return db.query(models.DonateCoinLedger).filter(
+            models.DonateCoinLedger.idempotency_key == body.idempotency_key).first()
+
+    def _duplicate(row):
+        if row.user_id != user_id:
+            raise HTTPException(status_code=409, detail="Ключ операции уже использован для другого аккаунта")
+        user_row = db.query(models.User).filter(models.User.id == user_id).first()
+        return DonateCoinResponse(user_id=user_id, donate_coins=(user_row.donate_coins or 0) if user_row else 0,
+                                  duplicate=True)
+
+    existing = _existing()
+    if existing:
+        return _duplicate(existing)
+
+    user = db.query(models.User).filter(models.User.id == user_id).with_for_update().first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+    db.add(models.DonateCoinLedger(
+        user_id=user_id, amount=body.amount, reason=body.reason, idempotency_key=body.idempotency_key,
+    ))
+    user.donate_coins = (user.donate_coins or 0) + body.amount
+    try:
+        db.commit()
+    except IntegrityError:
+        # Lost a race with the same key between the check above and the insert.
+        db.rollback()
+        existing = _existing()
+        if existing:
+            return _duplicate(existing)
+        raise
+    db.refresh(user)
+    return DonateCoinResponse(user_id=user.id, donate_coins=user.donate_coins)
 
 
 # ==================== BLOCKING ====================

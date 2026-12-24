@@ -489,6 +489,7 @@ Added to `tailwind.config.js`:
 | `bg-stat-mana` | `#76A6BD` | Mana bar (blue) |
 | `bg-stat-energy` | `#88B332` | Energy bar (green) |
 | `bg-stat-stamina` | `#FFF9B8` | Stamina bar (gold) |
+| `bg-banknote` (`-light` / `-dark`), `text-banknote-ink` | `#c9d1a8` (`#e4e8cc` / `#9aa67a`), `#3e4a2a` | FEAT-265: marks rewards are drawn as a paper banknote (muted green parchment note + lucide `Banknote`), never as a gold coin — the world has no coins. See `Events/Activities/RewardIcon.tsx`. |
 
 ### Item Cell
 

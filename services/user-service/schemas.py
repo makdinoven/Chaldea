@@ -159,6 +159,7 @@ class MeResponse(BaseModel):
     avatar: Optional[str] = None
     balance: Optional[int] = 0
     diamonds: int = 0
+    donate_coins: int = 0  # FEAT-265: future premium currency (account level)
     role: Optional[str] = "user"
 
     # RBAC fields

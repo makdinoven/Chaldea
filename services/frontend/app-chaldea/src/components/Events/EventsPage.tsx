@@ -11,6 +11,7 @@ import {
   selectBattlePassError,
   clearBattlePassError,
 } from '../../redux/slices/battlePassSlice';
+import ActivityCards from './Activities/ActivityCards';
 
 const EventsPage = () => {
   const dispatch = useAppDispatch();
@@ -103,10 +104,13 @@ const EventsPage = () => {
       )}
 
       {!loading && !season && (
-        <div className="text-white/40 text-center py-12">
-          Нет активных событий
+        <div className="text-white/40 text-center py-6">
+          Сезон боевого пропуска пока не начался
         </div>
       )}
+
+      {/* FEAT-265: «Карты Таро» + login calendar */}
+      <ActivityCards />
     </motion.div>
   );
 };

@@ -273,6 +273,11 @@ export const ADMIN_SECTIONS: AdminSection[] = [
     description: 'Управление сезонами, наградами и заданиями',
     keywords: ['батл пасс', 'battle pass', 'боевой пропуск', 'пропуск', 'сезон', 'награда'],
   },
+  {
+    id: 'activities', label: 'Карты Таро и календарь', route: '/admin/activities', group: 'economy', icon: '🃏', module: 'activities',
+    description: '22 аркана карт Таро с наградами и 20 наград календаря входов на месяц',
+    keywords: ['таро', 'карты таро', 'аркан', 'рулетка', 'календарь входов', 'ежедневная награда', 'вход', 'активности', 'награда дня'],
+  },
   // 📚 Тексты
   {
     id: 'rules', label: 'Правила', route: '/admin/rules', group: 'texts', icon: '📜', module: 'rules',

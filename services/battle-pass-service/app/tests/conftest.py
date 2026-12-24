@@ -74,6 +74,25 @@ class CharacterQuestMirror(Base):
     completed_at = Column(DateTime, nullable=True)
 
 
+# FEAT-265: item catalogue mirror (owned by inventory-service), read for prize names/icons.
+class ItemMirror(Base):
+    __tablename__ = "items"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(100), nullable=False)
+    image = Column(String(255), nullable=True)
+    item_rarity = Column(String(20), nullable=False, default="common")
+    item_type = Column(String(32), nullable=False, default="consumable")
+
+
+# FEAT-265: active XP of a character (owned by character-attributes-service), written by the Tarot draw.
+class CharacterAttributesMirror(Base):
+    __tablename__ = "character_attributes"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    character_id = Column(Integer, nullable=False)
+    active_experience = Column(Integer, nullable=False, default=0)
+    passive_experience = Column(Integer, nullable=False, default=0)  # level XP: the Tarot must never touch it
+
+
 # FEAT-181: world-economy ledger mirrors (owned by character-service, migration 027).
 class EconAccount(Base):
     __tablename__ = "econ_accounts"
@@ -148,6 +167,7 @@ ADMIN_USER = UserRead(
     permissions=[
         "battlepass:read", "battlepass:create",
         "battlepass:update", "battlepass:delete",
+        "activities:read", "activities:update",
     ],
     current_character_id=200,
 )

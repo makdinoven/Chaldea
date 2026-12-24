@@ -653,7 +653,21 @@ async def _deliver_gold_xp(
         raise
 
 
-async def _deliver_item(character_id: int, item_id: int, quantity: int = 1):
+def _item_body(item_id: int, quantity: int, operation_key: Optional[str]) -> Dict[str, Any]:
+    """Body of an inventory grant. FEAT-265: with `operation_key` (inventory FEAT-218)
+    the grant is exactly-once — a repeat with the same key adds nothing."""
+    body: Dict[str, Any] = {"item_id": item_id, "quantity": quantity}
+    if operation_key:
+        body["operation_key"] = operation_key
+    return body
+
+
+async def _deliver_item(
+    character_id: int,
+    item_id: int,
+    quantity: int = 1,
+    operation_key: Optional[str] = None,
+):
     """POST to inventory-service /inventory/internal/characters/{char_id}/items.
 
     Internal-only route (FEAT-167): requires the `X-Internal-Token` header.
@@ -666,7 +680,7 @@ async def _deliver_item(character_id: int, item_id: int, quantity: int = 1):
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 url,
-                json={"item_id": item_id, "quantity": quantity},
+                json=_item_body(item_id, quantity, operation_key),
                 headers=_internal_token_headers(),
             )
             resp.raise_for_status()
@@ -688,6 +702,25 @@ async def _deliver_diamonds(user_id: int, amount: int):
             resp.raise_for_status()
     except Exception as e:
         logger.error(f"Failed to deliver {amount} diamonds to user {user_id}: {e}")
+        raise
+
+
+async def _deliver_donate_coins(user_id: int, amount: int, idempotency_key: str, reason: str):
+    """POST to user-service /users/internal/{user_id}/donate-coins/credit (FEAT-265).
+
+    Exactly-once per `idempotency_key`: a repeat answers `duplicate=true` and adds nothing.
+    """
+    url = f"{settings.USER_SERVICE_URL}/users/internal/{user_id}/donate-coins/credit"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                url,
+                json={"amount": amount, "reason": reason, "idempotency_key": idempotency_key},
+                headers=_internal_token_headers(),
+            )
+            resp.raise_for_status()
+    except Exception as e:
+        logger.error(f"Failed to credit {amount} donate coins to user {user_id}: {e}")
         raise
 
 
