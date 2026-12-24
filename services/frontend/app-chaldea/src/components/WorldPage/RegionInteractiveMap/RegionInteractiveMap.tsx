@@ -83,6 +83,9 @@ interface RegionInteractiveMapProps {
   arrowEdges?: ArrowEdge[];
   districts?: DistrictPositionData[];
   currentLocationId?: number | null;
+  /** FEAT-262: the district marker to mark «Вы здесь» when the location itself is not drawn on this map
+   *  (it lives inside a city map / sub-district); overrides the lookup in `districts` */
+  currentDistrictId?: number | null;
   onLocationClick: (locationId: number) => void;
   onDistrictClick: (districtId: number) => void;
   onArrowClick?: (targetRegionId: number) => void;
@@ -139,6 +142,7 @@ const RegionInteractiveMap = ({
   arrowEdges = [],
   districts = [],
   currentLocationId,
+  currentDistrictId: currentDistrictIdProp = null,
   onLocationClick,
   onDistrictClick,
   onArrowClick,
@@ -198,6 +202,7 @@ const RegionInteractiveMap = ({
 
   // Find which district contains the current location (for zone arrow indicator)
   const currentDistrictId = useMemo(() => {
+    if (currentDistrictIdProp != null) return currentDistrictIdProp;
     if (currentLocationId == null) return null;
     for (const d of districts) {
       for (const loc of d.locations) {
@@ -205,7 +210,7 @@ const RegionInteractiveMap = ({
       }
     }
     return null;
-  }, [currentLocationId, districts]);
+  }, [currentLocationId, currentDistrictIdProp, districts]);
 
   // Filter edges: only draw where both endpoints are mapped locations
   const visibleEdges = useMemo(

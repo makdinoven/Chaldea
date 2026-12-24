@@ -257,6 +257,13 @@ export default {
           '35%': { transform: 'rotate(-32deg) scaleX(1)', opacity: '1' },
           '100%': { transform: 'rotate(-32deg) scaleX(1)', opacity: '0' },
         },
+        // FEAT-262: a slow ember / mote of dust drifting up behind the home hero (sideways via --dx)
+        'ember-drift': {
+          '0%': { transform: 'translate(0, 0) scale(0.6)', opacity: '0' },
+          '15%': { opacity: 'var(--ember-o, 0.7)' },
+          '85%': { opacity: 'var(--ember-o, 0.7)' },
+          '100%': { transform: 'translate(var(--dx, 12px), -220px) scale(1)', opacity: '0' },
+        },
         'float-up': {
           '0%': { transform: 'translate(-50%, 0) scale(0.6)', opacity: '0' },
           '15%': { transform: 'translate(-50%, -10px) scale(1.15)', opacity: '1' },
@@ -296,6 +303,10 @@ export default {
         'slash': 'slash 1.2s ease-out forwards',
         'seal-glow': 'seal-glow 1.8s ease-in-out infinite',
         'spin-rune': 'spin-slow 40s linear infinite',
+        // FEAT-262: the home hero's outer runic ring — barely moving
+        'spin-runic': 'spin-slow 120s linear infinite',
+        'spin-runic-reverse': 'spin-slow 180s linear infinite reverse',
+        'ember-drift': 'ember-drift 14s ease-in-out infinite',
       },
     },
   },

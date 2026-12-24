@@ -69,6 +69,7 @@ import SelectCharacterPage from "../pages/SelectCharacterPage/SelectCharacterPag
 import MyRequestsPage from "../pages/MyRequestsPage/MyRequestsPage";
 import SettingsPage from "../SettingsPage/SettingsPage";
 import ClientPrefsEffects from "./ClientPrefsEffects";
+import ScrollToTop from "./ScrollToTop";
 import BestiaryPage from "../Bestiary/BestiaryPage";
 import ArchivePage from "../pages/ArchivePage/ArchivePage";
 import ArchiveArticlePage from "../pages/ArchivePage/ArchiveArticlePage";
@@ -137,6 +138,7 @@ const App = () => {
         }}
       />
       <Router>
+        <ScrollToTop />
         <Routes>
           <Route path="/" element={<StartPage />} />
           {/* Standalone full-screen world map — deliberately outside <Layout>.
@@ -311,14 +313,14 @@ const App = () => {
                 <NpcAiAdminPage />
               </ProtectedRoute>
             } />
-            <Route path="admin/npc-knowledge" element={
-              <ProtectedRoute requiredPermission="npc_knowledge:read">
-                <NpcKnowledgePage />
-              </ProtectedRoute>
-            } />
             <Route path="admin/consultant" element={
               <ProtectedRoute requiredPermission="npcs:read">
                 <ConsultantAdminPage />
+              </ProtectedRoute>
+            } />
+            <Route path="admin/npc-knowledge" element={
+              <ProtectedRoute requiredPermission="npc_knowledge:read">
+                <NpcKnowledgePage />
               </ProtectedRoute>
             } />
             <Route path="admin/personal-quests" element={
@@ -443,6 +445,8 @@ const App = () => {
             <Route path="post-history/:characterId" element={<PostHistoryPage />} />
             <Route path="events" element={<EventsPage />} />
             <Route path="events/battle-pass" element={<BattlePassPage />} />
+            {/* FEAT-262: the hub is called «Активности» to players; /events stays the canonical URL */}
+            <Route path="activities" element={<Navigate to="/events" replace />} />
             <Route path="auction" element={<AuctionPage />} />
             <Route path="shop" element={<ShopPage />} />
             <Route path="support" element={<TicketListPage />} />
@@ -465,6 +469,7 @@ const App = () => {
               </ProtectedRoute>
             } />
             <Route path="administration" element={<AdministrationPage />} />
+            <Route path="consultant" element={<ConsultantPage />} />
             <Route path="players" element={<AllUsersPage />} />
             <Route path="players/online" element={<OnlineUsersPage />} />
             <Route path="profile" element={<ProfilePage />} />
@@ -480,7 +485,6 @@ const App = () => {
             />
             <Route
               path="location/:locationId/battle3d/:battleId"
-            <Route path="consultant" element={<ConsultantPage />} />
               element={<BattlePage />}
             />
             <Route

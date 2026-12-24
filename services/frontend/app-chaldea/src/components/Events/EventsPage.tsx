@@ -44,7 +44,7 @@ const EventsPage = () => {
       className="flex flex-col gap-6 sm:gap-8 py-6 sm:py-10"
     >
       <h1 className="gold-text text-3xl sm:text-4xl font-medium uppercase">
-        События
+        Активности
       </h1>
 
       {loading && !season && (

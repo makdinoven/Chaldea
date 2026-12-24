@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { User, Plus } from 'react-feather';
 import axios from 'axios';
 import toast from 'react-hot-toast';
@@ -46,6 +46,10 @@ const getRingColor = (raceId: number | null | undefined): string => {
 const SelectCharacterPage = () => {
   const dispatch = useAppDispatch();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  // Optional in-app return path (e.g. the home hero links here with ?return=/home). Only same-site paths are accepted.
+  const returnParam = searchParams.get('return');
+  const returnTo = returnParam && returnParam.startsWith('/') && !returnParam.startsWith('//') ? returnParam : '/profile';
   const userId = useAppSelector((state) => state.user.id);
   const currentCharacter = useAppSelector((state) => state.user.character);
 
@@ -116,7 +120,7 @@ const SelectCharacterPage = () => {
 
       await dispatch(getMe()).unwrap();
       toast.success('Персонаж переключён');
-      navigate('/profile');
+      navigate(returnTo);
     } catch (err) {
       const detail = axios.isAxiosError<{ detail?: unknown }>(err)
         ? err.response?.data?.detail

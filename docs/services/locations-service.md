@@ -2510,7 +2510,14 @@ resume, npc_id, stage_id}` (`held` — сколько в сумке; `resume` �
   задание уже открыто»; проваленные закрытием строки остаются в истории), `GET /locations/admin/world/events?type=`
   (`get_admin_user`, новые сверху). `QuestRead`/`QuestListItem` + `is_world`, `world_state`, `take_conditions`.
   Игроку: `is_world` в карточках, журнале, выполненных и проваленных.
-- **Тесты**: `app/tests/test_world_quests.py`.
+- **Публичная хроника (FEAT-262, главная страница)**: `GET /locations/world/chronicle?limit=` — без авторизации,
+  `limit` 1..30 (по умолчанию 8, вне диапазона 422), без пагинации. Только `world_quest_closed` и
+  `unique_mob_killed`, новые сверху (`created_at DESC, id DESC`). Ответ `WorldChronicleResponse`:
+  `{"items": [{id, event_type, created_at, quest_title, mob_name, character_name, participant_names,
+  ending_title, location_id, location_name}]}` — служебных полей нет (`closed_by`, `staff_notified_at`,
+  `quest_id`, `mob_template_id`, `source_key`). Логика — `quest_world.public_chronicle` (общие подстановки имён
+  и локаций с админской хроникой через `_event_lookups`).
+- **Тесты**: `app/tests/test_world_quests.py`, `app/tests/test_world_chronicle_public.py` (FEAT-262).
 
 ## Тень за задание (FEAT-228, миграция 073)
 

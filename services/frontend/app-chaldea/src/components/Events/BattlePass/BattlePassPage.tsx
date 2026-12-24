@@ -101,7 +101,7 @@ const BattlePassPage = () => {
       >
         <p className="text-white/60 text-lg">Сезон завершён, ожидайте новый</p>
         <Link to="/events" className="site-link text-sm">
-          &larr; К событиям
+          &larr; К активностям
         </Link>
       </motion.div>
     );
@@ -116,7 +116,7 @@ const BattlePassPage = () => {
     >
       {/* Back link */}
       <Link to="/events" className="site-link text-sm self-start">
-        &larr; События
+        &larr; Активности
       </Link>
 
       {/* Season header */}

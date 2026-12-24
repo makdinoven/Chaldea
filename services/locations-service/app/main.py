@@ -5731,6 +5731,16 @@ async def list_world_events_admin(
     return await quest_world.admin_events(session, type, page, page_size)
 
 
+@router.get("/world/chronicle", response_model=schemas.WorldChronicleResponse)
+async def world_chronicle_public(
+    limit: int = Query(quest_world.PUBLIC_CHRONICLE_DEFAULT, ge=1, le=quest_world.PUBLIC_CHRONICLE_MAX),
+    session: AsyncSession = Depends(get_db),
+):
+    """FEAT-262: public world chronicle for the home page — closed world quests and killed unique mobs,
+    newest first. No auth, no staff-only fields."""
+    return await quest_world.public_chronicle(session, limit)
+
+
 # --------------------------------------------------------------------
 # FEAT-231: «Квесты краёв» — the region quest map, «Требует внимания», admin notes (`quests:monitor`)
 # --------------------------------------------------------------------

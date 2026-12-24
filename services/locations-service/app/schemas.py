@@ -5292,6 +5292,24 @@ class WorldEventPage(BaseModel):
     total: int = 0
 
 
+class WorldChronicleItem(BaseModel):
+    """FEAT-262: one public chronicle row (no staff-only fields)."""
+    id: int
+    event_type: str
+    created_at: Optional[datetime] = None
+    quest_title: Optional[str] = None
+    mob_name: Optional[str] = None
+    character_name: Optional[str] = None
+    participant_names: List[str] = []
+    ending_title: Optional[str] = None
+    location_id: Optional[int] = None
+    location_name: Optional[str] = None
+
+
+class WorldChronicleResponse(BaseModel):
+    items: List[WorldChronicleItem] = []
+
+
 class UniqueMobSyncRequest(BaseModel):
     death_id: conint(ge=1)
 

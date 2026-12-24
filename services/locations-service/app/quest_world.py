@@ -79,6 +79,11 @@ MSG_WORLD_ONLY_STANDARD = ("Мировым может быть только об
 
 ADMIN_PAGE_SIZE_DEFAULT = 20
 ADMIN_PAGE_SIZE_MAX = 100
+
+# FEAT-262: the public chronicle on the home page — only what players may see.
+PUBLIC_EVENT_TYPES = (EVENT_QUEST_CLOSED, EVENT_MOB_KILLED)
+PUBLIC_CHRONICLE_DEFAULT = 8
+PUBLIC_CHRONICLE_MAX = 30
 SAFETY_NET_BATCH_LIMIT = 500
 DEAD_TARGET_BATCH_LIMIT = 500
 RECONCILE_BATCH_LIMIT = 100
@@ -711,14 +716,7 @@ async def admin_events(session: AsyncSession, event_type: Optional[str] = None, 
              f"ending_title, closed_by, location_id, quest_id, mob_template_id FROM world_events{where} "
              f"ORDER BY created_at DESC, id DESC LIMIT :lim OFFSET :off"),
         {**params, "lim": page_size, "off": (page - 1) * page_size})).fetchall()
-    participants = {int(r[0]): _int_list(r[6]) for r in rows}
-    names = await _names(session, [c for ids in participants.values() for c in ids])
-    locations: Dict[int, Optional[str]] = {}
-    loc_ids = sorted({int(r[9]) for r in rows if r[9] is not None})
-    if loc_ids:
-        placeholders, l_params = _in("wl", loc_ids)
-        locations = {int(r[0]): r[1] for r in (await session.execute(
-            text(f"SELECT id, name FROM Locations WHERE id IN ({placeholders})"), l_params)).fetchall()}
+    participants, names, locations = await _event_lookups(session, rows)
     items = [{
         "id": int(r[0]), "event_type": r[1], "created_at": quest_failure.as_utc(quest_failure._as_datetime(r[2])),
         "quest_id": int(r[10]) if r[10] is not None else None, "quest_title": r[3],
@@ -728,3 +726,41 @@ async def admin_events(session: AsyncSession, event_type: Optional[str] = None, 
         "location_name": locations.get(int(r[9])) if r[9] is not None else None,
     } for r in rows]
     return {"items": items, "total": total}
+
+
+async def _event_lookups(session: AsyncSession, rows) -> Tuple[Dict[int, List[int]], Dict[int, Optional[str]],
+                                                              Dict[int, Optional[str]]]:
+    """Participants per event, their names and location names for chronicle rows shaped
+    ``(id, event_type, created_at, quest_title, mob_name, character_name, participant_ids, ending_title,
+    closed_by, location_id, ...)``."""
+    participants = {int(r[0]): _int_list(r[6]) for r in rows}
+    names = await _names(session, [c for ids in participants.values() for c in ids])
+    locations: Dict[int, Optional[str]] = {}
+    loc_ids = sorted({int(r[9]) for r in rows if r[9] is not None})
+    if loc_ids:
+        placeholders, l_params = _in("wl", loc_ids)
+        locations = {int(r[0]): r[1] for r in (await session.execute(
+            text(f"SELECT id, name FROM Locations WHERE id IN ({placeholders})"), l_params)).fetchall()}
+    return participants, names, locations
+
+
+async def public_chronicle(session: AsyncSession, limit: int = PUBLIC_CHRONICLE_DEFAULT) -> dict:
+    """FEAT-262 ``GET /locations/world/chronicle``: the public slice of the chronicle (closed world quests and
+    killed unique mobs), newest first. No staff-only fields."""
+    limit = max(1, min(PUBLIC_CHRONICLE_MAX, int(limit or PUBLIC_CHRONICLE_DEFAULT)))
+    placeholders, params = _in("pt", PUBLIC_EVENT_TYPES)
+    rows = (await session.execute(
+        text(f"SELECT id, event_type, created_at, quest_title, mob_name, character_name, participant_ids, "
+             f"ending_title, closed_by, location_id FROM world_events WHERE event_type IN ({placeholders}) "
+             f"ORDER BY created_at DESC, id DESC LIMIT :lim"),
+        {**params, "lim": limit})).fetchall()
+    participants, names, locations = await _event_lookups(session, rows)
+    items = [{
+        "id": int(r[0]), "event_type": r[1], "created_at": quest_failure.as_utc(quest_failure._as_datetime(r[2])),
+        "quest_title": r[3], "mob_name": r[4], "character_name": r[5],
+        "participant_names": [names.get(c) for c in participants[int(r[0])] if names.get(c)],
+        "ending_title": r[7],
+        "location_id": int(r[9]) if r[9] is not None else None,
+        "location_name": locations.get(int(r[9])) if r[9] is not None else None,
+    } for r in rows]
+    return {"items": items}

@@ -76,7 +76,7 @@ export const navItems: NavItem[] = [
     path: '/episodes',
   },
   {
-    label: 'СОБЫТИЯ',
+    label: 'АКТИВНОСТИ',
     path: '/events',
   },
   {

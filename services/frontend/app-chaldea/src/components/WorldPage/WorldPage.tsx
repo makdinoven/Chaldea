@@ -31,11 +31,20 @@ import {
 import type { ClickableZone } from '../../redux/actions/worldMapActions';
 import HierarchyTree from './HierarchyTree/HierarchyTree';
 import GameTimeWidget from './GameTimeWidget';
+import WorldEvents from './Events/WorldEvents';
+import WorldViewSwitch, { WORLD_EVENTS_TAB, type WorldView } from './Events/WorldViewSwitch';
 import InteractiveMap from './InteractiveMap/InteractiveMap';
 import RegionInteractiveMap from './RegionInteractiveMap/RegionInteractiveMap';
+import ScaledMap from './RegionInteractiveMap/ScaledMap';
 import RegionEconomyCard from './RegionEconomyCard';
 import RegionReputationLine from './RegionReputationLine';
 import type { HouseMarker, MapItem } from './RegionInteractiveMap/RegionInteractiveMap';
+import {
+  buildCityMapItems,
+  buildRegionMapData,
+  cityMapMarkerDistrictId,
+  type RegionMapData,
+} from './RegionInteractiveMap/regionMapData';
 import { plotsInRegion } from '../../api/houses';
 import { apiErrorMessage } from '../../api/errors';
 import { hasRecommendedLevel } from '../../utils/recommendedLevel';
@@ -50,6 +59,12 @@ type RouteParams = {
   countryId?: string;
   regionId?: string;
 };
+
+// Stable empties while the region details are not loaded (keep memo deps of consumers steady)
+const EMPTY_MAP_ITEMS: MapItem[] = [];
+const EMPTY_NEIGHBOR_EDGES: RegionMapData['neighborEdges'] = [];
+const EMPTY_ARROW_EDGES: RegionMapData['arrowEdges'] = [];
+const EMPTY_DISTRICTS: RegionMapData['districts'] = [];
 
 const WorldPage = () => {
   const dispatch = useAppDispatch();
@@ -155,6 +170,17 @@ const WorldPage = () => {
   const citadelParam = searchParams.get('citadel');
   const citadelId = citadelParam ? Number(citadelParam) : null;
 
+  // FEAT-262: the top-level world view (/world, /world/area/:id) switches between the map and «События мира»;
+  // the events view is addressable as /world?tab=events. Deeper views (country, region, city) are map-only.
+  const showViewSwitch = (viewLevel === 'world' || viewLevel === 'area') && citadelId == null;
+  const worldView: WorldView =
+    showViewSwitch && searchParams.get('tab') === WORLD_EVENTS_TAB ? 'events' : 'map';
+  const handleWorldViewChange = (next: WorldView) => {
+    if (next === worldView) return;
+    // the map is /world (which forwards to the area map as before); events stay on /world so the URL is shareable
+    navigate(next === 'events' ? `/world?tab=${WORLD_EVENTS_TAB}` : '/world');
+  };
+
   useEffect(() => {
     if (citadelId == null) return;
     const structure = floatingStructures.find((s) => s.id === citadelId);
@@ -247,10 +273,12 @@ const WorldPage = () => {
   // and the user is bounced from the Citadel internal map back to the area view.
   useEffect(() => {
     if (citadelId != null) return;
+    // FEAT-262: /world?tab=events shows the events — no forwarding to the area map
+    if (worldView === 'events') return;
     if (viewLevel === 'world' && areas.length >= 1 && !params.areaId) {
       navigate(`/world/area/${areas[0].id}`, { replace: true });
     }
-  }, [viewLevel, areas, navigate, params.areaId, citadelId]);
+  }, [viewLevel, areas, navigate, params.areaId, citadelId, worldView]);
 
   // Animated navigation: zoom-out → navigate → fade-in
   const animatedNavigate = (path: string) => {
@@ -414,169 +442,15 @@ const WorldPage = () => {
     }
   }, [viewLevel, areaDetails, countryDetails, regionDetails]);
 
-  // Set of all district IDs that belong inside a city map (recursively).
-  // Extracted as a standalone memo so it can be reused by edge and district filters.
-  const cityMapAllIds: Set<number> = useMemo(() => {
-    if (!regionDetails) return new Set();
-    const cityMapRootIds = new Set(
-      regionDetails.districts.filter((d) => d.map_image_url).map((d) => d.id),
-    );
-    const allIds = new Set(cityMapRootIds);
-    const collectDescendants = (parentId: number) => {
-      for (const d of regionDetails.districts) {
-        if (d.parent_district_id === parentId && !allIds.has(d.id)) {
-          allIds.add(d.id);
-          collectDescendants(d.id);
-        }
-      }
-    };
-    for (const rootId of cityMapRootIds) collectDescendants(rootId);
-    return allIds;
-  }, [regionDetails]);
-
-  // Build unified map items from backend map_items or fallback to client-side construction
-  const regionMapItems: MapItem[] = useMemo(() => {
-    if (!regionDetails) return [];
-
-    // Use backend map_items if available, but filter out items that belong to districts with city maps
-    if (regionDetails.map_items && regionDetails.map_items.length > 0) {
-      return regionDetails.map_items.filter((item) => {
-        if (item.type === 'location' && item.district_id && cityMapAllIds.has(item.district_id)) {
-          return false;
-        }
-        if (item.type === 'district' && item.parent_district_id && cityMapAllIds.has(item.parent_district_id)) {
-          return false;
-        }
-        return true;
-      });
-    }
-
-    // Fallback: build client-side from districts + locations
-    // Uses shared cityMapAllIds memo to filter out city-map districts
-    const items: MapItem[] = [];
-
-    for (const district of regionDetails.districts) {
-      // Skip sub-districts that belong inside a city map
-      if (district.parent_district_id && cityMapAllIds.has(district.parent_district_id)) {
-        continue;
-      }
-
-      // Add district as map item if it has coordinates
-      if (district.x != null && district.y != null) {
-        items.push({
-          id: district.id,
-          name: district.name,
-          type: 'district',
-          map_icon_url: district.map_icon_url ?? null,
-          map_x: district.x,
-          map_y: district.y,
-          marker_type: null,
-          image_url: district.image_url ?? null,
-        });
-      }
-
-      // Skip locations if this district is a city-map district
-      if (cityMapAllIds.has(district.id)) {
-        continue;
-      }
-
-      // Add locations
-      for (const loc of district.locations) {
-        if (loc.map_x != null && loc.map_y != null) {
-          items.push({
-            id: loc.id,
-            name: loc.name,
-            type: 'location',
-            map_icon_url: loc.map_icon_url,
-            map_x: loc.map_x,
-            map_y: loc.map_y,
-            marker_type: loc.marker_type,
-            image_url: loc.image_url,
-          });
-        }
-      }
-    }
-
-    return items;
-  }, [regionDetails, cityMapAllIds]);
-
-  // Set of location IDs visible on the region map (for edge filtering)
-  const regionLocationIds: Set<number> = useMemo(() => {
-    return new Set(regionMapItems.filter((item) => item.type === 'location').map((item) => item.id));
-  }, [regionMapItems]);
-
-  // Set of district IDs visible on the region map (for edge remapping)
-  const regionDistrictIds: Set<number> = useMemo(() => {
-    return new Set(regionMapItems.filter((item) => item.type === 'district').map((item) => item.id));
-  }, [regionMapItems]);
-
-  // Map from city-map-internal location IDs to their parent district ID.
-  // Used to remap edge endpoints so paths to city-map locations draw to the district marker instead.
-  const cityLocToDistrict: Map<number, number> = useMemo(() => {
-    if (!regionDetails) return new Map();
-    const m = new Map<number, number>();
-    for (const d of regionDetails.districts) {
-      if (cityMapAllIds.has(d.id)) {
-        for (const loc of d.locations) {
-          m.set(loc.id, d.id);
-        }
-      }
-    }
-    return m;
-  }, [regionDetails, cityMapAllIds]);
-
-  // Filter/remap neighbor edges: remap city-map-internal endpoints to their parent district,
-  // then keep only edges where both endpoints are visible on the region map.
-  const regionNeighborEdges = useMemo(() => {
-    if (!regionDetails) return [];
-    const edges = regionDetails.neighbor_edges ?? [];
-    const remapped: typeof edges = [];
-    const seen = new Set<string>();
-    for (const e of edges) {
-      const fromId = cityLocToDistrict.get(e.from_id) ?? e.from_id;
-      const toId = cityLocToDistrict.get(e.to_id) ?? e.to_id;
-      if (fromId === toId) continue; // skip self-loops
-      if (!regionLocationIds.has(fromId) && !regionDistrictIds.has(fromId)) continue;
-      if (!regionLocationIds.has(toId) && !regionDistrictIds.has(toId)) continue;
-      const key = `${Math.min(fromId, toId)}-${Math.max(fromId, toId)}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      remapped.push({ ...e, from_id: fromId, to_id: toId });
-    }
-    return remapped;
-  }, [regionDetails, regionLocationIds, regionDistrictIds, cityLocToDistrict]);
-
-  // Arrow edges for the region map
-  const regionArrowEdges = useMemo(() => {
-    if (!regionDetails) return [];
-    return regionDetails.arrow_edges ?? [];
-  }, [regionDetails]);
-
-  // Filter districts: exclude city-map sub-districts, strip locations from city-map root districts
-  const regionDistricts = useMemo(() => {
-    if (!regionDetails) return [];
-    return regionDetails.districts
-      .filter((d) => {
-        // Exclude sub-districts whose parent is a city-map district
-        if (d.parent_district_id && cityMapAllIds.has(d.parent_district_id)) {
-          return false;
-        }
-        return true;
-      })
-      .map((d) => ({
-        id: d.id,
-        x: d.x,
-        y: d.y,
-        locations: cityMapAllIds.has(d.id)
-          ? [] // City-map root district: don't pass its locations to region map
-          : d.locations.map((l) => ({
-              id: l.id,
-              name: l.name,
-              map_x: l.map_x,
-              map_y: l.map_y,
-            })),
-      }));
-  }, [regionDetails, cityMapAllIds]);
+  // FEAT-262: the derivation lives in regionMapData.ts (shared with the home page map)
+  const regionMapData = useMemo(
+    () => (regionDetails ? buildRegionMapData(regionDetails) : null),
+    [regionDetails],
+  );
+  const regionMapItems: MapItem[] = regionMapData?.mapItems ?? EMPTY_MAP_ITEMS;
+  const regionNeighborEdges = regionMapData?.neighborEdges ?? EMPTY_NEIGHBOR_EDGES;
+  const regionArrowEdges = regionMapData?.arrowEdges ?? EMPTY_ARROW_EDGES;
+  const regionDistricts = regionMapData?.districts ?? EMPTY_DISTRICTS;
 
   // City map image URL
   const cityMapImageUrl = useMemo(() => {
@@ -584,60 +458,22 @@ const WorldPage = () => {
     return cityMapDistrict.map_image_url ?? null;
   }, [cityMapDistrict]);
 
-  // City map items: locations belonging to this district + sub-districts
-  const cityMapItems: MapItem[] = useMemo(() => {
-    if (cityMapDistrictId == null || !regionDetails) return [];
-    const items: MapItem[] = [];
+  // City map items: locations belonging to this district + sub-districts (shared with the home page, FEAT-262)
+  const cityMapItems: MapItem[] = useMemo(
+    () => (cityMapDistrictId != null && regionDetails ? buildCityMapItems(regionDetails, cityMapDistrictId) : EMPTY_MAP_ITEMS),
+    [cityMapDistrictId, regionDetails],
+  );
 
-    // Add locations belonging to this district (from map_items)
-    if (regionDetails.map_items) {
-      for (const item of regionDetails.map_items) {
-        if (item.type === 'location' && item.district_id === cityMapDistrictId) {
-          items.push(item);
-        }
-        // Sub-districts of this district
-        if (item.type === 'district' && item.parent_district_id === cityMapDistrictId) {
-          items.push(item);
-        }
-      }
-    }
-
-    // Fallback: also check districts array for locations
-    if (items.length === 0) {
-      const district = regionDetails.districts.find((d) => d.id === cityMapDistrictId);
-      if (district) {
-        for (const loc of district.locations) {
-          items.push({
-            id: loc.id,
-            name: loc.name,
-            type: 'location',
-            map_icon_url: loc.map_icon_url,
-            map_x: loc.map_x,
-            map_y: loc.map_y,
-            marker_type: loc.marker_type,
-            image_url: loc.image_url,
-          });
-        }
-        // Sub-districts
-        for (const subD of regionDetails.districts) {
-          if (subD.parent_district_id === cityMapDistrictId) {
-            items.push({
-              id: subD.id,
-              name: subD.name,
-              type: 'district',
-              map_icon_url: subD.map_icon_url,
-              map_x: subD.x,
-              map_y: subD.y,
-              marker_type: subD.marker_type ?? null,
-              image_url: subD.image_url,
-            });
-          }
-        }
-      }
-    }
-
-    return items;
-  }, [cityMapDistrictId, regionDetails]);
+  // FEAT-262: «Вы здесь» on a district marker when the character's location lives inside it
+  const regionCurrentDistrictId =
+    currentLocationId != null ? regionMapData?.cityMarkerByLocation.get(currentLocationId) ?? null : null;
+  const cityCurrentDistrictId = useMemo(
+    () =>
+      cityMapDistrictId != null && regionDetails
+        ? cityMapMarkerDistrictId(regionDetails, cityMapDistrictId, currentLocationId)
+        : null,
+    [cityMapDistrictId, regionDetails, currentLocationId],
+  );
 
   // Flatten all locations from all districts for the list view
   const allRegionLocations = useMemo(() => {
@@ -789,9 +625,18 @@ const WorldPage = () => {
       </div>
       </div>
 
+      {showViewSwitch && (
+        <div className="mb-4 flex justify-center">
+          <WorldViewSwitch value={worldView} onChange={handleWorldViewChange} />
+        </div>
+      )}
+
       <HierarchyTree currentLocationId={currentLocationId} open={navOpen} onClose={() => setNavOpen(false)} />
 
-      {/* The map, the page's whole width */}
+      {worldView === 'events' ? (
+        <WorldEvents />
+      ) : (
+      /* The map, the page's whole width */
       <div>
 
         {/* Map area with transition animation */}
@@ -832,15 +677,18 @@ const WorldPage = () => {
               <h2 className="gold-text text-2xl font-medium uppercase mb-2 text-center">
                 {cityMapDistrict.name}
               </h2>
+              <ScaledMap>
               <RegionInteractiveMap
                 mapImageUrl={cityMapImageUrl}
                 mapItems={cityMapItems}
                 neighborEdges={[]}
                 currentLocationId={currentLocationId}
+                currentDistrictId={cityCurrentDistrictId}
                 onLocationClick={handleLocationClick}
                 onDistrictClick={handleCityMapDistrictClick}
                 isCityMap
               />
+              </ScaledMap>
             </div>
           ) : regionDetails?.map_image_url ? (
             <div className="flex-1 min-w-0">
@@ -856,6 +704,7 @@ const WorldPage = () => {
                 <RegionReputationLine characterId={userCharacter.id} regionId={regionDetails.id} />
               )}
               <RegionEconomyCard regionId={regionDetails.id} />
+              <ScaledMap>
               <RegionInteractiveMap
                 mapImageUrl={regionDetails.map_image_url}
                 mapItems={regionMapItems}
@@ -863,12 +712,14 @@ const WorldPage = () => {
                 arrowEdges={regionArrowEdges}
                 districts={regionDistricts}
                 currentLocationId={currentLocationId}
+                currentDistrictId={regionCurrentDistrictId}
                 onLocationClick={handleLocationClick}
                 onDistrictClick={handleDistrictClick}
                 onArrowClick={handleArrowClick}
                 houseMarkers={houseMarkers}
                 onHouseClick={(house) => navigate(`/location/${house.location_id}`)}
               />
+              </ScaledMap>
             </div>
           ) : (
             renderRegionContent()
@@ -891,6 +742,7 @@ const WorldPage = () => {
         )}
         </div>
       </div>
+      )}
 
       {/* District contents modal — its list scrolls inside it, however long */}
       <ModalShell
