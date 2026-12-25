@@ -5169,3 +5169,14 @@ class NpcEscortStopResponse(BaseModel):
     stopped: bool
     returned: bool = False
     reason: Optional[str] = None
+
+
+class CharacterSearchItem(BaseModel):
+    """Header search: the public card line of a player character (never an NPC or a mob)."""
+    id: int
+    name: str
+    avatar: Optional[str] = None
+    level: Optional[int] = None
+    race_name: Optional[str] = None
+    subrace_name: Optional[str] = None
+    class_name: Optional[str] = None

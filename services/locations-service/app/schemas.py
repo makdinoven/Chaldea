@@ -827,6 +827,22 @@ class LocationLookup(BaseModel):
     id: int
     name: str
 
+class LocationSearchItem(BaseModel):
+    """Header search: a location a player can see (no hidden country, no sea zone)."""
+    id: int
+    name: str
+    image_url: Optional[str] = None
+    region_name: Optional[str] = None
+    country_name: Optional[str] = None
+
+
+class RuleSearchItem(BaseModel):
+    """Header search: a guide article title, without its content."""
+    id: int
+    title: str
+    section: str
+
+
 class DistrictLookup(BaseModel):
     id: int
     name: str

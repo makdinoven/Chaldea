@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { motion } from 'motion/react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
@@ -69,6 +69,10 @@ const CharactersListPage = () => {
   const racesError = useAppSelector((state) => state.races.error);
   const currentGameYear = useAppSelector(selectCurrentGameYear);
   const gameTimeLoaded = useAppSelector((state) => state.gameTime.computed !== null);
+
+  // `?character=<id>` (the header search) opens that character's passport on arrival.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const linkedCharacterId = Number(searchParams.get('character')) || null;
 
   const [characters, setCharacters] = useState<CharacterListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -231,6 +235,21 @@ const CharactersListPage = () => {
       toast.error(err instanceof Error ? err.message : 'Не удалось загрузить анкету');
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (linkedCharacterId) void openDetail(linkedCharacterId);
+    // openDetail is recreated every render; the passport opens once per linked id.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkedCharacterId]);
+
+  const closeDetail = () => {
+    setDetail(null);
+    if (searchParams.has('character')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('character');
+      setSearchParams(next, { replace: true });
     }
   };
 
@@ -471,7 +490,7 @@ const CharactersListPage = () => {
       {detail && detailPassport && (
         <ModalShell
           open
-          onClose={() => setDetail(null)}
+          onClose={closeDetail}
           title={detail.character.name}
           size="xl"
           bodyClassName="p-2 sm:p-3"

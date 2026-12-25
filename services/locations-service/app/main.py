@@ -594,6 +594,27 @@ async def locations_lookup(
     data = await crud.get_locations_lookup(session, q=q)
     return data
 
+SEARCH_QUERY_MIN = 2
+SEARCH_QUERY_MAX = 50
+SEARCH_QUERY_TOO_SHORT = "Введите хотя бы 2 символа"
+
+
+def _search_query(q: str) -> str:
+    """The trimmed header-search query; 422 when only whitespace pads it up to the minimum."""
+    q = q.strip()
+    if len(q) < SEARCH_QUERY_MIN:
+        raise HTTPException(status_code=422, detail=SEARCH_QUERY_TOO_SHORT)
+    return q
+
+
+@router.get("/search", response_model=List[schemas.LocationSearchItem])
+async def search_locations(
+    q: str = Query(..., min_length=SEARCH_QUERY_MIN, max_length=SEARCH_QUERY_MAX),
+    session: AsyncSession = Depends(get_db),
+):
+    """Public header search by location name: at most 8 visible locations, prefix matches first."""
+    return await crud.search_public_locations(session, _search_query(q))
+
 @router.get("/districts/lookup", response_model=List[schemas.DistrictLookup])
 async def districts_lookup(session: AsyncSession = Depends(get_db)):
     data = await crud.get_districts_lookup(session)
@@ -3114,6 +3135,15 @@ async def get_rules_list(
     Без `section` — все правила в прежнем порядке (обратная совместимость).
     """
     return await crud.get_all_rules(session, section)
+
+
+@rules_router.get("/search", response_model=List[schemas.RuleSearchItem])
+async def search_rules_route(
+    q: str = Query(..., min_length=SEARCH_QUERY_MIN, max_length=SEARCH_QUERY_MAX),
+    session: AsyncSession = Depends(get_db),
+):
+    """Public header search by guide article title (id, title, section only — no content)."""
+    return await crud.search_rules(session, _search_query(q))
 
 
 @rules_router.get("/{rule_id}", response_model=schemas.GameRuleRead)

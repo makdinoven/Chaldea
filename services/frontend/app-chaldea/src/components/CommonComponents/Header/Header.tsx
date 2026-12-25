@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { MessageCircle, MessageSquare, User } from 'react-feather';
+import { Search } from 'lucide-react';
 import { useAppDispatch, useAppSelector } from '../../../redux/store';
 import { getMe, logout } from '../../../redux/slices/userSlice';
 import { clearTokens, getRefreshToken } from '../../../api/authToken';
@@ -8,7 +9,8 @@ import { logoutSession } from '../../../api/account';
 import { fetchUnreadCount, selectTotalUnread } from '../../../redux/slices/messengerSlice';
 import { toggleChat } from '../../../redux/slices/chatSlice';
 import NavLinks from './NavLinks';
-import SearchInput from './SearchInput';
+import SiteSearchPalette from './SiteSearch/SiteSearchPalette';
+import { openSiteSearch } from './SiteSearch/siteSearchStore';
 import AvatarDropdown from './AvatarDropdown';
 import NotificationBell from './NotificationBell';
 import AdminMenu from './AdminMenu';
@@ -72,26 +74,39 @@ const Header = () => {
     <>
       {/* ===== Desktop header (reference .hdr layout, from lg) ===== */}
       <header
-        className={`hidden lg:flex relative z-50 w-full max-w-container mx-auto mt-5 items-center justify-between gap-3 mb-20 px-3 xl:px-6 py-3 ${
+        className={`site-header hidden lg:flex relative z-50 w-full max-w-container mx-auto mt-5 items-center justify-between gap-2 min-[1100px]:gap-3 mb-20 px-3 xl:px-6 py-3 ${
           isLocationPage ? 'bg-black/60' : 'bg-black/40'
         } rounded-card backdrop-blur-sm`}
       >
         {/* Left: chat button + logo + nav */}
         <div className="flex items-center gap-3 xl:gap-5 flex-shrink-0">
-          <button
-            onClick={() => dispatch(toggleChat())}
-            title="Открыть чат"
-            className="flex-shrink-0 w-12 h-12 flex items-center justify-center rounded-card border border-gold/30 bg-gold/10 text-gold hover:bg-gold/20 hover:text-gold-light transition-colors duration-200 ease-site"
-            aria-label="Открыть чат"
-          >
-            <MessageCircle size={24} strokeWidth={2} />
-          </button>
+          {/* Chat + search: a tighter pair below 1100px, where the header has no spare pixel */}
+          <div className="flex items-center gap-1.5 min-[1100px]:gap-2 xl:gap-2.5 flex-shrink-0">
+            <button
+              onClick={() => dispatch(toggleChat())}
+              title="Открыть чат"
+              className="flex-shrink-0 w-10 h-10 xl:w-12 xl:h-12 flex items-center justify-center rounded-card border border-gold/30 bg-gold/10 text-gold hover:bg-gold/20 hover:text-gold-light transition-colors duration-200 ease-site"
+              aria-label="Открыть чат"
+            >
+              <MessageCircle size={24} strokeWidth={2} />
+            </button>
+
+            <button
+              type="button"
+              onClick={openSiteSearch}
+              title="Поиск (Ctrl+K)"
+              className="flex-shrink-0 w-10 h-10 xl:w-12 xl:h-12 flex items-center justify-center rounded-card border border-gold/30 bg-gold/10 text-gold hover:bg-gold/20 hover:text-gold-light transition-colors duration-200 ease-site"
+              aria-label="Поиск"
+            >
+              <Search size={24} strokeWidth={2} />
+            </button>
+          </div>
 
           <Link to="/home" className="flex-shrink-0">
             <img
               src={logo}
               alt="Fall of Gods"
-              className="h-12 xl:h-16 w-auto object-contain"
+              className="site-logo h-12 xl:h-16 w-auto object-contain"
             />
           </Link>
 
@@ -99,11 +114,7 @@ const Header = () => {
         </div>
 
         {/* Right: search + character chip + bell + messages + user avatar + admin */}
-        <div className="flex items-center gap-2.5 xl:gap-3.5 flex-shrink-0 min-w-0">
-          {/* Decorative search — only at full desktop widths, so the header fits at lg */}
-          <div className="hidden xl:block">
-            <SearchInput />
-          </div>
+        <div className="flex items-center gap-2 xl:gap-3.5 flex-shrink-0 min-w-0">
 
           <CharacterChip />
 
@@ -136,6 +147,9 @@ const Header = () => {
 
       {/* ===== Mobile header (reference .hdr-m layout, below lg) ===== */}
       <MobileHeader userLinks={userLinks} />
+
+      {/* The search palette (portaled) shared by both headers and the Ctrl+K / «/» shortcuts */}
+      <SiteSearchPalette />
     </>
   );
 };

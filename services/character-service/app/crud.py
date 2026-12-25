@@ -4430,3 +4430,51 @@ def apply_admin_move(
     db.commit()
     db.refresh(character)
     return character
+
+
+# --------------------------------------------------------------------
+# Site-wide header search (public, light): player characters by name
+# --------------------------------------------------------------------
+CHARACTER_SEARCH_LIMIT = 8
+SEARCH_LIKE_ESCAPE = "!"
+
+
+def search_like_patterns(q: str):
+    """(prefix, contains) LIKE patterns for `q` with `%`, `_` and the escape char itself escaped."""
+    esc = SEARCH_LIKE_ESCAPE
+    safe = q.replace(esc, esc + esc).replace("%", esc + "%").replace("_", esc + "_")
+    return f"{safe}%", f"%{safe}%"
+
+
+def search_player_characters(db: Session, q: str, limit: int = CHARACTER_SEARCH_LIMIT) -> list:
+    """Player characters (never NPCs or mobs — both are `is_npc`) whose name contains `q`, prefix matches first.
+
+    Only the public card line: id, name, avatar, level, race / subrace / class names. One query, no outbound calls.
+    """
+    from sqlalchemy import func
+    prefix, contains = search_like_patterns(q)
+    rows = (
+        db.query(
+            models.Character.id, models.Character.name, models.Character.avatar, models.Character.level,
+            models.Race.name, models.Subrace.name, models.Class.name,
+        )
+        .outerjoin(models.Race, models.Race.id_race == models.Character.id_race)
+        .outerjoin(models.Subrace, models.Subrace.id_subrace == models.Character.id_subrace)
+        .outerjoin(models.Class, models.Class.id_class == models.Character.id_class)
+        .filter(models.Character.is_npc == False)  # noqa: E712
+        .filter(models.Character.name.ilike(contains, escape=SEARCH_LIKE_ESCAPE))
+        .order_by(
+            func.lower(models.Character.name).like(prefix.lower(), escape=SEARCH_LIKE_ESCAPE).desc(),
+            models.Character.name.asc(),
+            models.Character.id.asc(),
+        )
+        .limit(limit)
+        .all()
+    )
+    return [
+        {
+            "id": int(cid), "name": name, "avatar": avatar, "level": level,
+            "race_name": race, "subrace_name": subrace, "class_name": cls,
+        }
+        for cid, name, avatar, level, race, subrace, cls in rows
+    ]

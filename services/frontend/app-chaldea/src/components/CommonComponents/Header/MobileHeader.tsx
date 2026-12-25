@@ -14,6 +14,7 @@ import {
   X,
 } from 'react-feather';
 import { AnimatePresence, motion } from 'motion/react';
+import { Search as SearchIcon } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useAppDispatch, useAppSelector } from '../../../redux/store';
 import { selectTotalUnread } from '../../../redux/slices/messengerSlice';
@@ -29,6 +30,7 @@ import CharacterSwitchDropdown from './CharacterSwitchDropdown';
 import { CoinIcon } from './CharacterChip';
 import { navItems, NavLinkItem } from './navData';
 import { DropdownLink } from './types';
+import { openSiteSearch } from './SiteSearch/siteSearchStore';
 import logo from '../../../assets/logo_fog.png';
 import { parseServerDate } from '../../../utils/serverDate';
 import { useCurrency } from '../../../hooks/useCurrency';
@@ -125,6 +127,11 @@ const MobileHeader = ({ userLinks }: MobileHeaderProps) => {
     setNotifOpen(false);
   };
 
+  const handleSearchOpen = () => {
+    closeMenu();
+    openSiteSearch();
+  };
+
   const handleChatOpen = () => {
     dispatch(toggleChat());
     closeMenu();
@@ -159,7 +166,7 @@ const MobileHeader = ({ userLinks }: MobileHeaderProps) => {
 
   return (
     <header
-      className={`lg:hidden relative z-50 w-full max-w-container mx-auto mt-5 mb-20 flex flex-col ${
+      className={`site-header lg:hidden relative z-50 w-full max-w-container mx-auto mt-5 mb-20 flex flex-col ${
         isLocationPage ? 'bg-black/60' : 'bg-black/40'
       } rounded-card backdrop-blur-sm`}
     >
@@ -176,10 +183,20 @@ const MobileHeader = ({ userLinks }: MobileHeaderProps) => {
         </button>
 
         <Link to="/home" className="flex-shrink-0">
-          <img src={logo} alt="Fall of Gods" className="h-10 w-auto object-contain" />
+          <img src={logo} alt="Fall of Gods" className="site-logo h-10 w-auto object-contain" />
         </Link>
 
         <div className="flex items-center gap-2 flex-shrink-0">
+          <button
+            type="button"
+            onClick={handleSearchOpen}
+            title="Поиск (Ctrl+K)"
+            className="w-[42px] h-[42px] flex items-center justify-center rounded-card border border-gold/30 bg-gold/10 text-gold hover:bg-gold/20 hover:text-gold-light transition-colors duration-200 ease-site"
+            aria-label="Поиск"
+          >
+            <SearchIcon size={21} strokeWidth={2} />
+          </button>
+
           <button
             onClick={handleChatOpen}
             className="w-[42px] h-[42px] flex items-center justify-center rounded-card border border-gold/30 bg-gold/10 text-gold hover:bg-gold/20 hover:text-gold-light transition-colors duration-200 ease-site"
@@ -268,7 +285,7 @@ const MobileHeader = ({ userLinks }: MobileHeaderProps) => {
                   <span className="text-white/70 text-[11px]">Ур. {level}</span>
                 )}
                 {coins != null && (
-                  <span className="flex items-center gap-1 text-gold text-[11px]" title={forms.name}>
+                  <span className="keep-gold flex items-center gap-1 text-gold text-[11px]" title={forms.name}>
                     <CoinIcon size={11} />
                     {coins.toLocaleString('ru-RU')}
                   </span>
@@ -320,14 +337,16 @@ const MobileHeader = ({ userLinks }: MobileHeaderProps) => {
           >
             <div className="flex flex-col px-3.5 pb-4 pt-2">
               {/* Search */}
-              <div className="flex items-center gap-2 my-2 px-3 py-2.5 rounded-card border border-white/10 bg-white/5">
+              <button
+                type="button"
+                onClick={handleSearchOpen}
+                className="flex items-center gap-2 my-2 px-3 py-2.5 rounded-card border border-white/10 bg-white/5 text-left"
+              >
                 <Search size={16} className="text-white/60 flex-shrink-0" strokeWidth={2} />
-                <input
-                  type="text"
-                  placeholder="ПОИСК"
-                  className="flex-1 min-w-0 bg-transparent font-montserrat font-medium text-xs uppercase tracking-[0.06em] text-white placeholder-white/50 outline-none"
-                />
-              </div>
+                <span className="flex-1 min-w-0 font-montserrat font-medium text-xs uppercase tracking-[0.06em] text-white/50">
+                  ПОИСК
+                </span>
+              </button>
 
               {/* Accordion nav */}
               {menuRows.map((row) =>

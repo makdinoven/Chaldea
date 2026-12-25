@@ -83,7 +83,7 @@ const CharacterChip = () => {
         </div>
 
         {character ? (
-          <div className="flex flex-col items-start gap-0.5 w-[104px] xl:w-[128px] min-w-0">
+          <div className="flex flex-col items-start gap-0.5 w-[88px] xl:w-[128px] min-w-0">
             <span className="text-white text-xs font-medium leading-none truncate w-full text-left">
               {character.name}
             </span>
@@ -92,7 +92,7 @@ const CharacterChip = () => {
                 <span className="text-white/70 text-[11px] whitespace-nowrap">Ур. {level}</span>
               )}
               {coins != null && (
-                <span className="flex items-center gap-1 text-gold text-[11px] whitespace-nowrap" title={forms.name}>
+                <span className="keep-gold flex items-center gap-1 text-gold text-[11px] whitespace-nowrap" title={forms.name}>
                   <CoinIcon size={11} />
                   {coins.toLocaleString('ru-RU')}
                 </span>

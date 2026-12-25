@@ -642,6 +642,74 @@ async def get_locations_lookup(session: AsyncSession, q: Optional[str] = None) -
     db_locs = result.scalars().all()
     return [{"id": loc.id, "name": loc.name} for loc in db_locs]
 
+# --------------------------------------------------------------------
+# Site-wide header search (public, light): locations and guide articles
+# --------------------------------------------------------------------
+SEARCH_RESULT_LIMIT = 8
+SEARCH_LIKE_ESCAPE = "!"
+
+
+def search_like_patterns(q: str) -> Tuple[str, str]:
+    """(prefix, contains) LIKE patterns for `q` with `%`, `_` and the escape char itself escaped."""
+    esc = SEARCH_LIKE_ESCAPE
+    safe = q.replace(esc, esc + esc).replace("%", esc + "%").replace("_", esc + "_")
+    return f"{safe}%", f"%{safe}%"
+
+
+async def search_public_locations(session: AsyncSession, q: str, limit: int = SEARCH_RESULT_LIMIT) -> List[dict]:
+    """Locations whose name contains `q` (prefix matches first), only those a player can see on the world pages:
+    the country above the location (via its district or region, or its parent's) must exist and not be hidden
+    (the hidden «Моря» country holds sea zones and ship decks), and sea zones never show."""
+    from sqlalchemy.orm import aliased
+    prefix, contains = search_like_patterns(q)
+    parent = aliased(Location)
+    own_district = aliased(District)
+    parent_district = aliased(District)
+    region_id = sa_func.coalesce(
+        Location.region_id, own_district.region_id, parent.region_id, parent_district.region_id,
+    )
+    stmt = (
+        select(Location.id, Location.name, Location.image_url, Region.name, Country.name)
+        .select_from(Location)
+        .outerjoin(own_district, own_district.id == Location.district_id)
+        .outerjoin(parent, parent.id == Location.parent_id)
+        .outerjoin(parent_district, parent_district.id == parent.district_id)
+        .join(Region, Region.id == region_id)
+        .join(Country, Country.id == Region.country_id)
+        .where(Country.is_hidden.is_(False))
+        .where(Location.is_sea_zone.is_(False))
+        .where(Location.name.ilike(contains, escape=SEARCH_LIKE_ESCAPE))
+        .order_by(
+            sa_func.lower(Location.name).like(prefix.lower(), escape=SEARCH_LIKE_ESCAPE).desc(),
+            Location.name.asc(),
+            Location.id.asc(),
+        )
+        .limit(limit)
+    )
+    rows = (await session.execute(stmt)).all()
+    return [
+        {"id": int(i), "name": n, "image_url": img, "region_name": r, "country_name": c}
+        for i, n, img, r, c in rows
+    ]
+
+
+async def search_rules(session: AsyncSession, q: str, limit: int = SEARCH_RESULT_LIMIT) -> List[dict]:
+    """Guide articles (all public sections) whose title contains `q`, without the heavy `content`."""
+    prefix, contains = search_like_patterns(q)
+    stmt = (
+        select(GameRule.id, GameRule.title, GameRule.section)
+        .where(GameRule.title.ilike(contains, escape=SEARCH_LIKE_ESCAPE))
+        .order_by(
+            sa_func.lower(GameRule.title).like(prefix.lower(), escape=SEARCH_LIKE_ESCAPE).desc(),
+            GameRule.sort_order.asc(),
+            GameRule.id.asc(),
+        )
+        .limit(limit)
+    )
+    rows = (await session.execute(stmt)).all()
+    return [{"id": int(i), "title": t, "section": s} for i, t, s in rows]
+
+
 async def get_districts_lookup(session: AsyncSession) -> List[dict]:
     result = await session.execute(select(District))
     db_districts = result.scalars().all()
