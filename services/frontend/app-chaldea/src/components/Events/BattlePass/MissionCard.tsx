@@ -1,6 +1,8 @@
 import type { BPMission } from '../../../types/battlePass';
 
-const STUB_TYPES = ['quest_complete', 'dungeon_run', 'resource_gather'];
+// Must match STUB_MISSION_TYPES in battle-pass-service crud.py: quest_complete is counted there (and
+// lights the home «Награда пропуска ждёт» chip), so it has to be completable here too.
+const STUB_TYPES = ['dungeon_run', 'resource_gather'];
 
 interface MissionCardProps {
   mission: BPMission;
