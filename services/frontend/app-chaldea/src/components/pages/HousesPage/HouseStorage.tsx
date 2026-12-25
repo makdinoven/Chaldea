@@ -130,7 +130,7 @@ const StorageCell = ({ item, side, selected, onSelect }: { item: CellItem; side:
     aria-label={`${item.name}${item.quantity > 1 ? ` ×${item.quantity}` : ''}`}
     aria-pressed={selected}
     className={`relative block w-full focus-visible:outline-none group touch-manipulation ${isDragging ? 'opacity-40' : ''}`}>
-    <span className={`item-cell w-full h-auto aspect-square ${rarityClassOf(item.itemType, item.rarity)} group-hover:scale-105 ${item.identified ? '' : 'opacity-60'} ${selected ? 'shadow-[0_0_0_2px_#76a6bd,0_0_14px_rgba(118,166,189,0.55)]' : ''} group-focus-visible:shadow-[0_0_0_2px_#f0d95c]`}>
+    <span className={`item-cell w-full h-auto aspect-square ${rarityClassOf(item.itemType, item.rarity)} group-hover:scale-105 ${item.identified ? '' : 'opacity-60'} ${selected ? 'shadow-[0_0_0_2px_#76a6bd,0_0_14px_rgba(118,166,189,0.55)]' : ''} group-focus-visible:shadow-[0_0_0_2px_rgb(var(--gold))]`}>
       <CellPicture item={item} />
       {!item.identified && (
         <span className="absolute inset-0 flex items-center justify-center text-sm font-medium text-gold drop-shadow-lg pointer-events-none">???</span>
@@ -253,7 +253,7 @@ const GridPanel = ({
   const picked = items.find((i) => i.id === selectedId) ?? null;
   const { setNodeRef, isOver } = useDroppable({ id: `drop-${side}`, data: { side } });
   const frame = dropActive
-    ? isOver ? 'border-gold/70 bg-gold/[0.07] shadow-[0_0_18px_rgba(240,217,92,0.18)]' : 'border-gold-dark/50 border-dashed'
+    ? isOver ? 'border-gold/70 bg-gold/[0.07] shadow-[0_0_18px_rgb(var(--gold)/0.18)]' : 'border-gold-dark/50 border-dashed'
     : 'border-white/[0.08] bg-white/[0.02]';
   return (
     <section ref={setNodeRef} className={`flex flex-col min-w-0 min-h-0 h-[58dvh] md:h-[60vh] rounded-card border overflow-hidden transition-colors duration-200 ease-site ${frame} ${className}`}>

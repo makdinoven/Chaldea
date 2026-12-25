@@ -291,6 +291,12 @@ export const ADMIN_SECTIONS: AdminSection[] = [
   },
   // ⚙️ Система
   {
+    id: 'site-themes', label: 'Оформление сайта', route: '/admin/site-themes', group: 'system', icon: '🎄',
+    module: 'themes', permission: 'themes:manage',
+    description: 'Праздничные темы сайта по расписанию и подарок «Зимний свёрток»',
+    keywords: ['оформление', 'тема', 'праздник', 'новый год', 'зима', 'зимняя тема', 'подарок', 'свёрток', 'расписание'],
+  },
+  {
     id: 'users-roles', label: 'Пользователи и роли', route: '/admin/users-roles', group: 'system', icon: '👥', module: 'users',
     description: 'Управление ролями, правами доступа и разрешениями',
     keywords: ['пользователь', 'юзер', 'аккаунт', 'роль', 'права', 'разрешения', 'доступ', 'rbac', 'бан',

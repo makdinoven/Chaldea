@@ -20,15 +20,19 @@ export default {
         container: '1360px',
       },
       colors: {
+        // Accent + panel tokens are CSS variables (FEAT-263, seasonal themes):
+        // the gold defaults live in index.css :root, `html.theme-winter`
+        // overrides them. Never hardcode an accent colour — use these tokens.
         gold: {
-          light: '#fff9b8',
-          DEFAULT: '#f0d95c',
-          dark: '#bcab4c',
+          light: 'rgb(var(--gold-light) / <alpha-value>)',
+          DEFAULT: 'rgb(var(--gold) / <alpha-value>)',
+          dark: 'rgb(var(--gold-dark) / <alpha-value>)',
         },
         site: {
           blue: '#76a6bd',
           red: '#F37753',
-          bg: 'rgba(9, 10, 16, 0.62)',
+          // Fixed 0.62 alpha; Tailwind swaps it for the modifier (bg-site-bg/95)
+          bg: 'rgb(var(--site-bg) / 0.62)',
           dark: '#1a1a2e',
         },
         input: '#c6c4c4',
@@ -265,6 +269,14 @@ export default {
           '100%': { transform: 'rotate(-32deg) scaleX(1)', opacity: '0' },
         },
         // FEAT-262: a slow ember / mote of dust drifting up behind the home hero (sideways via --dx)
+        // FEAT-263: a snowflake drifting down through the home hero in the winter theme (sideways via --dx)
+        'snow-fall': {
+          '0%': { top: '-2%', transform: 'translateX(0)', opacity: '0' },
+          '10%': { opacity: 'var(--ember-o, 0.7)' },
+          '50%': { transform: 'translateX(calc(var(--dx, 12px) * -0.5))' },
+          '90%': { opacity: 'var(--ember-o, 0.7)' },
+          '100%': { top: '100%', transform: 'translateX(var(--dx, 12px))', opacity: '0' },
+        },
         'ember-drift': {
           '0%': { transform: 'translate(0, 0) scale(0.6)', opacity: '0' },
           '15%': { opacity: 'var(--ember-o, 0.7)' },
@@ -314,6 +326,7 @@ export default {
         'spin-runic': 'spin-slow 120s linear infinite',
         'spin-runic-reverse': 'spin-slow 180s linear infinite reverse',
         'ember-drift': 'ember-drift 14s ease-in-out infinite',
+        'snow-fall': 'snow-fall 20s linear infinite',
       },
     },
   },

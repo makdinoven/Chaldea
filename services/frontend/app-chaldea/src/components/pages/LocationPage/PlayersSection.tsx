@@ -170,12 +170,12 @@ const NPC_BADGES: Record<NpcBadge, { symbol: string; label: string; className: s
   turn_in_ready: {
     symbol: '?',
     label: 'Можно сдать задание',
-    className: 'border-gold text-gold shadow-[0_0_8px_rgba(240,217,92,0.6)]',
+    className: 'border-gold text-gold shadow-[0_0_8px_rgb(var(--gold)/0.6)]',
   },
   offer: {
     symbol: '!',
     label: 'Есть задание для вас',
-    className: 'border-gold text-gold shadow-[0_0_8px_rgba(240,217,92,0.6)]',
+    className: 'border-gold text-gold shadow-[0_0_8px_rgb(var(--gold)/0.6)]',
   },
   turn_in_pending: {
     symbol: '?',
@@ -367,7 +367,7 @@ const PlayersSection = ({ players, npcs, npcMarkers = {}, currentUserId, current
                 {tab.label}
                 {tab.dot && (
                   <span
-                    className="w-1.5 h-1.5 rounded-full bg-gold shadow-[0_0_6px_rgba(240,217,92,0.8)]"
+                    className="w-1.5 h-1.5 rounded-full bg-gold shadow-[0_0_6px_rgb(var(--gold)/0.8)]"
                     title="У жителей есть для вас задания"
                     aria-label="У жителей есть для вас задания"
                   />

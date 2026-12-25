@@ -28,7 +28,7 @@ const HomeTile = ({ tile }: { tile: HomeTileData }) => {
   return (
     <Link
       to={to}
-      className="group relative flex h-full w-full overflow-hidden rounded-card border border-white/[0.06] bg-site-bg shadow-card transition-[border-color,box-shadow] duration-300 ease-site hover:border-gold/40 hover:shadow-[0_0_18px_rgba(240,217,92,0.18)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gold/60"
+      className="group relative flex h-full w-full overflow-hidden rounded-card border border-white/[0.06] bg-site-bg shadow-card transition-[border-color,box-shadow] duration-300 ease-site hover:border-gold/40 hover:shadow-[0_0_18px_rgb(var(--gold)/0.18)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gold/60"
     >
       {img ? (
         <span

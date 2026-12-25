@@ -25,7 +25,7 @@ const AvatarCircle = ({
   title,
 }: AvatarCircleProps) => {
   const ring = active
-    ? "ring-2 ring-gold shadow-[0_0_10px_rgba(240,217,92,0.55)]"
+    ? "ring-2 ring-gold shadow-[0_0_10px_rgb(var(--gold)/0.55)]"
     : side === "enemy"
       ? "ring-1 ring-site-red/50"
       : "ring-1 ring-white/25";

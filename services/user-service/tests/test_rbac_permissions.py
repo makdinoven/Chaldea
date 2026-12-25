@@ -2906,3 +2906,95 @@ class TestActivitiesPermissions:
         assert rbac_db.query(models.Permission).count() == 8
         _run_0036(mig, rbac_db, "upgrade")
         assert _activities_rows(rbac_db) == (["read", "update"], [])
+
+
+# ===========================================================================
+# FEAT-263: themes:manage («Оформление сайта»: сезонные темы и праздничный подарок)
+# Admin only — no role grants; the admin gets it through the "admin gets everything" rule.
+# ===========================================================================
+
+THEMES_PERMISSIONS = [("themes", "manage")]
+THEMES_ROLE_ACTIONS = {}
+
+
+def _seed_themes_permissions(db):
+    """Seed themes:manage (mirrors 0044: no role grants)."""
+    perms = []
+    for module, action in THEMES_PERMISSIONS:
+        perm = models.Permission(module=module, action=action, description=f"Themes: {action}")
+        db.add(perm)
+        perms.append(perm)
+    db.commit()
+    return perms
+
+
+@pytest.fixture()
+def rbac_db_with_themes(rbac_db):
+    """Base RBAC seed + themes:manage (0044)."""
+    _seed_themes_permissions(rbac_db)
+    return rbac_db
+
+
+def _load_migration_0044():
+    import importlib.util
+    from pathlib import Path
+    path = (Path(__file__).resolve().parents[1] / "alembic" / "versions"
+            / "0044_themes_perms.py")
+    spec = importlib.util.spec_from_file_location("mig_0044", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    return mig
+
+
+def _themes_rows(db):
+    perms = db.query(models.Permission).filter(
+        models.Permission.module == "themes").order_by(models.Permission.id).all()
+    ids = [p.id for p in perms]
+    grants = db.query(models.RolePermission).filter(
+        models.RolePermission.permission_id.in_(ids)).all() if ids else []
+    return sorted(p.action for p in perms), sorted(g.role_id for g in grants)
+
+
+class TestThemesPermissions:
+    """FEAT-263: the seasonal-theme schedule is Admin-only (not moderators)."""
+
+    def test_seed_mirrors_the_migration(self):
+        mig = _load_migration_0044()
+        assert [(m, a) for m, a, _ in mig.PERMISSIONS] == THEMES_PERMISSIONS
+        assert mig.ROLE_ACTIONS == THEMES_ROLE_ACTIONS
+        assert mig.revision == "0044" and mig.down_revision == "0043"
+        assert len(mig.revision) <= 32
+
+    def test_admin_gets_it(self, rbac_db_with_themes):
+        db = rbac_db_with_themes
+        admin = _make_user(db, id=960, username="themeadmin", email="themeadmin@test.com",
+                           role_id=4, role_str="admin")
+        perms = get_effective_permissions(db, admin)
+        assert "themes:manage" in perms
+        assert len(perms) == 9  # 8 base + themes:manage
+
+    @pytest.mark.parametrize("role_id,role_str,base_count", [
+        (3, "moderator", 4), (2, "editor", 2), (1, "user", 0),
+    ])
+    def test_other_roles_get_none(self, rbac_db_with_themes, role_id, role_str, base_count):
+        db = rbac_db_with_themes
+        u = _make_user(db, id=970 + role_id, username=f"theme{role_str}", email=f"theme{role_str}@test.com",
+                       role_id=role_id, role_str=role_str)
+        perms = get_effective_permissions(db, u)
+        assert "themes:manage" not in perms
+        assert len(perms) == base_count
+        with pytest.raises(HTTPException) as exc_info:
+            require_permission(db, u, "themes:manage")
+        assert exc_info.value.status_code == 403
+
+    def test_migration_upgrade_is_idempotent(self, rbac_db):
+        mig = _load_migration_0044()
+        _run_0036(mig, rbac_db, "upgrade")
+        _run_0036(mig, rbac_db, "upgrade")
+        assert _themes_rows(rbac_db) == (["manage"], [])
+
+    def test_migration_downgrade_removes_it(self, rbac_db):
+        mig = _load_migration_0044()
+        _run_0036(mig, rbac_db, "upgrade")
+        _run_0036(mig, rbac_db, "downgrade")
+        assert _themes_rows(rbac_db) == ([], [])

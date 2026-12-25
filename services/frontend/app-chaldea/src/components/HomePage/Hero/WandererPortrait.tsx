@@ -22,7 +22,7 @@ const WandererPortrait = () => {
         <RunicRing />
         {/* soft halo behind the portrait */}
         <span className="absolute inset-[14%] rounded-full bg-gold/10 blur-xl" aria-hidden />
-        <div className="gold-outline absolute inset-[15%] rounded-full shadow-[0_0_24px_rgba(240,217,92,0.18)]">
+        <div className="gold-outline absolute inset-[15%] rounded-full shadow-[0_0_24px_rgb(var(--gold)/0.18)]">
           <div className="h-full w-full overflow-hidden rounded-full bg-black/50">
             {character.avatar ? (
               <img src={character.avatar} alt={character.name} className="h-full w-full object-cover" />

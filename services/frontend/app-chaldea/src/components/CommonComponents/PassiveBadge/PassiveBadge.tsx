@@ -92,7 +92,7 @@ const PassiveBadge = ({ passive, size = 'sm', showName = false, className = '', 
       }}
     >
       <span
-        className={`${box} shrink-0 rounded-full p-[1.5px] bg-gradient-to-b from-gold-light to-gold-dark shadow-[0_0_8px_rgba(240,217,92,0.3)] ${inactive ? 'opacity-60' : ''}`}
+        className={`${box} shrink-0 rounded-full p-[1.5px] bg-gradient-to-b from-gold-light to-gold-dark shadow-[0_0_8px_rgb(var(--gold)/0.3)] ${inactive ? 'opacity-60' : ''}`}
       >
         <span className="w-full h-full rounded-full bg-site-dark flex items-center justify-center">
           <Sparkles size={icon} strokeWidth={1.8} className="text-gold" />

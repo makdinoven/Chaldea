@@ -48,7 +48,7 @@ const LocationCard = () => {
     <Link
       to={place.to}
       title={`Ты сейчас в: ${place.label}`}
-      className="group relative flex h-[78px] w-full max-w-[340px] items-center overflow-hidden rounded-card border border-gold/30 bg-black/40 text-left shadow-card transition-[border-color,box-shadow] duration-300 ease-site hover:border-gold/70 hover:shadow-[0_0_18px_rgba(240,217,92,0.28)]"
+      className="group relative flex h-[78px] w-full max-w-[340px] items-center overflow-hidden rounded-card border border-gold/30 bg-black/40 text-left shadow-card transition-[border-color,box-shadow] duration-300 ease-site hover:border-gold/70 hover:shadow-[0_0_18px_rgb(var(--gold)/0.28)]"
     >
       {image ? (
         <span

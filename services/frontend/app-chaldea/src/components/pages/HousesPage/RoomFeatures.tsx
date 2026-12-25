@@ -200,7 +200,7 @@ const BedTile = ({ bed, canHarvest, reason, busy, onHarvest, onGrown }: BedTileP
     return (
       <WithTooltip content={tip} tapToggle={disabled} className="block min-w-0">
         <button type="button" disabled={disabled} onClick={onHarvest}
-          className={`${TILE} border-gold/60 bg-gold/[0.08] hover:bg-gold/[0.14] shadow-[0_0_14px_rgba(240,217,92,0.15)] disabled:opacity-60 disabled:pointer-events-none`}>
+          className={`${TILE} border-gold/60 bg-gold/[0.08] hover:bg-gold/[0.14] shadow-[0_0_14px_rgb(var(--gold)/0.15)] disabled:opacity-60 disabled:pointer-events-none`}>
           {pics}
           <span className="flex items-center gap-1 text-gold-light text-[11px] font-medium uppercase tracking-[0.04em]">
             <Check size={12} />{busy ? 'Сбор...' : 'Собрать'}

@@ -1007,6 +1007,36 @@ is exactly what the old rule modal was disliked for.
 
 ---
 
+## 20. Сезонные темы (FEAT-263)
+
+The accent and panel colours are CSS variables, so a seasonal theme can recolour the whole site from one place. The first theme is the New Year «winter» one: the schedule puts `theme-winter` on `<html>` while it is active. Without the class nothing changes.
+
+**Variables** (`index.css` `:root`, values are `R G B` channels):
+
+| Variable | Default (gold) | `html.theme-winter` | Read by |
+|----------|----------------|---------------------|---------|
+| `--gold-light` | `255 249 184` (#fff9b8) | `214 238 255` (#d6eeff) | `gold-light` token, gold-text / gold-outline / scrollbars / checkbox gradients |
+| `--gold` | `240 217 92` (#f0d95c) | `124 196 245` (#7cc4f5) | `gold` token, chip-outline-active, prose-rules, field hints, `--zolotoReal` |
+| `--gold-dark` | `188 171 76` (#bcab4c) | `92 156 214` (#5c9cd6) | `gold-dark` token, gradient ends |
+| `--gold-muted` | `153 149 110` | `96 140 186` | hover-gold-overlay |
+| `--site-bg` | `9 10 16` (at 0.62) | `11 20 38` (#0b1426) | `site-bg` token, `gray-bg`, `--gray-background` |
+| `--panel-dark` | `14 15 21` (at 0.98) | `10 18 34` | dropdown-menu, modal-content, site-tooltip, context-menu, category-icon-active |
+| `--winter-panel` | — | `6 13 30` | the `bg-black/NN` panels in winter (same alpha) |
+| `--frost`, `--frost-on` | — | `214 238 255`, `1` | the frost sheen on panels, chips and buttons |
+
+Usage in code: Tailwind tokens as usual (`text-gold`, `border-gold/30`, `bg-site-bg/95`). In arbitrary values and CSS, write `rgb(var(--gold) / 0.18)`, for example `shadow-[0_0_18px_rgb(var(--gold)/0.18)]`.
+
+**Rule: new accent colours go through the variables, never hardcoded.** Don't write `#f0d95c`, `rgba(240,217,92,…)` or `rgba(9,10,16,…)` in new code. A hardcoded gold stays gold in every theme.
+
+**What stays gold** (semantic or out of scope): legendary rarity, stamina, currency (Lucide coin icons, the header balance), cosmetic frames, parchment/lore surfaces (book-page, map-zone-card, board-note, wood-board, Bestiary, Archive), colour-picker presets, admin zone colours, pawn colours, canvas/WebGL/3D (the Arena3D HUD, the skill-tree books, the dungeon board). Add the **`keep-gold`** class to a wrapper to opt its subtree out of the seasonal palette and the frost sheen.
+
+**Winter extras**, all scoped under `html.theme-winter` in `index.css`:
+- Winter default background (`assets/background-winter.jpg`). The player's own background and page backgrounds are set inline and still take priority.
+- Frost: a faint sheen along the top edge and two frosted corners, added as background layers. It has no pseudo-elements and no images.
+- The garland on `.site-header` (`::after`) breathes slowly. It never blinks, and the breathing stops when reduce-motion is on.
+- `.site-logo` is turned frozen blue with a CSS filter.
+- `.hero-embers` are hidden, because sparks drifting up would read as snow. Snow is forbidden in this theme.
+
 ## 15. For AI Agents
 
 When creating or modifying frontend components:
@@ -1019,3 +1049,4 @@ When creating or modifying frontend components:
 6. **Keep it airy** — don't add backgrounds where none are needed. The dark background image does the work.
 7. **Gold for titles, blue for hover, white for body text** — that's the whole color strategy.
 8. **Use Motion** for enter/exit animations on new components — see section 12 for presets.
+9. **Accent colours come from CSS variables** (`--gold`, `--site-bg`, …) — never hardcode gold hex/rgba in new code; seasonal themes depend on it (section 20).

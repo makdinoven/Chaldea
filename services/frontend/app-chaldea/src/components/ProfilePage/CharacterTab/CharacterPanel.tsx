@@ -66,7 +66,7 @@ const CharacterPanel = () => {
       {profile && (
         <div className="gradient-divider-h relative flex items-center gap-3.5 px-4 lg:px-5 py-4 bg-black/20 rounded-t-card shrink-0">
           {/* Gold LVL circle */}
-          <div className="w-[52px] h-[52px] shrink-0 rounded-full p-[2px] bg-gradient-to-b from-gold-light to-gold-dark shadow-[0_0_14px_rgba(240,217,92,0.35)]">
+          <div className="w-[52px] h-[52px] shrink-0 rounded-full p-[2px] bg-gradient-to-b from-gold-light to-gold-dark shadow-[0_0_14px_rgb(var(--gold)/0.35)]">
             <div className="w-full h-full rounded-full bg-site-dark flex flex-col items-center justify-center gap-0.5 leading-none">
               <span className="text-[8px] tracking-[0.1em] text-white/50">LVL</span>
               <span className="gold-text text-lg font-medium leading-none">

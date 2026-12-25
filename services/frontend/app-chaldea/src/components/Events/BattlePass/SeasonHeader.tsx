@@ -46,7 +46,7 @@ const SeasonHeader = ({ season, progress }: SeasonHeaderProps) => {
           <div className="flex items-center gap-2 w-full sm:w-48">
             <div className="stat-bar flex-1">
               <div
-                className="stat-bar-fill stat-bar-stamina"
+                className="stat-bar-fill stat-bar-season"
                 style={{ width: `${xpPercent}%` }}
               />
             </div>

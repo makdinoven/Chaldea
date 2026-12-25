@@ -38,7 +38,7 @@ const TONE: Record<RoomActionTone, { box: string; icon: string }> = {
     icon: 'bg-site-blue/20 text-site-blue',
   },
   ready: {
-    box: 'border-gold/60 bg-gold/[0.08] hover:border-gold hover:bg-gold/[0.14] shadow-[0_0_14px_rgba(240,217,92,0.15)]',
+    box: 'border-gold/60 bg-gold/[0.08] hover:border-gold hover:bg-gold/[0.14] shadow-[0_0_14px_rgb(var(--gold)/0.15)]',
     icon: 'bg-gold/20 text-gold-light',
   },
 };

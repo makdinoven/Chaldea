@@ -179,7 +179,7 @@ const SkillsTab = ({ characterId }: SkillsTabProps) => {
   const perkPointsChip: ReactNode =
     totalPerkPoints > 0 ? (
       <span className="flex items-center gap-2 px-3 py-1 rounded-full border border-gold/30 bg-gold/[0.08] whitespace-nowrap">
-        <span className="w-2 h-2 rounded-full bg-gold shadow-[0_0_8px_rgba(240,217,92,0.8)]" />
+        <span className="w-2 h-2 rounded-full bg-gold shadow-[0_0_8px_rgb(var(--gold)/0.8)]" />
         <span className="text-xs font-medium text-gold">{perkPointsText(totalPerkPoints)}</span>
       </span>
     ) : null;
@@ -330,7 +330,7 @@ const SkillsTab = ({ characterId }: SkillsTabProps) => {
                     {/* «перк» badge */}
                     {hasPerk && (
                       <span className="absolute top-3 right-3 flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-gold/[0.35] bg-gold/[0.12]">
-                        <span className="w-1.5 h-1.5 rounded-full bg-gold shadow-[0_0_6px_rgba(240,217,92,0.9)]" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-gold shadow-[0_0_6px_rgb(var(--gold)/0.9)]" />
                         <span className="text-[9.5px] font-medium uppercase tracking-[0.04em] text-gold">
                           перк
                         </span>

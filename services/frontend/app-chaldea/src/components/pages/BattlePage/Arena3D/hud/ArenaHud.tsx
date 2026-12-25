@@ -126,7 +126,7 @@ const ArenaHud = ({ isSpectate, renderArena, modeToggle, notices, ...barProps }:
 
   return (
     // Full screen under the site header (which can be tucked away); on a phone the controls take the bottom.
-    <div className="fixed inset-0 z-0 text-white" style={{ background: `rgb(${SHADOW_RGB})` }}>
+    <div className="keep-gold fixed inset-0 z-0 text-white" style={{ background: `rgb(${SHADOW_RGB})` }}>
       <HeaderToggle top={headerTop} hidden={headerHidden} onToggle={toggleHeader} />
       <div className="absolute inset-x-0 bottom-[170px] lg:bottom-0" style={{ top: headerTop }}>
         {/* The table of fates sits in a pool of darkness. */}

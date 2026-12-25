@@ -52,7 +52,7 @@ const StaffCard = ({ member }: StaffCardProps) => {
       transition={{ duration: 0.3, ease: 'easeOut' }}
       className="gold-outline relative flex h-full flex-col items-center rounded-card bg-site-bg p-5 text-center shadow-card"
     >
-      <div className="gold-outline relative h-24 w-24 shrink-0 rounded-full shadow-[0_0_20px_rgba(240,217,92,0.16)] sm:h-28 sm:w-28">
+      <div className="gold-outline relative h-24 w-24 shrink-0 rounded-full shadow-[0_0_20px_rgb(var(--gold)/0.16)] sm:h-28 sm:w-28">
         <div className="h-full w-full overflow-hidden rounded-full bg-black/50">
           {member.avatar ? (
             <img src={member.avatar} alt={member.username} className="h-full w-full object-cover" loading="lazy" />

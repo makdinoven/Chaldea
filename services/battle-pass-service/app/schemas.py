@@ -627,3 +627,132 @@ def validate_month_key(month_key: str) -> str:
     if not MONTH_KEY_RE.match(month_key or ""):
         raise ValueError("Месяц должен быть в формате ГГГГ-ММ")
     return month_key
+
+
+# ---------- FEAT-263: seasonal site themes ----------
+
+SITE_THEME_SLUGS = ("winter",)  # mirrors site_themes.KNOWN_THEMES
+SITE_THEME_NAME_MAX = 64
+SITE_THEME_GIFT_MAX_QUANTITY = 99
+SITE_THEME_GIFT_MAX_MARKS = 100_000
+
+
+class SiteThemeActiveOut(BaseModel):
+    theme: Optional[str] = None
+    starts_at: Optional[str] = None
+    ends_at: Optional[str] = None
+
+
+class SiteThemeIn(BaseModel):
+    """Admin form. `starts_at_kyiv` / `ends_at_kyiv` are Kyiv wall-clock times (no offset)."""
+    slug: str
+    name: str
+    enabled: bool = False
+    starts_at_kyiv: datetime
+    ends_at_kyiv: datetime
+    gift_title_id: Optional[int] = None
+    gift_item_id: Optional[int] = None
+    gift_item_quantity: int = 0
+    gift_marks: int = 0
+
+    @validator("slug")
+    def check_slug(cls, v):
+        if v not in SITE_THEME_SLUGS:
+            raise ValueError(f"Неизвестная тема: доступны {', '.join(SITE_THEME_SLUGS)}")
+        return v
+
+    @validator("name")
+    def check_name(cls, v):
+        v = (v or "").strip()
+        if not v or len(v) > SITE_THEME_NAME_MAX:
+            raise ValueError(f"Название — от 1 до {SITE_THEME_NAME_MAX} символов")
+        return v
+
+    @validator("gift_title_id", "gift_item_id")
+    def check_ids(cls, v):
+        if v is not None and v < 1:
+            raise ValueError("Неверный идентификатор")
+        return v
+
+    @validator("gift_item_quantity")
+    def check_quantity(cls, v, values):
+        if v < 0 or v > SITE_THEME_GIFT_MAX_QUANTITY:
+            raise ValueError(f"Количество — от 0 до {SITE_THEME_GIFT_MAX_QUANTITY}")
+        if values.get("gift_item_id") and v < 1:
+            raise ValueError("Укажите количество предмета")
+        return v
+
+    @validator("gift_marks")
+    def check_marks(cls, v):
+        if v < 0 or v > SITE_THEME_GIFT_MAX_MARKS:
+            raise ValueError(f"Марки — от 0 до {SITE_THEME_GIFT_MAX_MARKS}")
+        return v
+
+    @validator("ends_at_kyiv")
+    def check_window(cls, v, values):
+        start = values.get("starts_at_kyiv")
+        if start is not None and v <= start:
+            raise ValueError("Конец темы должен быть позже начала")
+        return v
+
+
+class SiteThemeAdminOut(BaseModel):
+    id: int
+    slug: str
+    name: str
+    enabled: bool
+    starts_at: str
+    ends_at: str
+    starts_at_kyiv: str
+    ends_at_kyiv: str
+    state: str
+    gift_title_id: Optional[int] = None
+    gift_title_name: Optional[str] = None
+    gift_item_id: Optional[int] = None
+    gift_item_name: Optional[str] = None
+    gift_item_image: Optional[str] = None
+    gift_item_quantity: int = 0
+    gift_marks: int = 0
+    has_gift: bool = False
+    claims_granted: int = 0
+    claims_pending: int = 0
+
+
+class SiteThemeSlugOut(BaseModel):
+    slug: str
+    label: str
+
+
+class SiteThemeAdminListOut(BaseModel):
+    themes: List[SiteThemeAdminOut] = []
+    known_slugs: List[SiteThemeSlugOut] = []
+
+
+class ThemeGiftStatusOut(BaseModel):
+    theme: Optional[str] = None
+    theme_id: Optional[int] = None
+    has_gift: bool = False
+    available: bool = False
+    claimed: bool = False
+    reason: Optional[str] = None
+    character_id: Optional[int] = None
+
+
+class ThemeGiftContentsOut(BaseModel):
+    title_id: Optional[int] = None
+    title_name: Optional[str] = None
+    title_rarity: Optional[str] = None
+    item_id: Optional[int] = None
+    item_name: Optional[str] = None
+    item_image: Optional[str] = None
+    item_rarity: Optional[str] = None
+    quantity: int = 0
+    marks: int = 0
+
+
+class ThemeGiftClaimOut(BaseModel):
+    theme: str
+    theme_id: int
+    character_id: int
+    character_name: Optional[str] = None
+    contents: ThemeGiftContentsOut

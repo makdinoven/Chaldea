@@ -89,7 +89,7 @@ const EventsPage = () => {
 
                 <div className="stat-bar flex-1 max-w-xs">
                   <div
-                    className="stat-bar-fill stat-bar-stamina"
+                    className="stat-bar-fill stat-bar-season"
                     style={{ width: `${xpPercent}%` }}
                   />
                 </div>

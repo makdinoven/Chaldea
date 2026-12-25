@@ -13,9 +13,10 @@ FEAT-265: `act_calendar_slots` (unique `uq_calendar_month_slot`), `act_calendar_
 `act_tarot_draws` (unique `uq_tarot_user_day`) — migration `0004_tarot_cards`, which also dropped the
 roulette tables of 0003. Migration `0005_calendar_milestones`: `act_calendar_slots.is_milestone`,
 `act_calendar_themes` (PK `month_key`).
+FEAT-263: `site_themes`, `site_theme_gift_claims` (unique `uq_theme_gift_character`) — migration `0006_site_themes`.
 
 ## Tables read (owned by other services, raw SQL)
-`characters`, `character_cumulative_stats`, `posts`, `items` (FEAT-265: prize name / image / rarity / type),
+`characters`, `character_cumulative_stats`, `posts`, `items` (FEAT-265: prize name / image / rarity / type), `titles` (FEAT-263: gift title name),
 `character_attributes` (FEAT-265: the Tarot **writes** `active_experience` directly — see below), and the world-economy ledger of character-service
 (`econ_accounts`, `econ_operations`, `econ_postings`, migration 027 — see `character-service.md` → «Economy ledger»).
 
@@ -121,3 +122,23 @@ Images: photo-service `POST /photo/upload_tarot_image` (`kind=face|back`, `card_
 S3 `tarot_images/`). Nginx rate-limits `^/battle-pass/activities/[a-z]+/(spin|pick|claim)$`.
 Frontend: `/events/tarot` (`/events/roulette` redirects), `/events/calendar`, admin `/admin/activities`
 (section «Карты Таро и календарь»).
+
+## Seasonal site themes (FEAT-263, `app/site_themes.py`)
+- `site_themes`: slug (`winter` for now — `schemas.SITE_THEME_SLUGS` / `site_themes.KNOWN_THEMES`), name, enabled,
+  `starts_at`/`ends_at` (naive UTC; the admin API takes/returns Kyiv wall-clock `*_kyiv`, DST-aware), gift
+  (`gift_title_id`, `gift_item_id` × `gift_item_quantity` ≤ 99, `gift_marks` ≤ 100 000). Live while enabled and
+  `starts_at <= now < ends_at`; enabled windows may not overlap (409). Migration 0006 seeds «Новый год» DISABLED,
+  2026-12-24 00:00 → 2027-01-14 23:59 Kyiv, no gift.
+- `GET /battle-pass/site-theme/active` — public, no auth, `Cache-Control: public, max-age=60` →
+  `{theme, starts_at, ends_at}` (ISO UTC). The frontend puts `theme-<slug>` on `<html>` (`hooks/useSiteTheme.ts`;
+  preview `?theme=winter|none|auto`, sessionStorage, open to everyone — cosmetic).
+- «Зимний свёрток»: `GET /battle-pass/activities/gift` (status for the active character), `POST
+  /battle-pass/activities/gift/claim` — once per (theme, CHARACTER). Claim row with a contents snapshot is committed
+  first (pending), then title → character-service `POST /characters/internal/titles/grant` (idempotent,
+  `already_had`), item → inventory `operation_key = site_theme_gift:t:{theme}:c:{char}:item`, marks →
+  `add_rewards` `idempotency_key = …:marks`; failure → 502 + row stays pending, the next click retries with the same
+  keys. 404 outside a live theme or with empty contents; 409 when already granted. The claim route fits the Nginx
+  `^/battle-pass/activities/[a-z]+/(spin|pick|claim)$` rate limit.
+- Admin `GET/POST /battle-pass/admin/site-themes`, `PUT/DELETE /battle-pass/admin/site-themes/{id}` —
+  `themes:manage` (user-service migration `0044`, granted to no role → Admin only). Delete is refused (409) once
+  any gift was claimed. Frontend: `/admin/site-themes` («Оформление сайта», group «Система»).

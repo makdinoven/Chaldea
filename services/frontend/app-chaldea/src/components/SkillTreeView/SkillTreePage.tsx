@@ -505,7 +505,7 @@ const SkillTreePage = () => {
 
   return (
     // On a phone the books take the full width: the page's container padding is given back to them.
-    <div className={`w-full py-4 ${showsBooks ? '' : 'px-2 md:px-6'}`}>
+    <div className={`w-full py-4 ${showsBooks ? 'keep-gold' : 'px-2 md:px-6'}`}>
       <div className="w-full">
         {/* Class switcher — narrow screens only, where one tree is shown at a time */}
         {!viewingSubclass && !isWideScreen && !showsBooks && (

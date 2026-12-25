@@ -7,6 +7,7 @@ import WandererPortrait from './WandererPortrait';
 import JourneyDeeds from './JourneyDeeds';
 import useStandingPlace from './useStandingPlace';
 import DailyGiftHints from './DailyGiftHints';
+import WinterGift from './WinterGift';
 
 // The maps (and their region requests) load only when «Карта края» / «Карта города» is chosen
 const RegionMapPanel = lazy(() => import('./RegionMapPanel'));
@@ -37,7 +38,7 @@ const HERO_SHELL =
 const Glow = () => (
   <span
     aria-hidden
-    className="pointer-events-none absolute inset-x-0 bottom-0 h-2/3 bg-[radial-gradient(ellipse_at_30%_100%,rgba(240,217,92,0.10),transparent_65%)]"
+    className="pointer-events-none absolute inset-x-0 bottom-0 h-2/3 bg-[radial-gradient(ellipse_at_30%_100%,rgb(var(--gold)/0.10),transparent_65%)]"
   />
 );
 
@@ -116,6 +117,7 @@ const Hero = () => {
       <div className="relative z-10 grid grid-cols-1 gap-8 md:grid-cols-[40%_1fr] md:gap-0">
         <div className="flex flex-col gap-4 md:justify-center md:pr-8">
           <WandererPortrait />
+          <WinterGift />
           <DailyGiftHints />
         </div>
         {/* md+: the tab box is as tall as a full-width region map would be (see useTabBoxMinHeight), so the map fills

@@ -12,7 +12,7 @@
   /* --- Gold Gradient Text --- */
   /* Usage: <h2 className="gold-text text-2xl">Title</h2> */
   .gold-text {
-    background: linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background: linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     -webkit-background-clip: text;
     background-clip: text;
     -webkit-text-fill-color: transparent;
@@ -30,14 +30,14 @@
     inset: -3px;
     border-radius: inherit;
     border: 1px solid transparent;
-    background: linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background: linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     mask: linear-gradient(#fff 0 0) padding-box, linear-gradient(#fff 0 0);
     -webkit-mask: linear-gradient(#fff 0 0) padding-box, linear-gradient(#fff 0 0);
     mask-composite: exclude;
     -webkit-mask-composite: destination-out;
     pointer-events: none;
-    border-top: 1px solid #fff9b8;
-    border-bottom: 1px solid #bcab4c;
+    border-top: 1px solid rgb(var(--gold-light));
+    border-bottom: 1px solid rgb(var(--gold-dark));
   }
 
   /* Thicker variant (2px) for modals, active states */
@@ -51,7 +51,7 @@
   /* --- Gray Background Container --- */
   /* Usage: <div className="gray-bg">...</div> */
   .gray-bg {
-    background-color: rgba(9, 10, 16, 0.62);
+    background-color: rgb(var(--site-bg) / 0.62);
     border-radius: 15px;
   }
 
@@ -118,7 +118,7 @@
     content: "";
     position: absolute;
     inset: 0;
-    background: linear-gradient(to bottom, rgba(255,249,184,0) 0%, rgba(153,149,110,0.26) 100%);
+    background: linear-gradient(to bottom, rgb(var(--gold-light) / 0) 0%, rgb(var(--gold-muted) / 0.26) 100%);
     opacity: 0;
     transition: opacity 0.3s ease-in-out;
     pointer-events: none;
@@ -216,7 +216,7 @@
   /* --- Dropdown Container --- */
   /* Usage: <div className="dropdown-menu">...</div> */
   .dropdown-menu {
-    background-color: rgba(14, 15, 21, 0.98);
+    background-color: rgb(var(--panel-dark) / 0.98);
     border-radius: 15px;
     padding: 8px 4px;
     min-width: 160px;
@@ -254,7 +254,7 @@
   /* --- Modal Content --- */
   /* Usage: <div className="modal-content">...</div> */
   .modal-content {
-    background: rgba(14, 15, 21, 0.98);
+    background: rgb(var(--panel-dark) / 0.98);
     border-radius: 15px;
     padding: 2rem;
     max-width: 700px;
@@ -271,7 +271,7 @@
     width: 16px;
     height: 16px;
     position: absolute;
-    background: linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background: linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     transform: scale(0);
     transition: transform 0.1s ease-in;
   }
@@ -326,7 +326,7 @@
     background: transparent;
   }
   .gold-scrollbar::-webkit-scrollbar-thumb {
-    background: linear-gradient(180deg, #fff9b8, #bcab4c);
+    background: linear-gradient(180deg, rgb(var(--gold-light)), rgb(var(--gold-dark)));
     border-radius: 3px;
   }
   /* Mobile: slim HORIZONTAL scrollbar (chip rows, tab rails). `height` only
@@ -341,7 +341,7 @@
   /* --- Tooltip --- */
   /* Usage: <div className="site-tooltip">...</div> */
   .site-tooltip {
-    background: rgba(14, 15, 21, 0.98);
+    background: rgb(var(--panel-dark) / 0.98);
     border-radius: 10px;
     padding: 8px 12px;
     font-size: 12px;
@@ -371,7 +371,7 @@
     height: 80px;
     border-radius: 9999px;
     border: 2px solid transparent;
-    background-image: linear-gradient(rgba(0,0,0,0.3), rgba(0,0,0,0.3)), linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background-image: linear-gradient(rgba(0,0,0,0.3), rgba(0,0,0,0.3)), linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     background-origin: border-box;
     background-clip: padding-box, border-box;
     display: flex;
@@ -392,22 +392,22 @@
   /* --- Rarity Background Gradients --- */
   /* Usage: <div className="item-cell rarity-rare">...</div> */
   .rarity-common {
-    background-image: linear-gradient(180deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.15) 100%), linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background-image: linear-gradient(180deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.15) 100%), linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     background-origin: border-box;
     background-clip: padding-box, border-box;
   }
   .rarity-rare {
-    background-image: linear-gradient(180deg, rgba(118,166,189,0) 0%, rgba(118,166,189,0.2) 100%), linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background-image: linear-gradient(180deg, rgba(118,166,189,0) 0%, rgba(118,166,189,0.2) 100%), linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     background-origin: border-box;
     background-clip: padding-box, border-box;
   }
   .rarity-epic {
-    background-image: linear-gradient(180deg, rgba(184,117,189,0) 0%, rgba(184,117,189,0.2) 100%), linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background-image: linear-gradient(180deg, rgba(184,117,189,0) 0%, rgba(184,117,189,0.2) 100%), linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     background-origin: border-box;
     background-clip: padding-box, border-box;
   }
   .rarity-mythical {
-    background-image: linear-gradient(180deg, rgba(240,105,91,0) 0%, rgba(240,105,91,0.2) 100%), linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background-image: linear-gradient(180deg, rgba(240,105,91,0) 0%, rgba(240,105,91,0.2) 100%), linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     background-origin: border-box;
     background-clip: padding-box, border-box;
   }
@@ -450,6 +450,11 @@
   .stat-bar-stamina {
     background: #FFF9B8;
   }
+  /* FEAT-263: season-pass XP — the stamina colour by default, but follows the
+     seasonal palette (stamina bars themselves stay gold). */
+  .stat-bar-season {
+    background: rgb(var(--gold-light));
+  }
 
   /* --- Category Icon (sidebar icon) --- */
   /* Usage: <button className="category-icon">...</button> */
@@ -480,7 +485,7 @@
     position: relative;
     border-radius: 6px;
     border: 1px solid transparent;
-    background-image: linear-gradient(rgba(14,15,21,0.98), rgba(14,15,21,0.98)), linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background-image: linear-gradient(rgb(var(--panel-dark) / 0.98), rgb(var(--panel-dark) / 0.98)), linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     background-origin: border-box;
     background-clip: padding-box, border-box;
   }
@@ -507,9 +512,9 @@
   /* Usage: <button className="chip-outline chip-outline-active rounded-full">...</button> */
   .chip-outline-active,
   .chip-outline-active:hover {
-    background: linear-gradient(180deg, rgba(240, 217, 92, 0.2), rgba(240, 217, 92, 0.05));
-    border-color: rgba(240, 217, 92, 0.5);
-    color: #fff9b8;
+    background: linear-gradient(180deg, rgb(var(--gold) / 0.2), rgb(var(--gold) / 0.05));
+    border-color: rgb(var(--gold) / 0.5);
+    color: rgb(var(--gold-light));
   }
 
   /* --- Skill Point Dot --- */
@@ -545,13 +550,13 @@
   /* Usage: <div className="context-menu">...</div> */
   .context-menu {
     position: absolute;
-    background-color: rgba(14, 15, 21, 0.98);
+    background-color: rgb(var(--panel-dark) / 0.98);
     border-radius: 15px;
     padding: 8px 4px;
     min-width: 180px;
     box-shadow: 0 4px 12px rgba(0,0,0,0.4);
     border: 1px solid transparent;
-    background-image: linear-gradient(rgba(14,15,21,0.98), rgba(14,15,21,0.98)), linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background-image: linear-gradient(rgb(var(--panel-dark) / 0.98), rgb(var(--panel-dark) / 0.98)), linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     background-origin: border-box;
     background-clip: padding-box, border-box;
     z-index: 50;
@@ -604,10 +609,10 @@
   /* Usage: <div className="slot-pulse-compatible">...</div> */
   @keyframes slot-pulse {
     0%, 100% {
-      box-shadow: 0 0 4px rgba(240, 217, 92, 0.3);
+      box-shadow: 0 0 4px rgb(var(--gold) / 0.3);
     }
     50% {
-      box-shadow: 0 0 16px rgba(240, 217, 92, 0.8), inset 0 0 8px rgba(240, 217, 92, 0.2);
+      box-shadow: 0 0 16px rgb(var(--gold) / 0.8), inset 0 0 8px rgb(var(--gold) / 0.2);
     }
   }
   .slot-pulse-compatible {
@@ -634,7 +639,7 @@
   .prose-rules u { text-decoration: underline; }
   .prose-rules s { text-decoration: line-through; opacity: 0.7; }
   .prose-rules blockquote {
-    border-left: 3px solid rgba(240, 217, 92, 0.5);
+    border-left: 3px solid rgb(var(--gold) / 0.5);
     padding-left: 1rem;
     margin: 0.75rem 0;
     color: rgba(255, 255, 255, 0.75);
@@ -661,10 +666,10 @@
     vertical-align: top;
   }
   .prose-rules th {
-    color: rgba(240, 217, 92, 0.9);
+    color: rgb(var(--gold) / 0.9);
     font-weight: 600;
     white-space: nowrap;
-    border-bottom-color: rgba(240, 217, 92, 0.35);
+    border-bottom-color: rgb(var(--gold) / 0.35);
   }
   .prose-rules tbody tr:last-child td { border-bottom: none; }
   .prose-rules tbody tr:hover { background: rgba(255, 255, 255, 0.04); }
@@ -748,7 +753,7 @@
   }
   .prose-rules a.editor-link:hover,
   .prose-rules a:hover {
-    color: #fff9b8;
+    color: rgb(var(--gold-light));
   }
   .prose-rules mark {
     border-radius: 2px;
@@ -776,11 +781,11 @@
     background-repeat: no-repeat;
   }
   .gold-scrollbar-wide::-webkit-scrollbar-thumb {
-    background: linear-gradient(176.46deg, #FFF9B8 2.91%, #BCAB4C 237.31%);
+    background: linear-gradient(176.46deg, rgb(var(--gold-light)) 2.91%, rgb(var(--gold-dark)) 237.31%);
     border-radius: 10px;
   }
   .gold-scrollbar-wide::-webkit-scrollbar-thumb:hover {
-    background: linear-gradient(176.46deg, #BCAB4C 2.91%, #FFF9B8 237.31%);
+    background: linear-gradient(176.46deg, rgb(var(--gold-dark)) 2.91%, rgb(var(--gold-light)) 237.31%);
   }
 
   /* ============================================
@@ -1114,7 +1119,7 @@
 
     It is meant to be read, not skimmed: a `text-white/40 text-[11px]` footnote
     is invisible, and on this wizard a missed instruction costs the player a
-    rejected application. Soft gold — the `gold` token (#f0d95c) at 0.8 alpha,
+    rejected application. Soft gold — the `gold` token (rgb(var(--gold))) at 0.8 alpha,
     not the `gold-text` gradient, which is tuned for short uppercase headings
     and shouts across a paragraph. Size stays one notch under the field's own
     label, so the form keeps its hierarchy.
@@ -1124,7 +1129,7 @@
     padding-left: 12px;
     font-size: 13px;
     line-height: 1.5;
-    color: rgba(240, 217, 92, 0.8);
+    color: rgb(var(--gold) / 0.8);
   }
   .field-hint::before {
     content: '';
@@ -1134,7 +1139,7 @@
     bottom: 2px;
     width: 2px;
     border-radius: 2px;
-    background: linear-gradient(180deg, #fff9b8 0%, #bcab4c 100%);
+    background: linear-gradient(180deg, rgb(var(--gold-light)) 0%, rgb(var(--gold-dark)) 100%);
     opacity: 0.5;
   }
   /*
@@ -1145,8 +1150,8 @@
   .field-hint-strong {
     padding: 10px 14px 10px 16px;
     border-radius: 15px;
-    color: #fff9b8;
-    background: rgba(240, 217, 92, 0.07);
+    color: rgb(var(--gold-light));
+    background: rgb(var(--gold) / 0.07);
   }
   .field-hint-strong::before {
     top: 10px;
@@ -1169,9 +1174,9 @@
      Usage: <WorldQuestBadge /> (components/CommonComponents/WorldQuestBadge.tsx) */
   .world-quest-badge {
     @apply inline-flex items-center shrink-0 rounded-full font-medium uppercase tracking-[0.04em];
-    border: 1px solid rgba(240, 217, 92, 0.55);
-    color: #f0d95c;
-    background: rgba(240, 217, 92, 0.1);
+    border: 1px solid rgb(var(--gold) / 0.55);
+    color: rgb(var(--gold));
+    background: rgb(var(--gold) / 0.1);
     white-space: nowrap;
   }
 
@@ -1186,11 +1191,21 @@
     --font-family: 'Montserrat', sans-serif;
     --font3: 'Anonymous Pro', sans-serif;
     --zoloto: #fff;
-    --zolotoReal: #f0d95c;
+    --zolotoReal: rgb(var(--gold));
     --blue: #76a6bd;
     --red: #F37753;
     --transition02: 0.2s ease-in-out;
-    --gray-background: rgba(9, 10, 16, 0.62);
+    --gray-background: rgb(var(--site-bg) / 0.62);
+
+    /* Accent + panel palette as "R G B" channels (FEAT-263, seasonal themes).
+       Tailwind `gold*` / `site-bg` tokens and the component classes above read
+       these; a seasonal theme (html.theme-winter below) only overrides them. */
+    --gold-light: 255 249 184;  /* #fff9b8 */
+    --gold: 240 217 92;         /* #f0d95c */
+    --gold-dark: 188 171 76;    /* #bcab4c */
+    --gold-muted: 153 149 110;  /* hover-gold-overlay tint */
+    --site-bg: 9 10 16;         /* gray-bg / bg-site-bg, used at 0.62 */
+    --panel-dark: 14 15 21;     /* dropdowns, modals, tooltips, used at 0.98 */
 }
 
 #root {
@@ -1214,6 +1229,149 @@ body {
     background-attachment: fixed;
     width: 100%;
     min-height: 100vh;
+}
+
+/* ============================================
+   SEASONAL THEME: WINTER (FEAT-263)
+   Active only while <html> carries `theme-winter` (set by the theme schedule).
+   Without the class nothing below applies. See docs/DESIGN-SYSTEM.md,
+   «Сезонные темы».
+   ============================================ */
+
+/* Gold accents -> icy blue; dark panels -> dark navy at the same alphas */
+html.theme-winter {
+    --gold-light: 214 238 255;  /* #d6eeff */
+    --gold: 124 196 245;        /* #7cc4f5 */
+    --gold-dark: 92 156 214;    /* #5c9cd6 */
+    --gold-muted: 96 140 186;
+    --site-bg: 11 20 38;        /* #0b1426 */
+    --panel-dark: 10 18 34;
+    --winter-panel: 6 13 30;    /* replaces black in bg-black/NN panels */
+    --frost: 214 238 255;       /* the frost sheen colour */
+    --frost-on: 1;              /* 0 switches the frost sheen off in a subtree */
+}
+
+/* Semantic / out-of-scope gold stays gold inside these: currency, lore and
+   parchment surfaces, the 3D battle HUD and the skill-tree books. Add
+   `keep-gold` to a wrapper to opt a subtree out of the seasonal palette. */
+html.theme-winter :is(
+    .keep-gold, .lucide-coins, .lucide-hand-coins,
+    .book-page, .map-zone-card, .wood-board, .board-note, .rarity-legendary
+) {
+    --gold-light: 255 249 184;
+    --gold: 240 217 92;
+    --gold-dark: 188 171 76;
+    --gold-muted: 153 149 110;
+    --site-bg: 9 10 16;
+    --panel-dark: 14 15 21;
+    --winter-panel: 0 0 0;
+    --frost: 255 249 184;
+    --frost-on: 0;
+}
+
+/* Default background: the winter art. The player's own background (inline,
+   Layout.tsx) and page backgrounds (inline, useBodyBackground) still win. */
+html.theme-winter body {
+    background-color: #050a14;
+    background-image: linear-gradient(180deg, rgba(4, 9, 20, 0.35), rgba(4, 9, 20, 0.55)), url('./assets/background-winter.jpg');
+}
+
+/* Translucent black panels (bg-black/NN, ~420 uses incl. the header) turn
+   dark navy with the same alpha */
+html.theme-winter .bg-black\/20 { background-color: rgb(var(--winter-panel) / 0.2); }
+html.theme-winter .bg-black\/25 { background-color: rgb(var(--winter-panel) / 0.25); }
+html.theme-winter .bg-black\/30 { background-color: rgb(var(--winter-panel) / 0.3); }
+html.theme-winter .bg-black\/35 { background-color: rgb(var(--winter-panel) / 0.35); }
+html.theme-winter .bg-black\/40 { background-color: rgb(var(--winter-panel) / 0.4); }
+html.theme-winter .bg-black\/45 { background-color: rgb(var(--winter-panel) / 0.45); }
+html.theme-winter .bg-black\/50 { background-color: rgb(var(--winter-panel) / 0.5); }
+html.theme-winter .bg-black\/55 { background-color: rgb(var(--winter-panel) / 0.55); }
+html.theme-winter .bg-black\/60 { background-color: rgb(var(--winter-panel) / 0.6); }
+html.theme-winter .bg-black\/70 { background-color: rgb(var(--winter-panel) / 0.7); }
+html.theme-winter .bg-black\/75 { background-color: rgb(var(--winter-panel) / 0.75); }
+html.theme-winter .bg-black\/80 { background-color: rgb(var(--winter-panel) / 0.8); }
+html.theme-winter .bg-black\/85 { background-color: rgb(var(--winter-panel) / 0.85); }
+html.theme-winter .bg-black\/90 { background-color: rgb(var(--winter-panel) / 0.9); }
+html.theme-winter .hover\:bg-black\/50:hover { background-color: rgb(var(--winter-panel) / 0.5); }
+html.theme-winter .hover\:bg-black\/70:hover { background-color: rgb(var(--winter-panel) / 0.7); }
+
+/* Frost: "the site got frosted". A faint icy sheen along the top edge and two
+   soft frosted corners — background layers only (no pseudo-elements, no
+   images), so existing ::before/::after decorations and shadows are kept.
+   Full-screen overlays and elements with their own background image are
+   skipped. */
+html.theme-winter :is(
+    .gray-bg, .modal-content, .dropdown-menu, .site-tooltip,
+    .bg-site-bg, [class*="bg-black/"], [class*="bg-gold/"], .chip-outline:not(.chip-outline-active)
+):not(.inset-0):not([class*="bg-gradient"]):not([class*="bg-["]):not(.keep-gold) {
+    background-image:
+        radial-gradient(90px 60px at 0 0, rgb(var(--frost) / calc(0.10 * var(--frost-on))), transparent 70%),
+        radial-gradient(70px 46px at 100% 100%, rgb(var(--frost) / calc(0.06 * var(--frost-on))), transparent 70%),
+        linear-gradient(180deg, rgb(var(--frost) / calc(0.06 * var(--frost-on))), transparent 14px);
+}
+html.theme-winter .chip-outline-active,
+html.theme-winter .chip-outline-active:hover {
+    background:
+        linear-gradient(180deg, rgb(var(--frost) / calc(0.12 * var(--frost-on))), transparent 10px),
+        linear-gradient(180deg, rgb(var(--gold) / 0.2), rgb(var(--gold) / 0.05));
+}
+html.theme-winter .btn-blue {
+    background:
+        radial-gradient(80px 40px at 0 0, rgb(var(--frost) / 0.22), transparent 70%),
+        linear-gradient(180deg, rgb(var(--frost) / 0.14), transparent 45%),
+        linear-gradient(90deg, #233247 0%, #4f86b3 100%);
+}
+/* A frosty rim on the gold-outline frame: brighter, colder top edge */
+html.theme-winter .gold-outline::after {
+    border-top-color: rgb(var(--frost));
+    background: linear-gradient(180deg, rgb(var(--frost)) 0%, rgb(var(--gold) / 0.9) 35%, rgb(var(--gold-dark)) 100%);
+}
+
+/* «Frozen» logo (logo_fog.png in Header.tsx / MobileHeader.tsx) */
+html.theme-winter .site-logo {
+    filter: hue-rotate(165deg) saturate(0.75) brightness(1.12) drop-shadow(0 0 6px rgba(150, 205, 255, 0.35));
+}
+
+/* The FEAT-262 home-hero embers drifting upward are replaced by snow in the
+   winter theme (.hero-snow below) — hide them. */
+html.theme-winter .hero-embers {
+    display: none;
+}
+
+/* Quiet garland along the header's bottom edge: a sagging wire with small
+   soft-glowing bulbs, one slow "breath" every 7 s, no blinking. */
+html.theme-winter .site-header::after {
+    content: "";
+    position: absolute;
+    left: 22px;
+    right: 22px;
+    bottom: -9px;
+    height: 18px;
+    pointer-events: none;
+    background-image:
+        radial-gradient(circle at 24px 12px, #fff3c4 0 2px, rgba(255, 214, 120, 0.55) 3px, rgba(255, 214, 120, 0) 6.5px),
+        radial-gradient(circle at 24px 12px, #e2f3ff 0 2px, rgba(140, 205, 255, 0.55) 3px, rgba(140, 205, 255, 0) 6.5px),
+        radial-gradient(circle at 24px 12px, #ffd9d4 0 2px, rgba(240, 120, 110, 0.5) 3px, rgba(240, 120, 110, 0) 6.5px),
+        radial-gradient(circle at 24px 12px, #d8f5df 0 2px, rgba(110, 200, 140, 0.5) 3px, rgba(110, 200, 140, 0) 6.5px),
+        radial-gradient(24px 9px at 24px 0, transparent 0 86%, rgba(200, 225, 245, 0.3) 89% 95%, transparent 99%);
+    background-size: 192px 18px, 192px 18px, 192px 18px, 192px 18px, 48px 18px;
+    background-position: 0 0, 48px 0, 96px 0, 144px 0, 0 0;
+    background-repeat: repeat-x;
+    animation: winter-garland-breathe 7s ease-in-out infinite;
+}
+@keyframes winter-garland-breathe {
+    0%, 100% { opacity: 0.78; }
+    50% { opacity: 1; }
+}
+html.reduce-motion.theme-winter .site-header::after {
+    animation: none;
+    opacity: 0.9;
+}
+@media (prefers-reduced-motion: reduce) {
+    html.theme-winter .site-header::after {
+        animation: none;
+        opacity: 0.9;
+    }
 }
 
 @layer base {
@@ -1342,4 +1500,24 @@ html.reduce-motion *::after {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* FEAT-263: the home hero swaps its rising gold embers for a gentle snowfall
+   (owner's request: snow only inside this hero field, nowhere else), and the
+   portrait ring's diamond runes become small snowflake crystals. */
+html.theme-winter:not(.reduce-motion) .hero-snow {
+    display: block;
+}
+.ring-rune-flake {
+    display: none;
+}
+html.theme-winter .ring-rune-flake {
+    display: inline;
+}
+html.theme-winter .ring-rune-diamond {
+    display: none;
+}
+html.theme-winter .stat-bar-season {
+    background: linear-gradient(90deg, rgb(var(--gold-dark)), rgb(var(--gold)) 60%, rgb(var(--gold-light)));
+    box-shadow: 0 0 6px rgb(var(--gold) / 0.45);
 }

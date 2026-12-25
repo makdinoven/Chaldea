@@ -17,7 +17,7 @@ const SLOT_BY_RANK: Record<number, PodiumSlotConfig> = {
   1: {
     avatar: 'w-[88px] h-[88px] min-[420px]:w-[104px] min-[420px]:h-[104px]',
     ring: 'bg-gradient-to-b from-gold-light to-gold-dark',
-    glow: 'shadow-[0_0_26px_rgba(240,217,92,0.5)]',
+    glow: 'shadow-[0_0_26px_rgb(var(--gold)/0.5)]',
     pedestal: 'h-[132px]',
     medal: 'text-gold',
   },

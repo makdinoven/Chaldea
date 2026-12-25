@@ -31,7 +31,7 @@ const ShopPage = () => (
 
       <div className="relative mx-auto h-[132px] w-[132px] sm:h-[160px] sm:w-[160px]">
         <RunicRing />
-        <span className="absolute inset-[22%] flex items-center justify-center rounded-full bg-black/55 ring-1 ring-gold/40 shadow-[0_0_28px_rgba(240,217,92,0.22)]">
+        <span className="absolute inset-[22%] flex items-center justify-center rounded-full bg-black/55 ring-1 ring-gold/40 shadow-[0_0_28px_rgb(var(--gold)/0.22)]">
           <ShoppingBag size={40} strokeWidth={1.2} className="text-gold" />
         </span>
       </div>

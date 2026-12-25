@@ -1,6 +1,6 @@
 import os
 import logging
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +15,7 @@ from auth_http import (
 )
 import crud
 import activities
+import site_themes
 import schemas
 
 logger = logging.getLogger(__name__)
@@ -691,3 +692,86 @@ async def admin_put_calendar_theme(
 ):
     """Set the month's theme (title, flavour line, illustration); everything empty removes it."""
     return await activities.put_calendar_theme(db, _month_or_400(month_key), body)
+
+
+# ===========================================================================
+# FEAT-263: seasonal site themes («winter» = New Year) and the theme gift («Зимний свёрток»)
+# Public: the active theme (no auth, short cache). Player: the gift, once per character.
+# Admin: `themes:manage` (user-service migration 0044; no role grants — Admin only).
+# ===========================================================================
+
+SITE_THEME_CACHE_SECONDS = 60
+
+
+@app.get("/battle-pass/site-theme/active", response_model=schemas.SiteThemeActiveOut)
+async def site_theme_active(response: Response, db: AsyncSession = Depends(get_db)):
+    """The theme live right now (`{theme: null}` when none). No auth; cacheable for a minute."""
+    response.headers["Cache-Control"] = f"public, max-age={SITE_THEME_CACHE_SECONDS}"
+    return await site_themes.public_active(db)
+
+
+@app.get("/battle-pass/activities/gift", response_model=schemas.ThemeGiftStatusOut)
+async def theme_gift_status(
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(get_current_user_via_http),
+):
+    """Is the active theme's gift waiting for the active character? Read-only."""
+    return await site_themes.gift_status(db, user)
+
+
+@app.post("/battle-pass/activities/gift/claim", response_model=schemas.ThemeGiftClaimOut)
+async def theme_gift_claim(
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(get_current_user_via_http),
+):
+    """Open the theme gift: title / item / marks to the active character, once per (theme, character)."""
+    try:
+        return await site_themes.claim_gift(db, user)
+    except activities.ActivityError as exc:
+        raise _activity_http(exc)
+
+
+@app.get("/battle-pass/admin/site-themes", response_model=schemas.SiteThemeAdminListOut)
+async def admin_site_themes(
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("themes:manage")),
+):
+    return await site_themes.admin_list(db)
+
+
+@app.post("/battle-pass/admin/site-themes", response_model=schemas.SiteThemeAdminOut, status_code=201)
+async def admin_create_site_theme(
+    body: schemas.SiteThemeIn,
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("themes:manage")),
+):
+    try:
+        return await site_themes.admin_create(db, body)
+    except activities.ActivityError as exc:
+        raise _activity_http(exc)
+
+
+@app.put("/battle-pass/admin/site-themes/{theme_id}", response_model=schemas.SiteThemeAdminOut)
+async def admin_update_site_theme(
+    theme_id: int,
+    body: schemas.SiteThemeIn,
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("themes:manage")),
+):
+    try:
+        return await site_themes.admin_update(db, theme_id, body)
+    except activities.ActivityError as exc:
+        raise _activity_http(exc)
+
+
+@app.delete("/battle-pass/admin/site-themes/{theme_id}", status_code=204)
+async def admin_delete_site_theme(
+    theme_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: UserRead = Depends(require_permission("themes:manage")),
+):
+    try:
+        await site_themes.admin_delete(db, theme_id)
+    except activities.ActivityError as exc:
+        raise _activity_http(exc)
+    return Response(status_code=204)

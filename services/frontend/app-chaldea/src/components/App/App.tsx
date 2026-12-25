@@ -69,6 +69,8 @@ import SelectCharacterPage from "../pages/SelectCharacterPage/SelectCharacterPag
 import MyRequestsPage from "../pages/MyRequestsPage/MyRequestsPage";
 import SettingsPage from "../SettingsPage/SettingsPage";
 import ClientPrefsEffects from "./ClientPrefsEffects";
+import SiteThemeEffects from "./SiteThemeEffects";
+import AdminSiteThemesPage from "../Admin/AdminSiteThemes/AdminSiteThemesPage";
 import ScrollToTop from "./ScrollToTop";
 import BestiaryPage from "../Bestiary/BestiaryPage";
 import ArchivePage from "../pages/ArchivePage/ArchivePage";
@@ -130,6 +132,7 @@ const App = () => {
 
   return (
     <ClientPrefsEffects>
+      <SiteThemeEffects />
       <Toaster
         position="top-right"
         toastOptions={{
@@ -455,6 +458,12 @@ const App = () => {
             <Route path="admin/activities" element={
               <ProtectedRoute requiredPermission="activities:read">
                 <AdminActivitiesPage />
+              </ProtectedRoute>
+            } />
+            {/* FEAT-263: seasonal site themes — Admin only (themes:manage is granted to no role) */}
+            <Route path="admin/site-themes" element={
+              <ProtectedRoute requiredPermission="themes:manage">
+                <AdminSiteThemesPage />
               </ProtectedRoute>
             } />
             {/* FEAT-262: the hub is called «Активности» to players; /events stays the canonical URL */}

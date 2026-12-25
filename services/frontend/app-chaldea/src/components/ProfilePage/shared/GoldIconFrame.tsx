@@ -16,7 +16,7 @@ interface GoldIconFrameProps {
   children?: ReactNode;
 }
 
-const GLOW_CLASS = 'shadow-[0_0_14px_rgba(240,217,92,0.35)]';
+const GLOW_CLASS = 'shadow-[0_0_14px_rgb(var(--gold)/0.35)]';
 
 const GoldIconFrame = ({
   size,

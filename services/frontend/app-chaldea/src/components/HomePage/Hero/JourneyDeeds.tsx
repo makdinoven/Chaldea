@@ -119,7 +119,7 @@ const Seal = ({ to, icon: Icon, count, label }: SealProps) => (
     to={to}
     className="hover-gold-overlay flex min-w-0 items-center gap-3 rounded-card border border-gold/15 bg-black/30 px-3 py-2.5 transition-colors duration-200 ease-site hover:border-gold/35"
   >
-    <span className="relative z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[radial-gradient(circle_at_35%_30%,#F37753_0%,#8a2f1e_70%,#4a1a12_100%)] shadow-[0_0_0_2px_rgba(240,217,92,0.25),0_2px_6px_rgba(0,0,0,0.5)]">
+    <span className="relative z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[radial-gradient(circle_at_35%_30%,#F37753_0%,#8a2f1e_70%,#4a1a12_100%)] shadow-[0_0_0_2px_rgb(var(--gold)/0.25),0_2px_6px_rgba(0,0,0,0.5)]">
       <Icon size={15} className="text-gold-light" strokeWidth={1.8} />
       <span className="absolute -right-1 -top-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-full border border-gold/60 bg-[rgba(14,15,21,0.95)] px-1 text-[10px] font-medium text-gold-light">
         {count}

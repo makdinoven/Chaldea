@@ -84,6 +84,14 @@ class ItemMirror(Base):
     item_type = Column(String(32), nullable=False, default="consumable")
 
 
+# FEAT-263: title catalogue mirror (owned by character-service), read for the theme gift.
+class TitleMirror(Base):
+    __tablename__ = "titles"
+    id_title = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(50), nullable=False)
+    rarity = Column(String(20), nullable=False, default="common")
+
+
 # FEAT-265: active XP of a character (owned by character-attributes-service), written by the Tarot draw.
 class CharacterAttributesMirror(Base):
     __tablename__ = "character_attributes"
@@ -168,6 +176,7 @@ ADMIN_USER = UserRead(
         "battlepass:read", "battlepass:create",
         "battlepass:update", "battlepass:delete",
         "activities:read", "activities:update",
+        "themes:manage",
     ],
     current_character_id=200,
 )

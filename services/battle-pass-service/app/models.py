@@ -288,3 +288,54 @@ class ActTarotDraw(Base):
         UniqueConstraint("user_id", "day_key", name="uq_tarot_user_day"),
         Index("idx_tarot_user_status", "user_id", "status"),
     )
+
+
+class SiteTheme(Base):
+    """FEAT-263 — a seasonal site theme («winter» = New Year) with its own schedule and an optional gift.
+
+    `starts_at` / `ends_at` are naive UTC; the theme is live while `enabled` and starts_at <= now < ends_at
+    (the admin enters Kyiv local time, the API converts). Enabled windows never overlap (checked on save).
+    The gift («Зимний свёрток») is any mix of a title, an item × quantity and marks; all empty = no gift.
+    """
+    __tablename__ = "site_themes"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    slug = Column(String(32), nullable=False)
+    name = Column(String(64), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=False)
+    starts_at = Column(DateTime, nullable=False)
+    ends_at = Column(DateTime, nullable=False)
+    gift_title_id = Column(Integer, nullable=True)
+    gift_item_id = Column(Integer, nullable=True)
+    gift_item_quantity = Column(Integer, nullable=False, default=0)
+    gift_marks = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        Index("idx_site_theme_window", "enabled", "starts_at"),
+    )
+
+
+class SiteThemeGiftClaim(Base):
+    """One gift of a theme per CHARACTER (`uq_theme_gift_character`). The contents are a snapshot taken at
+    claim time; status pending -> granted, delivery uses idempotency keys built from (theme, character)."""
+    __tablename__ = "site_theme_gift_claims"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    theme_id = Column(Integer, ForeignKey("site_themes.id", ondelete="CASCADE"), nullable=False)
+    character_id = Column(Integer, nullable=False)
+    user_id = Column(Integer, nullable=False)
+    title_id = Column(Integer, nullable=True)
+    item_id = Column(Integer, nullable=True)
+    quantity = Column(Integer, nullable=False, default=0)
+    marks = Column(Integer, nullable=False, default=0)
+    status = Column(String(10), nullable=False, default="pending")
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(String(255), nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+    granted_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("theme_id", "character_id", name="uq_theme_gift_character"),
+        Index("idx_theme_gift_user_status", "user_id", "status"),
+    )

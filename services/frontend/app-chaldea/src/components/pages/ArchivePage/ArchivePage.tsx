@@ -281,7 +281,7 @@ const ArchivePage = () => {
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.3, ease: 'easeOut' }}
-      className="max-w-6xl mx-auto w-full"
+      className="keep-gold max-w-6xl mx-auto w-full"
     >
       {/* Full parchment wrapper */}
       <div className="relative rounded-card overflow-hidden">

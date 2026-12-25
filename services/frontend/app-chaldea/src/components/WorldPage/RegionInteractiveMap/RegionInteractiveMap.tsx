@@ -572,7 +572,7 @@ const RegionInteractiveMap = ({
                     className={`
                       relative flex items-center justify-center
                       transition-all duration-300 ease-site
-                      ${isHovered ? 'scale-[1.15] drop-shadow-[0_0_12px_rgba(240,217,92,0.6)]' : ''}
+                      ${isHovered ? 'scale-[1.15] drop-shadow-[0_0_12px_rgb(var(--gold)/0.6)]' : ''}
                     `}
                   >
                     {/* "You are here" arrow above current location */}
@@ -615,7 +615,7 @@ const RegionInteractiveMap = ({
                         const borderStyle = isCurrent
                           ? 'border-[6px] border-red-500 shadow-[0_0_14px_rgba(239,68,68,0.7),0_0_5px_rgba(239,68,68,0.4)]'
                           : isHovered
-                            ? 'border-[6px] border-gold shadow-[0_0_12px_rgba(240,217,92,0.5)]'
+                            ? 'border-[6px] border-gold shadow-[0_0_12px_rgb(var(--gold)/0.5)]'
                             : 'border-[6px] border-gold';
                         if (imgUrl) {
                           return (
@@ -623,7 +623,7 @@ const RegionInteractiveMap = ({
                               isCurrent
                                 ? 'bg-red-500 shadow-[0_0_14px_rgba(239,68,68,0.7),0_0_5px_rgba(239,68,68,0.4)]'
                                 : isHovered
-                                  ? 'bg-gold shadow-[0_0_12px_rgba(240,217,92,0.5)]'
+                                  ? 'bg-gold shadow-[0_0_12px_rgb(var(--gold)/0.5)]'
                                   : 'bg-gold'
                             }`}>
                               <div className="w-[48px] h-[48px] rounded-full overflow-hidden">

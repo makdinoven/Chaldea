@@ -123,7 +123,7 @@ const CARD_VARIANTS = {
   visible: { opacity: 1, y: 0 },
 };
 
-const ACTIVE_GLOW_CLASS = 'shadow-[0_0_18px_rgba(240,217,92,0.12)]';
+const ACTIVE_GLOW_CLASS = 'shadow-[0_0_18px_rgb(var(--gold)/0.12)]';
 
 /* ── Props ── */
 
@@ -231,7 +231,7 @@ const TitleCard = ({
         {/* Status row */}
         <div className="flex items-center gap-2 mt-auto pt-1">
           {isActive && (
-            <span className="w-[7px] h-[7px] rounded-full bg-gold shadow-[0_0_6px_rgba(240,217,92,0.9)]" />
+            <span className="w-[7px] h-[7px] rounded-full bg-gold shadow-[0_0_6px_rgb(var(--gold)/0.9)]" />
           )}
           <span
             className={`text-[11px] font-medium uppercase tracking-[0.05em] ${
