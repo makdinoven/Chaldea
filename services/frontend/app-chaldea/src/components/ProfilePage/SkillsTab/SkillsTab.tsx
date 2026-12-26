@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { motion } from 'motion/react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import axios from 'axios';
 import {
@@ -37,6 +37,9 @@ import { useAppSelector } from '../../../redux/store';
 import { selectEquipmentRules } from '../../../redux/slices/profileSlice';
 import useSubclassRegistry from '../../../hooks/useSubclassRegistry';
 import { effectiveManaCost } from '../../../utils/passiveCosts';
+import type { CharacterPerk, PerksResponse } from '../../../types/perks';
+import UnlockedPerks from './perks/UnlockedPerks';
+import ViewSwitch from '../shared/ViewSwitch';
 
 interface SkillsTabProps {
   characterId: number;
@@ -73,6 +76,16 @@ const TYPE_FILTERS: FilterChipItem[] = [
 const normalizeSkillType = (t: string | null | undefined): string => (t ?? '').toLowerCase();
 
 const PANEL_TITLE = 'Навыки';
+
+/** FEAT-269: the tab shows either the skills or the perks already opened (the old «Перки» tab). */
+type SkillsView = 'skills' | 'perks';
+const VIEW_LABELS: Record<SkillsView, string> = { skills: 'Навыки', perks: 'Перки' };
+
+const VIEW_ITEMS = (Object.keys(VIEW_LABELS) as SkillsView[]).map((key) => ({ key, label: VIEW_LABELS[key] }));
+
+const SkillsViewSwitch = ({ view, onChange }: { view: SkillsView; onChange: (view: SkillsView) => void }) => (
+  <ViewSwitch items={VIEW_ITEMS} active={view} onChange={onChange} label="Навыки или перки" />
+);
 const PANEL_ICON = <Sparkles size={18} strokeWidth={1.8} className="text-gold shrink-0" />;
 
 /** Russian pluralization for the perk-points chip */
@@ -93,6 +106,31 @@ const SkillsTab = ({ characterId }: SkillsTabProps) => {
   const [resolved, setResolved] = useState<ResolvedSkill | null>(null);
   const [skillWithPerks, setSkillWithPerks] = useState<SkillWithPerks | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  // Old links to the profile's «Перки» tab (`?tab=perks`) land here, on the perks.
+  const [searchParams] = useSearchParams();
+  const [view, setView] = useState<SkillsView>(() => (searchParams.get('tab') === 'perks' ? 'perks' : 'skills'));
+  const [perks, setPerks] = useState<CharacterPerk[] | null>(null);
+  const [perksError, setPerksError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setPerks(null);
+    setPerksError(null);
+    axios
+      .get<PerksResponse>(`/attributes/${characterId}/perks`)
+      .then((res) => {
+        if (!cancelled) setPerks(res.data.perks);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPerksError('Не удалось загрузить перки');
+        toast.error('Не удалось загрузить перки');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [characterId]);
+  const unlockedPerkCount = perks?.filter((p) => p.is_unlocked).length ?? 0;
 
   // FEAT-189: the character's subclass passive (equipment rules the profile
   // already loads + the public subclass registry) — a Caster sees mana costs
@@ -191,20 +229,42 @@ const SkillsTab = ({ characterId }: SkillsTabProps) => {
       transition={{ duration: 0.3, ease: 'easeOut' }}
     >
       <PanelShell
-        title={PANEL_TITLE}
+        title={VIEW_LABELS[view]}
         icon={PANEL_ICON}
         headerExtra={
-          <div className="flex items-center gap-3">
-            {perkPointsChip && <div className="hidden sm:flex">{perkPointsChip}</div>}
-            <PanelCounter>
-              {filteredSkills.length}/{skills.length}
-            </PanelCounter>
-          </div>
+          view === 'perks' ? (
+            perks && (
+              <PanelCounter>
+                {unlockedPerkCount}/{perks.length}
+              </PanelCounter>
+            )
+          ) : (
+            <div className="flex items-center gap-3">
+              {perkPointsChip && <div className="hidden sm:flex">{perkPointsChip}</div>}
+              <PanelCounter>
+                {filteredSkills.length}/{skills.length}
+              </PanelCounter>
+            </div>
+          )
         }
         className={PANEL_DESKTOP_HEIGHT_CLASS}
         bodyClassName="flex-1 min-h-0 flex flex-col"
       >
+        {view === 'perks' ? (
+          perks ? (
+            <UnlockedPerks perks={perks} viewSwitch={<SkillsViewSwitch view={view} onChange={setView} />} />
+          ) : (
+            <>
+              <PanelToolbar>
+                <SkillsViewSwitch view={view} onChange={setView} />
+              </PanelToolbar>
+              {perksError ? <ErrorState message={perksError} /> : <LoadingState />}
+            </>
+          )
+        ) : (
+        <>
         <PanelToolbar>
+          <SkillsViewSwitch view={view} onChange={setView} />
           {perkPointsChip && <div className="flex sm:hidden w-full">{perkPointsChip}</div>}
           <FilterChips
             items={TYPE_FILTERS}
@@ -342,6 +402,8 @@ const SkillsTab = ({ characterId }: SkillsTabProps) => {
             </motion.div>
           )}
         </PanelScrollArea>
+        </>
+        )}
       </PanelShell>
 
       {/* Detail dialog — existing resolved-skill wiring; the name lives inside the card */}

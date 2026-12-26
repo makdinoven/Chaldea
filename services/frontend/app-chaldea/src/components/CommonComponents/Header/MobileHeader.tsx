@@ -27,7 +27,7 @@ import { toggleChat } from '../../../redux/slices/chatSlice';
 import { isStaff } from '../../../utils/permissions';
 import AvatarDropdown from './AvatarDropdown';
 import CharacterSwitchDropdown from './CharacterSwitchDropdown';
-import { CoinIcon } from './CharacterChip';
+import { AvatarLink, CoinIcon } from './CharacterChip';
 import { navItems, NavLinkItem } from './navData';
 import { DropdownLink } from './types';
 import { openSiteSearch } from './SiteSearch/siteSearchStore';
@@ -234,7 +234,8 @@ const MobileHeader = ({ userLinks }: MobileHeaderProps) => {
           aria-label={character ? `Персонаж: ${character.name}` : 'Персонаж'}
           aria-expanded={chipOpen}
         >
-          <div className="w-[38px] h-[38px] rounded-full p-[2px] bg-gradient-to-b from-gold-light to-gold-dark flex-shrink-0">
+          {/* The avatar goes straight to the inventory; the rest of the strip opens the switcher */}
+          <AvatarLink hasCharacter={!!character} className="w-[38px] h-[38px]">
             <div className="w-full h-full rounded-full bg-site-dark overflow-hidden flex items-center justify-center">
               {character?.avatar ? (
                 <img
@@ -246,7 +247,7 @@ const MobileHeader = ({ userLinks }: MobileHeaderProps) => {
                 <User size={18} className="text-white/50" />
               )}
             </div>
-          </div>
+          </AvatarLink>
 
           {character ? (
             <div className="flex flex-col gap-1 flex-1 min-w-0">

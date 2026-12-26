@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import { UserX } from 'lucide-react';
 import toast from 'react-hot-toast';
@@ -12,15 +12,13 @@ import {
 import ProfileTabs, { TABS } from './ProfileTabs';
 import CharacterTab from './CharacterTab/CharacterTab';
 import SkillsTab from './SkillsTab/SkillsTab';
-import PerksTab from './PerksTab/PerksTab';
 import PartyTab from './PartyTab/PartyTab';
-import GatheringTab from './GatheringTab/GatheringTab';
 import QuestsTab from './QuestsTab/QuestsTab';
 import BattlesTab from './BattlesTab/BattlesTab';
 import LogsTab from './LogsTab/LogsTab';
 import PostHistoryTab from './PostHistoryTab/PostHistoryTab';
 import TitlesTab from './TitlesTab/TitlesTab';
-import CraftTab from './CraftTab/CraftTab';
+import CraftsTab from './CraftsTab/CraftsTab';
 import ReputationTab from './ReputationTab/ReputationTab';
 import FactionsTab from './FactionsTab/FactionsTab';
 import ErrorBoundary from '../ui/ErrorBoundary';
@@ -38,14 +36,20 @@ const ProfilePage = () => {
   const error = useAppSelector(selectProfileError);
   // FEAT-219: `?tab=quests` (bell links of quest notifications) opens that tab
   const [searchParams] = useSearchParams();
-  const tabParam = searchParams.get('tab');
+  // The «Перки» tab now lives inside «Навыки» (FEAT-269); old links land there.
+  const rawTab = searchParams.get('tab');
+  // «Сбор» and «Крафт» are one tab, «Ремесло», since 2026-12-26.
+  const tabParam = rawTab === 'perks' ? 'skills' : rawTab === 'gathering' ? 'craft' : rawTab;
   const [activeTab, setActiveTab] = useState(() =>
     tabParam && TABS.some((t) => t.key === tabParam) ? tabParam : 'character',
   );
 
+  // Every visit by link re-opens its tab, even if the same link was followed
+  // before: the header avatar's `?tab=character` must bring back the inventory.
+  const { key: visitKey } = useLocation();
   useEffect(() => {
     if (tabParam && TABS.some((t) => t.key === tabParam)) setActiveTab(tabParam);
-  }, [tabParam]);
+  }, [tabParam, visitKey]);
 
   const characterId = character?.id ?? null;
 
@@ -83,16 +87,8 @@ const ProfilePage = () => {
         return <CharacterTab characterId={characterId} />;
       case 'skills':
         return <SkillsTab characterId={characterId} />;
-      case 'perks':
-        return <PerksTab characterId={characterId} />;
       case 'party':
         return <PartyTab characterId={characterId} />;
-      case 'gathering':
-        return (
-          <ErrorBoundary>
-            <GatheringTab characterId={characterId} />
-          </ErrorBoundary>
-        );
       case 'quests':
         return <QuestsTab characterId={characterId} />;
       case 'battles':
@@ -116,11 +112,7 @@ const ProfilePage = () => {
       case 'titles':
         return <TitlesTab characterId={characterId} />;
       case 'craft':
-        return (
-          <ErrorBoundary>
-            <CraftTab characterId={characterId} />
-          </ErrorBoundary>
-        );
+        return <CraftsTab characterId={characterId} initialView={rawTab === 'gathering' ? 'gathering' : 'craft'} />;
       default:
         return null;
     }

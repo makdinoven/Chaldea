@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { Home, MapPin, User } from 'react-feather';
 import { AnimatePresence, motion } from 'motion/react';
@@ -21,6 +22,29 @@ export const CoinIcon = ({ size = 12 }: { size?: number }) => (
     <circle cx="12" cy="12" r="4" />
   </svg>
 );
+
+/** The profile's «Персонаж» tab, where the inventory is. */
+export const INVENTORY_PATH = '/profile?tab=character';
+
+/**
+ * The gold-ring avatar: a link to the inventory when there is a character,
+ * otherwise a plain circle (the chip's own click then opens its menu).
+ */
+export const AvatarLink = ({ hasCharacter, className, children }: { hasCharacter: boolean; className: string; children: ReactNode }) => {
+  const ring = `${className} rounded-full p-[2px] bg-gradient-to-b from-gold-light to-gold-dark flex-shrink-0`;
+  if (!hasCharacter) return <div className={ring}>{children}</div>;
+  return (
+    <Link
+      to={INVENTORY_PATH}
+      onClick={(e) => e.stopPropagation()}
+      title="Инвентарь"
+      aria-label="Открыть инвентарь"
+      className={`${ring} hover:brightness-125 transition-[filter] duration-200 ease-site`}
+    >
+      {children}
+    </Link>
+  );
+};
 
 /**
  * Desktop header character chip (reference `.hdr-chip` layout):
@@ -68,7 +92,8 @@ const CharacterChip = () => {
         aria-expanded={open}
       >
         {/* Gold-ring avatar */}
-        <div className="w-10 h-10 rounded-full p-[2px] bg-gradient-to-b from-gold-light to-gold-dark flex-shrink-0">
+        {/* With a character, the avatar goes straight to the profile's inventory (owner, 2026-12-26); the rest of the chip opens the switcher */}
+        <AvatarLink hasCharacter={!!character} className="w-10 h-10">
           <div className="w-full h-full rounded-full bg-site-dark overflow-hidden flex items-center justify-center">
             {character?.avatar ? (
               <img
@@ -80,7 +105,7 @@ const CharacterChip = () => {
               <User size={20} className="text-white/50" />
             )}
           </div>
-        </div>
+        </AvatarLink>
 
         {character ? (
           <div className="flex flex-col items-start gap-0.5 w-[88px] xl:w-[128px] min-w-0">

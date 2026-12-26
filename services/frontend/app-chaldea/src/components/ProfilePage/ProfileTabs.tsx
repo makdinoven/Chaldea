@@ -6,9 +6,8 @@ interface Tab {
 export const TABS: Tab[] = [
   { key: 'character', label: 'Персонаж' },
   { key: 'skills', label: 'Навыки' },
-  { key: 'perks', label: 'Перки' },
   { key: 'party', label: 'Отряд' },
-  { key: 'gathering', label: 'Сбор' },
+  { key: 'craft', label: 'Ремесло' },
   { key: 'quests', label: 'Задания' },
   { key: 'battles', label: 'Бои' },
   { key: 'logs', label: 'Логи персонажа' },
@@ -16,7 +15,6 @@ export const TABS: Tab[] = [
   { key: 'reputation', label: 'Репутация' },
   { key: 'factions', label: 'Фракции' },
   { key: 'titles', label: 'Титулы' },
-  { key: 'craft', label: 'Крафт' },
 ];
 
 interface ProfileTabsProps {
