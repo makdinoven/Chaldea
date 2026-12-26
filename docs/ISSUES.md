@@ -937,6 +937,11 @@ UPDATE `users`, обнуление `characters.user_id`) объединены в
 
 ## LOW
 
+### Лорная ошибка: на 3D-столе боя лежит стопка золотых монет
+- **Приоритет:** LOW · **Сервис:** frontend · **Файл:** `src/components/pages/BattlePage/Arena3D/TableProps.tsx` (`CoinPile`), `src/components/pages/BattlePage/Arena3D/textures.ts` (`createCoinFaceTexture`) · **Найдено:** FEAT-268 (2026-12-25)
+- Деньги в мире — только бумажные «марки», монет нет. В «книгах» дерева навыков монеты плута уже заменены пачкой банкнот (FEAT-268, `ClassProps.tsx` → `Banknotes`); на арене боя монеты остались.
+- **Что сделать:** заменить `CoinPile` на пачку банкнот или кошель (можно взять `Banknotes` из `SkillTreeView/Books3D/ClassProps.tsx`).
+
 ### Пометка «В пути с …» (FEAT-253) появляется только после первого опроса списка НПС
 - **Приоритет:** LOW · **Сервис:** frontend / locations-service · **Файл:** `src/components/pages/LocationPage/LocationPage.tsx` (поллинг `/characters/npcs/by_location`), список `npcs` в деталях локации · **Найдено:** съёмка Технобука (2026-12-21, локалка)
 - При открытии локации `location.npcs` берётся из деталей локации, где нет `escorted_by`: у сопровождаемого жителя нет пометки «В пути с …» и видна кнопка «Напасть» (сервер нападение всё равно отклонит 409). Пометка появляется только после первого тика поллинга `NPC_POLL_INTERVAL_MS` (или смены видимости вкладки).

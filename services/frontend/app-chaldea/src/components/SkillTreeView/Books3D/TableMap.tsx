@@ -7,9 +7,9 @@ import { noRaycast, useDisposable } from './bookParts';
 import { createMapBackTexture, createWorldMapTexture, type MapMarks } from './worldMap';
 
 /*
-  The chart unrolled along the table under all the books — the world's own map,
-  the one on the world page — its long ends still rolled up, its near and far
-  edges lifting a little where the sheet won't lie flat.
+  The chart unrolled on the table behind the book — the world's own map, the
+  one on the world page — its long ends still rolled up, its edges lifting a
+  little where the sheet won't lie flat.
 */
 
 /** Depth of the sheet, from the far edge to the near, world units. */
@@ -51,27 +51,36 @@ const useWorldMapPicture = () => {
 
 interface TableMapProps {
   width: number;
+  /** Depth of the sheet, far edge to near. */
+  depth?: number;
   /** Where its centre lies along the table's depth. */
   centerZ: number;
   /** What stands on it, in map coordinates; keep it stable, the sheet is redrawn when it changes. */
   marks: MapMarks;
+  /**
+   * Whether the near edge lifts too. Off where something lies over it — the
+   * open book's head, its ribbon — that a lifted edge would poke through.
+   */
+  nearCurl?: boolean;
 }
 
-const TableMap = ({ width, centerZ, marks }: TableMapProps) => {
+const TableMap = ({ width, depth = MAP_DEPTH, centerZ, marks, nearCurl = true }: TableMapProps) => {
   const picture = useWorldMapPicture();
-  const texture = useDisposable(() => createWorldMapTexture(width, MAP_DEPTH, marks, picture), [width, marks, picture]);
+  const texture = useDisposable(() => createWorldMapTexture(width, depth, marks, picture), [width, depth, marks, picture]);
   const back = useDisposable(createMapBackTexture, []);
   const geometry = useDisposable(() => {
-    const g = new THREE.PlaneGeometry(width, MAP_DEPTH, 1, 30);
+    const g = new THREE.PlaneGeometry(width, depth, 1, 30);
     g.rotateX(-Math.PI / 2);
     const pos = g.attributes.position;
     for (let i = 0; i < pos.count; i++) {
-      const n = Math.abs(pos.getZ(i)) / (MAP_DEPTH / 2);
+      const z = pos.getZ(i);
+      if (!nearCurl && z > 0) continue;
+      const n = Math.abs(z) / (depth / 2);
       if (n > CURL.from) pos.setY(i, ((n - CURL.from) / (1 - CURL.from)) ** 2 * CURL.height);
     }
     g.computeVertexNormals();
     return g;
-  }, [width]);
+  }, [width, depth, nearCurl]);
 
   return (
     <group position={[0, 0, centerZ]}>
@@ -85,7 +94,7 @@ const TableMap = ({ width, centerZ, marks }: TableMapProps) => {
           position={[side * (width / 2 + ROLL_RADIUS * 0.6), ROLL_RADIUS, 0]}
           rotation={[Math.PI / 2, 0, 0]}
         >
-          <cylinderGeometry args={[ROLL_RADIUS, ROLL_RADIUS, MAP_DEPTH * 0.98, 24]} />
+          <cylinderGeometry args={[ROLL_RADIUS, ROLL_RADIUS, depth * 0.98, 24]} />
           <meshStandardMaterial map={back} color={TINT} roughness={0.9} />
         </mesh>
       ))}

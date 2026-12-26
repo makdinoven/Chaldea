@@ -71,24 +71,32 @@ interface CandleLightProps {
   /** Base strength of the light it throws. */
   intensity: number;
   lightPosition: [number, number, number];
+  /** Side of the pool of light thrown on the table, and how far the light reaches (world units). */
+  poolSize?: number;
+  reach?: number;
+  poolOpacity?: number;
+  /** How fast the light falls off; lower carries it further across the table. */
+  decay?: number;
   unrest?: number;
   seed: number;
 }
 
 /** The pool of light a candle throws on the table, and the light itself, both flickering. */
-const CandleLight = ({ colour, glow, intensity, lightPosition, unrest = 1, seed }: CandleLightProps) => {
+const CandleLight = ({
+  colour, glow, intensity, lightPosition, unrest = 1, seed, poolSize = 3.6, reach = 11, poolOpacity = 0.38, decay = 1.5,
+}: CandleLightProps) => {
   const light = useRef<THREE.PointLight>(null);
   const pool = useRef<THREE.MeshBasicMaterial>(null);
   useFrame(({ clock }) => {
     const t = clock.elapsedTime * 7 * unrest + seed * 11;
     const flick = 0.85 + (Math.sin(t) * 0.07 + Math.sin(t * 2.3) * 0.05 + Math.sin(t * 5.1) * 0.03) * unrest;
     if (light.current) light.current.intensity = intensity * flick;
-    if (pool.current) pool.current.opacity = 0.38 * flick;
+    if (pool.current) pool.current.opacity = poolOpacity * flick;
   });
   return (
     <>
       <mesh raycast={noRaycast} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.005, 0]}>
-        <planeGeometry args={[3.6, 3.6]} />
+        <planeGeometry args={[poolSize, poolSize]} />
         <meshBasicMaterial
           ref={pool}
           map={glow}
@@ -99,7 +107,7 @@ const CandleLight = ({ colour, glow, intensity, lightPosition, unrest = 1, seed 
           toneMapped={false}
         />
       </mesh>
-      <pointLight ref={light} position={lightPosition} color={colour} distance={11} decay={1.5} />
+      <pointLight ref={light} position={lightPosition} color={colour} distance={reach} decay={decay} />
     </>
   );
 };
@@ -109,6 +117,8 @@ interface CandleProps {
   flame: THREE.Texture;
   glow: THREE.Texture;
   seed: number;
+  /** Warrior only: one big candle on the pricket instead of a pair. */
+  single?: boolean;
 }
 
 /* ===================== Warrior: tallow on an iron pricket ===================== */
@@ -119,16 +129,19 @@ const TALLOW = '#cdb98a';
 const PRICKET_SCALE = 1.25;
 
 /** Thick tallow candles impaled on the spikes of an iron pricket, heavy with drips. */
-const WarriorCandle = ({ position, flame, glow, seed }: CandleProps) => {
+const WarriorCandle = ({ position, flame, glow, seed, single = false }: CandleProps) => {
   const iron = useMetal('#4d4e52', 0.55);
   const tallow = useDisposable(() => new THREE.MeshStandardMaterial({ color: TALLOW, roughness: 0.8 }), []);
-  const candles: { x: number; z: number; h: number; r: number }[] = [
-    { x: 0, z: 0, h: 0.62, r: 0.2 },
-    { x: 0.42, z: 0.18, h: 0.36, r: 0.17 },
-  ];
+  const candles: { x: number; z: number; h: number; r: number }[] = single
+    ? [{ x: 0.15, z: 0.06, h: 0.82, r: 0.26 }]
+    : [
+        { x: 0, z: 0, h: 0.62, r: 0.2 },
+        { x: 0.42, z: 0.18, h: 0.36, r: 0.17 },
+      ];
   return (
     <group position={position} scale={PRICKET_SCALE}>
-      <CandleLight colour="#ffae52" glow={glow} intensity={16} lightPosition={[0.8, 0.9, 0.8]} seed={seed} />
+      {/* Owner, 2026-12-25: brighter than before (16, reach 11) — tallow candles should light the table. */}
+      <CandleLight colour="#ffae52" glow={glow} intensity={34} reach={15} poolSize={4.8} poolOpacity={0.5} lightPosition={[0.8, 0.9, 0.8]} seed={seed} />
       {/* Three-legged iron dish */}
       <mesh position={[0.15, 0.11, 0.06]} material={iron} castShadow>
         <cylinderGeometry args={[0.6, 0.5, 0.06, 24]} />
@@ -155,7 +168,7 @@ const WarriorCandle = ({ position, flame, glow, seed }: CandleProps) => {
               <sphereGeometry args={[c.r * 0.22, 8, 8]} />
             </mesh>
           ))}
-          <Flame flame={flame} glow={glow} position={[0, c.h + 0.32, 0]} colour="#ffb04a" core="#fff1c8" size={1.15} seed={seed * 3 + i} />
+          <Flame flame={flame} glow={glow} position={[0, c.h + 0.32, 0]} colour="#ffb04a" core="#fff1c8" size={single ? 1.45 : 1.15} seed={seed * 3 + i} />
         </group>
       ))}
       {/* Sparks spat from the wicks */}
@@ -164,55 +177,109 @@ const WarriorCandle = ({ position, flame, glow, seed }: CandleProps) => {
   );
 };
 
-/* ===================== Rogue: a stub in a bottle ===================== */
+/* ===================== Rogue: a hurricane lamp ===================== */
 
-/** Outline of a dark wine bottle, turned on the lathe: base to lip. */
-const BOTTLE_PROFILE: [number, number][] = [
-  [0, 0],
-  [0.2, 0],
-  [0.22, 0.03],
-  [0.22, 0.52],
-  [0.19, 0.62],
-  [0.1, 0.72],
-  [0.075, 0.8],
-  [0.075, 0.95],
-  [0.09, 0.97],
-  [0.09, 1.0],
+/*
+  Owner, 2026-12-26: the stub in a bottle gave the rogue's table too little
+  light. In its place one big kerosene hurricane lamp stands in the table's far
+  left corner and lights the whole table, warm and nearly steady, as a lamp
+  burns. Lamp units: base on y = 0.
+*/
+
+/** The fuel tank, base to the burner collar. */
+const TANK_PROFILE: [number, number][] = [
+  [0, 0], [0.3, 0], [0.33, 0.03], [0.34, 0.1], [0.3, 0.17], [0.18, 0.21], [0.12, 0.23], [0.12, 0.27],
 ];
+/** The glass globe, bulging, from the collar up to its narrow top. */
+const GLOBE_PROFILE: [number, number][] = [
+  [0.12, 0.27], [0.2, 0.36], [0.25, 0.5], [0.255, 0.62], [0.22, 0.74], [0.14, 0.84], [0.11, 0.88],
+];
+/** The vented cap over the globe. */
+const CAP_PROFILE: [number, number][] = [
+  [0.1, 0.88], [0.2, 0.9], [0.22, 0.93], [0.15, 0.99], [0.06, 1.02], [0.05, 1.06], [0, 1.06],
+];
+/** Overall size of the lamp. */
+const LANTERN_SCALE = 1.9;
 
-/** Overall size of the bottle and its stub. */
-const BOTTLE_SCALE = 1.2;
-
-/** A candle stub pushed into the neck of an empty bottle, wax run down the glass. */
 const RogueCandle = ({ position, flame, glow, seed }: CandleProps) => {
-  const profile = useMemo(() => BOTTLE_PROFILE.map(([r, h]) => new THREE.Vector2(r, h)), []);
-  const wax = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#e4dcc4', roughness: 0.6 }), []);
+  const tank = useMemo(() => TANK_PROFILE.map(([r, h]) => new THREE.Vector2(r, h)), []);
+  const globe = useMemo(() => GLOBE_PROFILE.map(([r, h]) => new THREE.Vector2(r, h)), []);
+  const cap = useMemo(() => CAP_PROFILE.map(([r, h]) => new THREE.Vector2(r, h)), []);
+  // Old tin, painted once in dark green, the paint worn through to the metal.
+  const tin = useMetal('#3b4a3a', 0.45, 0.6);
+  const brass = useMetal('#a8864a', 0.35);
+  const wire = useMetal('#2a2a2a', 0.5);
+  const glass = useDisposable(
+    () =>
+      new THREE.MeshPhysicalMaterial({
+        color: '#fff2d8',
+        roughness: 0.08,
+        transparent: true,
+        opacity: 0.28,
+        emissive: '#ffb45a',
+        emissiveIntensity: 0.35,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    [],
+  );
   return (
     <group position={position}>
-      <CandleLight colour="#d8d68a" glow={glow} intensity={15} lightPosition={[0.7, 1.1, 0.7]} unrest={1.6} seed={seed} />
-      <group scale={BOTTLE_SCALE}>
-        <mesh castShadow>
-          <latheGeometry args={[profile, 28]} />
-          <meshStandardMaterial color="#16241a" roughness={0.12} metalness={0.3} transparent opacity={0.9} side={THREE.DoubleSide} />
+      {/* Lights the whole table from its corner: strong, far-reaching, barely flickering */}
+      <CandleLight
+        colour="#ffc47a"
+        glow={glow}
+        intensity={60}
+        lightPosition={[0, 1.15, 0]}
+        reach={34}
+        decay={0.9}
+        poolSize={7}
+        poolOpacity={0.45}
+        unrest={0.35}
+        seed={seed}
+      />
+      <group scale={LANTERN_SCALE}>
+        <mesh material={tin} castShadow receiveShadow>
+          <latheGeometry args={[tank, 32]} />
         </mesh>
-        {/* The stub, and wax run down the neck and over the shoulder */}
-        <mesh position={[0, 1.08, 0]} material={wax} castShadow>
-          <cylinderGeometry args={[0.07, 0.075, 0.18, 14]} />
+        {/* The burner collar and the wick key on its side */}
+        <mesh position={[0, 0.27, 0]} material={brass}>
+          <cylinderGeometry args={[0.13, 0.13, 0.03, 20]} />
         </mesh>
-        {[
-          [0.08, 0.92, 0, 2.2],
-          [-0.06, 0.86, 0.05, 3.2],
-          [0.15, 0.62, 0.08, 1.6],
-          [-0.1, 0.7, -0.12, 2],
-        ].map(([x, y, z, len], i) => (
-          <mesh key={i} position={[x, y, z]} scale={[0.5, len, 0.5]} material={wax}>
-            <sphereGeometry args={[0.04, 8, 8]} />
+        <mesh position={[0.15, 0.25, 0]} rotation={[0, 0, Math.PI / 2]} material={brass}>
+          <cylinderGeometry args={[0.012, 0.012, 0.08, 8]} />
+        </mesh>
+        <mesh position={[0.2, 0.25, 0]} rotation={[0, 0, Math.PI / 2]} material={brass}>
+          <cylinderGeometry args={[0.03, 0.03, 0.012, 12]} />
+        </mesh>
+        <mesh material={glass}>
+          <latheGeometry args={[globe, 32]} />
+        </mesh>
+        {/* The wire guard round the globe: uprights and two hoops */}
+        {Array.from({ length: 6 }, (_, k) => {
+          const a = (k / 6) * Math.PI * 2;
+          return (
+            <mesh key={k} position={[Math.cos(a) * 0.27, 0.58, Math.sin(a) * 0.27]} material={wire}>
+              <cylinderGeometry args={[0.006, 0.006, 0.6, 5]} />
+            </mesh>
+          );
+        })}
+        {[0.42, 0.74].map((y) => (
+          <mesh key={y} position={[0, y, 0]} rotation={[Math.PI / 2, 0, 0]} material={wire}>
+            <torusGeometry args={[y < 0.5 ? 0.255 : 0.235, 0.007, 6, 28]} />
           </mesh>
         ))}
-        {/* A restless flame with a sickly green root */}
-        <Flame flame={flame} glow={glow} position={[0, 1.36, 0]} colour="#ffd27a" core="#f4ffd0" size={0.8} unrest={1.8} seed={seed * 5} />
-        <sprite raycast={noRaycast} position={[0, 1.2, 0.01]} scale={[0.1, 0.12, 1]}>
-          <spriteMaterial map={glow} color="#7fd65a" transparent opacity={0.8} depthWrite={false} blending={THREE.AdditiveBlending} toneMapped={false} />
+        <mesh material={tin} castShadow>
+          <latheGeometry args={[cap, 28]} />
+        </mesh>
+        {/* The bail handle, lying back against the cap */}
+        <mesh position={[0, 1.02, 0]} rotation={[0.9, 0, 0]} material={wire}>
+          <torusGeometry args={[0.24, 0.009, 6, 24, Math.PI]} />
+        </mesh>
+        {/* The flame on its flat wick, steady behind the glass */}
+        <Flame flame={flame} glow={glow} position={[0, 0.42, 0]} colour="#ffb24a" core="#fff4c8" size={0.55} unrest={0.4} seed={seed * 5} />
+        <sprite raycast={noRaycast} position={[0, 0.5, 0]} scale={[0.9, 0.9, 1]}>
+          <spriteMaterial map={glow} color="#ffb860" transparent opacity={0.55} depthWrite={false} blending={THREE.AdditiveBlending} toneMapped={false} />
         </sprite>
       </group>
     </group>

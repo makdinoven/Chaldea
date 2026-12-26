@@ -1,22 +1,23 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Sparkles } from '@react-three/drei';
 import * as THREE from 'three';
 import { noRaycast, useDisposable, useMetal, useMetalEnv } from './bookParts';
 import { mulberry32 } from './bookTextures';
 import { scrawl } from './spreadTextures';
+import WarriorDressing from './WarriorDressing';
+import MageDressing from './MageDressing';
+import RogueDressing from './RogueDressing';
 
 /*
-  What each class has left lying round its book on the table: a soldier's
-  notched blade, battered shield and a pint of ale; a rogue's poison, coins, dice and
-  picks; a mage's crystal ball, star chart and a cluster of glowing crystals.
+  What each class has left lying on its table: a soldier's notched blade,
+  battered shield, a pint of ale and a campaign marked on the map; a rogue's
+  poison, a bundle of paper marks, dice and picks; a mage's crystal ball, star
+  chart and clusters of glowing crystals.
 
-  Everything is placed from the book's spine, in the free table round the open
-  spread: clear of its pages, of the candles off the far left corner and the
-  inkwell off the far right, and of whatever a book's fastening lays out on
-  the table to its right as it opens: the rogue's wide flap covers that side
-  whole, the warrior's two hasps leave a band free between them. None of it
-  takes clicks.
+  Only the table's own class is built. Everything is placed in table
+  coordinates round the open spread (see tableLayout and the note above
+  WarriorProps). None of it takes clicks.
 */
 
 type Spot = [number, number, number];
@@ -225,6 +226,109 @@ const NotchedSword = ({ position, yaw }: { position: Spot; yaw: number }) => {
       <mesh position={[-0.5, 0.075, 0]} rotation={[Math.PI / 2, 0, 0]} material={iron} castShadow>
         <latheGeometry args={[pommel, 20]} />
       </mesh>
+    </group>
+  );
+};
+
+/*
+  A two-hander (Zweihänder) for the warrior's table: the same worn blade, but a
+  long two-hand grip with a raised middle, a wide straight crossguard with a side
+  ring looping over each face, parrying hooks on the ricasso and a pear pommel.
+  Sword units, blade along +x from the guard at x = 0, faces up (+y).
+*/
+const Zweihander = () => {
+  const bladeTexture = useDisposable(() => createWornSteelTexture(31, '#8d9096', true), []);
+  const ironTexture = useDisposable(() => createWornSteelTexture(37, '#55565b', false), []);
+  const gripTexture = useDisposable(createGripTexture, []);
+  const steel = useDisposable(
+    () => new THREE.MeshStandardMaterial({ map: bladeTexture, roughness: 0.42, metalness: 0.88 }),
+    [bladeTexture],
+  );
+  const iron = useDisposable(
+    () => new THREE.MeshStandardMaterial({ map: ironTexture, roughness: 0.5, metalness: 0.82 }),
+    [ironTexture],
+  );
+  const leather = useDisposable(() => new THREE.MeshStandardMaterial({ map: gripTexture, roughness: 0.85 }), [gripTexture]);
+  useMetalEnv(steel);
+  useMetalEnv(iron);
+  const blade = useDisposable(createBladeGeometry, []);
+  const y = BLADE.edge + BLADE.ridge / 2;
+  return (
+    <group>
+      <mesh geometry={blade} material={steel} castShadow />
+      {/* the underside of the blade, so it reads from both sides */}
+      <mesh geometry={blade} material={steel} scale={[1, -1, 1]} position={[0, 2 * y, 0]} />
+      {/* Parrying hooks on the bare ricasso; the grip stays behind the guard */}
+      {[-1, 1].map((s) => (
+        <mesh key={s} position={[0.36, y, s * 0.17]} rotation={[0, s * 0.5, Math.PI / 2]} material={iron} castShadow>
+          <coneGeometry args={[0.025, 0.16, 8]} />
+        </mesh>
+      ))}
+      {/* Wide straight crossguard with knobbed ends */}
+      <mesh position={[0, y, 0]} rotation={[Math.PI / 2, 0, 0]} material={iron} castShadow>
+        <cylinderGeometry args={[0.034, 0.03, 1.1, 12]} />
+      </mesh>
+      {[-0.55, 0.55].map((z) => (
+        <mesh key={z} position={[0, y, z]} material={iron} castShadow>
+          <sphereGeometry args={[0.05, 12, 8]} />
+        </mesh>
+      ))}
+      {/* Side rings, one over each face of the blade */}
+      {[-1, 1].map((s) => (
+        <mesh key={s} position={[0.1, y + s * 0.02, 0]} rotation={[s * Math.PI / 2, 0, 0]} material={iron} castShadow>
+          <torusGeometry args={[0.11, 0.016, 8, 24]} />
+        </mesh>
+      ))}
+      {/* Long two-hand grip with a raised band in the middle */}
+      <mesh position={[-0.45, y, 0]} rotation={[0, 0, Math.PI / 2]} material={leather} castShadow>
+        <cylinderGeometry args={[0.045, 0.05, 0.84, 14]} />
+      </mesh>
+      <mesh position={[-0.45, y, 0]} rotation={[0, 0, Math.PI / 2]} material={iron}>
+        <cylinderGeometry args={[0.058, 0.058, 0.05, 14]} />
+      </mesh>
+      {/* Pear pommel */}
+      <mesh position={[-0.95, y, 0]} scale={[1.5, 1, 1]} material={iron} castShadow>
+        <sphereGeometry args={[0.075, 16, 12]} />
+      </mesh>
+    </group>
+  );
+};
+
+/*
+  Owner, 2026-12-25: a big soldier's sword stands on the floor just past the
+  table's left edge, leaning on it, so only the hilt and a hand of blade show
+  above the top. The table top is y = 0, the floor y = FLOOR_Y.
+*/
+const FLOOR_Y = -3.2;
+/** Where the flat of the blade rests on the table's left edge, and how far it leans in (radians from upright). */
+// Steep enough that the tip stays out of sight on the floor beside the table (owner, 2026-12-25).
+const STANDING_SWORD = { edgeX: -9.6, z: -2.0, scale: 3.0, lean: 0.42 } as const;
+/**
+ * The flat lies square along the table's left edge (normal straight at the table, +x), so from mid-table
+ * the viewer looks at the blade's edge at a slant (owner, 2026-12-25).
+ */
+const SWORD_FACING = new THREE.Vector3(1, 0, 0);
+
+const StandingSword = () => {
+  const { edgeX, z, scale, lean } = STANDING_SWORD;
+  // The flat sword lies along +x (tip) with its faces up (+y). Stand it tip-down, leaning in over
+  // the table, its flat on the edge and turned mostly to the viewer so the blade reads as a blade.
+  const quaternion = useMemo(() => {
+    // Blade axis: from the guard down and out to the tip on the floor.
+    const axis = new THREE.Vector3(-Math.sin(lean), -Math.cos(lean), 0);
+    // The flat's normal: the facing, with any part along the blade removed.
+    const normal = SWORD_FACING.clone().sub(axis.clone().multiplyScalar(SWORD_FACING.dot(axis))).normalize();
+    const side = new THREE.Vector3().crossVectors(axis, normal);
+    return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(axis, normal, side));
+  }, [lean]);
+  // The blade touches the edge (edgeX, 0) and its tip stands on the floor further out; the guard
+  // sits a blade's length up the same line, which puts the hilt above the table.
+  const tipX = edgeX + FLOOR_Y * Math.tan(lean);
+  const length = BLADE.length * scale;
+  const guard: Spot = [tipX + length * Math.sin(lean), FLOOR_Y + length * Math.cos(lean), z];
+  return (
+    <group position={guard} quaternion={quaternion} scale={scale}>
+      <Zweihander />
     </group>
   );
 };
@@ -563,85 +667,424 @@ const Tankard = ({ position, yaw }: { position: Spot; yaw: number }) => {
   );
 };
 
+/** Set down at a spot on the table, at its own size. */
+/* Owner, 2026-12-25: a snack to go with the ale — a turned wooden plate of jerky strips. */
+
+const PLATE = { radius: 0.62, rim: 0.05, height: 0.07 } as const;
+
+/** Slices of dried meat: torn, wavy strips of uneven width, heaped loosely on the plate. */
+const JERKY: { x: number; z: number; yaw: number; len: number; width: number; seed: number }[] = [
+  { x: -0.2, z: -0.16, yaw: 0.35, len: 0.6, width: 0.15, seed: 1 },
+  { x: 0.14, z: -0.22, yaw: -0.5, len: 0.48, width: 0.12, seed: 2 },
+  { x: 0.22, z: 0.14, yaw: 1.15, len: 0.44, width: 0.17, seed: 3 },
+  { x: -0.16, z: 0.2, yaw: -0.95, len: 0.52, width: 0.13, seed: 4 },
+  { x: 0.0, z: 0.02, yaw: 2.3, len: 0.42, width: 0.16, seed: 5 },
+  { x: -0.32, z: 0.02, yaw: 1.7, len: 0.32, width: 0.11, seed: 6 },
+  { x: 0.3, z: -0.04, yaw: 0.2, len: 0.3, width: 0.12, seed: 7 },
+];
+
+/** One strip: a thin slab bent into waves along its length, ragged and tapered at the ends. */
+const createJerkyGeometry = (len: number, width: number, seed: number) => {
+  const g = new THREE.BoxGeometry(len, 0.035, width, 14, 1, 3);
+  const rand = mulberry32(seed * 977);
+  const phase = rand() * Math.PI * 2;
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const u = x / len + 0.5;
+    const taper = 0.55 + 0.45 * Math.sin(Math.PI * u);
+    const wave = Math.sin(u * Math.PI * 3 + phase) * 0.03 + (rand() - 0.5) * 0.008;
+    const ragged = 1 + (rand() - 0.5) * 0.35;
+    pos.setXYZ(i, x, y * (0.8 + rand() * 0.5) + wave, z * taper * ragged + Math.sin(u * 7 + phase) * 0.012);
+  }
+  g.computeVertexNormals();
+  return g;
+};
+
+/**
+ * A slice cut from a round rye loaf: flat at the base, domed on top, the outline
+ * a little lumpy, and one corner broken off in a ragged bite. Extruded, so the cut
+ * faces take the crumb and the sides the crust (material groups 0 and 1).
+ */
+const createBreadSliceGeometry = () => {
+  const rand = mulberry32(4242);
+  const jitter = (v: number) => v + (rand() - 0.5) * 0.018;
+  const outline: [number, number][] = [];
+  // Base, left to right, nearly flat
+  for (let i = 0; i <= 6; i++) outline.push([jitter(-0.3 + i * 0.1), jitter(0)]);
+  // Right flank up to where the break starts
+  outline.push([jitter(0.32), jitter(0.08)]);
+  outline.push([jitter(0.3), 0.15]);
+  // The broken corner: a ragged notch bitten out of the upper right
+  outline.push([0.24, 0.13], [0.21, 0.17], [0.17, 0.145], [0.15, 0.2], [0.11, 0.185], [0.09, 0.235]);
+  // Domed crown back across to the left
+  for (let i = 1; i <= 8; i++) {
+    const a = (i / 8) * (Math.PI * 0.55);
+    outline.push([jitter(0.09 - Math.sin(a) * 0.39), jitter(0.24 + Math.cos(a) * 0.04 - i * 0.012)]);
+  }
+  outline.push([jitter(-0.31), jitter(0.07)]);
+  const shape = new THREE.Shape(outline.map(([x, y]) => new THREE.Vector2(x, y)));
+  const g = new THREE.ExtrudeGeometry(shape, {
+    depth: 0.07,
+    bevelEnabled: true,
+    bevelThickness: 0.012,
+    bevelSize: 0.012,
+    bevelSegments: 2,
+    curveSegments: 4,
+  });
+  // Pock the cut faces a little so the crumb is not glass-flat
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const z = pos.getZ(i);
+    if (z < 0.005 || z > 0.065) pos.setZ(i, z + (rand() - 0.5) * 0.01);
+  }
+  g.computeVertexNormals();
+  g.center();
+  return g;
+};
+
+const JerkyStrip = ({ len, width, seed, material }: { len: number; width: number; seed: number; material: THREE.Material }) => {
+  const geometry = useDisposable(() => createJerkyGeometry(len, width, seed), [len, width, seed]);
+  return <mesh geometry={geometry} material={material} castShadow receiveShadow />;
+};
+
+const JerkyPlate = ({ position, yaw }: { position: Spot; yaw: number }) => {
+  const wood = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#7a5636', roughness: 0.85 }), []);
+  const woodDark = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#4e301b', roughness: 0.9 }), []);
+  // Two cuts, darker and lighter, so the heap does not read as one stamped shape.
+  const meat = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#3f1a10', roughness: 0.5, metalness: 0.04 }), []);
+  const meatPale = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#5c2a18', roughness: 0.55, metalness: 0.03 }), []);
+  const crumb = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#c9a06a', roughness: 0.95 }), []);
+  const crust = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#5a3215', roughness: 0.8 }), []);
+  const handle = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#3a2414', roughness: 0.7 }), []);
+  const steel = useMetal('#9a9ea4', 0.35, 0.9);
+  const bread = useDisposable(createBreadSliceGeometry, []);
+  const { radius: r, rim, height: h } = PLATE;
+  return (
+    <group position={position} rotation={[0, yaw, 0]}>
+      {/* Turned plate: a shallow dish with a raised lip */}
+      <mesh position={[0, h / 2, 0]} material={wood} castShadow receiveShadow>
+        <cylinderGeometry args={[r, r * 0.9, h, 32]} />
+      </mesh>
+      <mesh position={[0, h, 0]} rotation={[Math.PI / 2, 0, 0]} material={woodDark} castShadow>
+        <torusGeometry args={[r - rim, rim, 8, 32]} />
+      </mesh>
+      {JERKY.map((j, i) => (
+        <group key={i} position={[j.x, h + 0.03 + (i % 3) * 0.022, j.z]} rotation={[0, j.yaw, 0]}>
+          <JerkyStrip len={j.len} width={j.width} seed={j.seed} material={i % 2 ? meatPale : meat} />
+        </group>
+      ))}
+      {/* A thick slice of rye, its crust dark, leaning on the heap at the far left, clear of the tankard */}
+      <mesh
+        geometry={bread}
+        material={[crumb, crust]}
+        position={[-0.34, h + 0.08, -0.2]}
+        rotation={[-Math.PI / 2 - 0.16, 0.12, 0.9]}
+        scale={1.15}
+        castShadow
+        receiveShadow
+      />
+      {/* A short knife laid across the plate, its handle off the rim */}
+      <group position={[0.18, h + 0.09, 0.2]} rotation={[0, -0.65, 0.04]}>
+        <mesh position={[-0.12, 0, 0]} material={steel} castShadow>
+          <boxGeometry args={[0.5, 0.012, 0.07]} />
+        </mesh>
+        <mesh position={[-0.39, 0, 0.012]} rotation={[0, Math.PI / 4, 0]} material={steel} castShadow>
+          <boxGeometry args={[0.07, 0.012, 0.07]} />
+        </mesh>
+        <mesh position={[0.3, 0, 0]} rotation={[0, 0, Math.PI / 2]} material={handle} castShadow>
+          <cylinderGeometry args={[0.035, 0.04, 0.32, 12]} />
+        </mesh>
+        <mesh position={[0.135, 0, 0]} rotation={[0, 0, Math.PI / 2]} material={steel}>
+          <cylinderGeometry args={[0.045, 0.045, 0.025, 12]} />
+        </mesh>
+      </group>
+    </group>
+  );
+};
+
+const Placed = ({ at, scale = 1, children }: { at: [number, number]; scale?: number; children: ReactNode }) => (
+  <group position={[at[0], 0, at[1]]} scale={scale}>
+    {children}
+  </group>
+);
+
+/**
+ * The marks of a campaign drawn over the world's map in red-brown: a marching
+ * route in dashes, crosses where battles were fought, a ring round the goal.
+ * Its own transparent sheet just over the map, so the map itself stays as the
+ * world page draws it. Canvas top is the far edge.
+ */
+const CAMPAIGN = { width: 9, depth: 4.6 } as const;
+const createCampaignTexture = () => {
+  const W = 1024;
+  const H = Math.round((W * CAMPAIGN.depth) / CAMPAIGN.width);
+  const { canvas, ctx } = makeCanvas(W, H);
+  const rand = mulberry32(91);
+  const ink = 'rgba(128,28,18,0.85)';
+  const route: [number, number][] = [
+    [0.08, 0.82], [0.22, 0.66], [0.36, 0.7], [0.5, 0.48], [0.63, 0.4], [0.78, 0.22], [0.9, 0.16],
+  ];
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 6;
+  ctx.setLineDash([22, 16]);
+  ctx.beginPath();
+  route.forEach(([u, v], i) => (i ? ctx.lineTo(u * W, v * H) : ctx.moveTo(u * W, v * H)));
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // An arrowhead where the march ends.
+  const [ax, ay] = route[route.length - 1];
+  ctx.fillStyle = ink;
+  ctx.beginPath();
+  ctx.moveTo(ax * W + 26, ay * H - 10);
+  ctx.lineTo(ax * W - 12, ay * H - 18);
+  ctx.lineTo(ax * W - 2, ay * H + 16);
+  ctx.closePath();
+  ctx.fill();
+  // Crosses where it came to blows.
+  ctx.lineWidth = 7;
+  for (const [u, v] of [route[2], route[4]]) {
+    const s = 18 + rand() * 6;
+    ctx.beginPath();
+    ctx.moveTo(u * W - s, v * H - s);
+    ctx.lineTo(u * W + s, v * H + s);
+    ctx.moveTo(u * W + s, v * H - s);
+    ctx.lineTo(u * W - s, v * H + s);
+    ctx.stroke();
+  }
+  // The goal, ringed twice in haste.
+  ctx.lineWidth = 5;
+  for (let k = 0; k < 2; k++) {
+    ctx.beginPath();
+    ctx.ellipse(0.9 * W, 0.16 * H, 52 + k * 9, 36 + k * 7, rand() * 0.3, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  // A few hasty notes along the way.
+  ctx.lineWidth = 2.5;
+  for (const [u, v] of [route[1], route[3], route[5]]) scrawl(ctx, rand, u * W + 24, u * W + 150, v * H + 40);
+  return canvasTexture(canvas);
+};
+
+/** Where the route's camp pins stand, as shares of the sheet, matching the route above. */
+const CAMPAIGN_PINS: [number, number, string][] = [
+  [0.08, 0.82, '#7a1a12'],
+  [0.5, 0.48, '#7a1a12'],
+  [0.9, 0.16, '#c29a4a'],
+];
+
+/** The campaign drawn over the map, and iron pins with little pennants pushed into it. */
+const CampaignMarks = ({ center }: { center: [number, number] }) => {
+  const texture = useDisposable(createCampaignTexture, []);
+  const iron = useMetal('#4a4b50', 0.55);
+  return (
+    <group position={[center[0], 0, center[1]]}>
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.004, 0]} raycast={noRaycast} renderOrder={1}>
+        <planeGeometry args={[CAMPAIGN.width, CAMPAIGN.depth]} />
+        <meshStandardMaterial map={texture} transparent depthWrite={false} roughness={0.9} polygonOffset polygonOffsetFactor={-2} />
+      </mesh>
+      {CAMPAIGN_PINS.map(([u, v, colour]) => {
+        const x = (u - 0.5) * CAMPAIGN.width;
+        const z = (v - 0.5) * CAMPAIGN.depth;
+        return (
+          <group key={`${u}${v}`} position={[x, 0, z]} rotation={[0.12, u * 4, -0.1]}>
+            <mesh position={[0, 0.2, 0]} material={iron} castShadow>
+              <cylinderGeometry args={[0.012, 0.006, 0.4, 6]} />
+            </mesh>
+            <mesh position={[0, 0.41, 0]} material={iron}>
+              <sphereGeometry args={[0.03, 8, 6]} />
+            </mesh>
+            <mesh position={[0.09, 0.34, 0]}>
+              <planeGeometry args={[0.18, 0.1]} />
+              <meshStandardMaterial color={colour} roughness={0.85} side={THREE.DoubleSide} />
+            </mesh>
+          </group>
+        );
+      })}
+    </group>
+  );
+};
+
+/*
+  Each class's things spread over its own table: placed in table coordinates
+  (see tableLayout), clear of the open spread, the candle, the inkwell, the
+  pile of other books, the passport, the fastening each book lays out to its
+  right as it opens, and the spot kept for the celestial sphere.
+*/
+
 const WarriorProps = () => (
   <>
-    {/* Far enough back that the heavy shut book does not hide it */}
-    <group scale={1.25}>
-      <NotchedSword position={[-1.7, 0, -3.0]} yaw={0.12} />
-    </group>
-    {/* Between the two hasps, which unfold onto the table here */}
-    <group scale={1.15}>
-      <Shield position={[3.83, 0, 0]} yaw={0.22} />
-    </group>
-    <group scale={1.3}>
-      <Tankard position={[-3.3, 0, -0.45]} yaw={2.4} />
-    </group>
+    <CampaignMarks center={[1.6, -5.3]} />
+    <WarriorDressing />
+    <StandingSword />
+    {/* Owner, 2026-12-25: the sword and shield read as small clutter and are gone; the tankard is
+        scaled to a real tankard beside the book. */}
+    <Placed at={[-5.6, 2.3]} scale={2.8}>
+      <Tankard position={[0, 0, 0]} yaw={2.4} />
+    </Placed>
+    <Placed at={[-6.3, 0.05]} scale={1.9}>
+      <JerkyPlate position={[0, 0, 0]} yaw={0.4} />
+    </Placed>
   </>
 );
 
 /* ===================== Rogue ===================== */
 
-/** A coin's face: a ring round its rim, a crown-like mark, and wear. */
-const createCoinFace = () => {
-  const { canvas, ctx } = makeCanvas(128, 128);
-  const g = ctx.createRadialGradient(54, 50, 6, 64, 64, 64);
-  g.addColorStop(0, '#f4d37a');
-  g.addColorStop(1, '#a8771f');
+/*
+  Money in this world is paper — «марки», printed notes; there are no coins.
+  A rogue's takings are a bundle of them, tied with string, and a few loose.
+*/
+
+const NOTE = { width: 0.62, depth: 0.3, thickness: 0.007 } as const;
+const NOTE_PX = { w: 384, h: 186 } as const;
+
+/** One printed note: a guilloche field, an ornate border, an oval with a tower in it, and its worth. */
+const createBanknoteTexture = (worth: number, tint: string, seed: number) => {
+  const { w: W, h: H } = NOTE_PX;
+  const { canvas, ctx } = makeCanvas(W, H);
+  const rand = mulberry32(seed);
+  ctx.fillStyle = tint;
+  ctx.fillRect(0, 0, W, H);
+  // The engraved field: fine waves crossing one another.
+  ctx.strokeStyle = 'rgba(40,50,35,0.22)';
+  ctx.lineWidth = 1;
+  for (let k = 0; k < 22; k++) {
+    ctx.beginPath();
+    for (let x = 0; x <= W; x += 6) {
+      const y = H / 2 + Math.sin(x * 0.045 + k * 0.6) * (H * 0.38) * Math.cos(k * 0.3);
+      if (x === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+  // Border: a double frame with a beaded band between.
+  ctx.strokeStyle = 'rgba(30,38,26,0.85)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(8, 8, W - 16, H - 16);
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(17, 17, W - 34, H - 34);
+  ctx.fillStyle = 'rgba(30,38,26,0.6)';
+  for (let x = 22; x < W - 20; x += 9) {
+    ctx.fillRect(x, 11, 3, 3);
+    ctx.fillRect(x, H - 14, 3, 3);
+  }
+  // The oval vignette, a tower drawn in it.
+  const ox = W * 0.68;
+  const oy = H / 2;
+  ctx.fillStyle = 'rgba(255,250,230,0.35)';
+  ctx.beginPath();
+  ctx.ellipse(ox, oy, 46, 58, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(30,38,26,0.8)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(30,38,26,0.75)';
+  ctx.fillRect(ox - 12, oy - 22, 24, 52);
+  for (let m = 0; m < 3; m++) ctx.fillRect(ox - 12 + m * 9, oy - 30, 6, 8);
+  // Its worth, large, and the word under it.
+  ctx.fillStyle = 'rgba(28,34,24,0.9)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 54px Georgia, serif';
+  ctx.fillText(String(worth), W * 0.28, H * 0.44);
+  ctx.font = 'bold 20px Georgia, serif';
+  ctx.fillText(worth === 1 ? 'МАРКА' : 'МАРОК', W * 0.28, H * 0.72);
+  // Handled: creases and grime.
+  for (let i = 0; i < 3; i++) {
+    ctx.strokeStyle = `rgba(60,45,25,${0.12 + rand() * 0.12})`;
+    ctx.lineWidth = 1.5;
+    const x = W * (0.25 + rand() * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x + (rand() - 0.5) * 30, H);
+    ctx.stroke();
+  }
+  const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, W * 0.6);
+  g.addColorStop(0, 'rgba(60,40,20,0)');
+  g.addColorStop(1, 'rgba(60,40,20,0.3)');
   ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 128, 128);
-  ctx.strokeStyle = '#7a5214';
-  ctx.lineWidth = 5;
-  ctx.beginPath();
-  ctx.arc(64, 64, 54, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.lineWidth = 4;
-  ctx.beginPath();
-  ctx.moveTo(38, 80);
-  ctx.lineTo(42, 48);
-  ctx.lineTo(54, 64);
-  ctx.lineTo(64, 42);
-  ctx.lineTo(74, 64);
-  ctx.lineTo(86, 48);
-  ctx.lineTo(90, 80);
-  ctx.closePath();
-  ctx.stroke();
+  ctx.fillRect(0, 0, W, H);
   return canvasTexture(canvas);
 };
 
-const COIN = { radius: 0.13, thickness: 0.026 } as const;
+/** Notes in the bundle: how many, and how askew each lies on the one under it. */
+const BUNDLE_NOTES = 14;
+/** The loose notes: [x, z, yaw, worth] from the bundle. */
+const LOOSE_NOTES: [number, number, number, number][] = [
+  [0.66, 0.36, 0.55, 10],
+  [0.98, 0.02, -0.35, 50],
+  [-0.05, 0.52, 0.18, 10],
+];
 
-/** A short stack of gold coins and a few spilled round it. */
-const Coins = ({ position }: { position: Spot }) => {
-  const face = useDisposable(createCoinFace, []);
-  const rim = useMetal('#c89a3a', 0.35, 0.95);
-  const faceMaterial = useDisposable(
-    () => new THREE.MeshStandardMaterial({ map: face, color: '#ffffff', roughness: 0.35, metalness: 0.9 }),
-    [face],
+/** A bundle of paper marks tied crosswise with string, and a few loose notes fanned beside it. */
+const Banknotes = ({ position, yaw }: { position: Spot; yaw: number }) => {
+  const faces = useMemo(
+    () => ({
+      10: createBanknoteTexture(10, '#c9c39a', 3),
+      50: createBanknoteTexture(50, '#b9c4a6', 7),
+    }),
+    [],
   );
-  useMetalEnv(faceMaterial);
-  const materials = useMemo(() => [rim, faceMaterial, faceMaterial], [rim, faceMaterial]);
-  const coins = useMemo(() => {
-    const rand = mulberry32(5);
-    const stack = Array.from({ length: 6 }, (_, i) => ({
-      position: [(rand() - 0.5) * 0.03, COIN.thickness * (i + 0.5), (rand() - 0.5) * 0.03] as Spot,
-      rotation: [0, rand() * Math.PI, 0] as Spot,
+  const materials = useMemo(() => {
+    const edge = new THREE.MeshStandardMaterial({ color: '#cfc7a4', roughness: 0.95 });
+    const face = (map: THREE.Texture) => new THREE.MeshStandardMaterial({ map, roughness: 0.9 });
+    // Box faces: +x, -x, +y, -y, +z, -z — the note's face up.
+    const of = (map: THREE.Texture) => {
+      const top = face(map);
+      return [edge, edge, top, edge, edge, edge];
+    };
+    return { edge, ten: of(faces[10]), fifty: of(faces[50]) };
+  }, [faces]);
+  useEffect(
+    () => () => {
+      Object.values(faces).forEach((t) => t.dispose());
+      materials.edge.dispose();
+      materials.ten[2].dispose();
+      materials.fifty[2].dispose();
+    },
+    [faces, materials],
+  );
+  const bundle = useMemo(() => {
+    const rand = mulberry32(13);
+    return Array.from({ length: BUNDLE_NOTES }, (_, i) => ({
+      position: [(rand() - 0.5) * 0.03, NOTE.thickness * (i + 0.5), (rand() - 0.5) * 0.02] as Spot,
+      yaw: (rand() - 0.5) * 0.06,
     }));
-    const spilled = Array.from({ length: 6 }, () => {
-      const a = rand() * Math.PI * 2;
-      const d = 0.3 + rand() * 0.35;
-      // Some lie flat; one leans on its neighbour.
-      return {
-        position: [Math.cos(a) * d, COIN.thickness / 2, Math.sin(a) * d] as Spot,
-        rotation: [rand() < 0.2 ? 0.25 : 0, rand() * Math.PI, 0] as Spot,
-      };
-    });
-    return [...stack, ...spilled];
   }, []);
+  const height = NOTE.thickness * BUNDLE_NOTES;
   return (
-    <group position={position}>
-      {coins.map((c, i) => (
-        <mesh key={i} position={c.position} rotation={c.rotation} material={materials} castShadow>
-          <cylinderGeometry args={[COIN.radius, COIN.radius, COIN.thickness, 24]} />
+    <group position={position} rotation={[0, yaw, 0]}>
+      {bundle.map((n, i) => (
+        <mesh key={i} position={n.position} rotation={[0, n.yaw, 0]} material={materials.ten} castShadow receiveShadow>
+          <boxGeometry args={[NOTE.width, NOTE.thickness, NOTE.depth]} />
+        </mesh>
+      ))}
+      {/* The string, round the bundle both ways and knotted on top */}
+      <mesh position={[0, height / 2, 0]}>
+        <boxGeometry args={[0.014, height + 0.006, NOTE.depth + 0.008]} />
+        <meshStandardMaterial color="#6b4a2a" roughness={0.95} />
+      </mesh>
+      <mesh position={[0, height / 2, 0]}>
+        <boxGeometry args={[NOTE.width + 0.008, height + 0.006, 0.014]} />
+        <meshStandardMaterial color="#6b4a2a" roughness={0.95} />
+      </mesh>
+      <mesh position={[0, height + 0.01, 0]} scale={[1, 0.6, 1]}>
+        <sphereGeometry args={[0.022, 8, 6]} />
+        <meshStandardMaterial color="#5a3c20" roughness={0.95} />
+      </mesh>
+      {LOOSE_NOTES.map(([x, z, turn, worth], i) => (
+        <mesh
+          key={i}
+          position={[x, NOTE.thickness * (0.5 + i), z]}
+          rotation={[0, turn, 0]}
+          material={worth === 50 ? materials.fifty : materials.ten}
+          castShadow
+          receiveShadow
+        >
+          <boxGeometry args={[NOTE.width, NOTE.thickness, NOTE.depth]} />
         </mesh>
       ))}
     </group>
@@ -800,11 +1243,13 @@ const PoisonFlask = ({ position }: { position: Spot }) => {
 
 const RogueProps = () => (
   <>
-    <PoisonFlask position={[-1.3, 0, -3.2]} />
-    {/* Nothing to the right: the journal's flap lies out over all of it once undone */}
-    <Coins position={[0.6, 0, -3.2]} />
-    <Dice position={[-4.15, 0, 1.3]} />
-    <PickRoll position={[-4.3, 0, -0.3]} yaw={0.25} />
+    {/* On the map's far right (owner, 2026-12-26) */}
+    <PoisonFlask position={[3.3, 0, -7.2]} />
+    {/* The night's takings, in paper marks */}
+    <Banknotes position={[-5.7, 0, 1.55]} yaw={0.3} />
+    <Dice position={[-4.0, 0, 3.0]} />
+    <PickRoll position={[-5.75, 0, -0.75]} yaw={0.25} />
+    <RogueDressing />
   </>
 );
 
@@ -1024,9 +1469,15 @@ const CrystalCluster = ({ position }: { position: Spot }) => {
 
 const MageProps = () => (
   <>
-    <CrystalBall position={[-1.4, 0, -3.25]} />
-    <StarChart position={[4.25, 0, 0.15]} yaw={-0.2} />
-    <CrystalCluster position={[-4.2, 0, -0.5]} />
+    <CrystalBall position={[-2.4, 0, -4.8]} />
+    {/* Clear of the ritual circle in front of it (owner, 2026-12-26) */}
+    <StarChart position={[-5.6, 0, 0.15]} yaw={0.3} />
+    <CrystalCluster position={[2.7, 0, -6.1]} />
+    {/* The small cluster stands at the heart of the ritual circle (owner, 2026-12-26) */}
+    <Placed at={[-6.1, 3.0]} scale={0.75}>
+      <CrystalCluster position={[0, 0, 0]} />
+    </Placed>
+    <MageDressing />
   </>
 );
 
@@ -1037,19 +1488,10 @@ const PROPS: Record<number, () => JSX.Element> = {
   3: MageProps,
 };
 
-interface ClassPropsProps {
-  classId: number;
-  /** The book's spine on the table. */
-  position: Spot;
-}
-
-const ClassProps = ({ classId, position }: ClassPropsProps) => {
+/** The things of the class whose table this is — only that class's, nothing of the other two is built. */
+const ClassProps = ({ classId }: { classId: number }) => {
   const Props = PROPS[classId];
-  return Props ? (
-    <group position={position}>
-      <Props />
-    </group>
-  ) : null;
+  return Props ? <Props /> : null;
 };
 
 export default ClassProps;

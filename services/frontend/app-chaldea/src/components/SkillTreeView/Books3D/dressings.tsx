@@ -374,7 +374,7 @@ const MAGIC = '#7fb2ff';
 const useGold = () => useMetal('#d9ab55', 0.25, 1);
 
 /** Fine gold filigree at the corners and a glowing crystal in a gold setting. */
-const MageCover = ({ frame }: DressingProps) => {
+const MageCover = ({ frame, covered }: DressingProps) => {
   const gold = useGold();
   const glow = useDisposable(createSoftSpotTexture, []);
   const crystal = useRef<THREE.MeshStandardMaterial>(null);
@@ -434,7 +434,8 @@ const MageCover = ({ frame }: DressingProps) => {
             toneMapped={false}
           />
         </mesh>
-        <sprite raycast={noRaycast} position={[0, 0.25, 0]} scale={[1.3, 1.3, 1]}>
+        {/* The halo is a camera-facing sprite taller than a book: it would shine through one lying on top */}
+        <sprite raycast={noRaycast} position={[0, 0.25, 0]} scale={[1.3, 1.3, 1]} visible={!covered}>
           <spriteMaterial
             ref={halo}
             map={glow}
@@ -470,7 +471,7 @@ const MageSpine = ({ frame }: DressingProps) => {
  * a seam of light along the fore-edge; opening the book breaks it — the ring
  * spreads and fades.
  */
-const MageFastening = ({ frame, progress }: DressingProps) => {
+const MageFastening = ({ frame, progress, covered }: DressingProps) => {
   const seal = useDisposable(createSealTexture, []);
   const ring = useRef<THREE.Mesh>(null);
   const ringMat = useRef<THREE.MeshBasicMaterial>(null);

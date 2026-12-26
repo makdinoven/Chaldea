@@ -53,9 +53,9 @@ import ChapterRibbon from './ChapterRibbon';
 const PAGE_DEPTH = PAGE_WIDTH * PAGE_ASPECT;
 
 /** How long a book takes to open or close, seconds. */
-const OPEN_SECONDS = 1.4;
+export const OPEN_SECONDS = 1.4;
 /** How far a shut book rises under the pointer. */
-const HOVER_LIFT = 0.12;
+export const HOVER_LIFT = 0.12;
 /** Share of the opening spent undoing the fastening before the cover lifts. */
 const FASTENING_SHARE = 0.28;
 
@@ -122,6 +122,16 @@ interface BookProps {
   onToggleChapter?: () => void;
   /** A node was just taken on the open spread: the quill comes to write it. */
   onInk?: (stroke: QuillStroke) => void;
+  /** How far the shut book rises under the pointer; none for a book with another lying on it. */
+  hoverLift?: number;
+  /**
+   * The book lies shut in the pile, or is on its way to or from it: what it
+   * lays out on the table round itself — trailing ribbons, haze, sparks, the
+   * chapter ribbon — is put away, since there is no table round it there.
+   */
+  stacked?: boolean;
+  /** Another book lies on this one in the pile. */
+  covered?: boolean;
 }
 
 /** The node taken between two pictures of the same tree, if one was. */
@@ -148,6 +158,9 @@ const Book = ({
   atChapter = false,
   onToggleChapter,
   onInk,
+  hoverLift = HOVER_LIFT,
+  stacked = false,
+  covered = false,
 }: BookProps) => {
   const binding = BINDINGS[classId] ?? DEFAULT_BINDING;
   const form = FORMS[classId] ?? DEFAULT_FORM;
@@ -529,7 +542,7 @@ const Book = ({
       // a little askew, as books left on a table do.
       g.position.x = position[0] - (PAGE_WIDTH / 2) * (1 - coverK);
       // A shut book rises a little under the pointer, inviting a click.
-      lift.current = THREE.MathUtils.damp(lift.current, hovered.current && !open ? HOVER_LIFT : 0, 8, delta);
+      lift.current = THREE.MathUtils.damp(lift.current, hovered.current && !open ? hoverLift : 0, 8, delta);
       g.position.y = position[1] + lift.current;
       g.rotation.y = restYaw * (1 - coverK);
     }
@@ -668,7 +681,7 @@ const Book = ({
     if (!shownSkill) setHoveredSkillControl(null);
   }, [shownSkill]);
 
-  const dressingProps = { frame, binding, progress, leather: materials.leather };
+  const dressingProps = { frame, binding, progress, leather: materials.leather, covered };
   const { Cover, Spine, Fastening, Extras } = dressing;
 
   return (
@@ -721,7 +734,7 @@ const Book = ({
       </group>
 
       {Fastening && <Fastening {...dressingProps} />}
-      {Extras && <Extras {...dressingProps} />}
+      {Extras && !stacked && <Extras {...dressingProps} />}
       {spread && (
         <group ref={treeLight}>
           <SpreadOverlay
@@ -733,7 +746,7 @@ const Book = ({
           />
         </group>
       )}
-      {chapter && chapterLeft && (
+      {chapter && chapterLeft && !stacked && (
         <>
           <ChapterRibbon
             frame={frame}

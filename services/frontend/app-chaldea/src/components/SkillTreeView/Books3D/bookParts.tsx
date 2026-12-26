@@ -81,6 +81,8 @@ export interface DressingProps {
   progress: MutableRefObject<BookProgress>;
   /** The book's own leather, so straps and flaps match the binding. */
   leather: THREE.Material;
+  /** Another book lies on this one: its glows, which would shine through that book, are put out. */
+  covered?: boolean;
 }
 
 /**
