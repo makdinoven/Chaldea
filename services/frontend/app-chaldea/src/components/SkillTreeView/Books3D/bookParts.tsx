@@ -92,10 +92,11 @@ export interface DressingProps {
 export const noRaycast = () => null;
 
 /** Disposes owned three.js resources when they change or the component goes. */
-export const useDisposable = <T extends { dispose: () => void }>(make: () => T, deps: unknown[]): T => {
+export const useDisposable = <T extends { dispose: () => void } | null>(make: () => T, deps: unknown[]): T => {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const value = useMemo(make, deps);
-  useEffect(() => () => value.dispose(), [value]);
+  // Some callers make nothing in some cases (a bundle of herbs without flowers): nothing to dispose then.
+  useEffect(() => () => value?.dispose(), [value]);
   return value;
 };
 

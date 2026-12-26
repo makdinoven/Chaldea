@@ -119,6 +119,8 @@ interface CandleProps {
   seed: number;
   /** Warrior only: one big candle on the pricket instead of a pair. */
   single?: boolean;
+  /** The hurricane lamp only: share of its full strength, for a lamp that is not the table's only light. */
+  power?: number;
 }
 
 /* ===================== Warrior: tallow on an iron pricket ===================== */
@@ -201,7 +203,7 @@ const CAP_PROFILE: [number, number][] = [
 /** Overall size of the lamp. */
 const LANTERN_SCALE = 1.9;
 
-const RogueCandle = ({ position, flame, glow, seed }: CandleProps) => {
+const RogueCandle = ({ position, flame, glow, seed, power = 1 }: CandleProps) => {
   const tank = useMemo(() => TANK_PROFILE.map(([r, h]) => new THREE.Vector2(r, h)), []);
   const globe = useMemo(() => GLOBE_PROFILE.map(([r, h]) => new THREE.Vector2(r, h)), []);
   const cap = useMemo(() => CAP_PROFILE.map(([r, h]) => new THREE.Vector2(r, h)), []);
@@ -229,7 +231,7 @@ const RogueCandle = ({ position, flame, glow, seed }: CandleProps) => {
       <CandleLight
         colour="#ffc47a"
         glow={glow}
-        intensity={60}
+        intensity={60 * power}
         lightPosition={[0, 1.15, 0]}
         reach={34}
         decay={0.9}
@@ -347,3 +349,38 @@ const ClassCandle = ({ classId, ...props }: CandleProps & { classId: number }) =
 };
 
 export default ClassCandle;
+
+/** The hurricane lamp on its own, for a table that has another light besides (the warrior's map, owner 2026-12-26). */
+export const HurricaneLamp = RogueCandle;
+
+/* ===================== Mage: a wisp of light over the map ===================== */
+
+/**
+ * Owner, 2026-12-26: the mage's map wanted light in its middle. A wisp, a small
+ * ball of cold light, hangs in the air over the map, drifting a little and
+ * pulsing; it throws a pale blue pool onto the map below.
+ */
+export const MageWisp = ({ position, glow, seed }: { position: [number, number, number]; glow: THREE.Texture; seed: number }) => {
+  const orb = useRef<THREE.Group>(null);
+  const halo = useRef<THREE.SpriteMaterial>(null);
+  useFrame(({ clock }) => {
+    const t = clock.elapsedTime + seed;
+    if (orb.current) orb.current.position.set(Math.sin(t * 0.37) * 0.35, 1.45 + Math.sin(t * 0.8) * 0.14, Math.cos(t * 0.29) * 0.25);
+    if (halo.current) halo.current.opacity = 0.75 + Math.sin(t * 2.1) * 0.15;
+  });
+  return (
+    <group position={position}>
+      <CandleLight colour="#b4ccff" glow={glow} intensity={48} lightPosition={[0, 1.45, 0]} reach={20} decay={1.1} poolSize={7} poolOpacity={0.4} unrest={0.25} seed={seed} />
+      <group ref={orb}>
+        <mesh raycast={noRaycast}>
+          <sphereGeometry args={[0.13, 20, 14]} />
+          <meshBasicMaterial color="#eaf2ff" toneMapped={false} />
+        </mesh>
+        <sprite raycast={noRaycast} scale={1.3}>
+          <spriteMaterial ref={halo} map={glow} color="#9cbcff" transparent depthWrite={false} blending={THREE.AdditiveBlending} toneMapped={false} />
+        </sprite>
+        <Sparkles raycast={noRaycast} count={14} scale={[0.9, 0.9, 0.9]} size={2.5} speed={0.4} color="#cfe0ff" />
+      </group>
+    </group>
+  );
+};

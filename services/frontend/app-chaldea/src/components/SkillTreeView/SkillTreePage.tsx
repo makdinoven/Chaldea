@@ -19,6 +19,7 @@ import NodeDetailPanel from './NodeDetailPanel';
 import useNodePage from './useNodePage';
 import useSkillPage from './useSkillPage';
 import useCharacterDossier from './useCharacterDossier';
+import useCharacterPerks from './useCharacterPerks';
 import useSubclassRegistry from '../../hooks/useSubclassRegistry';
 import type { ShelfBook } from './Books3D/BookTableScene';
 import type {
@@ -118,6 +119,8 @@ const SkillTreePage = () => {
   );
   // The player's passport, laid on the table beside their book.
   const dossier = useCharacterDossier(characterId, showsBooks);
+  // Their perks, the stars of the celestial sphere on the table.
+  const perks = useCharacterPerks(characterId, showsBooks);
   const handleViewMode = useCallback((mode: TreeViewMode) => {
     setViewMode(mode);
     try {
@@ -578,6 +581,7 @@ const SkillTreePage = () => {
                   onToggleChapter={handleToggleChapter}
                   passport={dossier.passport}
                   currentGameYear={dossier.currentGameYear}
+                  perks={perks}
                 />
                 )}
               </Suspense>

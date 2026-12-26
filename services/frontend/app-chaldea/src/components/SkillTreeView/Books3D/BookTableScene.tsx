@@ -15,6 +15,8 @@ import { ChevronLeft, ChevronRight } from 'react-feather';
 import Book, { HOVER_LIFT, OPEN_DEPTH, OPEN_SECONDS, OPEN_WIDTH } from './Book';
 import ClassTable, { backgroundOf } from './ClassTable';
 import CharacterDossier, { DOSSIER_SIZE } from './CharacterDossier';
+import CelestialSphere, { NOTE_SIZE, SPHERE, SPHERE_SCALE, noteSpot } from './CelestialSphere';
+import type { CharacterPerk } from '../../../types/perks';
 import type { PassportData } from '../../CommonComponents/CharacterPassport/types';
 import type { QuillStroke } from './quillStroke';
 import { MetalEnvContext } from './bookParts';
@@ -28,6 +30,7 @@ import {
   CLASS_GENITIVE,
   DOSSIER_SPOT,
   FRONT_POSE,
+  sphereSpotOf,
   TABLE_VIEW,
   readDevTableOverride,
   stackPose,
@@ -81,6 +84,8 @@ interface BookTableSceneProps {
   passport?: PassportData | null;
   /** In-game year, for the passport's «в строю N лет». */
   currentGameYear?: number | null;
+  /** The player's perks, the stars of the celestial sphere; null until they have loaded. */
+  perks?: CharacterPerk[] | null;
 }
 
 /** Every shut book lies a little askew, the way books left on a table do. */
@@ -147,6 +152,28 @@ const PAPER_POINTS = [
   ([sx, sz]) =>
     new THREE.Vector3((sx * DOSSIER_SIZE.width) / 2, 0, (sz * DOSSIER_SIZE.depth) / 2 + (sz > 0 ? PAPER_HUD_ROOM : 0)),
 );
+/** Taking up the celestial sphere: looking at it from a little above, its inked slip in shot beside it. */
+const SKY_POLAR = 1.08;
+/** On a phone the slip lies in front of the sphere, so the view comes from higher up to read it. */
+const SKY_POLAR_NARROW = 0.78;
+const SKY_FILL = 0.92;
+/** What the sphere view keeps in shot, relative to the middle of it all, and where that middle is from the sphere's foot. */
+const skyFocus = (narrow: boolean) => {
+  const note = noteSpot(narrow);
+  const halfW = NOTE_SIZE.width / 2;
+  const topY = note.y + Math.cos(note.lean) * NOTE_SIZE.height;
+  const topZ = note.z + Math.sin(note.lean) * NOTE_SIZE.height;
+  const r = SPHERE.horizon.outer;
+  const top = SPHERE.centreY + SPHERE.meridian + 0.05;
+  const points = [
+    [-r, 0, -r], [r, 0, -r], [-r, 0, r], [r, 0, r], [-r, top, 0], [r, top, 0],
+    [note.x - halfW, note.y, note.z], [note.x + halfW, note.y, note.z], [note.x - halfW, topY, topZ], [note.x + halfW, topY, topZ],
+    // Room under it all for the button over the foot of the canvas.
+    [note.x, 0, note.z + 0.2],
+  ].map(([x, y, z]) => new THREE.Vector3(x, y, z).multiplyScalar(SPHERE_SCALE));
+  const centre = new THREE.Box3().setFromPoints(points).getCenter(new THREE.Vector3());
+  return { centre, points: points.map((p) => p.sub(centre)) };
+};
 /** Height the tallest flame reaches, for framing the table view. */
 const CANDLE_TOP = 1.9;
 
@@ -272,6 +299,10 @@ interface CameraRigProps {
   paper: { x: number; z: number } | null;
   /** The passport has been taken up to read: look down onto it. */
   readingPaper: boolean;
+  /** Where the celestial sphere stands, if it is on the table. */
+  sky: { x: number; z: number } | null;
+  /** The sphere has been taken up: look at it and its slip. */
+  readingSky: boolean;
   /** On a narrow screen, the one page of the open book in view; null frames the whole spread. */
   page: 'left' | 'right' | null;
   narrow: boolean;
@@ -281,7 +312,7 @@ interface CameraRigProps {
   still: boolean;
 }
 
-const CameraRig = ({ open, reading, paper, readingPaper, page, narrow, background, still }: CameraRigProps) => {
+const CameraRig = ({ open, reading, paper, readingPaper, sky, readingSky, page, narrow, background, still }: CameraRigProps) => {
   const { camera, size, pointer, scene } = useThree();
   const aspect = size.width / Math.max(1, size.height);
   const tableFit = useMemo(
@@ -302,9 +333,15 @@ const CameraRig = ({ open, reading, paper, readingPaper, page, narrow, backgroun
   // Kept after the passport is put down, so the camera has somewhere to come back from.
   const lastPaper = useRef(paper);
   if (paper) lastPaper.current = paper;
+  const skyFit = useMemo(() => {
+    const focus = skyFocus(narrow);
+    return { ...fitView(aspect, narrow ? SKY_POLAR_NARROW : SKY_POLAR, focus.points, SKY_FILL), centre: focus.centre, polar: narrow ? SKY_POLAR_NARROW : SKY_POLAR };
+  }, [aspect, narrow]);
+  const lastSky = useRef(sky);
+  if (sky) lastSky.current = sky;
   const lean = useRef({ theta: 0, phi: 0 });
   /** 0 at the table, 1 over the open book; and 0 over the open book, 1 leaning in to read. */
-  const pose = useRef({ open: 0, read: 0, paper: 0 });
+  const pose = useRef({ open: 0, read: 0, paper: 0, sky: 0 });
 
   useEffect(() => {
     scene.fog = new THREE.Fog(background, tableFit.distance * 1.4, tableFit.distance * 3.2);
@@ -314,6 +351,7 @@ const CameraRig = ({ open, reading, paper, readingPaper, page, narrow, backgroun
     pose.current.open = THREE.MathUtils.damp(pose.current.open, open ? 1 : 0, CAMERA_DAMPING, delta);
     pose.current.read = THREE.MathUtils.damp(pose.current.read, reading ? 1 : 0, CAMERA_DAMPING, delta);
     pose.current.paper = THREE.MathUtils.damp(pose.current.paper, readingPaper && paper ? 1 : 0, CAMERA_DAMPING, delta);
+    pose.current.sky = THREE.MathUtils.damp(pose.current.sky, readingSky && sky ? 1 : 0, CAMERA_DAMPING, delta);
     const { open: o, read: r } = pose.current;
     const blend = (table: number, opened: number, read: number) =>
       THREE.MathUtils.lerp(THREE.MathUtils.lerp(table, opened, o), read, r);
@@ -325,8 +363,8 @@ const CameraRig = ({ open, reading, paper, readingPaper, page, narrow, backgroun
     const lookAt = new THREE.Vector3(pageShift.current * o, 0, poseZ);
     // An open book holds still: its pages carry real controls, and a view that
     // leans after the pointer slides them out from under it on the way there.
-    const leanTheta = open || still ? 0 : pointer.x * PARALLAX.theta;
-    const leanPhi = open || still ? 0 : -pointer.y * PARALLAX.phi;
+    const leanTheta = open || readingSky || still ? 0 : pointer.x * PARALLAX.theta;
+    const leanPhi = open || readingSky || still ? 0 : -pointer.y * PARALLAX.phi;
     lean.current.theta = THREE.MathUtils.damp(lean.current.theta, leanTheta, 2, delta);
     lean.current.phi = THREE.MathUtils.damp(lean.current.phi, leanPhi, 2, delta);
     camera.position
@@ -351,6 +389,15 @@ const CameraRig = ({ open, reading, paper, readingPaper, page, narrow, backgroun
         .add(paperLook);
       camera.position.lerp(paperEye, p);
       lookAt.lerp(paperLook, p);
+    }
+    // Over the celestial sphere: the same easing, toward a view of it and its slip.
+    const k = pose.current.sky;
+    const spot = lastSky.current;
+    if (k > 1e-4 && spot) {
+      const skyLook = new THREE.Vector3(spot.x, 0, spot.z).add(skyFit.centre).add(new THREE.Vector3(0, 0, skyFit.aimZ));
+      const skyEye = new THREE.Vector3().setFromSpherical(new THREE.Spherical(skyFit.distance, skyFit.polar, 0)).add(skyLook);
+      camera.position.lerp(skyEye, k);
+      lookAt.lerp(skyLook, k);
     }
     camera.lookAt(lookAt);
   });
@@ -507,6 +554,7 @@ const BookTableScene = ({
   onToggleChapter,
   passport = null,
   currentGameYear = null,
+  perks = null,
 }: BookTableSceneProps) => {
   const spreads = useMemo(() => books.map((b) => buildSpread(b.tree, b.progress, !b.own)), [books]);
   // Each book's subclass chapter, if it has one; kept stable so its pages aren't redrawn needlessly.
@@ -547,6 +595,9 @@ const BookTableScene = ({
   const [opened, setOpened] = useState(false);
   // The passport, taken up off the table to be read.
   const [readingPaper, setReadingPaper] = useState(false);
+  // The celestial sphere, taken up off the table, and the star chosen on it.
+  const [readingSky, setReadingSky] = useState(false);
+  const [chosenPerk, setChosenPerk] = useState<CharacterPerk | null>(null);
   // A book is being set aside and another taken up: the table takes no other orders meanwhile.
   const [swapping, setSwapping] = useState(false);
   const reducedMotion = useReducedMotion();
@@ -589,7 +640,7 @@ const BookTableScene = ({
   /** A node's or a skill's page is open and the camera leans in to read it. */
   const reading = opened && (nodePage !== null || skillPage !== null);
   /** The HUD gives up its room to the pages: only the close button stays, low down. */
-  const compactHud = page !== null || reading;
+  const compactHud = page !== null || reading || readingSky;
 
   // The swap is a short sequence of timed steps; none may outlive the table.
   const timers = useRef<number[]>([]);
@@ -608,6 +659,7 @@ const BookTableScene = ({
       if (swapping || old === null || old === classId || !layout.pile.includes(classId)) return;
       setSwapping(true);
       setReadingPaper(false);
+      setReadingSky(false);
       setWriting(null);
       const wasOpen = opened;
       if (wasOpen) {
@@ -634,6 +686,7 @@ const BookTableScene = ({
   const openFront = useCallback(() => {
     if (swapping || layout.front === null) return;
     setReadingPaper(false);
+    setReadingSky(false);
     setOpened(true);
   }, [swapping, layout.front]);
 
@@ -651,15 +704,42 @@ const BookTableScene = ({
       onLeaveBook();
     }
     setReadingPaper(true);
+    setReadingSky(false);
   }, [readingPaper, swapping, opened, onLeaveBook]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setReadingPaper(false);
+      if (e.key === 'Escape') {
+        setReadingPaper(false);
+        setReadingSky(false);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+
+  // The sphere has its own place on each class's table.
+  const skySpot = perks ? { x: sphereSpotOf(tableClassId)[0], z: sphereSpotOf(tableClassId)[1] } : null;
+  // Come from the profile's «Небесная сфера» link (`?sky=1`): the sphere is taken up once it stands on the table.
+  const wantsSky = useRef(new URLSearchParams(window.location.search).get('sky') === '1');
+  useEffect(() => {
+    if (!skySpot || !wantsSky.current) return;
+    wantsSky.current = false;
+    setReadingSky(true);
+  }, [skySpot]);
+  const takeUpSky = useCallback(() => {
+    if (swapping) return;
+    if (opened) {
+      setOpened(false);
+      onLeaveBook();
+    }
+    setReadingPaper(false);
+    setReadingSky(true);
+  }, [swapping, opened, onLeaveBook]);
+  // Put down, it forgets the star: taken up again, it opens on the tally.
+  useEffect(() => {
+    if (!readingSky) setChosenPerk(null);
+  }, [readingSky]);
 
   // Reading a page at a time, a swipe turns to the other page.
   const swipe = useRef<{ x: number; at: number } | null>(null);
@@ -730,6 +810,18 @@ const BookTableScene = ({
               </MovingBook>
             );
           })}
+          {perks && skySpot && (
+            <CelestialSphere
+              classId={tableClassId}
+              perks={perks}
+              position={[skySpot.x, 0, skySpot.z]}
+              focused={readingSky}
+              narrow={narrow}
+              selected={chosenPerk}
+              onSelect={setChosenPerk}
+              onTakeUp={takeUpSky}
+            />
+          )}
           {passport && paperSpot && (
             <CharacterDossier
               data={passport}
@@ -745,6 +837,8 @@ const BookTableScene = ({
           reading={reading}
           paper={paperSpot}
           readingPaper={readingPaper}
+          sky={skySpot}
+          readingSky={readingSky}
           page={page}
           narrow={narrow}
           background={background}
@@ -765,11 +859,21 @@ const BookTableScene = ({
         </button>
       )}
 
-      {/* Open / close the book in front of the player */}
+      {/* Open / close the book in front of the player, and beside it, take up the celestial sphere */}
+      <div
+        className={`absolute ${
+          // Reading, they take the switcher's place, above the view toggle.
+          compactHud ? 'bottom-14' : 'bottom-[6.75rem]'
+        } left-1/2 -translate-x-1/2 z-10 flex items-center gap-2`}
+      >
       <button
         onClick={() => {
           if (readingPaper) {
             setReadingPaper(false);
+            return;
+          }
+          if (readingSky) {
+            setReadingSky(false);
             return;
           }
           if (opened) {
@@ -777,16 +881,23 @@ const BookTableScene = ({
             setOpened(false);
           } else openFront();
         }}
-        disabled={swapping && !readingPaper}
-        className={`absolute ${
-          // Reading, it takes the switcher's place, above the view toggle.
-          compactHud ? 'bottom-14' : 'bottom-[6.75rem]'
-        } left-1/2 -translate-x-1/2 z-10 whitespace-nowrap rounded-lg bg-black/50 backdrop-blur-sm px-4 py-2 text-xs uppercase tracking-wide transition-colors duration-200 disabled:opacity-40 ${
-          opened || readingPaper || swapping ? 'text-white/50 hover:text-white' : 'text-gold hover:text-white animate-pulse'
+        disabled={swapping && !readingPaper && !readingSky}
+        className={`whitespace-nowrap rounded-lg bg-black/50 backdrop-blur-sm px-4 py-2 text-xs uppercase tracking-wide transition-colors duration-200 disabled:opacity-40 ${
+          opened || readingPaper || readingSky || swapping ? 'text-white/50 hover:text-white' : 'text-gold hover:text-white animate-pulse'
         }`}
       >
-        {readingPaper ? 'Отложить паспорт' : opened ? 'Закрыть книгу' : swapping ? 'Меняем книгу…' : 'Открыть книгу'}
+        {readingSky ? 'Вернуть сферу на стол' : readingPaper ? 'Отложить паспорт' : opened ? 'Закрыть книгу' : swapping ? 'Меняем книгу…' : 'Открыть книгу'}
       </button>
+      {skySpot && !readingSky && !readingPaper && (
+        <button
+          onClick={takeUpSky}
+          disabled={swapping}
+          className="whitespace-nowrap rounded-lg bg-black/50 backdrop-blur-sm px-4 py-2 text-xs uppercase tracking-wide text-gold hover:text-white transition-colors duration-200 disabled:opacity-40"
+        >
+          Открыть перки
+        </button>
+      )}
+      </div>
 
       {/*
         The books on the table, for whoever can't or won't reach into the pile:

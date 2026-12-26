@@ -24,11 +24,18 @@ export const INKWELL_SPOT: TableSpot = [3.95, -2.95];
 /** The pile of the other classes' books: to the right of the book, spines toward the reader, clear of the rogue's flap that unfolds up to x = 4.7. */
 export const STACK_SPOT: TableSpot = [7.1, 0.55];
 /**
- * Kept free for the celestial sphere of perks that will stand beside the book
- * later: the near right corner, between the open spread and the pile. Nothing
- * on any table may be placed within SPHERE_ROOM of it.
+ * Where the celestial sphere of perks stands on each class's table (owner,
+ * 2026-12-26: each table its own place). It is tall, so always toward the back
+ * or a side, never in front where it would hide the books. Nothing may be
+ * placed within SPHERE_ROOM of its foot.
  */
-export const SPHERE_SPOT: TableSpot = [3.8, 3.2];
+// Owner, 2026-12-26: where each class's own light stood (the light moved aside for it).
+const SPHERE_SPOTS: Record<number, TableSpot> = {
+  1: [-4.6, -3.0],
+  2: [-5.3, -4.4],
+  3: [-4.6, -3.0],
+};
+export const sphereSpotOf = (classId: number): TableSpot => SPHERE_SPOTS[classId] ?? SPHERE_SPOTS[1];
 export const SPHERE_ROOM = 0.9;
 /** The player's passport, half under the shut book so the front board comes down over it when opened. */
 export const DOSSIER_SPOT = { x: -2.55, z: 0.5, yaw: 0.1 } as const;

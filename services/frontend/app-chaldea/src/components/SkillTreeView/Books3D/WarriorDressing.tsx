@@ -606,7 +606,8 @@ const WarriorDressing = () => (
     <TableWear />
     <CampaignPieces />
     <Purse position={[6.0, 0.06, -3.05]} yaw={0.6} />
-    <LettersFromHome position={[3.6, 0, 3.2]} yaw={-0.25} />
+    {/* Off the front-right corner, where the sphere first stood */}
+    <LettersFromHome position={[6.0, 0, 3.6]} yaw={-0.25} />
     <HangingBanner x={-11.4} z={-5.6} yaw={0.85} />
   </>
 );

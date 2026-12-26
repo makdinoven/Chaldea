@@ -10,7 +10,7 @@ import {
   mulberry32,
   toTexture,
 } from '../../pages/BattlePage/Arena3D/textures';
-import ClassCandle from './ClassCandle';
+import ClassCandle, { HurricaneLamp, MageWisp } from './ClassCandle';
 import ClassProps from './ClassProps';
 import Inkwell from './Inkwell';
 import TableMap from './TableMap';
@@ -39,9 +39,24 @@ import {
 // Warrior (owner, 2026-12-25): on the map's far right corner, lighting the campaign; clear of the rolled curl.
 const SECOND_CANDLE: TableSpot = [5.6, -7.3];
 const HAS_SECOND_CANDLE = new Set([1, 3]);
-/** The rogue's hurricane lamp stands on the left part of the map, lighting the whole table (owner, 2026-12-26). */
-const ROGUE_LAMP_SPOT: TableSpot = [-5.3, -4.4];
-const lightSpotOf = (classId: number): TableSpot => (classId === 2 ? ROGUE_LAMP_SPOT : CANDLE_SPOT);
+/** The warrior's camp lamp: on the map, in the middle of its far side. */
+const MAP_LIGHT_SPOT: TableSpot = [-0.6, -7.5];
+/**
+ * Where each class's own light stands (owner, 2026-12-26, making room for the
+ * celestial sphere): the warrior's candle out to the left, the mage's floating
+ * candles up behind the owl at the table's far edge, the rogue's hurricane
+ * lamp on the map in the middle of its far side.
+ */
+const LIGHT_SPOTS: Record<number, TableSpot> = {
+  // Clear of the map's rolled end, by the sword (owner, 2026-12-26).
+  1: [-8.3, -3.8],
+  2: [0.4, -7.4],
+  3: [-8.2, -6.7],
+};
+const lightSpotOf = (classId: number): TableSpot => LIGHT_SPOTS[classId] ?? CANDLE_SPOT;
+/** Whether a spot on the table lies on the map, where a candle drips wax onto it. */
+const isOnMap = ([x, z]: TableSpot) =>
+  Math.abs(x) < MAP_SPOT.width / 2 && Math.abs(z - MAP_SPOT.centerZ) < MAP_SPOT.depth / 2;
 
 /**
  * Bleached ash for the mage's table, aged (owner, 2026-12-26: «слишком идеальный»): near-white
@@ -509,8 +524,8 @@ const ClassTable = ({ classId, stroke, lowGraphics }: ClassTableProps) => {
     return {
       roses: [onMap(ROSE_SPOT)],
       inkSpots: [onMap(INKWELL_SPOT)],
-      // The lamp stands off the map and drips nothing on it.
-      waxSpots: [...(classId === 2 ? [] : [onMap(CANDLE_SPOT)]), ...(HAS_SECOND_CANDLE.has(classId) ? [onMap(SECOND_CANDLE)] : [])],
+      // A lamp drips nothing; a candle off the map drips onto the table, not the map.
+      waxSpots: [...(classId === 2 || !isOnMap(lightSpotOf(classId)) ? [] : [onMap(lightSpotOf(classId))]), ...(HAS_SECOND_CANDLE.has(classId) ? [onMap(SECOND_CANDLE)] : [])],
     };
   }, [classId]);
 
@@ -546,6 +561,9 @@ const ClassTable = ({ classId, stroke, lowGraphics }: ClassTableProps) => {
       <TableMap width={MAP_SPOT.width} depth={MAP_SPOT.depth} centerZ={MAP_SPOT.centerZ} marks={marks} nearCurl={false} />
 
       <ClassCandle classId={classId} position={[lightSpotOf(classId)[0], 0, lightSpotOf(classId)[1]]} seed={1} flame={flame} glow={glow} />
+      {/* Light over the middle of the map, which the candles left dim (owner, 2026-12-26) */}
+      {classId === 1 && <HurricaneLamp position={[MAP_LIGHT_SPOT[0], 0, MAP_LIGHT_SPOT[1]]} seed={3} flame={flame} glow={glow} power={0.7} />}
+      {classId === 3 && <MageWisp position={[0.4, 0, MAP_SPOT.centerZ + 0.6]} glow={glow} seed={4} />}
       {HAS_SECOND_CANDLE.has(classId) && !lowGraphics && (
         <ClassCandle classId={classId} position={[SECOND_CANDLE[0], 0, SECOND_CANDLE[1]]} seed={2} flame={flame} glow={glow} single />
       )}
