@@ -770,6 +770,11 @@ class QuestStage(Base):
     # FEAT-252: ending only — «судьба жителя» rules of this ending (same records as `Quest.npc_fates`; a rule here
     # wins over the quest-level rule of the same NPC)
     npc_fates = Column(JSON(none_as_null=True), nullable=True)
+    # FEAT-271: ending only — «розыск за концовку»: wanted points added in one region OR every region of a country
+    # (character-service law; no FK); NULL points = none
+    wanted_region_id = Column(Integer, nullable=True)
+    wanted_country_id = Column(Integer, nullable=True)
+    wanted_points = Column(Integer, nullable=True)
 
     quest = relationship("Quest", back_populates="stages")
 

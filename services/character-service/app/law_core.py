@@ -45,6 +45,9 @@ CRIME_STOWAWAY = "stowaway"
 CRIME_SMUGGLING = "smuggling"
 # FEAT-217: a player pirate who boarded a ship (crime in the region of the victim's departure port)
 CRIME_PIRACY = "piracy"
+# FEAT-271: a quest ending that puts the character under the law («розыск за концовку»; region or every region of
+# a country; no infamy — the ending's «тень» is a separate field)
+CRIME_QUEST = "quest"
 
 # crime statuses: 2a applies every crime at once; 2b (FEAT-199) defers unwitnessed / masked crimes
 CRIME_REPORTED = "reported"

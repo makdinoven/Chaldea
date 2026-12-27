@@ -7418,6 +7418,36 @@ async def load_quest_stages(session: AsyncSession, quest_id: int) -> List["model
     )).scalars().all())
 
 
+def stage_wanted_fields(stage) -> dict:
+    """FEAT-271: the three «розыск за концовку» columns of a stored stage (admin read / write payload)."""
+    return {"wanted_region_id": getattr(stage, "wanted_region_id", None),
+            "wanted_country_id": getattr(stage, "wanted_country_id", None),
+            "wanted_points": getattr(stage, "wanted_points", None)}
+
+
+MSG_WANTED_REGION_NOT_FOUND = "Край розыска не найден"
+MSG_WANTED_COUNTRY_NOT_FOUND = "Страна розыска не найдена"
+
+
+async def validate_stage_wanted(session: AsyncSession, stages: Optional[List[dict]]) -> None:
+    """FEAT-271: the region / country of every ending's «розыск» exists (422 with a Russian message)."""
+    regions = sorted({int(st["wanted_region_id"]) for st in stages or []
+                      if st.get("is_ending") and st.get("wanted_points") is not None and st.get("wanted_region_id")})
+    countries = sorted({int(st["wanted_country_id"]) for st in stages or []
+                        if st.get("is_ending") and st.get("wanted_points") is not None
+                        and st.get("wanted_country_id") and not st.get("wanted_region_id")})
+    for table, ids, message in (("Regions", regions, MSG_WANTED_REGION_NOT_FOUND),
+                                ("Countries", countries, MSG_WANTED_COUNTRY_NOT_FOUND)):
+        if not ids:
+            continue
+        placeholders, params = _in_params("vw", ids)
+        found = {int(r[0]) for r in (await session.execute(
+            text(f"SELECT id FROM {table} WHERE id IN ({placeholders})"), params)).fetchall()}
+        missing = [i for i in ids if i not in found]
+        if missing:
+            raise HTTPException(status_code=422, detail=f"{message}: id {', '.join(map(str, missing))}")
+
+
 def _stages_as_payload(stages: List["models.QuestStage"]) -> List[dict]:
     """Stored stages (ordered) in the write-payload shape (PUT without `stages`)."""
     index_of = {s.id: i for i, s in enumerate(stages)}
@@ -7432,6 +7462,7 @@ def _stages_as_payload(stages: List["models.QuestStage"]) -> List[dict]:
         "reward_shadow": s.reward_shadow,  # FEAT-228
         "reward_title_id": s.reward_title_id,  # FEAT-233
         "npc_fates": npc_fates.normalize_rules(getattr(s, "npc_fates", None)) or None,  # FEAT-252
+        **stage_wanted_fields(s),  # FEAT-271
     } for i, s in enumerate(stages)]
 
 
@@ -7475,6 +7506,11 @@ async def sync_quest_stages(session: AsyncSession, quest_id: int, existing: List
         stage.reward_title_id = p.get("reward_title_id") if p.get("is_ending") else None  # FEAT-233
         # FEAT-252: ending only (the schema refuses them elsewhere)
         stage.npc_fates = npc_fates.rules_for_storage(p.get("npc_fates")) if p.get("is_ending") else None
+        # FEAT-271: ending only (the schema refuses them elsewhere); no points = no wanted at all
+        wanted = p.get("is_ending") and p.get("wanted_points") is not None
+        stage.wanted_points = p.get("wanted_points") if wanted else None
+        stage.wanted_region_id = p.get("wanted_region_id") if wanted else None
+        stage.wanted_country_id = p.get("wanted_country_id") if wanted and not p.get("wanted_region_id") else None
         rows.append(stage)
     await session.flush()
     for idx, p in enumerate(payload):
@@ -7846,6 +7882,7 @@ async def quest_stages_view(session: AsyncSession, quest_id: int) -> List[dict]:
         "reward_shadow": s.reward_shadow,  # FEAT-228
         "reward_title_id": s.reward_title_id,  # FEAT-233
         "npc_fates": npc_fates.normalize_rules(s.npc_fates) or None,  # FEAT-252
+        **stage_wanted_fields(s),  # FEAT-271
     } for s in stages]
 
 
@@ -8548,6 +8585,7 @@ async def create_quest(session: AsyncSession, data: dict) -> Quest:
         validate_stage_plan(stages_payload, objectives_data)
         await validate_stage_reward_items(session, stages_payload)
     await validate_quest_titles(session, data.get("reward_title_id"), stages_payload)  # FEAT-233
+    await validate_stage_wanted(session, stages_payload)  # FEAT-271
     await npc_fates.validate_rules(session, data.get("npc_fates"), stages_payload)  # FEAT-252
     # FEAT-221: final failure vs cooldown, no `collect` in a party quest, fail-condition references
     validate_fail_settings(bool(data.get("fail_is_final")), data.get("retry_cooldown_minutes"))
@@ -9010,6 +9048,8 @@ async def update_quest(session: AsyncSession, quest_id: int, data: dict,
     if "reward_title_id" in data or stages_payload:
         stored_titles = {quest.reward_title_id} | {st.reward_title_id for st in existing_stages}
         await validate_quest_titles(session, data.get("reward_title_id"), stages_payload, known=stored_titles)
+    if stages_payload:
+        await validate_stage_wanted(session, stages_payload)  # FEAT-271
     await guard_stage_deletion(session, quest_id, removed_stages)
     await guard_take_condition_references(session, quest_id, removed_stages)  # FEAT-227
     # FEAT-252: the sent fate rules (quest level / ending stages) reference live NPCs and locations
@@ -9396,9 +9436,48 @@ def merged_reward_items(base_items, option: Optional[dict]) -> List[dict]:
     return items
 
 
+def ending_wanted(stage: Optional[dict]) -> Optional[dict]:
+    """FEAT-271: the «розыск» of a reached ending — {scope, region_id, country_id, points} — else None (stageless,
+    not an ending, no points, no scope). A region wins over a country (the schema never stores both)."""
+    if not stage or not stage.get("is_ending"):
+        return None
+    points = stage.get("wanted_points")
+    if not isinstance(points, int) or isinstance(points, bool) or points <= 0:
+        return None
+    if stage.get("wanted_region_id"):
+        return {"scope": "region", "region_id": int(stage["wanted_region_id"]), "country_id": None,
+                "points": int(points)}
+    if stage.get("wanted_country_id"):
+        return {"scope": "country", "region_id": None, "country_id": int(stage["wanted_country_id"]),
+                "points": int(points)}
+    return None
+
+
+async def wanted_read(session: AsyncSession, spec: Optional[dict]) -> Optional[dict]:
+    """FEAT-271: the player-side view of an ending's «розыск» ({scope, region_id, country_id, name}; no points).
+    A failed name read keeps the line (name None)."""
+    if not spec:
+        return None
+    table, ref = ("Regions", spec["region_id"]) if spec["scope"] == "region" else ("Countries", spec["country_id"])
+    try:
+        name = (await session.execute(text(f"SELECT name FROM {table} WHERE id = :i"), {"i": int(ref)})).scalar()
+    except SQLAlchemyError:
+        logger.exception("FEAT-271: wanted scope name read failed")
+        name = None
+    return {"scope": spec["scope"], "region_id": spec["region_id"], "country_id": spec["country_id"], "name": name}
+
+
+def snapshot_wanted(raw) -> Optional[dict]:
+    """FEAT-271: the `wanted` of a reward snapshot (malformed -> None)."""
+    if not isinstance(raw, dict) or raw.get("scope") not in ("region", "country"):
+        return None
+    return {"scope": raw["scope"], "region_id": raw.get("region_id"), "country_id": raw.get("country_id"),
+            "name": raw.get("name")}
+
+
 def build_reward_snapshot(currency: int, exp: int, items: List[dict], option: Optional[dict],
                           ending: Optional[dict] = None, shadow: Optional[int] = None,
-                          titles: Optional[List[dict]] = None) -> dict:
+                          titles: Optional[List[dict]] = None, wanted: Optional[dict] = None) -> dict:
     """§3.3: what the completion really gave (the history reads it). FEAT-220: + the ending reached
     ({stage_id, title} | None) — its bonus is already inside the totals. FEAT-228: + `shadow` (only when > 0).
     FEAT-233: + `titles` [{id, name}] (only when any; the name as of the completion)."""
@@ -9414,6 +9493,8 @@ def build_reward_snapshot(currency: int, exp: int, items: List[dict], option: Op
         snapshot["shadow"] = int(shadow)
     if titles:  # FEAT-233: same — only when the completion gave a title
         snapshot["titles"] = [{"id": int(t["id"]), "name": t.get("name")} for t in titles]
+    if wanted:  # FEAT-271: same — only when the reached ending carries «розыск» (player view, no points)
+        snapshot["wanted"] = {k: wanted.get(k) for k in ("scope", "region_id", "country_id", "name")}
     return snapshot
 
 
@@ -9754,11 +9835,12 @@ async def get_completed_quests(session: AsyncSession, character_id: int, page: i
                 "option": snap.get("option") if isinstance(snap.get("option"), dict) else None,
                 "shadow": int(snap.get("shadow") or 0),  # FEAT-228
                 "titles": snapshot_titles(snap.get("titles")),  # FEAT-233
+                "wanted": snapshot_wanted(snap.get("wanted")),  # FEAT-271
             }
         else:
             rewards_by_cq[int(r[0])] = {"currency": int(r[10] or 0), "exp": int(r[11] or 0),
                                         "items": parse_reward_items(r[12]), "option": None, "shadow": 0,
-                                        "titles": []}
+                                        "titles": [], "wanted": None}
     infos = await get_item_infos(
         session, [it["item_id"] for rw in rewards_by_cq.values() for it in rw["items"]])
     # FEAT-220: the ending reached (snapshot first; else the stored ending stage, its title of now / of the
@@ -10614,7 +10696,7 @@ async def _journal_stage_fields(session: AsyncSession, rows) -> Dict[int, dict]:
         if stage is not None:
             graph = graphs.get(quest_id)
             graph_stage = graph.by_id.get(stage["id"]) if graph else None
-            if graph_stage is not None and r[-1]:
+            if graph_stage is not None and r[36]:  # q.show_stages (FEAT-271 appended columns after it)
                 stage_path = quest_stages.visible_path(graph, graph_stage)
             is_ending = stage["is_ending"]
             current = {
@@ -10648,7 +10730,7 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
                    q.is_world, q.shadow_reward, qs.is_ending, qs.reward_shadow,
                    q.issue_items, q.fail_reputation_penalty, q.fail_shadow_penalty,
                    q.reward_title_id, qs.reward_title_id, cq.quiet_expiry,
-                   q.show_stages
+                   q.show_stages, qs.wanted_region_id, qs.wanted_country_id, qs.wanted_points
             FROM character_quests cq
             JOIN quests q ON cq.quest_id = q.id
             LEFT JOIN quest_stages qs ON qs.id = cq.current_stage_id AND qs.quest_id = cq.quest_id
@@ -10695,6 +10777,12 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
     journal_titles = {row[0]: ending_title_ids(_TitleRef(row[33]), {"is_ending": bool(row[28]),
                                                                     "reward_title_id": row[34]}) for row in rows}
     journal_title_names = await title_names(session, [t for ids in journal_titles.values() for t in ids]) or {}
+    # FEAT-271: the «розыск» this turn-in would put on the character now (the reached ending's)
+    journal_wanted = {}
+    for row in rows:
+        spec = ending_wanted({"is_ending": bool(row[28]), "wanted_region_id": row[37], "wanted_country_id": row[38],
+                              "wanted_points": int(row[39]) if row[39] is not None else None})
+        journal_wanted[row[0]] = await wanted_read(session, spec) if spec else None
 
     return [{
         **timer_fields[int(row[0])],
@@ -10721,6 +10809,7 @@ async def get_active_quests(session: AsyncSession, character_id: int) -> List[di
         "reward_shadow": ending_shadow(_ShadowRef(row[27]), {"is_ending": bool(row[28]), "reward_shadow": row[29]}),
         "reward_titles": [{"id": t, "name": journal_title_names[t]}
                           for t in journal_titles[row[0]] if t in journal_title_names],  # FEAT-233
+        "reward_wanted": journal_wanted[row[0]],  # FEAT-271
         **quest_courier.card_fields(courier_refs[row[0]], item_infos),  # FEAT-229
     } for row in rows]
 

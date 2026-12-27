@@ -171,6 +171,7 @@ const QuestHistoryList = ({ characterId }: QuestHistoryListProps) => {
                 items={r?.items ?? []}
                 shadow={r?.shadow ?? 0}
                 titles={r?.titles}
+                wanted={r?.wanted}
                 emptyText="Без награды"
               />
               {r?.option && (

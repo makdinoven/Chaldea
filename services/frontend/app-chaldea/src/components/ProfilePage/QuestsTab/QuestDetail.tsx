@@ -8,7 +8,11 @@ import { useState } from 'react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, Check, ChevronDown, Coins, Crown, Feather, Flag, GitFork, MapPin, MessageCircle, Scroll, Star, Users, X } from 'lucide-react';
-import QuestRewardChips, { QuestShadowChip, QuestTitleChips } from '../../CommonComponents/QuestRewardChips';
+import QuestRewardChips, {
+  QuestShadowChip,
+  QuestTitleChips,
+  QuestWantedChip,
+} from '../../CommonComponents/QuestRewardChips';
 import WorldQuestBadge from '../../CommonComponents/WorldQuestBadge';
 import QuestCourierLines from '../../CommonComponents/QuestCourierLines';
 import { QuestHiddenStepsNote, QuestJournalSteps, hasJournalSteps } from '../../CommonComponents/QuestSteps';
@@ -71,12 +75,14 @@ const QuestDetail = ({
   const busy = completing || abandoning;
   const shadow = quest.reward_shadow ?? 0; // FEAT-228
   const titles = quest.reward_titles ?? []; // FEAT-233
+  const wanted = quest.reward_wanted ?? null; // FEAT-271
   const hasRewards =
     quest.reward_currency > 0 ||
     quest.reward_exp > 0 ||
     (quest.reward_items?.length ?? 0) > 0 ||
     shadow > 0 ||
-    titles.length > 0;
+    titles.length > 0 ||
+    !!wanted;
   // FEAT-218 (R5): collect items leave the bag on turn-in
   const takesItems = quest.objectives.some((o) => BAG_COUNTED_TYPES.has(o.objective_type));
   // FEAT-219: NPC-mode quests are handed in at that NPC (in the dialogue / on its quest board)
@@ -555,6 +561,7 @@ const QuestDetail = ({
               ))}
               <QuestTitleChips titles={titles} size="md" />
               <QuestShadowChip amount={shadow} size="md" />
+              <QuestWantedChip wanted={wanted} size="md" />
             </div>
           </div>
         )}

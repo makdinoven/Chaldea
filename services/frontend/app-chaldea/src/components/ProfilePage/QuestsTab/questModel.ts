@@ -11,6 +11,7 @@ import type {
   QuestPastStage,
   QuestRewardTitle,
   QuestSourceInfo,
+  QuestWanted,
   QuestStagePath,
   QuestTurnInPlace,
   RewardOption,
@@ -82,6 +83,8 @@ export interface QuestCompleteResult {
   reward_shadow?: number;
   /** FEAT-233: titles granted for this turn-in ([] = none) */
   reward_titles?: QuestRewardTitle[];
+  /** FEAT-271: the reached ending put the character under the law (null = no) */
+  reward_wanted?: QuestWanted | null;
 }
 
 /** FEAT-218 — POST /quests/rewards/retry */
@@ -132,6 +135,8 @@ export interface ActiveQuest {
   reward_shadow?: number;
   /** FEAT-233: titles this turn-in would give now (the quest's + the reached ending's) */
   reward_titles?: QuestRewardTitle[];
+  /** FEAT-271: «розыск» this turn-in would put on the character now (the reached ending's) */
+  reward_wanted?: QuestWanted | null;
   /** FEAT-229: items issued at accept + the penalty of a failure */
   issued_items?: QuestIssuedItem[];
   issued_become_stolen?: boolean;

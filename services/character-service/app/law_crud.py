@@ -400,11 +400,12 @@ def record_crime(db: Session, *, crime_type: str, character_id: int, region_id: 
                  status: str = lc.CRIME_REPORTED, reputation_delta: Optional[int] = None,
                  reputation_key: Optional[str] = None, reputation_reason: Optional[str] = None, masked: bool = False,
                  witness_chance_pct=None, witness_roll_pct=None, reveal_until: Optional[datetime] = None,
-                 next_roll_at: Optional[datetime] = None, stealth_reduction_pct=None) -> CrimeResult:
+                 next_roll_at: Optional[datetime] = None, stealth_reduction_pct=None, infamy: bool = True) -> CrimeResult:
     """Write the crime row (+ the FEAT-199 snapshot) and its infamy, WITHOUT any wanted change.
 
     ``points <= 0`` without a floor -> nothing (a bandit kill is not a crime). Idempotent per ``event_key`` (pre-check +
-    UNIQUE). NPC characters are skipped. Infamy (hidden) is added for every row, witnessed or not."""
+    UNIQUE). NPC characters are skipped. Infamy (hidden) is added for every row, witnessed or not.
+    FEAT-271: ``infamy=False`` (quest-ending crimes) writes no infamy — the ending carries its own «тень»."""
     now = now or now_utc()
     points = int(points or 0)
     if points <= 0 and not floor:
@@ -430,9 +431,10 @@ def record_crime(db: Session, *, crime_type: str, character_id: int, region_id: 
         reveal_until=reveal_until, next_roll_at=next_roll_at, reveal_attempts=0)
     db.add(crime)
     db.flush()
-    shadow = renown_crud.load_shadow_settings(db)
-    renown_crud.add_infamy(db, character_id=int(character_id), points=sc.infamy_gain(max(0, points), shadow),
-                           event_key=f"infamy:crime:{crime.id}", ref_id=int(crime.id), now=now)
+    if infamy:
+        shadow = renown_crud.load_shadow_settings(db)
+        renown_crud.add_infamy(db, character_id=int(character_id), points=sc.infamy_gain(max(0, points), shadow),
+                               event_key=f"infamy:crime:{crime.id}", ref_id=int(crime.id), now=now)
     user_id = int(char[1]) if char[1] is not None else None
     return CrimeResult(crime_id=int(crime.id), crime=crime, user_id=user_id)
 
@@ -478,6 +480,64 @@ def register_crime(db: Session, *, crime_type: str, character_id: int, region_id
     result.change = apply_crime_wanted(db, result.crime, floor=floor, settings=settings, levels=levels, now=now,
                                        user_id=result.user_id)
     return result
+
+
+MSG_QUEST_CRIME_SCOPE = "Укажите край или страну розыска"
+MSG_QUEST_CRIME_REGION = "Край розыска не найден"
+MSG_QUEST_CRIME_COUNTRY = "У страны розыска нет краёв"
+
+
+@dataclass
+class QuestCrimeResult:
+    region_ids: List[int]
+    changes: List[WantedChange]
+    duplicate: bool
+    skipped: bool
+
+
+def quest_crime_regions(db: Session, region_id: Optional[int], country_id: Optional[int]) -> List[int]:
+    """FEAT-271: the regions a quest-ending wanted covers — the one region, or every region of the country (ascending,
+    the same lock order as everywhere). 404 for an unknown region / a country without regions."""
+    if region_id:
+        if db.execute(text("SELECT 1 FROM Regions WHERE id = :r"), {"r": int(region_id)}).first() is None:
+            raise LawError(404, MSG_QUEST_CRIME_REGION)
+        return [int(region_id)]
+    if not country_id:
+        raise LawError(422, MSG_QUEST_CRIME_SCOPE)
+    ids = [int(r[0]) for r in db.execute(text("SELECT id FROM Regions WHERE country_id = :k ORDER BY id"),
+                                         {"k": int(country_id)}).fetchall()]
+    if not ids:
+        raise LawError(404, MSG_QUEST_CRIME_COUNTRY)
+    return ids
+
+
+def quest_crime(db: Session, *, character_id: int, region_id: Optional[int], country_id: Optional[int],
+                points: int, event_key: str, now: Optional[datetime] = None) -> QuestCrimeResult:
+    """FEAT-271 «розыск за концовку»: a quest ending puts the character under the law — one ``quest`` crime per
+    covered region (event key ``{event_key}:r{region}``, so a replay is a no-op), applied at once (``reported``)
+    through :func:`register_crime`, exactly like a witnessed kill. No infamy (the ending's «тень» is its own field).
+    ``duplicate`` = every region was already applied by an earlier call; ``skipped`` = an NPC / unknown character."""
+    now = now or now_utc()
+    if db.execute(text("SELECT 1 FROM characters WHERE id = :c"), {"c": int(character_id)}).first() is None:
+        raise LawError(404, MSG_CHARACTER_NOT_FOUND)
+    regions = quest_crime_regions(db, region_id, country_id)
+    settings, levels = load_settings(db), load_levels(db)
+    applied: List[int] = []
+    changes: List[WantedChange] = []
+    duplicates = skipped = 0
+    for rid_ in regions:
+        result = register_crime(db, crime_type=lc.CRIME_QUEST, character_id=int(character_id), region_id=rid_,
+                                points=int(points), event_key=f"{event_key}:r{rid_}", now=now, settings=settings,
+                                levels=levels, infamy=False)
+        if result.duplicate:
+            duplicates += 1
+        elif result.skipped:
+            skipped += 1
+        elif result.change is not None:
+            applied.append(rid_)
+            changes.append(result.change)
+    db.flush()
+    return QuestCrimeResult(applied, changes, duplicate=duplicates == len(regions), skipped=skipped == len(regions))
 
 
 def knock_out_guard(db: Session, npc_id: int, *, battle_id: Optional[int], now: Optional[datetime] = None,

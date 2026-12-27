@@ -600,6 +600,7 @@ character-service), ответ содержит `law_slipped: true` (иначе 
 - `character-service:8005` -> POST `/characters/internal/reputation/apply` (+ `X-Internal-Token`, FEAT-197) — репутация за выполненное задание после коммита, 2 попытки, ключ `quest_reward:cq:{id}`; провал только логируется (см. «Региональная репутация»)
 - `character-service:8005` -> POST `/characters/internal/fame/apply` (+ `X-Internal-Token`, FEAT-199) — слава за выполненное задание после коммита, 2 попытки, ключ `fame:quest:cq:{id}`; провал только логируется (см. «Слава»)
 - `character-service:8005` -> POST `/characters/internal/infamy/apply` (+ `X-Internal-Token`, FEAT-228) — тень за задание / концовку после коммита, 2 попытки, ключ `infamy:quest:cq:{id}`; провал только логируется (см. «Тень за задание»)
+- `character-service:8005` -> POST `/characters/internal/law/quest-crime` (+ `X-Internal-Token`, FEAT-271) — розыск за концовку после коммита, 2 попытки, ключ `crime:quest:cq:{id}`; провал только логируется (см. «Розыск за концовку»)
 - `character-service:8005` -> POST `/characters/internal/titles/grant` (+ `X-Internal-Token`, FEAT-233) — титул за задание / концовку после коммита, по вызову на титул, 2 попытки; идемпотентно на стороне character-service; провал только логируется (см. «Титулы за задание»)
 - `battle-pass-service:8012` -> POST `/battle-pass/internal/track-event` (+ `X-Internal-Token` с FEAT-170; два места: обычное и быстрое перемещение, событие `location_visit`). Fire-and-forget под `except: pass` — без заголовка прогресс боевого пропуска встал бы молча
 
@@ -2541,6 +2542,29 @@ resume, npc_id, stage_id}` (`held` — сколько в сумке; `resume` �
   idempotency_key: "infamy:quest:cq:{character_quest_id}", ref_id}`; при 0 вызова нет. Таймаут 5 с, 2 попытки
   (сеть / 5xx повторяется тем же ключом, 4xx — нет); провал только логируется, сдача не падает.
 - **Тесты**: `app/tests/test_quest_shadow.py`.
+
+
+## Розыск за концовку (FEAT-271, миграция 096)
+
+- **Схема (`096_quest_ending_wanted`, revises `095_consultant`)**: `quest_stages.wanted_region_id`,
+  `wanted_country_id`, `wanted_points` — INT NULL, без FK (`Regions` / `Countries`). Только у концовок; очки 1…1000
+  (`ENDING_WANTED_POINTS_MAX`) + ровно одна область (край ИЛИ вся страна). Откат удаляет три колонки.
+- **Схемы**: `QuestStageWrite` / `QuestStageRead` + три поля; 422 «Розыск задаётся только у этапа-концовки», «выберите
+  либо край, либо страну», «укажите очки розыска». При сохранении край / страна проверяются (`crud.validate_stage_wanted`,
+  422 «Край/Страна розыска не найден(а): id N»).
+- **Применение** (`crud.ending_wanted` + `main._apply_quest_wanted`): после коммита сдачи (соло и каждому участнику
+  отряда) — `POST {CHARACTER_SERVICE_URL}/characters/internal/law/quest-crime` `{character_id, points, region_id |
+  country_id, event_key: "crime:quest:cq:{id}"}`; character-service пишет преступление `quest` на край / каждый край
+  страны тем же путём, что убийство жителя (уровни, спад, стража, тюрьма). Таймаут 5 с, 2 попытки (сеть / 5xx — тем же
+  ключом), провал только логируется. Повторная сдача невозможна (404), повтор вызова — no-op по ключу. Задание без
+  этапов / концовка без поля — вызова нет.
+- **Игроку** `QuestWantedRead {scope: region|country, region_id, country_id, name}` (очки не показываются): в журнале
+  (`ActiveQuestRead.reward_wanted` — только когда текущий этап — концовка с розыском), в ответе сдачи
+  (`QuestCompleteResponse.reward_wanted`) и в истории (`rewards.wanted` из `reward_snapshot.wanted`). В карточке
+  задания заранее не раскрывается (как своё значение тени концовки).
+- **Админка**: редактор этапов → концовка → «Розыск за концовку» (`EndingWantedEditor.tsx`): «Без розыска / В крае /
+  По всей стране», край / страна, очки с подсказкой уровней закона.
+- **Тесты**: `app/tests/test_quest_ending_wanted.py`.
 
 
 ## Титулы за задание (FEAT-233, миграция 078)

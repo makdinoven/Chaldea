@@ -4582,6 +4582,30 @@ class LawBattleResultOut(BaseModel):
     duplicate: bool
 
 
+LAW_QUEST_CRIME_POINTS_MAX = 10_000  # the wanted itself is capped by law_settings.max_wanted
+
+
+class LawQuestCrimeIn(BaseModel):
+    """FEAT-271 «розыск за концовку» (locations-service, after a quest completion): exactly one of region / country."""
+    character_id: int = Field(..., ge=1)
+    region_id: Optional[int] = Field(None, ge=1)
+    country_id: Optional[int] = Field(None, ge=1)
+    points: int = Field(..., ge=1, le=LAW_QUEST_CRIME_POINTS_MAX)
+    event_key: str = Field(..., min_length=1, max_length=150)  # + ":r{region}" per region (<= 191)
+
+    @root_validator(skip_on_failure=True)
+    def _one_scope(cls, values):
+        if bool(values.get("region_id")) == bool(values.get("country_id")):
+            raise ValueError("Укажите либо край, либо страну розыска")
+        return values
+
+
+class LawQuestCrimeOut(BaseModel):
+    applied_region_ids: List[int] = []
+    duplicate: bool = False
+    skipped: bool = False
+
+
 # =====================================================================================================================
 # FEAT-199 the shadow: witnesses, hidden crimes, region suspicion, fame / infamy
 # =====================================================================================================================

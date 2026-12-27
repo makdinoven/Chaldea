@@ -16,6 +16,7 @@ Admin (user-service permissions, no new ones — user decision 9):
     POST    /characters/admin/law/characters/{id}/clear-wanted           (reputation:manage)
 Internal (X-Internal-Token; nginx answers 403 on /characters/internal/ from outside):
     POST /characters/internal/law/battle-result
+    POST /characters/internal/law/quest-crime                         (FEAT-271, «розыск за концовку»)
     GET  /characters/internal/{character_id}/law-summary?region_id=   (FEAT-246, read-only)
 
 Notifications are published after the commit (sync pika in the threadpool).
@@ -211,6 +212,22 @@ async def post_battle_result(body: schemas.LawBattleResultIn, db: Session = Depe
         aborted=body.aborted))
     await _publish(notices)
     return out
+
+
+@router.post("/internal/law/quest-crime", response_model=schemas.LawQuestCrimeOut)
+async def post_quest_crime(body: schemas.LawQuestCrimeIn, db: Session = Depends(get_db),
+                           _: None = Depends(verify_internal_token)):
+    """FEAT-271: a quest ending puts the character under the law in a region / every region of a country.
+    Idempotent per ``event_key`` (a replay answers ``duplicate``); 404 unknown character / region / empty country.
+    «Вас разыскивают…» goes out after the commit for every region whose level went up."""
+    result = _write(db, lambda: law_crud.quest_crime(
+        db, character_id=body.character_id, region_id=body.region_id, country_id=body.country_id,
+        points=body.points, event_key=body.event_key))
+    await _publish(law_notify.wanted_notices(result.changes))
+    if result.region_ids:
+        logger.info("law quest crime: character=%s regions=%s points=%s key=%s", body.character_id,
+                    result.region_ids, body.points, body.event_key)
+    return {"applied_region_ids": result.region_ids, "duplicate": result.duplicate, "skipped": result.skipped}
 
 
 @router.get("/internal/{character_id}/law-summary", response_model=schemas.LawSummaryInternalOut)

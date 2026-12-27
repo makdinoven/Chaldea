@@ -294,7 +294,8 @@ async def stage_details(session: AsyncSession, stage_ids: Iterable[int]) -> Dict
     placeholders = ", ".join(f":sd{i}" for i in range(len(ids)))
     rows = (await session.execute(
         text(f"SELECT id, quest_id, title, description, is_ending, ending_title, reward_currency, reward_exp, "
-             f"reward_items, reward_reputation, reward_fame, reward_shadow, reward_title_id FROM quest_stages WHERE id IN ({placeholders})"),
+             f"reward_items, reward_reputation, reward_fame, reward_shadow, reward_title_id, "
+             f"wanted_region_id, wanted_country_id, wanted_points FROM quest_stages WHERE id IN ({placeholders})"),
         {f"sd{i}": s for i, s in enumerate(ids)},
     )).fetchall()
     return {int(r[0]): {
@@ -306,6 +307,10 @@ async def stage_details(session: AsyncSession, stage_ids: Iterable[int]) -> Dict
         "reward_fame": int(r[10]) if r[10] is not None else None,
         "reward_shadow": int(r[11]) if r[11] is not None else None,  # FEAT-228
         "reward_title_id": int(r[12]) if r[12] is not None else None,  # FEAT-233
+        # FEAT-271: «розыск за концовку» (see crud.ending_wanted)
+        "wanted_region_id": int(r[13]) if r[13] is not None else None,
+        "wanted_country_id": int(r[14]) if r[14] is not None else None,
+        "wanted_points": int(r[15]) if r[15] is not None else None,
     } for r in rows}
 
 

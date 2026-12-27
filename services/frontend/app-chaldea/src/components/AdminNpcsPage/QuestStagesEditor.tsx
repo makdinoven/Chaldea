@@ -7,6 +7,13 @@ import QuestConditionListEditor, {
   conditionsFromRead,
 } from './QuestConditionListEditor';
 import NpcFateEditor, { fatesFromRead, fatesPayload, type NpcFateForm } from './NpcFateEditor';
+import EndingWantedEditor, {
+  emptyEndingWanted,
+  endingWantedFromRead,
+  endingWantedPayload,
+  type EndingWantedForm,
+  type EndingWantedPayload,
+} from './EndingWantedEditor';
 import {
   ENDING_FAME_MAX,
   ENDING_REPUTATION_LIMIT,
@@ -62,6 +69,8 @@ export interface StageForm {
   reward_title_id: number | null;
   /** FEAT-252: ending only — «судьба жителя» of this ending */
   npc_fates: NpcFateForm[];
+  /** FEAT-271: ending only — «розыск за концовку» */
+  wanted: EndingWantedForm;
 }
 
 export type StageKind = 'normal' | 'fork' | 'ending';
@@ -89,6 +98,7 @@ export const newStage = (title = ''): StageForm => {
     reward_shadow: '',
     reward_title_id: null,
     npc_fates: [],
+    wanted: emptyEndingWanted(),
   };
 };
 
@@ -111,6 +121,7 @@ export const stagesFromRead = (stages: QuestStage[]): StageForm[] =>
     reward_shadow: s.reward_shadow == null ? '' : String(s.reward_shadow),
     reward_title_id: s.reward_title_id ?? null,
     npc_fates: fatesFromRead(s.npc_fates), // FEAT-252
+    wanted: endingWantedFromRead(s), // FEAT-271
   }));
 
 export const stageKind = (stage: StageForm, objectiveCount: number): StageKind =>
@@ -154,7 +165,12 @@ export const buildStagesPayload = (
     let fame: number | null = null;
     let shadow: number | null = null;
     let fates: QuestStageWrite['npc_fates'] = null;
+    let wanted: EndingWantedPayload = { wanted_region_id: null, wanted_country_id: null, wanted_points: null };
     if (s.is_ending) {
+      // FEAT-271: «розыск за концовку»
+      const wantedOrError = endingWantedPayload(s.wanted, where);
+      if (typeof wantedOrError === 'string') return wantedOrError;
+      wanted = wantedOrError;
       // FEAT-252: «судьба жителя» of this ending
       const fateList = fatesPayload(s.npc_fates, where);
       if (typeof fateList === 'string') return fateList;
@@ -205,6 +221,7 @@ export const buildStagesPayload = (
       reward_shadow: shadow,
       reward_title_id: s.is_ending ? s.reward_title_id : null, // FEAT-233
       npc_fates: fates, // FEAT-252
+      ...wanted, // FEAT-271
     });
   }
   return out;
@@ -548,6 +565,8 @@ const QuestStagesEditor = ({
                 <span className="text-white/40 text-xs leading-snug sm:max-w-[520px]">
                   Заполненное значение заменяет репутацию / славу / тень задания для этой концовки (не прибавляется).
                 </span>
+                {/* FEAT-271: the law of a region / country is after the character who reached this ending */}
+                <EndingWantedEditor value={s.wanted} onChange={(wanted) => update(idx, { wanted })} />
                 {/* FEAT-252: what this ending does to NPCs */}
                 <NpcFateEditor
                   fates={s.npc_fates}

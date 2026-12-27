@@ -4,7 +4,7 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 import { BASE_URL } from '../../../api/api';
 import { apiErrorMessage } from '../../../api/errors';
-import { WORLD_TURN_IN_MESSAGES } from '../../../types/quests';
+import { WORLD_TURN_IN_MESSAGES, questWantedText } from '../../../types/quests';
 import type { QuestCompleteResult } from './questModel';
 
 export interface TurnInRequest {
@@ -77,6 +77,8 @@ export const announceTurnIn = (result: QuestCompleteResult): void => {
   if ((result.reward_shadow ?? 0) > 0) parts.push(`Тень +${result.reward_shadow}.`);
   // FEAT-233: titles granted (character-service also sends «Вы получили новый титул» for a new one)
   for (const t of result.reward_titles ?? []) parts.push(`Титул: «${t.name || `#${t.id}`}».`);
+  // FEAT-271: the ending put the character under the law (character-service also sends «Вас разыскивают…»)
+  if (result.reward_wanted) parts.push(`Вас объявили в розыск: ${questWantedText(result.reward_wanted)}.`);
   // FEAT-221: a party quest — every participant got the full reward
   const party = result.party_rewards ?? [];
   if (party.length > 1) {

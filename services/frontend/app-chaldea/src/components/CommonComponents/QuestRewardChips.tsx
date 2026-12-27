@@ -2,9 +2,10 @@
 // modal, the NPC turn-in block and the «Выполненные» history.
 // FEAT-228 — + «Тень +N» (the hidden infamy scale) in a neutral, dark chip.
 // FEAT-233 — + «Титул: <name>» (a title granted by the quest / its ending).
-import { Coins, Crown, Moon, Star } from 'lucide-react';
+// FEAT-271 — + «Розыск: край «X»» (the reached ending puts the character under the law).
+import { Coins, Crown, Moon, ShieldAlert, Star } from 'lucide-react';
 import GoldIconFrame from '../ProfilePage/shared/GoldIconFrame';
-import type { QuestRewardTitle } from '../../types/quests';
+import { questWantedText, type QuestRewardTitle, type QuestWanted } from '../../types/quests';
 
 export interface QuestRewardChipItem {
   item_id: number;
@@ -21,6 +22,8 @@ interface QuestRewardChipsProps {
   shadow?: number;
   /** FEAT-233: titles the quest gives */
   titles?: QuestRewardTitle[] | null;
+  /** FEAT-271: «розыск» the completion put on the character */
+  wanted?: QuestWanted | null;
   /** Text when there is nothing to show (omit to render nothing) */
   emptyText?: string;
   className?: string;
@@ -48,6 +51,31 @@ export const QuestShadowChip = ({ amount, size = 'sm' }: QuestShadowChipProps) =
       <Moon size={md ? 14 : 13} strokeWidth={1.6} className="text-white/55 shrink-0" />
       <span className={`font-medium text-white/70 ${md ? 'text-[13px]' : 'text-xs'}`}>
         Тень <span className="font-mono tabular-nums">+{amount}</span>
+      </span>
+    </span>
+  );
+};
+
+interface QuestWantedChipProps {
+  wanted?: QuestWanted | null;
+  /** `md` matches the larger journal chips */
+  size?: 'sm' | 'md';
+}
+
+/** FEAT-271: «Розыск: край «X»» — red: the law of that region / country will be after the character. */
+export const QuestWantedChip = ({ wanted, size = 'sm' }: QuestWantedChipProps) => {
+  if (!wanted) return null;
+  const md = size === 'md';
+  return (
+    <span
+      className={`flex items-center rounded-[10px] border border-site-red/35 bg-site-red/[0.06] min-w-0 max-w-full ${
+        md ? 'gap-2 px-3 py-2' : 'gap-1.5 px-2.5 py-1.5'
+      }`}
+      title="Стража этих земель будет вас искать"
+    >
+      <ShieldAlert size={md ? 14 : 13} strokeWidth={1.6} className="text-site-red shrink-0" />
+      <span className={`text-white/85 break-words min-w-0 ${md ? 'text-[13px]' : 'text-xs'}`}>
+        Розыск: <span className="font-medium text-site-red">{questWantedText(wanted)}</span>
       </span>
     </span>
   );
@@ -92,11 +120,12 @@ const QuestRewardChips = ({
   items,
   shadow = 0,
   titles,
+  wanted,
   emptyText,
   className = '',
 }: QuestRewardChipsProps) => {
   const list = items ?? [];
-  if (currency <= 0 && exp <= 0 && list.length === 0 && shadow <= 0 && (titles?.length ?? 0) === 0) {
+  if (currency <= 0 && exp <= 0 && list.length === 0 && shadow <= 0 && (titles?.length ?? 0) === 0 && !wanted) {
     return emptyText ? <span className={`text-xs text-white/40 ${className}`}>{emptyText}</span> : null;
   }
   return (
@@ -133,6 +162,7 @@ const QuestRewardChips = ({
       ))}
       <QuestTitleChips titles={titles} />
       <QuestShadowChip amount={shadow} />
+      <QuestWantedChip wanted={wanted} />
     </div>
   );
 };

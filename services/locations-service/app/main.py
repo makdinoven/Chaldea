@@ -6614,6 +6614,49 @@ async def _apply_quest_shadow(character_id: int, character_quest_id: int, points
     return False
 
 
+QUEST_WANTED_ATTEMPTS = 2           # FEAT-271: one retry (same policy as fame / shadow)
+QUEST_WANTED_PATH = "/characters/internal/law/quest-crime"
+
+
+async def _apply_quest_wanted(character_id: int, character_quest_id: int, spec: dict) -> bool:
+    """FEAT-271: POST /characters/internal/law/quest-crime — «розыск за концовку» for a completed quest.
+
+    Called AFTER the completion commit with the reached ending's spec (``crud.ending_wanted``). The event key
+    ``crime:quest:cq:{id}`` (+ the region in character-service) makes the retry and any replay a no-op. Network
+    errors / 5xx are retried once; a failure is logged and never fails the completion. True on 200.
+    """
+    payload = {
+        "character_id": int(character_id),
+        "points": int(spec["points"]),
+        "event_key": f"crime:quest:cq:{character_quest_id}",
+    }
+    if spec.get("region_id"):
+        payload["region_id"] = int(spec["region_id"])
+    else:
+        payload["country_id"] = int(spec["country_id"])
+    for attempt in range(1, QUEST_WANTED_ATTEMPTS + 1):
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(f"{settings.CHARACTER_SERVICE_URL}{QUEST_WANTED_PATH}", json=payload,
+                                         headers=_internal_token_headers())
+            if resp.status_code == 200:
+                return True
+            if resp.status_code < 500:
+                logger.error("Quest wanted refused for character %s (cq %s): status %s",
+                             character_id, character_quest_id, resp.status_code)
+                return False
+            logger.warning("Quest wanted attempt %s failed for cq %s: status %s",
+                           attempt, character_quest_id, resp.status_code)
+        except httpx.HTTPError as exc:
+            logger.warning("Quest wanted attempt %s failed for cq %s: %s", attempt, character_quest_id, exc)
+        except Exception:  # the quest is already committed — never turn this into a 500
+            logger.exception("Quest wanted failed unexpectedly for cq %s", character_quest_id)
+            return False
+    logger.error("Quest wanted NOT applied for character %s (cq %s) after %s attempts",
+                 character_id, character_quest_id, QUEST_WANTED_ATTEMPTS)
+    return False
+
+
 QUEST_TITLE_ATTEMPTS = 2            # FEAT-233: one retry (same policy as fame / shadow)
 QUEST_TITLE_GRANT_PATH = "/characters/internal/titles/grant"
 
@@ -7002,6 +7045,8 @@ async def complete_quest(
         shadow_points = crud.ending_shadow(quest, ending_stage)  # FEAT-228 (same override rule)
         # FEAT-233: the quest's title + the reached ending's (in addition), names as of now for the snapshot
         titles = await crud.reward_titles(session, crud.ending_title_ids(quest, ending_stage))
+        wanted_spec = crud.ending_wanted(ending_stage)  # FEAT-271: «розыск за концовку»
+        wanted_view = await crud.wanted_read(session, wanted_spec)
         if rep_delta != 0:
             rep_region_id = await reputation_read.quest_reward_region(
                 session, quest.npc_id, body.character_id, board_id=getattr(quest, "board_id", None),
@@ -7017,7 +7062,7 @@ async def complete_quest(
         await crud.save_reward_choice(
             session, cq_id, int(chosen_option["id"]) if chosen_option else None,
             crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending,
-                                       shadow=shadow_points, titles=titles))
+                                       shadow=shadow_points, titles=titles, wanted=wanted_view))
         # FEAT-252: «судьба жителя» — once per world, same commit (SAVEPOINT: never breaks the turn-in)
         fate_keys = await npc_fates.record(session, quest, ending_stage, cq_id, body.character_id)
         # Award experience (add_experience commits — together with the completion, the gold, the grants and
@@ -7035,7 +7080,7 @@ async def complete_quest(
         pending_rewards = await _after_quest_completion(
             session, body.character_id, quest, quest_id, cq_id, total_currency, has_reward_items, rep_region_id,
             reputation_delta=rep_delta, fame_points=fame_points, shadow_points=shadow_points,
-            title_ids=[t["id"] for t in titles])
+            title_ids=[t["id"] for t in titles], wanted_spec=wanted_spec)
 
         return {
             "success": True,
@@ -7049,6 +7094,7 @@ async def complete_quest(
             "ending": ending,  # FEAT-220
             "reward_shadow": shadow_points,  # FEAT-228
             "reward_titles": titles,  # FEAT-233
+            "reward_wanted": wanted_view,  # FEAT-271
         }
 
     except HTTPException:
@@ -7090,7 +7136,7 @@ async def _after_quest_completion(session: AsyncSession, character_id: int, ques
                                   total_currency: int, has_reward_items: bool,
                                   rep_region_id: Optional[int], *, reputation_delta=_FROM_QUEST,
                                   fame_points=_FROM_QUEST, shadow_points=_FROM_QUEST,
-                                  title_ids=_FROM_QUEST) -> list:
+                                  title_ids=_FROM_QUEST, wanted_spec: Optional[dict] = None) -> list:
     """Everything a completed quest does AFTER its commit (no transaction across HTTP; nothing here fails the
     completion): reward items, reputation, fame, faction points, cumulative stats, `complete_quest` progress,
     «Доступно новое задание». Returns the reward grants still open (retry from the journal)."""
@@ -7129,6 +7175,10 @@ async def _after_quest_completion(session: AsyncSession, character_id: int, ques
     # failure is logged and never blocks the rewards below)
     for title_id in title_ids or []:
         await _apply_quest_title(character_id, cq_id, int(title_id))
+
+    # FEAT-271: «розыск за концовку» (after the commit; idempotent per character quest in character-service)
+    if wanted_spec:
+        await _apply_quest_wanted(character_id, cq_id, wanted_spec)
 
     # FEAT-205: faction points + rank re-check (after the commit; never fails the completion)
     try:
@@ -7237,6 +7287,8 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
     fame_points = crud.ending_fame(quest, ending_stage)
     shadow_points = crud.ending_shadow(quest, ending_stage)  # FEAT-228
     titles = await crud.reward_titles(session, crud.ending_title_ids(quest, ending_stage))  # FEAT-233 (everyone)
+    wanted_spec = crud.ending_wanted(ending_stage)  # FEAT-271 (everyone)
+    wanted_view = await crud.wanted_read(session, wanted_spec)
 
     row_anchor = await crud.row_anchor_location(session, cq_id, quest)  # FEAT-223 D15 (the leader's, on every row)
     reward_location = await _quest_reward_location(session, quest, row_anchor)
@@ -7269,7 +7321,7 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
         await crud.save_reward_choice(
             session, p_cq, int(chosen_option["id"]) if chosen_option else None,
             crud.build_reward_snapshot(total_currency, awarded_exp, reward_item_list, chosen_option, ending,
-                                       shadow=shadow_points, titles=titles))
+                                       shadow=shadow_points, titles=titles, wanted=wanted_view))
         if total_exp > 0:
             awarded_exp = await crud.add_experience(session, p_char, total_exp, xp_multiplier=multiplier,
                                                     commit=False)
@@ -7289,7 +7341,7 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
         pending = await _after_quest_completion(
             session, p["character_id"], quest, quest_id, p["cq_id"], total_currency, bool(reward_item_list),
             p["rep_region_id"], reputation_delta=rep_delta, fame_points=fame_points, shadow_points=shadow_points,
-            title_ids=[t["id"] for t in titles])
+            title_ids=[t["id"] for t in titles], wanted_spec=wanted_spec)
         if p["character_id"] == int(character_id):
             own_pending = pending
     party_rewards = [{"character_id": p["character_id"], "name": names.get(p["character_id"]),
@@ -7310,6 +7362,7 @@ async def _finish_party_turn_in(session: AsyncSession, character_id: int, quest,
         "party_rewards": party_rewards,
         "reward_shadow": shadow_points,  # FEAT-228
         "reward_titles": titles,  # FEAT-233
+        "reward_wanted": wanted_view,  # FEAT-271
     }
 
 

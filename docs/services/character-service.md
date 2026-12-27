@@ -2042,6 +2042,14 @@ npc-status); проигрыш → тюрьма, а без тюрьмы — **п�
 ### Internal и изменённые маршруты
 - `POST /characters/internal/law/battle-result` (`X-Internal-Token`) `{battle_id, law_encounter_id, winner_team?,
   aborted}` → `{ok, status, duplicate}`; 404 неизвестная встреча, 409 чужой бой. Вызывающий — battle-service.
+- FEAT-271 «розыск за концовку»: `POST /characters/internal/law/quest-crime` (`X-Internal-Token`) `{character_id,
+  region_id | country_id (ровно одно), points 1…10000, event_key}` → `{applied_region_ids, duplicate, skipped}`.
+  Вызывающий — locations-service после сдачи задания (`event_key = crime:quest:cq:{id}`). По одному преступлению
+  `crime_type = "quest"` (статус `reported`, сразу) на край — или на каждый край страны по возрастанию id — через
+  `law_crud.register_crime` с ключом `{event_key}:r{region}`: повтор = `duplicate`, розыск не удваивается. Тени (infamy)
+  не добавляет (`record_crime(..., infamy=False)` — у концовки своё поле тени). НПС → `skipped`; 404 неизвестный
+  персонаж / край / страна без краёв; 422 без края и страны или с обоими. После коммита — «Вас разыскивают…» по краям,
+  где уровень вырос (`law_notify.wanted_notices`). Тесты: `app/tests/test_law_quest_crime.py`.
 - `PUT /characters/internal/{id}/update_location` — `source`, 409 в тюрьме / при встрече, поле `law_encounter`;
   FEAT-203: поле `law_slipped: bool`.
   FEAT-202: исключение для перемещения внутри района тюрьмы страны (см. ниже).

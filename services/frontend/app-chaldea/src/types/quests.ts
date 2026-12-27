@@ -229,7 +229,24 @@ export interface CompletedQuestRewards {
   shadow?: number;
   /** FEAT-233: titles the completion gave (absent / [] = none) */
   titles?: QuestRewardTitle[];
+  /** FEAT-271: «розыск» the reached ending put on the character (absent / null = none) */
+  wanted?: QuestWanted | null;
 }
+
+/** FEAT-271: «розыск за концовку» as the player sees it — where (a region or a whole country), never the points */
+export interface QuestWanted {
+  scope: 'region' | 'country';
+  region_id: number | null;
+  country_id: number | null;
+  /** null = the region / country was deleted since */
+  name: string | null;
+}
+
+/** FEAT-271: «Розыск: край «X»» / «Розыск: страна «Y»» */
+export const questWantedText = (w: QuestWanted): string => {
+  const where = w.scope === 'country' ? 'страна' : 'край';
+  return w.name ? `${where} «${w.name}»` : where;
+};
 
 /** FEAT-233: a title a quest gives («Титул: <name>»); name null = deleted since */
 export interface QuestRewardTitle {
@@ -431,6 +448,10 @@ export interface QuestStage {
   reward_title_id?: number | null;
   /** FEAT-252: ending only — «судьба жителя» of this ending (null = none) */
   npc_fates?: NpcFateRule[] | null;
+  /** FEAT-271: ending only — «розыск за концовку»: points in one region OR every region of one country */
+  wanted_region_id?: number | null;
+  wanted_country_id?: number | null;
+  wanted_points?: number | null;
 }
 
 /** Admin save shape of a stage (`QuestStageWrite`); no id = a new stage */
@@ -457,6 +478,10 @@ export interface QuestStageWrite {
   reward_title_id: number | null;
   /** FEAT-252: ending only; null = none */
   npc_fates: NpcFateRule[] | null;
+  /** FEAT-271: ending only; all null = no wanted */
+  wanted_region_id: number | null;
+  wanted_country_id: number | null;
+  wanted_points: number | null;
 }
 
 /** FEAT-227: per-ending limits (`schemas`: reputation −2000..2000, fame 0..1000) */
@@ -464,6 +489,8 @@ export const ENDING_REPUTATION_LIMIT = 2000;
 export const ENDING_FAME_MAX = 1000;
 /** FEAT-228: per-ending «тень» (`schemas.SHADOW_REWARD_LIMIT`), 0..1000 */
 export const ENDING_SHADOW_MAX = 1000;
+/** FEAT-271: wanted points of an ending (per region; the law caps the total) */
+export const ENDING_WANTED_POINTS_MAX = 1000;
 
 /** Condition kinds of a dialogue option (all-of; each may be negated with `not`) */
 export type DialogueConditionKind =

@@ -2617,6 +2617,11 @@ QUEST_STAGE_TITLE_MAX = 255
 # FEAT-227: per-ending reputation (character-service accepts ±2000) / fame (0..FAME_REWARD_LIMIT)
 ENDING_REPUTATION_LIMIT = 2000
 MSG_ENDING_REP_ONLY = "Репутация/слава/тень концовки задаётся только у концовки"
+# FEAT-271: «розыск за концовку» — wanted points per region (the law's own scale: a kill / levels 1..900+)
+ENDING_WANTED_POINTS_MAX = 1000
+MSG_ENDING_WANTED_ONLY = "Розыск задаётся только у этапа-концовки"
+MSG_ENDING_WANTED_SCOPE = "Розыск концовки: выберите либо край, либо страну"
+MSG_ENDING_WANTED_POINTS = "Розыск концовки: укажите очки розыска"
 QUEST_STAGE_ENDING_TITLE_MAX = 100
 
 
@@ -2794,6 +2799,10 @@ class QuestStageWrite(BaseModel):
     reward_title_id: Optional[conint(ge=1)] = None
     # FEAT-252: ending only — «судьба жителя» of this ending (<= 5, one per NPC)
     npc_fates: Optional[List[NpcFateRule]] = None
+    # FEAT-271: ending only — «розыск за концовку»: points in ONE region or in every region of ONE country
+    wanted_region_id: Optional[conint(ge=1)] = None
+    wanted_country_id: Optional[conint(ge=1)] = None
+    wanted_points: Optional[conint(ge=1, le=ENDING_WANTED_POINTS_MAX)] = None
 
     _fail_count = validator("fail_conditions", pre=True, allow_reuse=True)(_fail_conditions_count)
     _fail_plain = validator("fail_conditions", allow_reuse=True)(_fail_conditions_plain)
@@ -2831,9 +2840,20 @@ class QuestStageWrite(BaseModel):
                 raise ValueError(MSG_ENDING_REP_ONLY)  # FEAT-227
             if values.get("npc_fates"):
                 raise ValueError(MSG_NPC_FATE_ONLY_ENDING)  # FEAT-252
+            if values.get("wanted_points") is not None or values.get("wanted_region_id") is not None \
+                    or values.get("wanted_country_id") is not None:
+                raise ValueError(MSG_ENDING_WANTED_ONLY)  # FEAT-271
             values["ending_title"] = None  # fork / normal (decided by the objectives) is checked on save
         elif values.get("next_stage_index") is not None:
             raise ValueError("У концовки не бывает следующего этапа")
+        else:  # FEAT-271: wanted = points + exactly one scope (all empty = none)
+            region, country = values.get("wanted_region_id"), values.get("wanted_country_id")
+            if region is not None and country is not None:
+                raise ValueError(MSG_ENDING_WANTED_SCOPE)
+            if values.get("wanted_points") is not None and region is None and country is None:
+                raise ValueError(MSG_ENDING_WANTED_SCOPE)
+            if values.get("wanted_points") is None and (region is not None or country is not None):
+                raise ValueError(MSG_ENDING_WANTED_POINTS)
         return values
 
 
@@ -3691,6 +3711,14 @@ class QuestRewardItemRead(BaseModel):
     item_image: Optional[str] = None
 
 
+class QuestWantedRead(BaseModel):
+    """FEAT-271: the «розыск» a reached ending puts on the character (player side: where, never the points)."""
+    scope: str  # 'region' | 'country'
+    region_id: Optional[int] = None
+    country_id: Optional[int] = None
+    name: Optional[str] = None  # the region / country name (None = deleted since)
+
+
 class QuestRewardTitleRead(BaseModel):
     """FEAT-233: a title a quest gives («Титул: <name>»); `name` is None only when the title was deleted."""
     id: int
@@ -3726,6 +3754,9 @@ class QuestStageRead(BaseModel):
     reward_shadow: Optional[int] = None  # FEAT-228
     reward_title_id: Optional[int] = None  # FEAT-233 (ending only; granted in addition to the quest's title)
     npc_fates: Optional[List[dict]] = None  # FEAT-252 (ending only)
+    wanted_region_id: Optional[int] = None  # FEAT-271 (ending only; one scope)
+    wanted_country_id: Optional[int] = None
+    wanted_points: Optional[int] = None
 
 
 QuestRead.update_forward_refs(RewardOptionRead=RewardOptionRead, QuestStageRead=QuestStageRead,
@@ -3976,6 +4007,7 @@ class ActiveQuestRead(BaseModel):
     gm_message: Optional[str] = None
     is_world: bool = False  # FEAT-227: «Мировое событие»
     reward_shadow: int = 0  # FEAT-228: «Тень +N» this turn-in gives now (the reached ending's value wins)
+    reward_wanted: Optional[QuestWantedRead] = None  # FEAT-271: the reached ending puts the character under the law
     # FEAT-233: titles this turn-in would give now (the quest's + the reached ending's)
     reward_titles: List[QuestRewardTitleRead] = []
     # FEAT-229: the items issued at accept and the penalty of a failure (same shape as the quest card)
@@ -4011,6 +4043,7 @@ class QuestCompleteResponse(BaseModel):
     party_rewards: List[QuestPartyRewardRead] = []
     reward_shadow: int = 0  # FEAT-228: the shadow sent to character-service (0 = none)
     reward_titles: List[QuestRewardTitleRead] = []  # FEAT-233: titles sent to character-service ([] = none)
+    reward_wanted: Optional[QuestWantedRead] = None  # FEAT-271: the wanted sent to character-service (None = none)
 
 
 # -------------------------------
@@ -4059,6 +4092,7 @@ class CompletedQuestRewards(BaseModel):
     option: Optional[CompletedQuestOption] = None
     shadow: int = 0  # FEAT-228 (from the reward snapshot)
     titles: List[QuestRewardTitleRead] = []  # FEAT-233 (from the reward snapshot)
+    wanted: Optional[QuestWantedRead] = None  # FEAT-271 (from the reward snapshot)
 
 
 class CompletedQuestStageRead(BaseModel):
