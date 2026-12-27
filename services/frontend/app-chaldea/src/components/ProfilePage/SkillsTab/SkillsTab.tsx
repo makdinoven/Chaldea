@@ -35,6 +35,7 @@ import { MotionProfileCard } from '../shared/ProfileCard';
 import ResolvedSkillCard from './ResolvedSkillCard';
 import { useAppSelector } from '../../../redux/store';
 import { selectEquipmentRules } from '../../../redux/slices/profileSlice';
+import useCharacterDamage from '../../SkillTreeView/useCharacterDamage';
 import useSubclassRegistry from '../../../hooks/useSubclassRegistry';
 import { effectiveManaCost } from '../../../utils/passiveCosts';
 import type { CharacterPerk, PerksResponse } from '../../../types/perks';
@@ -139,6 +140,10 @@ const SkillsTab = ({ characterId }: SkillsTabProps) => {
   const subclassKey = equipmentRules?.subclass_key ?? null;
   const { passives, error: subclassError } = useSubclassRegistry(!!subclassKey, equipmentRules?.class_id ?? null);
   const passiveKey = subclassKey ? passives[subclassKey]?.key ?? null : null;
+  // FEAT-270: a skill's hit reads as the character's damage now (the profile already loads attributes and gear).
+  const userClassId = useAppSelector((s) => (s.user.character as Record<string, unknown> | null)?.id_class) as number | undefined;
+  const profileClassId = equipmentRules?.class_id ?? userClassId ?? null;
+  const characterDamage = useCharacterDamage(characterId, profileClassId, false);
 
   useEffect(() => {
     if (subclassError) toast.error(subclassError);
@@ -417,7 +422,7 @@ const SkillsTab = ({ characterId }: SkillsTabProps) => {
 
         {!detailLoading && !resolved && error && <ErrorState message={error} className="py-6" />}
 
-        {resolved && <ResolvedSkillCard resolved={resolved} skill={skillWithPerks} passiveKey={passiveKey} />}
+        {resolved && <ResolvedSkillCard resolved={resolved} skill={skillWithPerks} passiveKey={passiveKey} damage={characterDamage} />}
 
         {selectedSkill && (
           <div className="text-white/40 text-xs mt-3 text-center">

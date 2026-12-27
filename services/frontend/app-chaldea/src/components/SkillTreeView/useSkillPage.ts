@@ -2,15 +2,16 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import axios from 'axios';
 import { parseServerDate } from '../../utils/serverDate';
-import { perkDamageBonusText, ruDamageType, ruEffectName, ruTargetSide } from './skillLabels';
+import { compactEffectLines, perkDamageBonusText, ruDamageType, ruTargetSide, skillPropertyLines, type ValueChange } from './skillLabels';
+import { entryDamageNow, type DamageContext } from '../../utils/skillDamage';
 import { toSameOriginMedia } from '../pages/BattlePage/Arena3D/sameOriginMedia';
-import type { SkillPageAction, SkillPageModel, SkillPagePerk } from './Books3D/skillPageModel';
-import type { CharacterSkillState, ResolvedSkill, SkillPerkRead, SkillWithPerks } from './types';
+import type { SkillPageAction, SkillPageModel, SkillPagePerk, SkillValue } from './Books3D/skillPageModel';
+import type { CharacterSkillState, EffectEntry, ResolvedSkill, SkillPerkRead, SkillWithPerks } from './types';
 
 /*
   Everything a skill's spread in a book needs from the game: what to write on
-  its two pages, and what each control there does. The same requests and rules
-  as SkillUpgradeModal, which serves the 2D wheel.
+  its two pages, and what each control there does: for the 3D books and the
+  flat 2D book alike (FEAT-270).
 */
 
 const MAX_LEVEL = 4;
@@ -46,20 +47,80 @@ const perkChanges = (perk: SkillPerkRead, skillHasDamage: boolean): string[] => 
   delta(perk.delta_level_requirement, 'Треб. уровень');
   const bonus = perkDamageBonusText(perk.damage_entries, skillHasDamage);
   if (bonus) lines.push(bonus);
-  for (const e of perk.effects)
-    lines.push(`${ruEffectName(e.effect_name, e.attribute_key)}${e.duration ? ` (${e.duration} ход.)` : ''}`);
+  lines.push(...compactEffectLines(perk.effects).map((l) => l.text));
   return lines;
+};
+
+/** Effects match across base and resolved by the key skills-service merges them on. */
+const effectKey = (e: EffectEntry) => `${e.effect_name}|${e.target_side ?? ''}|${e.attribute_key ?? ''}`;
+
+/**
+ * Every value of the skill as it stands with its level and perks, each marked
+ * as written on the skill, changed by a perk, or added by one. A hit reads as
+ * the damage the character would deal now (see utils/skillDamage).
+ */
+const skillValues = (
+  skill: SkillWithPerks,
+  resolved: ResolvedSkill | null,
+  damage: DamageContext | null,
+): { header: SkillValue[]; values: SkillValue[] } => {
+  const header: SkillValue[] = [];
+  const values: SkillValue[] = [];
+  const stat = (label: string, base: number, total: number | undefined) => {
+    const now = total ?? base;
+    header.push({ label, value: String(now), change: now !== base ? 'changed' : 'base' });
+  };
+  stat('Энергия', skill.base.cost_energy, resolved?.cost_energy);
+  stat('Мана', skill.base.cost_mana, resolved?.cost_mana);
+  stat('Откат', skill.base.cooldown, resolved?.cooldown);
+
+  // Perks add their damage to the base rows in place (FEAT-256), so rows line up by position.
+  const baseHits = skill.base.damage_entries;
+  const hits = resolved?.damage_entries ?? baseHits;
+  if (hits.length > 0) {
+    const parts = hits.map((hit) => {
+      const now = damage ? entryDamageNow(hit, damage) : null;
+      const side =
+        hit.target_side && hit.target_side !== 'enemy' ? ` (${ruTargetSide(hit.target_side).toLowerCase()})` : '';
+      return now ? `${now.amount} ${ruDamageType(now.type).toLowerCase()}${side}` : '…';
+    });
+    const changed = hits.some((hit, i) => !baseHits[i] || Number(baseHits[i].amount) !== Number(hit.amount));
+    // The hit goes last in the row, where its number and type have room.
+    header.push({ label: 'Урон', value: parts.join(' + '), change: changed ? 'changed' : 'base' });
+  }
+
+  const level = resolved?.level_requirement ?? skill.base.level_requirement;
+  // The first level is everyone's: only a higher requirement is worth a line.
+  if (level > 1)
+    values.push({
+      label: 'Требуемый уровень',
+      value: String(level),
+      change: level !== skill.base.level_requirement ? 'changed' : 'base',
+    });
+
+  const baseEffects = new Map(skill.base.effects.map((e) => [effectKey(e), e]));
+  const changeOf = (e: EffectEntry): ValueChange => {
+    const b = baseEffects.get(effectKey(e));
+    if (!b) return 'added';
+    return b.magnitude !== e.magnitude || b.duration !== e.duration ? 'changed' : 'base';
+  };
+  values.push(...skillPropertyLines(resolved?.effects ?? skill.base.effects, changeOf));
+  return { header, values };
 };
 
 interface UseSkillPageArgs {
   /** The skill whose spread is open, or null. */
   skillId: number | null;
   characterId: number | null;
+  /** Set to only glance at the skill (picture, name, description), with a line saying why, if any. */
+  glance?: { note: string | null } | null;
+  /** The character's damage, so a hit reads as what they would deal now; null until it is known. */
+  damage?: DamageContext | null;
   onBack: () => void;
   onRefresh: () => void;
 }
 
-const useSkillPage = ({ skillId, characterId, onBack, onRefresh }: UseSkillPageArgs) => {
+const useSkillPage = ({ skillId, characterId, glance = null, damage = null, onBack, onRefresh }: UseSkillPageArgs) => {
   const [skill, setSkill] = useState<SkillWithPerks | null>(null);
   const [resolved, setResolved] = useState<ResolvedSkill | null>(null);
   const [charState, setCharState] = useState<CharacterSkillState | null>(null);
@@ -75,11 +136,22 @@ const useSkillPage = ({ skillId, characterId, onBack, onRefresh }: UseSkillPageA
     return () => clearInterval(id);
   }, []);
 
+  const glancing = glance !== null;
+  const glanceNote = glance?.note ?? null;
+
   const loadAll = useCallback(async () => {
     if (skillId === null || characterId === null) return;
     setLoading(true);
     setError(null);
     try {
+      if (glancing) {
+        // Just reading: the skill as written, nothing of the character's in it.
+        const skillRes = await axios.get<SkillWithPerks>(`/skills/${skillId}`);
+        setSkill(skillRes.data);
+        setResolved(null);
+        setCharState(null);
+        return;
+      }
       const [skillRes, resolvedRes, charSkillsRes] = await Promise.all([
         axios.get<SkillWithPerks>(`/skills/${skillId}`),
         axios.get<ResolvedSkill>(`/skills/${skillId}/resolved`, { params: { character_id: characterId } }),
@@ -95,7 +167,7 @@ const useSkillPage = ({ skillId, characterId, onBack, onRefresh }: UseSkillPageA
     } finally {
       setLoading(false);
     }
-  }, [skillId, characterId]);
+  }, [skillId, characterId, glancing]);
 
   // A different skill starts clean: no stale card from the last one.
   useEffect(() => {
@@ -123,14 +195,16 @@ const useSkillPage = ({ skillId, characterId, onBack, onRefresh }: UseSkillPageA
         level: 0,
         maxLevel: MAX_LEVEL,
         freePerkPoints: 0,
-        stats: [],
-        effects: [],
+        header: [],
+        values: [],
         upgrade: { label: '', enabled: false, busy: false },
         reset: { label: '', enabled: false },
         confirmingReset: false,
         perks: [],
         perkNote: null,
         perkPage: 0,
+        glance: glancing,
+        note: glanceNote,
       };
     }
     const selected = new Set(charState?.selected_perk_ids ?? []);
@@ -139,12 +213,12 @@ const useSkillPage = ({ skillId, characterId, onBack, onRefresh }: UseSkillPageA
     const resetReady = !!charState && charState.level > 0 && (resetAt === null || resetAt <= now);
     const wait = countdown(charState?.reset_available_at ?? null, now);
 
-    const perks: SkillPagePerk[] = skill.perks.map((p) => ({
+    const perks: SkillPagePerk[] = (glancing ? [] : skill.perks).map((p) => ({
       id: p.id,
       name: p.name,
       description: p.description,
       changes: perkChanges(p, skill.base.damage_entries.length > 0),
-      state: selected.has(p.id) ? 'selected' : freePoints >= 1 ? 'available' : 'locked',
+      state: selected.has(p.id) ? 'selected' : !glancing && freePoints >= 1 ? 'available' : 'locked',
     }));
 
     return {
@@ -157,26 +231,7 @@ const useSkillPage = ({ skillId, characterId, onBack, onRefresh }: UseSkillPageA
       level,
       maxLevel: MAX_LEVEL,
       freePerkPoints: freePoints,
-      stats: [
-        { label: 'Энергия', base: skill.base.cost_energy, total: resolved?.cost_energy ?? skill.base.cost_energy },
-        { label: 'Мана', base: skill.base.cost_mana, total: resolved?.cost_mana ?? skill.base.cost_mana },
-        { label: 'Откат', base: skill.base.cooldown, total: resolved?.cooldown ?? skill.base.cooldown },
-        {
-          label: 'Треб. уровень',
-          base: skill.base.level_requirement,
-          total: resolved?.level_requirement ?? skill.base.level_requirement,
-        },
-      ],
-      effects: [
-        ...(resolved?.damage_entries ?? []).map((d) => ({
-          text: `Урон ${d.amount} ${ruDamageType(d.damage_type)}${d.target_side ? ` (${ruTargetSide(d.target_side)})` : ''}`,
-          tone: 'damage' as const,
-        })),
-        ...(resolved?.effects ?? []).map((e) => ({
-          text: `${ruEffectName(e.effect_name, e.attribute_key)}${e.duration ? ` (${e.duration} ход.)` : ''}`,
-          tone: 'effect' as const,
-        })),
-      ],
+      ...(glancing ? { header: [], values: [] } : skillValues(skill, resolved, damage)),
       upgrade: {
         label: atMax
           ? 'Наивысший уровень'
@@ -185,24 +240,29 @@ const useSkillPage = ({ skillId, characterId, onBack, onRefresh }: UseSkillPageA
             : busy
               ? 'Улучшаю…'
               : `Улучшить — ${Math.floor(skill.purchase_cost / 2)} опыта`,
-        enabled: !!charState && !atMax && freePoints === 0 && !busy,
+        enabled: !glancing && !!charState && !atMax && freePoints === 0 && !busy,
         busy,
       },
       reset: {
         label: wait ? `Сброс через ${wait}` : charState && charState.level === 0 ? 'Сбрасывать нечего' : 'Сбросить навык',
-        enabled: resetReady && !busy,
+        enabled: !glancing && resetReady && !busy,
       },
       confirmingReset,
       perks,
-      perkNote:
-        freePoints > 0
+      perkNote: glancing
+        ? glanceNote
+          ? 'Перки и цифры навыка видны тому, кто его изучил.'
+          : 'Цифры и перки навыка — на странице «Улучшить».'
+        : freePoints > 0
           ? `Можно выбрать перк: ${freePoints}`
           : skill.perks.length < MIN_PERKS
             ? `Перков меньше ${MIN_PERKS} — пул ещё не собран`
             : null,
       perkPage,
+      glance: glancing,
+      note: glanceNote,
     };
-  }, [skillId, skill, resolved, charState, loading, error, level, freePoints, busy, now, confirmingReset, perkPage]);
+  }, [skillId, skill, resolved, charState, loading, error, level, freePoints, busy, now, confirmingReset, perkPage, glancing, glanceNote, damage]);
 
   /** Runs a request that changes the skill, then reloads it and the tree's progress. */
   const act = useCallback(

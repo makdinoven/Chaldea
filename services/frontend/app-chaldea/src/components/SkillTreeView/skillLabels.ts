@@ -169,3 +169,182 @@ export const pluralizeTurns = (n: number): string => {
   if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} хода`;
   return `${n} ходов`;
 };
+
+/** How a value on a skill's page came about: written on the skill, changed by a perk, or added by one. */
+export type ValueChange = 'base' | 'changed' | 'added';
+
+interface EffectForLine {
+  effect_name: string;
+  target_side?: string | null;
+  attribute_key?: string | null;
+  magnitude: number | null;
+  duration: number | null;
+}
+
+/**
+ * A skill's effects as short lines for its page in a book, with their strength
+ * and length. Effects of one kind, length and origin that differ by element
+ * share a line, elements of equal strength listed together:
+ * "Изменение защиты (1 ход): магия, огонь 2%; физический 3%" — so a perk that
+ * touches many elements doesn't run down the page.
+ */
+export const compactEffectLines = <E extends EffectForLine>(
+  effects: E[],
+  changeOf: (e: E) => ValueChange = () => 'base',
+): { text: string; change: ValueChange }[] => {
+  const groups = new Map<
+    string,
+    { base: string; turns: string; change: ValueChange; byStrength: Map<string, string[]>; plain: string | null }
+  >();
+  const order: string[] = [];
+  for (const e of effects) {
+    const change = changeOf(e);
+    const like = { name: e.effect_name.trim(), attribute: e.attribute_key ?? undefined, duration: e.duration ?? undefined };
+    const described = describeEffect({ ...like, magnitude: e.magnitude ?? undefined });
+    // The same names as the skill's card: "Защита", "Усиление урона".
+    const label = described.label
+      .replace(/^Изменение защиты$/, 'Защита от всего урона')
+      .replace(/^Изменение защиты/, 'Защита')
+      .replace(/^Изменение урона$/, 'Усиление всего урона')
+      .replace(/^Изменение урона/, 'Усиление урона');
+    // Whom it lands on, when not the caster: a debuff on the enemy must not read as one's own.
+    const side = (e.target_side ?? 'self').toLowerCase();
+    const on = side === 'self' ? '' : ON_SIDE[side] ?? ruTargetSide(side).toLowerCase();
+    // The same effect with no strength gives its length alone.
+    const turns = describeEffect(like).detail;
+    // "Защита (огонь)" splits into what it is and which element.
+    const m = /^(.*?)\s*\((.+)\)$/.exec(label);
+    if (!m) {
+      // The strength first, the length after it, as on the card.
+      const parts = described.detail.split(', ').filter(Boolean);
+      const detail = [...parts.filter((p) => !/ход/.test(p)), ...parts.filter((p) => /ход/.test(p))]
+        .join(' · ')
+        .replace(/(^|\s)-(\d)/g, '$1−$2');
+      const base = on ? `${label} (${on})` : label;
+      const key = `plain|${change}|${base}|${detail}`;
+      if (!groups.has(key)) {
+        groups.set(key, { base, turns: '', change, byStrength: new Map(), plain: detail });
+        order.push(key);
+      }
+      continue;
+    }
+    const kind = m[2];
+    const base = m[1];
+    const full = { detail: described.detail.replace(/(^|\s)-(\d)/g, '$1−$2') };
+    const where = [on, turns].filter(Boolean).join(', ');
+    const strength = full.detail.startsWith(turns) ? full.detail.slice(turns.length).replace(/^,\s*/, '') : full.detail;
+    const key = `typed|${change}|${base}|${where}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { base, turns: where, change, byStrength: new Map(), plain: null };
+      groups.set(key, group);
+      order.push(key);
+    }
+    const kinds = group.byStrength.get(strength) ?? [];
+    // Elements run on in the middle of a line, so they are not capitalised there.
+    kinds.push(kind.toLowerCase());
+    group.byStrength.set(strength, kinds);
+  }
+  return order.map((key) => {
+    const g = groups.get(key)!;
+    if (g.plain !== null) return { text: `${g.base}${g.plain ? `: ${g.plain}` : ''}`, change: g.change };
+    const parts = [...g.byStrength].map(([strength, kinds]) => `${kinds.join(', ')}${strength ? ` ${strength}` : ''}`);
+    return { text: `${g.base}${g.turns ? ` (${g.turns})` : ''}: ${parts.join('; ')}`, change: g.change };
+  });
+};
+
+/** Whom an effect lands on, when not the caster. */
+const ON_SIDE: Record<string, string> = {
+  enemy: 'на врага',
+  ally: 'на союзника',
+  all_allies: 'на союзников',
+  all_enemies: 'на врагов',
+};
+
+/** "Защита от …": the damage type in the genitive. */
+const RESIST_FROM: Record<string, string> = {
+  all: 'всего урона',
+  physical: 'физического урона',
+  catting: 'режущего урона',
+  crushing: 'дробящего урона',
+  piercing: 'колющего урона',
+  magic: 'магического урона',
+  fire: 'огня',
+  ice: 'льда',
+  watering: 'воды',
+  electricity: 'электричества',
+  wind: 'ветра',
+  sainting: 'святого урона',
+  damning: 'тёмного урона',
+};
+
+/** "Усиление …": which damage grows. */
+const BOOST_OF: Record<string, string> = {
+  ...RESIST_FROM,
+  fire: 'урона огнём',
+  ice: 'урона льдом',
+  watering: 'урона водой',
+  electricity: 'урона электричеством',
+  wind: 'урона ветром',
+};
+
+/** The legacy spellings old data may carry, on to the canonical keys. */
+const TYPE_ALIASES: Record<string, string> = {
+  slashing: 'catting', blunt: 'crushing', cold: 'ice', frost: 'ice', water: 'watering',
+  lightning: 'electricity', electric: 'electricity', shock: 'electricity', air: 'wind',
+  holy: 'sainting', light: 'sainting', dark: 'damning', shadow: 'damning', arcane: 'magic',
+};
+
+const fmt = (n: number) => String(Math.round(n * 100) / 100).replace('-', '−');
+
+/**
+ * A skill's effects as a list of properties for its card in a book, one per
+ * line: "Защита от физического урона" — "7% · 1 ход". A resist, a damage boost
+ * or a stat change of 0 does nothing and is left out.
+ */
+export const skillPropertyLines = <E extends EffectForLine>(
+  effects: E[],
+  changeOf: (e: E) => ValueChange = () => 'base',
+): { label: string; value: string; change: ValueChange }[] => {
+  const lines: { label: string; value: string; change: ValueChange }[] = [];
+  for (const e of effects) {
+    const name = e.effect_name.trim();
+    const attr = (e.attribute_key ?? '').trim();
+    const mag = e.magnitude ?? 0;
+    const turns = e.duration ? ` · ${pluralizeTurns(e.duration)}` : '';
+    // Whom it lands on, when not the caster: a debuff on the enemy must not read as one's own.
+    const side = (e.target_side ?? 'self').toLowerCase();
+    const on = side === 'self' ? '' : ` (${ON_SIDE[side] ?? ruTargetSide(side).toLowerCase()})`;
+    const typeOf = (prefix: RegExp, attrPrefix: string) => {
+      const raw = attr === attrPrefix
+        ? 'all'
+        : attr.startsWith(`${attrPrefix}_`)
+          ? attr.slice(attrPrefix.length + 1)
+          : name.replace(prefix, '').toLowerCase();
+      return TYPE_ALIASES[raw] ?? raw;
+    };
+    if (/^(resist|vulnerability)\s*:/i.test(name) || attr.startsWith('percent_resist')) {
+      if (!mag) continue;
+      const type = typeOf(/^(resist|vulnerability)\s*:\s*/i, 'percent_resist');
+      lines.push({ label: `Защита от ${RESIST_FROM[type] ?? ruDamageType(type).toLowerCase()}${on}`, value: `${fmt(mag)}%${turns}`, change: changeOf(e) });
+      continue;
+    }
+    if (/^(buff|debuff)\s*:/i.test(name) || attr.startsWith('percent_damage')) {
+      if (!mag) continue;
+      const type = typeOf(/^(buff|debuff)\s*:\s*/i, 'percent_damage');
+      const sign = mag > 0 ? '+' : '';
+      lines.push({ label: `Усиление ${BOOST_OF[type] ?? ruDamageType(type).toLowerCase()}${on}`, value: `${sign}${fmt(mag)}%${turns}`, change: changeOf(e) });
+      continue;
+    }
+    const d = describeEffect({ name, attribute: attr || undefined, magnitude: e.magnitude ?? undefined, duration: e.duration ?? undefined });
+    if (name === 'StatModifier' && !mag) continue;
+    // Anything else — a stat change, a bleed, a stun — reads as the battle log names it.
+    // The length goes last, as on the lines above.
+    const parts = d.detail.split(', ').filter(Boolean);
+    const value = [...parts.filter((p) => !/ход/.test(p)), ...parts.filter((p) => /ход/.test(p))]
+      .join(' · ')
+      .replace(/(^|\s)-(\d)/g, '$1−$2');
+    lines.push({ label: `${d.label}${on}`, value, change: changeOf(e) });
+  }
+  return lines;
+};

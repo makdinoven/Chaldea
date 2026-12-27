@@ -29,7 +29,7 @@ export interface NodePageModel {
   status: { text: string; tone: NodePageTone };
   /** The one large action the page offers, if any. */
   action: { kind: 'choose' | 'subclass'; label: string; busy: boolean } | null;
-  /** Skills listed with buttons (own, chosen node), plainly (another class), or not at all. */
+  /** Skills with learn/upgrade buttons (own, chosen node), or listed to read about (any other node). */
   skills: NodePageSkill[];
   skillsMode: 'learnable' | 'listed' | 'hidden';
   /** A short line of advice under everything else. */
@@ -43,6 +43,8 @@ export type NodePageAction =
   | { kind: 'subclass' }
   | { kind: 'learn'; skillId: number }
   | { kind: 'upgrade'; skillId: number }
+  /** Open the skill's spread just to read it. */
+  | { kind: 'view'; skillId: number }
   | { kind: 'reset' };
 
 /** Stable key for an action, for hover and hit-testing. */

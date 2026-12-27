@@ -1,7 +1,7 @@
 import type { PaperStock } from './bookTextures';
 import { BLOOD, box, link, picture, wrap } from './nodePageInk';
 import { pathInkFor } from './spreadTextures';
-import { skillActionKey, type SkillPageAction, type SkillPageModel, type SkillPagePerk } from './skillPageModel';
+import { skillActionKey, type SkillPageAction, type SkillPageModel, type SkillPagePerk, type SkillValue } from './skillPageModel';
 
 /*
   A skill's spread, written in ink on transparent page-sized sheets: its card
@@ -18,8 +18,10 @@ export interface SkillRegion {
   h: number;
 }
 
-/** Lines of a skill's description shown on its card before it is cut short. */
-const DESCRIPTION_LINES = 5;
+/** Lines of a glanced-at skill's description before it is cut short: it has the page to itself. */
+const DESCRIPTION_LINES = 14;
+/** A value a perk added to the skill: a green ink, apart from the class's ink for changed ones. */
+const ADDED_INK = '#2f6a35';
 
 /** Text columns: the left page's gutter is on its right, the right page's on its left. */
 const CARD = { left: 100, right: 910 } as const;
@@ -71,41 +73,82 @@ export const drawSkillCard = (
     return regions;
   }
 
-  // Picture, name and level
-  picture(ctx, model.image, left + 86, 250, 86, stock.ink);
-  const tx = left + 200;
-  let y = 225;
-  ink(ctx, 'bold 56px serif', stock.ink);
-  for (const line of wrap(ctx, model.title.toUpperCase(), right - tx)) {
-    ctx.fillText(line, tx, y);
-    y += 62;
-  }
-  ink(ctx, 'italic 30px serif', stock.faintInk);
-  ctx.fillText('Уровень', tx, y + 4);
-  const lx = tx + ctx.measureText('Уровень').width + 30;
-  for (let i = 0; i < model.maxLevel; i++) {
-    // Each level reached is a circle filled with ink.
+  const inkOf = (change: SkillValue['change']) =>
+    change === 'changed' ? classInk : change === 'added' ? ADDED_INK : stock.ink;
+  let y: number;
+  if (model.glance) {
+    // A glance: the skill's picture and name head the page, its description below.
+    picture(ctx, model.image, left + 86, 250, 86, stock.ink);
+    const tx = left + 200;
+    y = 225;
+    ink(ctx, 'bold 56px serif', stock.ink);
+    for (const line of wrap(ctx, model.title.toUpperCase(), right - tx)) {
+      ctx.fillText(line, tx, y);
+      y += 62;
+    }
+    y = Math.max(y + 36, 400);
+  } else {
+    // The card for upgrading: no picture or name (the node's page showed them),
+    // the level beside the way back, then the costs and the hit in one row.
+    ink(ctx, 'italic 28px serif', stock.faintInk);
+    const r = 13;
+    const circles = model.maxLevel * 38;
+    ctx.textAlign = 'right';
+    ctx.fillText('Уровень', right - circles - 12, 100);
+    ctx.textAlign = 'left';
+    for (let i = 0; i < model.maxLevel; i++) {
+      // Each level reached is a circle filled with ink.
+      ctx.beginPath();
+      ctx.arc(right - circles + r + i * 38, 91, r, 0, Math.PI * 2);
+      ctx.strokeStyle = stock.ink;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      if (i < model.level) {
+        ctx.fillStyle = classInk;
+        ctx.fill();
+      }
+    }
+
+    // The row: three short cells, and the hit taking the rest of the width.
+    const top = 175;
+    const SMALL = 150;
+    let cx = left;
+    model.header.forEach((cell, i) => {
+      const last = i === model.header.length - 1 && cell.label === 'Урон';
+      const w = last ? right - cx : SMALL;
+      ink(ctx, 'italic 26px serif', stock.faintInk);
+      ctx.fillText(cell.label, cx, top);
+      // The value shrinks to its cell rather than run past it.
+      let size = 34;
+      ctx.font = `bold ${size}px serif`;
+      while (size > 22 && ctx.measureText(cell.value).width > w - 16) {
+        size -= 2;
+        ctx.font = `bold ${size}px serif`;
+      }
+      ctx.fillStyle = inkOf(cell.change);
+      ctx.fillText(cell.value, cx, top + 44);
+      cx += w;
+    });
+    y = top + 70;
+    // A thin rule under the row.
+    ctx.strokeStyle = stock.faintInk;
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.arc(lx + i * 46, y - 6, 16, 0, Math.PI * 2);
-    ctx.strokeStyle = stock.ink;
-    ctx.lineWidth = 2.5;
+    ctx.moveTo(left, y);
+    ctx.lineTo(right, y);
     ctx.stroke();
-    if (i < model.level) {
-      ctx.fillStyle = classInk;
-      ctx.fill();
+    y += 56;
+    if (model.freePerkPoints > 0) {
+      ink(ctx, 'italic bold 31px serif', classInk);
+      ctx.fillText(`Свободных очков перка: ${model.freePerkPoints} — выберите перк справа`, left, y);
+      y += 56;
     }
   }
-  y += 50;
-  if (model.freePerkPoints > 0) {
-    ink(ctx, 'italic bold 34px serif', classInk);
-    ctx.fillText(`Свободных очков перка: ${model.freePerkPoints} — выберите перк справа`, left, y + 20);
-    y += 50;
-  }
-  y = Math.max(y, 380);
 
-  if (model.description) {
+  // The description belongs to a glance; the card for upgrading lists the numbers instead.
+  if (model.glance && model.description) {
     ink(ctx, 'italic 37px serif', stock.ink);
-    // A long description is cut short rather than run into the controls below.
+    // A long description is cut short rather than run into the note below.
     const lines = wrap(ctx, model.description, column);
     const shown = lines.slice(0, DESCRIPTION_LINES);
     if (lines.length > shown.length) shown[shown.length - 1] = `${shown[shown.length - 1].replace(/[\s.,;:]+$/, '')}…`;
@@ -116,33 +159,74 @@ export const drawSkillCard = (
     y += 18;
   }
 
-  // Numbers: the skill's base, and what it comes to with its level and perks
-  ink(ctx, 'italic 30px serif', stock.faintInk);
-  ctx.fillText('база', left + 440, y);
-  ctx.fillText('итог', left + 600, y);
-  y += 50;
-  for (const s of model.stats) {
-    ink(ctx, 'italic 38px serif', stock.ink);
-    ctx.fillText(s.label, left, y);
-    ink(ctx, '38px serif', stock.faintInk);
-    ctx.fillText(String(s.base), left + 440, y);
-    ctx.fillText('→', left + 520, y);
-    ink(ctx, 'bold 38px serif', s.total !== s.base ? classInk : stock.ink);
-    ctx.fillText(String(s.total), left + 600, y);
-    y += 50;
+  // The values, perks already counted in: written-on ones in plain ink, a perk's
+  // change in the class's ink, a perk's addition in green. A short key below says so.
+  const foot = height - 290;
+  const marked = [...model.header, ...model.values].some((v) => v.change !== 'base');
+  const keyHeight = marked ? 56 : 0;
+  // The list never runs into the controls at the foot of the page.
+  const room = foot - 40 - keyHeight - y;
+  // One property a line: its name on the left, its value on the right, a dotted
+  // leader between. The smaller pen is taken up only when the list wouldn't fit.
+  let size = 34;
+  const step = () => Math.round(size * 1.45);
+  while (size > 24 && model.values.length * step() > room) size -= 2;
+  const fits = Math.max(1, Math.floor(room / step()));
+  const shown = model.values.length > fits ? model.values.slice(0, fits - 1) : model.values;
+  for (const v of shown) {
+    const colour = inkOf(v.change);
+    ink(ctx, `bold ${size}px serif`, colour);
+    const vw = ctx.measureText(v.value).width;
+    ctx.textAlign = 'right';
+    ctx.fillText(v.value, right, y);
+    ctx.textAlign = 'left';
+    ink(ctx, `${v.change === 'base' ? '' : 'bold '}italic ${size}px serif`, colour);
+    // A name too long for its share of the line is cut short.
+    let label = v.label;
+    const maxLabel = column - vw - 40;
+    while (label.length > 4 && ctx.measureText(label).width > maxLabel) label = `${label.slice(0, -2)}…`;
+    ctx.fillText(label, left, y);
+    const lw = ctx.measureText(label).width;
+    // The dotted leader from the name to the value.
+    ctx.fillStyle = stock.faintInk;
+    for (let dx = left + lw + 14; dx < right - vw - 14; dx += 14) ctx.fillRect(dx, y - 4, 3, 3);
+    y += step();
   }
-  y += 10;
-  for (const e of model.effects) {
-    ink(ctx, 'italic 36px serif', e.tone === 'damage' ? BLOOD : classInk);
-    for (const line of wrap(ctx, e.text, column)) {
-      ctx.fillText(line, left, y);
-      y += 46;
+  if (shown.length < model.values.length) {
+    ink(ctx, `italic ${size}px serif`, stock.faintInk);
+    ctx.fillText(`…и ещё ${model.values.length - shown.length}`, left, y);
+  }
+  if (marked) {
+    // The key: what the coloured values mean.
+    const ky = foot - 40;
+    ctx.font = 'italic 28px serif';
+    let kx = left;
+    for (const [change, text] of [
+      ['changed', 'изменено перком'],
+      ['added', 'добавлено перком'],
+    ] as const) {
+      if (![...model.header, ...model.values].some((v) => v.change === change)) continue;
+      ctx.fillStyle = inkOf(change);
+      ctx.beginPath();
+      ctx.arc(kx + 9, ky - 9, 9, 0, Math.PI * 2);
+      ctx.fill();
+      ink(ctx, 'italic 28px serif', stock.faintInk);
+      ctx.fillText(text, kx + 28, ky);
+      kx += 28 + ctx.measureText(text).width + 44;
     }
   }
 
-  // What can be done: upgrade, and reset — or, while asking, the question.
-  const foot = height - 290;
-  if (model.confirmingReset) {
+  if (model.glance) {
+    // Only reading: say why there is nothing to press, where the buttons would be.
+    if (model.note) {
+      ink(ctx, 'italic 33px serif', stock.faintInk);
+      let py = foot + 30;
+      for (const line of wrap(ctx, model.note, column)) {
+        ctx.fillText(line, left, py);
+        py += 46;
+      }
+    }
+  } else if (model.confirmingReset) {
     ink(ctx, 'italic 31px serif', BLOOD);
     let qy = foot;
     for (const line of wrap(
@@ -283,6 +367,17 @@ export const drawPerks = (
   }
 
   ink(ctx, 'bold 50px serif', stock.ink);
+  if (model.glance) {
+    // Only a glance at the skill: its perks stay closed until it is learned.
+    ctx.fillText('ПЕРКИ', left, 150);
+    ink(ctx, 'italic 34px serif', stock.faintInk);
+    let py = 215;
+    for (const line of wrap(ctx, model.perkNote ?? '', right - left)) {
+      ctx.fillText(line, left, py);
+      py += 46;
+    }
+    return regions;
+  }
   ctx.fillText(`ПЕРКИ (${model.perks.length})`, left, 150);
   if (model.perkNote) {
     ink(ctx, 'italic bold 34px serif', model.freePerkPoints > 0 ? classInk : stock.faintInk);

@@ -17,9 +17,8 @@ import type {
 
 /*
   Everything a node's page in a book needs from the game: what to write on it,
-  and what each control on it does. The same rules and requests as
-  NodeDetailPanel, which serves the 2D wheel; the book draws the page in ink
-  instead of laying a panel over it.
+  and what each control on it does. Both the 3D books and the flat 2D book
+  (FEAT-270) draw the page from it in ink.
 */
 
 const NODE_TYPE_LABELS: Record<string, string> = {
@@ -45,6 +44,8 @@ interface UseNodePageArgs {
   onNavigateToSubclass?: (nodeId: number) => void;
   /** Opens a learned skill's own page for upgrading; without it, the upgrade window opens instead. */
   onUpgradeSkill?: (skillId: number) => void;
+  /** Opens a skill's spread just to read it: not learned yet, or another class's. */
+  onViewSkill?: (skillId: number, foreign: boolean) => void;
   /** Subclass passives by subclass key (FEAT-188), shown on subclass_choice nodes. */
   passives?: Record<string, SubclassPassive>;
 }
@@ -59,6 +60,7 @@ const useNodePage = ({
   onRefresh,
   onNavigateToSubclass,
   onUpgradeSkill,
+  onViewSkill,
   passives,
 }: UseNodePageArgs) => {
   const dispatch = useAppDispatch();
@@ -141,7 +143,7 @@ const useNodePage = ({
       status: { text: readOnly ? `${tree.name} — только просмотр` : stateText[state], tone },
       action,
       skills,
-      skillsMode: readOnly ? 'listed' : state === 'chosen' ? 'learnable' : 'hidden',
+      skillsMode: !readOnly && state === 'chosen' ? 'learnable' : 'listed',
       hint,
       canReset,
     };
@@ -160,6 +162,9 @@ const useNodePage = ({
         case 'upgrade':
           if (onUpgradeSkill) onUpgradeSkill(action.skillId);
           else setUpgradeSkillId(action.skillId);
+          return;
+        case 'view':
+          onViewSkill?.(action.skillId, readOnly);
           return;
         case 'reset':
           setResetConfirmOpen(true);
@@ -193,7 +198,7 @@ const useNodePage = ({
         }
       }
     },
-    [node, tree, characterId, choosing, learningSkillId, dispatch, onClose, onRefresh, onNavigateToSubclass, onUpgradeSkill],
+    [node, tree, characterId, choosing, learningSkillId, dispatch, onClose, onRefresh, onNavigateToSubclass, onUpgradeSkill, onViewSkill, readOnly],
   );
 
   const handleReset = async () => {

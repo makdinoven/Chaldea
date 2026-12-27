@@ -4,10 +4,15 @@
   inked onto the pages inside it (see skillPageInk).
 */
 
-export interface SkillStat {
+import type { ValueChange } from '../skillLabels';
+
+export type { ValueChange };
+
+/** One value on the skill's card, as it stands with its perks, and whether a perk changed or added it. */
+export interface SkillValue {
   label: string;
-  base: number;
-  total: number;
+  value: string;
+  change: ValueChange;
 }
 
 export type PerkState = 'selected' | 'available' | 'locked';
@@ -29,13 +34,15 @@ export interface SkillPageModel {
   title: string;
   /** Same-origin picture URL, if the page can draw it. */
   image: string | null;
+  /** Shown only when glancing at the skill; its card for upgrading lists the numbers instead. */
   description: string | null;
   level: number;
   maxLevel: number;
   freePerkPoints: number;
-  stats: SkillStat[];
-  /** The skill's damage and effects as they stand now, one line each. */
-  effects: { text: string; tone: 'damage' | 'effect' }[];
+  /** One row at the top: energy, mana, cooldown, and the character's damage with this skill last. */
+  header: SkillValue[];
+  /** The skill's properties below it, one per line, perks already counted in; zeros left out. */
+  values: SkillValue[];
   upgrade: { label: string; enabled: boolean; busy: boolean };
   reset: { label: string; enabled: boolean };
   /** Asking whether to really reset, in ink on the page. */
@@ -45,6 +52,10 @@ export interface SkillPageModel {
   perkNote: string | null;
   /** Which page of perks is showing, when they don't all fit. */
   perkPage: number;
+  /** Only a glance at the skill: picture, name and description, no numbers or controls. */
+  glance: boolean;
+  /** A line under a glanced-at skill: why it can't be upgraded here, if it can't. */
+  note: string | null;
 }
 
 export type SkillPageAction =

@@ -90,6 +90,12 @@ export default {
         'site': 'ease-in-out',
       },
       keyframes: {
+        // A seal pressed into the 2D skill tree's page when its node is taken (FEAT-270)
+        'ink-seal-in': {
+          '0%': { transform: 'scale(1.6)', opacity: '0' },
+          '60%': { transform: 'scale(0.94)', opacity: '1' },
+          '100%': { transform: 'scale(1)', opacity: '1' },
+        },
         'fade-in': {
           from: { transform: 'scale(0.95)', opacity: '0' },
           to: { transform: 'scale(1)', opacity: '1' },
@@ -291,6 +297,8 @@ export default {
         },
       },
       animation: {
+        'ink-seal-in': 'ink-seal-in 0.7s cubic-bezier(0.2,0.8,0.3,1) both',
+        'ink-ring': 'spin-slow 14s linear infinite',
         'fade-in': 'fade-in 0.2s ease-out',
         'spin-slow': 'spin-slow 2s linear infinite',
         'float-up': 'float-up 1.3s ease-out forwards',

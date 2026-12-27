@@ -254,14 +254,9 @@ export const drawNodePageInk = (
     y += 26;
 
     for (const s of model.skills) {
-      if (model.skillsMode === 'listed') {
-        y += 52;
-        ctx.font = '37px serif';
-        ctx.fillStyle = stock.ink;
-        ctx.fillText(`• ${s.name}`, LEFT + 10, y);
-        continue;
-      }
       const top = y + 18;
+      // Every skill can be read about, whoever's tree it is in and whether or not it is learned.
+      const view: NodePageAction = { kind: 'view', skillId: s.skillId };
       picture(ctx, s.image, LEFT + 52, top + 56, 50, stock.ink);
       const tx = LEFT + 126;
       ctx.font = 'bold 40px serif';
@@ -274,12 +269,21 @@ export const drawNodePageInk = (
         ctx.fillText(s.typeLabel.toLowerCase(), tx + nameW + 16, top + 44);
       }
       ctx.font = '30px serif';
-      if (s.learned) {
+      if (model.skillsMode !== 'learnable') {
+        ctx.font = 'italic 35px serif';
+        const vw = link(ctx, 'Описание', tx, top + 96, classInk, isHovered(view));
+        regions.push({ action: view, x: tx - 10, y: top + 62, w: vw + 20, h: 50 });
+      } else if (s.learned) {
         ctx.fillStyle = pathInkFor(classInk).dark;
         ctx.font = 'italic bold 35px serif';
         ctx.fillText('Изучено ✓', tx, top + 96);
+        // Learned: read about it, or open its card to upgrade it and pick its perks.
         const upgrade: NodePageAction = { kind: 'upgrade', skillId: s.skillId };
-        const ux = tx + ctx.measureText('Изучено ✓').width + 30;
+        const vx = tx + ctx.measureText('Изучено ✓').width + 30;
+        ctx.font = 'italic 35px serif';
+        const vw = link(ctx, 'Описание', vx, top + 96, classInk, isHovered(view));
+        regions.push({ action: view, x: vx - 10, y: top + 62, w: vw + 20, h: 50 });
+        const ux = vx + vw + 30;
         ctx.font = 'italic 35px serif';
         const uw = link(ctx, 'Улучшить', ux, top + 96, classInk, isHovered(upgrade));
         regions.push({ action: upgrade, x: ux - 10, y: top + 62, w: uw + 20, h: 50 });
@@ -288,6 +292,10 @@ export const drawNodePageInk = (
         ctx.font = 'bold 32px serif';
         box(ctx, s.busy ? 'ИЗУЧЕНИЕ…' : 'ИЗУЧИТЬ', tx, top + 64, 240, 58, classInk, isHovered(learn), s.busy);
         regions.push({ action: learn, x: tx, y: top + 64, w: 240, h: 58 });
+        ctx.font = 'italic 35px serif';
+        const vx = tx + 240 + 34;
+        const vw = link(ctx, 'Описание', vx, top + 104, classInk, isHovered(view));
+        regions.push({ action: view, x: vx - 10, y: top + 70, w: vw + 20, h: 50 });
       }
       y = top + 136;
     }

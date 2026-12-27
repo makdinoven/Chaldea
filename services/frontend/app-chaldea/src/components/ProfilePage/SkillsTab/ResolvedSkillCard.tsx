@@ -29,6 +29,7 @@ import {
   type EffectCategory,
   type ParsedEffect,
 } from '../../SkillTreeView/skillLabels';
+import { entryDamageNow, type DamageContext } from '../../../utils/skillDamage';
 import ProfileCard from '../shared/ProfileCard';
 import GoldIconFrame from '../shared/GoldIconFrame';
 import SectionHeader from '../shared/SectionHeader';
@@ -48,6 +49,8 @@ interface ResolvedSkillCardProps {
   passiveKey?: string | null;
   /** FEAT-190: the viewer's live bars in battle — a Necromancer sees the exact HP top-up. */
   resources?: PayerBars;
+  /** FEAT-270: the character's damage — a hit then reads as what they would deal now, not the skill's bare number. */
+  damage?: DamageContext | null;
 }
 
 const SKILL_TYPE_BADGE: Record<string, string> = {
@@ -93,20 +96,25 @@ const toNumber = (v: number | string | null | undefined): number => {
 const DamageGroup = ({
   targetSide,
   entries,
+  damage,
 }: {
   targetSide: string;
   entries: DamageEntry[];
+  damage: DamageContext | null;
 }) => {
-  const total = entries.reduce((acc, e) => acc + toNumber(e.amount), 0);
+  // With the character's damage known, each hit is what they would deal now (base + the skill's number).
+  const hits = entries.map((e) =>
+    damage ? entryDamageNow(e, damage) : { amount: toNumber(e.amount), type: e.damage_type },
+  );
+  const total = hits.reduce((acc, h) => acc + h.amount, 0);
   const isSelf = targetSide === 'self';
   const label = isSelf ? 'Эффект на себя' : `Урон ${targetSide === 'enemy' ? 'по врагу' : ruTargetSideCard(targetSide).toLowerCase()}`;
   const sumText = isSelf && total > 0 ? `+${total}` : `${total}`;
 
   // Per-type breakdown (collapse dupes by damage_type).
   const byType = new Map<string, number>();
-  entries.forEach((e) => {
-    const key = e.damage_type;
-    byType.set(key, (byType.get(key) ?? 0) + toNumber(e.amount));
+  hits.forEach((h) => {
+    byType.set(h.type, (byType.get(h.type) ?? 0) + h.amount);
   });
   const breakdown = Array.from(byType.entries())
     .map(([type, amount]) => `${amount} ${ruDamageType(type)}`)
@@ -178,7 +186,7 @@ const EffectRow = ({
   );
 };
 
-const ResolvedSkillCard = ({ resolved, skill, passiveKey = null, resources }: ResolvedSkillCardProps) => {
+const ResolvedSkillCard = ({ resolved, skill, passiveKey = null, resources, damage = null }: ResolvedSkillCardProps) => {
   const manaCost = effectiveManaCost(resolved.cost_mana, passiveKey);
   const manaDiscounted = manaCost < resolved.cost_mana;
   // FEAT-190: the Necromancer's «Плата кровью» — exact top-up in battle, the rule elsewhere.
@@ -283,7 +291,7 @@ const ResolvedSkillCard = ({ resolved, skill, passiveKey = null, resources }: Re
           <SectionHeader title="Урон" />
           <div className="space-y-2">
             {Array.from(damageByTarget.entries()).map(([targetSide, entries]) => (
-              <DamageGroup key={targetSide} targetSide={targetSide} entries={entries} />
+              <DamageGroup key={targetSide} targetSide={targetSide} entries={entries} damage={damage} />
             ))}
           </div>
         </div>

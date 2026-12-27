@@ -129,7 +129,7 @@ const formatDate = (iso: string | null) => {
 };
 
 /** With no star chosen: the sky's tally, constellation by constellation. */
-const overview = (ctx: CanvasRenderingContext2D, perks: CharacterPerk[]) => {
+const overview = (ctx: CanvasRenderingContext2D, perks: CharacterPerk[], turn: string) => {
   const { w } = NOTE_PX;
   ctx.textAlign = 'center';
   ink(ctx, 'bold 46px serif', INK);
@@ -157,7 +157,7 @@ const overview = (ctx: CanvasRenderingContext2D, perks: CharacterPerk[]) => {
   }
   ctx.textAlign = 'center';
   ink(ctx, 'italic 30px serif', FAINT);
-  ctx.fillText('Поверните сферу и коснитесь звезды,', w / 2, NOTE_PX.h - 110);
+  ctx.fillText(`Поверните ${turn} и коснитесь звезды,`, w / 2, NOTE_PX.h - 110);
   ctx.fillText('чтобы прочесть её', w / 2, NOTE_PX.h - 72);
   ctx.textAlign = 'left';
 };
@@ -248,12 +248,18 @@ const perkPage = (ctx: CanvasRenderingContext2D, perk: CharacterPerk) => {
 };
 
 /** Draws the note for the chosen perk, or the tally when none is chosen. */
-export const drawPerkNote = (canvas: HTMLCanvasElement, perks: CharacterPerk[], selected: CharacterPerk | null) => {
+export const drawPerkNote = (
+  canvas: HTMLCanvasElement,
+  perks: CharacterPerk[],
+  selected: CharacterPerk | null,
+  /** What the hint asks to turn: the sphere on the table, or the flat chart (FEAT-270). */
+  turn = 'сферу',
+) => {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   paper(ctx);
   if (selected) perkPage(ctx, selected);
-  else overview(ctx, perks);
+  else overview(ctx, perks, turn);
 };
 
 export const createPerkNoteCanvas = () => {

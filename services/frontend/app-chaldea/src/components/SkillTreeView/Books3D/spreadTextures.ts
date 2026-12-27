@@ -58,7 +58,7 @@ export const pathInkFor = (classInk: string) =>
   pathInk(Number(Object.keys(CLASS_INK).find((id) => CLASS_INK[Number(id)] === classInk)));
 
 /** Elder Futhark, one per node, so every medallion carries a mark. */
-const RUNES = 'ᚠᚢᚦᚨᚱᚲᚷᚹᚺᚾᛁᛃᛇᛈᛉᛊᛏᛒᛖᛗᛚᛜᛞᛟ';
+export const RUNES = 'ᚠᚢᚦᚨᚱᚲᚷᚹᚺᚾᛁᛃᛇᛈᛉᛊᛏᛒᛖᛗᛚᛜᛞᛟ';
 
 const px = (u: number) => ((u + 1) / 2) * SPREAD_W;
 const py = (v: number) => (1 - v) * PAGE_H;
