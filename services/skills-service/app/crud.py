@@ -637,11 +637,29 @@ async def get_skill_with_perks(db: AsyncSession, skill_id: int) -> dict | None:
     }
 
 
+_ATTRIBUTE_ALIASES = {
+    # One characteristic under the names the admin forms have used. Must match
+    # battle-service `buffs._ATTRIBUTE_ALIASES`, which applies them in battle:
+    # a base row of `crit_chance` and a perk row of `critical_hit_chance` are
+    # one stat and must merge into one effect (FEAT-270).
+    "crit_chance": "critical_hit_chance",
+    "dodge_chance": "dodge",
+    "crit_damage": "critical_damage",
+}
+
+
+def _canonical_attribute(attribute_key):
+    return _ATTRIBUTE_ALIASES.get(attribute_key, attribute_key)
+
+
 def _merge_resolved_effects(effects: list[dict]) -> list[dict]:
     """Merge duplicate effects from base + perks.
 
-    Match key: (effect_name, target_side, attribute_key). None attribute_key
-    is treated as a value (so two None-keyed effects with same name+side merge).
+    Match key: (effect_name, target_side, canonical attribute_key). None
+    attribute_key is treated as a value (so two None-keyed effects with same
+    name+side merge). Aliases of one stat (`crit_chance` /
+    `critical_hit_chance`, ...) count as one key; the merged effect keeps the
+    first occurrence's spelling.
 
     Merge rules:
       - magnitude: SUM
@@ -657,7 +675,7 @@ def _merge_resolved_effects(effects: list[dict]) -> list[dict]:
     merged: dict = {}
     order: list = []
     for eff in effects:
-        key = (eff.get("effect_name"), eff.get("target_side"), eff.get("attribute_key"))
+        key = (eff.get("effect_name"), eff.get("target_side"), _canonical_attribute(eff.get("attribute_key")))
         if key not in merged:
             # Shallow copy so we don't mutate the original dict from base/perk data.
             merged[key] = dict(eff)
