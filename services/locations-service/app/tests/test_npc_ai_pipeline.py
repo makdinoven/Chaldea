@@ -825,6 +825,19 @@ class TestPure:
     def test_validate_allows_marks_and_the_mint(self):
         assert prompts.validate(GOOD_REPLY + "\n— Марки на стойку, а за остальным — на монетный двор.") == ""
 
+    @pytest.mark.parametrize("tail", [
+        "\n— Положи монету-марку на стойку.",
+        "\n— Пара монет-марок, и комната твоя.",
+        "\n— Монеты марки звенят громче бумажных.",
+        "\n— Расплатился маркой-монетой и ушёл.",
+    ])
+    def test_validate_allows_coin_marks(self, tail):
+        # lore admin 28.12: coin-marks exist; only the compound is allowed, bare «монеты» are still rejected
+        assert prompts.validate(GOOD_REPLY + tail) == ""
+
+    def test_validate_rejects_bare_coin_next_to_a_coin_mark(self):
+        assert "монеты как деньги" in prompts.validate(GOOD_REPLY + "\n— Монета-марка или пара монет — всё одно.")
+
     def test_split_quest_tag(self):
         assert prompts.split_quest_tag("Текст\n[задание 3]\n\n") == ("Текст", 3)
         assert prompts.split_quest_tag("[задание 3]\nТекст") == ("[задание 3]\nТекст", None)
