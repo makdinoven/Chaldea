@@ -140,7 +140,7 @@ export const WEAPON_SUBCLASS_GROUPS: readonly { key: WeaponCategoryKey; label: s
     label: 'Одноручное оружие',
     options: {
       sword: 'Меч', hatchet: 'Топорик', mace: 'Булава', sabre: 'Сабля',
-      dagger: 'Кинжал', espada: 'Шпага', tanto: 'Танто', war_pick: 'Клевец',
+      dagger: 'Кинжал', rapier: 'Рапира', tanto: 'Танто', war_pick: 'Клевец',
     },
   },
   {
@@ -148,7 +148,7 @@ export const WEAPON_SUBCLASS_GROUPS: readonly { key: WeaponCategoryKey; label: s
     label: 'Полуторное оружие',
     options: {
       bastard_sword: 'Бастард', axe: 'Топор', katana: 'Катана',
-      broadsword: 'Палаш', rapier: 'Рапира', war_hammer: 'Боевой молот',
+      broadsword: 'Палаш', espada: 'Шпага', war_hammer: 'Боевой молот',
     },
   },
   {

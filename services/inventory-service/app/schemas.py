@@ -161,8 +161,8 @@ class WeaponSubclass(str, Enum):
 
 # Category of each weapon kind (for class equipment restrictions)
 WEAPON_KIND_CATEGORY = {
-    "sword": "one_handed", "hatchet": "one_handed", "mace": "one_handed", "sabre": "one_handed", "dagger": "one_handed", "espada": "one_handed", "tanto": "one_handed", "war_pick": "one_handed",
-    "bastard_sword": "one_and_half", "axe": "one_and_half", "katana": "one_and_half", "broadsword": "one_and_half", "rapier": "one_and_half", "war_hammer": "one_and_half",
+    "sword": "one_handed", "hatchet": "one_handed", "mace": "one_handed", "sabre": "one_handed", "dagger": "one_handed", "rapier": "one_handed", "tanto": "one_handed", "war_pick": "one_handed",
+    "bastard_sword": "one_and_half", "axe": "one_and_half", "katana": "one_and_half", "broadsword": "one_and_half", "espada": "one_and_half", "war_hammer": "one_and_half",
     "zweihander": "two_handed", "maul": "two_handed", "battle_axe": "two_handed", "scythe": "two_handed", "nodachi": "two_handed",
     "halberd": "polearm", "glaive": "polearm", "pike": "polearm", "spear": "polearm", "naginata": "polearm",
     "bow": "ranged", "pistol": "ranged", "musket": "ranged",
