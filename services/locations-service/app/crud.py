@@ -6148,7 +6148,8 @@ async def get_npc_shop_items_player(session: AsyncSession, npc_id: int) -> List[
         SELECT si.id, si.npc_id, si.item_id, si.buy_price, si.sell_price,
                si.stock, si.is_active, si.created_at,
                i.name AS item_name, i.image AS item_image,
-               i.item_rarity, i.item_type, si.origin
+               i.item_rarity, i.item_type, si.origin,
+               i.armor_subclass, i.weapon_subclass
         FROM npc_shop_items si
         LEFT JOIN items i ON si.item_id = i.id
         WHERE si.npc_id = :npc_id AND si.is_active = 1
@@ -6186,6 +6187,8 @@ async def get_npc_shop_items_player(session: AsyncSession, npc_id: int) -> List[
             "item_image": row[9],
             "item_rarity": row[10],
             "item_type": row[11],
+            "armor_subclass": row[13],
+            "weapon_subclass": row[14],
         })
     return out
 

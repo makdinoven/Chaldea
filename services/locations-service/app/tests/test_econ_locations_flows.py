@@ -608,6 +608,19 @@ class TestLivingMerchant:
         offers = await crud.get_sell_offers(shop_db, NPC_REGION, PLAYER, 999)
         assert [(o["item_id"], o["unit_price"], o["max_quantity"]) for o in offers] == [(7, 60, 3), (8, 7, 5)]
 
+    async def test_shop_window_carries_item_subclasses(self, shop_db):
+        """The buy tab warns «Не для вашего класса/подкласса» from the list alone."""
+        await shop_db.execute(text("UPDATE items SET weapon_subclass = 'sword' WHERE id = 9"))
+        await shop_db.execute(text("INSERT INTO npc_shop_items (npc_id, item_id, buy_price, sell_price, stock, "
+                                   "is_active, restock_target, origin) VALUES (:n, 9, 300, 100, NULL, 1, 0, 'admin')"),
+                              {"n": NPC_REGION})
+        await shop_db.commit()
+        rows = await crud.get_npc_shop_items_player(shop_db, NPC_REGION)
+        by_item = {r["item_id"]: r for r in rows}
+        assert by_item[9]["item_type"] == "weapon"
+        assert (by_item[9]["weapon_subclass"], by_item[9]["armor_subclass"]) == ("sword", None)
+        assert (by_item[7]["weapon_subclass"], by_item[7]["armor_subclass"]) == (None, None)
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Quest reward

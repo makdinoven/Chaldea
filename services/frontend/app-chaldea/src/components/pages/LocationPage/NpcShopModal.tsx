@@ -4,7 +4,22 @@ import toast from 'react-hot-toast';
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import { useSelector, useDispatch } from 'react-redux';
 import { BASE_URL } from '../../../api/api';
-import { fetchInventory, fetchProfile, selectInventory, selectProfile } from '../../../redux/slices/profileSlice';
+import {
+  fetchEquipmentRules,
+  fetchInventory,
+  fetchProfile,
+  selectEquipmentRules,
+  selectInventory,
+  selectProfile,
+} from '../../../redux/slices/profileSlice';
+import { isForbiddenForCharacter } from '../../../utils/equipmentRules';
+import {
+  FORBIDDEN_CELL_CLASSES,
+  FORBIDDEN_SHORT_TEXT,
+  ForbiddenLockBadge,
+} from '../../CommonComponents/EquipForbidden';
+import ShopItemPreviewModal from './ShopItemPreviewModal';
+import type { ShopItemPreview } from './ShopItemPreviewModal';
 import type { AppDispatch, RootState } from '../../../redux/store';
 import { ITEM_TYPE_ICONS } from '../../ProfilePage/constants';
 import goldCoinsIcon from '../../../assets/icons/gold-coins.svg';
@@ -29,6 +44,9 @@ interface ShopItem {
   item_image: string | null;
   item_rarity: string | null;
   item_type: string | null;
+  /* Catalogue subclasses: the class/subclass warning without opening the preview. */
+  armor_subclass?: string | null;
+  weapon_subclass?: string | null;
   discounted_buy_price?: number | null;
   /* FEAT-183: current market prices, base prices from the admin, stock state. */
   base_buy_price?: number;
@@ -171,6 +189,61 @@ const PRICE_LEVEL_BADGE: Record<PriceLevel, { label: string; className: string }
   high: { label: 'дороже обычного', className: 'text-site-red border-site-red/30 bg-site-red/10' },
 };
 
+/** What the item preview opens: a shop row (fetched) or a bag item (template at hand). */
+interface PreviewTarget {
+  name: string;
+  shopItemId?: number;
+  item?: ShopItemPreview;
+}
+
+/** Icon cell that opens the preview: a real button, so Enter / Space work. */
+const PreviewIconButton = ({
+  name,
+  icon,
+  rarityClass,
+  forbidden,
+  onOpen,
+}: {
+  name: string;
+  icon: string | null;
+  rarityClass: string;
+  forbidden: boolean;
+  onOpen: () => void;
+}) => (
+  <button
+    type="button"
+    onClick={onOpen}
+    aria-label={`Характеристики: ${name}${forbidden ? ` — ${FORBIDDEN_SHORT_TEXT.toLowerCase()}` : ''}`}
+    title="Посмотреть характеристики"
+    className="relative shrink-0 self-start rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold/60"
+  >
+    <span
+      className={`item-cell !w-14 !h-14 sm:!w-16 sm:!h-16 cursor-pointer ${rarityClass} ${forbidden ? FORBIDDEN_CELL_CLASSES : ''}`}
+    >
+      {icon ? (
+        <img src={icon} alt="" className="w-8 h-8 sm:w-10 sm:h-10 object-contain" />
+      ) : (
+        <span className="text-white/30 text-xs">?</span>
+      )}
+    </span>
+    {forbidden && <ForbiddenLockBadge />}
+  </button>
+);
+
+/** Item name that opens the preview */
+const PreviewNameButton = ({ name, onOpen }: { name: string; onOpen: () => void }) => (
+  <button
+    type="button"
+    onClick={onOpen}
+    title="Посмотреть характеристики"
+    className="self-start max-w-full text-left text-white text-sm font-medium truncate hover:text-gold focus-visible:text-gold focus-visible:outline-none focus-visible:underline transition-colors duration-200"
+  >
+    {name}
+  </button>
+);
+
+const ForbiddenHint = () => <span className="text-site-red/80 text-[10px] leading-tight">{FORBIDDEN_SHORT_TEXT}</span>;
+
 const clampQuantity = (raw: string, max: number): number =>
   Math.max(1, Math.min(max, parseInt(raw, 10) || 1));
 
@@ -193,6 +266,9 @@ const NpcShopModal = ({ npcId, npcName, npcAvatar, onClose }: NpcShopModalProps)
   const character = useSelector(selectProfile);
   const inventory = useSelector(selectInventory);
   const characterId = useSelector((s: RootState) => s.user.character?.id ?? null);
+  const loadedRules = useSelector(selectEquipmentRules);
+  // A guest has no class: no warning at all.
+  const equipmentRules = characterId ? loadedRules : null;
 
   const [tab, setTab] = useState<ShopTab>('buy');
   const [shopItems, setShopItems] = useState<ShopItem[]>([]);
@@ -245,6 +321,20 @@ const NpcShopModal = ({ npcId, npcName, npcAvatar, onClose }: NpcShopModalProps)
   useEffect(() => {
     fetchSellOffers();
   }, [fetchSellOffers]);
+
+  /* Class/subclass rules of the current character: always re-read for this character, the profile
+     slice may still hold another one's. A failure only loses the warning — say so. */
+  useEffect(() => {
+    if (!characterId) return;
+    dispatch(fetchEquipmentRules(characterId))
+      .unwrap()
+      .catch((message: unknown) => {
+        toast.error(typeof message === 'string' ? message : 'Не удалось загрузить ограничения экипировки');
+      });
+  }, [characterId, dispatch]);
+
+  const [preview, setPreview] = useState<PreviewTarget | null>(null);
+  const closePreview = useCallback(() => setPreview(null), []);
 
   /** After every deal: both lists, the bag and the balance. */
   const refreshAfterDeal = () => {
@@ -456,26 +546,32 @@ const NpcShopModal = ({ npcId, npcName, npcAvatar, onClose }: NpcShopModalProps)
               const basePrice = si.base_buy_price;
               const showBase = !!si.market && basePrice != null && basePrice !== si.buy_price;
               const badge = si.market && si.price_level ? PRICE_LEVEL_BADGE[si.price_level] : null;
+              const name = si.item_name ?? `Предмет #${si.item_id}`;
+              // Only a warning: buying for resale or another character stays allowed.
+              const forbidden = !!si.item_type && isForbiddenForCharacter(
+                { item_type: si.item_type, armor_subclass: si.armor_subclass, weapon_subclass: si.weapon_subclass },
+                equipmentRules,
+              );
+              const openPreview = () => setPreview({ name, shopItemId: si.id });
 
               return (
                 <div
                   key={si.id}
                   className="flex gap-3 bg-white/[0.03] rounded-card p-3 border border-white/5 hover:border-white/10 transition-colors"
                 >
-                  {/* Item icon */}
-                  <div className={`item-cell !w-14 !h-14 sm:!w-16 sm:!h-16 shrink-0 ${getRarityClass(shownRarity(si.item_type, si.item_rarity))}`}>
-                    {icon ? (
-                      <img src={icon} alt={si.item_name ?? ''} className="w-8 h-8 sm:w-10 sm:h-10 object-contain" />
-                    ) : (
-                      <span className="text-white/30 text-xs">?</span>
-                    )}
-                  </div>
+                  {/* Item icon: opens the stats preview */}
+                  <PreviewIconButton
+                    name={name}
+                    icon={icon}
+                    rarityClass={getRarityClass(shownRarity(si.item_type, si.item_rarity))}
+                    forbidden={forbidden}
+                    onOpen={openPreview}
+                  />
 
                   {/* Item info */}
                   <div className="flex flex-col flex-1 min-w-0 gap-1">
-                    <span className="text-white text-sm font-medium truncate">
-                      {si.item_name ?? `Предмет #${si.item_id}`}
-                    </span>
+                    <PreviewNameButton name={name} onOpen={openPreview} />
+                    {forbidden && <ForbiddenHint />}
 
                     {/* Price per unit: current (charisma-discounted) price, base price when the market moved it */}
                     <div className="flex items-center gap-1 flex-wrap">
@@ -585,6 +681,10 @@ const NpcShopModal = ({ npcId, npcName, npcAvatar, onClose }: NpcShopModalProps)
               const icon = getItemIcon(inv?.item.item_type ?? null, offer.item_image ?? inv?.item.image ?? null);
               const rarity = inv ? shownRarity(inv.item.item_type, inv.item.item_rarity) : null;
               const bidCut = offer.base_unit_price != null && offer.base_unit_price > offer.unit_price;
+              const forbidden = !!inv && isForbiddenForCharacter(inv.item, equipmentRules);
+              const rarityClass = getRarityClass(rarity);
+              // The bag already holds the item template: the preview needs no request.
+              const openPreview = inv ? () => setPreview({ name, item: inv.item }) : null;
 
               return (
                 <div
@@ -592,17 +692,32 @@ const NpcShopModal = ({ npcId, npcName, npcAvatar, onClose }: NpcShopModalProps)
                   className="flex gap-3 bg-white/[0.03] rounded-card p-3 border border-white/5 hover:border-white/10 transition-colors"
                 >
                   {/* Item icon */}
-                  <div className={`item-cell !w-14 !h-14 sm:!w-16 sm:!h-16 shrink-0 ${getRarityClass(rarity)}`}>
-                    {icon ? (
-                      <img src={icon} alt={name} className="w-8 h-8 sm:w-10 sm:h-10 object-contain" />
-                    ) : (
-                      <span className="text-white/30 text-xs">?</span>
-                    )}
-                  </div>
+                  {openPreview ? (
+                    <PreviewIconButton
+                      name={name}
+                      icon={icon}
+                      rarityClass={rarityClass}
+                      forbidden={forbidden}
+                      onOpen={openPreview}
+                    />
+                  ) : (
+                    <div className={`item-cell !w-14 !h-14 sm:!w-16 sm:!h-16 shrink-0 ${rarityClass}`}>
+                      {icon ? (
+                        <img src={icon} alt={name} className="w-8 h-8 sm:w-10 sm:h-10 object-contain" />
+                      ) : (
+                        <span className="text-white/30 text-xs">?</span>
+                      )}
+                    </div>
+                  )}
 
                   {/* Item info */}
                   <div className="flex flex-col flex-1 min-w-0 gap-1">
-                    <span className="text-white text-sm font-medium truncate">{name}</span>
+                    {openPreview ? (
+                      <PreviewNameButton name={name} onOpen={openPreview} />
+                    ) : (
+                      <span className="text-white text-sm font-medium truncate">{name}</span>
+                    )}
+                    {forbidden && <ForbiddenHint />}
 
                     <div className="flex items-center gap-1 flex-wrap">
                       <img src={goldCoinsIcon} alt="" className="w-4 h-4" />
@@ -665,6 +780,17 @@ const NpcShopModal = ({ npcId, npcName, npcAvatar, onClose }: NpcShopModalProps)
         )
       )}
       </>
+      )}
+
+      {preview && (
+        <ShopItemPreviewModal
+          npcId={npcId}
+          shopItemId={preview.shopItemId}
+          initialItem={preview.item}
+          fallbackName={preview.name}
+          rules={equipmentRules}
+          onClose={closePreview}
+        />
       )}
 
       <ConfirmationModal

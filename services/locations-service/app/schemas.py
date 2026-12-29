@@ -2057,6 +2057,10 @@ class NpcShopItemPublicRead(NpcShopItemCore):
     market: bool = False
     price_level: str = "normal"
     living: bool = False
+    # What the client needs to warn «Не для вашего класса/подкласса» without a preview call
+    # (catalogue fields of the item template, nothing about the viewer).
+    armor_subclass: Optional[str] = None
+    weapon_subclass: Optional[str] = None
 
 class PriceReason(BaseModel):
     """FEAT-197: why a personal price differs from the shop price. `percent` is signed in the player's
@@ -2072,6 +2076,141 @@ class NpcShopItemRead(NpcShopItemPublicRead):
     `price_reasons` explains the difference."""
     discounted_buy_price: Optional[int] = None
     price_reasons: List[PriceReason] = []
+
+
+# --- Shop item preview: the catalogue template of a good on sale ---------------
+# The public item card (GET /inventory/items/{id}) hides stats on purpose (FEAT-171:
+# other players' worn gear). A good openly on sale may show its TEMPLATE stats; these
+# schemas whitelist exactly what a buyer needs — no price internals, no stolen marks,
+# no read pages, nothing about any character's copy (sharpening, sockets, durability).
+
+class ShopPreviewEffect(BaseModel):
+    target_side: Optional[str] = None
+    effect_name: str
+    description: Optional[str] = None
+    chance: Optional[int] = None
+    duration: Optional[int] = None
+    magnitude: Optional[float] = None
+    secondary_magnitude: Optional[float] = None
+    attribute_key: Optional[str] = None
+
+
+class ShopPreviewDamage(BaseModel):
+    damage_type: str
+    amount: Optional[float] = None
+    description: Optional[str] = None
+    weapon_slot: Optional[str] = None
+    target_side: Optional[str] = None
+    chance: Optional[int] = None
+    aoe_shape: Optional[str] = None
+    aoe_falloff: Optional[int] = None
+    aoe_max_targets: Optional[int] = None
+
+
+class ShopPreviewXpBuff(BaseModel):
+    buff_type: str
+    value: float
+    duration_minutes: int
+
+
+class NpcShopItemPreview(BaseModel):
+    """`GET /locations/npcs/{npc_id}/shop/{shop_item_id}/item` — the item template of an active
+    shop row, read from inventory-service's internal twin and cut down to this whitelist."""
+    shop_item_id: int
+    npc_id: int
+    item_id: int
+
+    name: str
+    description: Optional[str] = None
+    image: Optional[str] = None
+    full_image: Optional[str] = None
+    item_type: str
+    item_rarity: Optional[str] = None
+    item_level: int = 0
+    armor_subclass: Optional[str] = None
+    weapon_subclass: Optional[str] = None
+    primary_damage_type: Optional[str] = None
+    max_durability: int = 0
+    socket_count: int = 0
+
+    # Flags the type line reads
+    is_food: bool = False
+    is_backpack: bool = False
+    is_mask: bool = False
+
+    # Furniture / seeds / house items (summaries on the card)
+    furniture_room_type: Optional[str] = None
+    furniture_sleep_bonus: Optional[float] = None
+    furniture_storage_stacks: Optional[int] = None
+    furniture_xp_bonus_pct: Optional[float] = None
+    furniture_refine_bonus_pct: Optional[float] = None
+    seed_result_item_id: Optional[int] = None
+    seed_result_quantity: Optional[int] = None
+    seed_grow_hours: Optional[int] = None
+    seed_room_type: Optional[str] = None
+    seed_herbalism_xp: Optional[int] = None
+    is_elite_trophy: bool = False
+    is_home_teleport: bool = False
+
+    # Battle behaviour of a consumable + XP books (legacy single buff included)
+    consumable_action: Optional[str] = None
+    coating_turns: Optional[int] = None
+    coating_bonus_damage: Optional[float] = None
+    buff_type: Optional[str] = None
+    buff_value: Optional[float] = None
+    buff_duration_minutes: Optional[int] = None
+    effects: List[ShopPreviewEffect] = []
+    damage_entries: List[ShopPreviewDamage] = []
+    xp_buffs: List[ShopPreviewXpBuff] = []
+
+    # Stat modifiers
+    strength_modifier: Optional[int] = None
+    agility_modifier: Optional[int] = None
+    intelligence_modifier: Optional[int] = None
+    endurance_modifier: Optional[int] = None
+    health_modifier: Optional[int] = None
+    energy_modifier: Optional[int] = None
+    mana_modifier: Optional[int] = None
+    stamina_modifier: Optional[int] = None
+    charisma_modifier: Optional[int] = None
+    luck_modifier: Optional[int] = None
+    stealth_modifier: Optional[int] = None
+    damage_modifier: Optional[int] = None
+    dodge_modifier: Optional[int] = None
+    critical_hit_chance_modifier: Optional[float] = None
+    critical_damage_modifier: Optional[float] = None
+    res_effects_modifier: Optional[float] = None
+    res_physical_modifier: Optional[float] = None
+    res_catting_modifier: Optional[float] = None
+    res_crushing_modifier: Optional[float] = None
+    res_piercing_modifier: Optional[float] = None
+    res_magic_modifier: Optional[float] = None
+    res_fire_modifier: Optional[float] = None
+    res_ice_modifier: Optional[float] = None
+    res_watering_modifier: Optional[float] = None
+    res_electricity_modifier: Optional[float] = None
+    res_wind_modifier: Optional[float] = None
+    res_sainting_modifier: Optional[float] = None
+    res_damning_modifier: Optional[float] = None
+    vul_effects_modifier: Optional[float] = None
+    vul_physical_modifier: Optional[float] = None
+    vul_catting_modifier: Optional[float] = None
+    vul_crushing_modifier: Optional[float] = None
+    vul_piercing_modifier: Optional[float] = None
+    vul_magic_modifier: Optional[float] = None
+    vul_fire_modifier: Optional[float] = None
+    vul_ice_modifier: Optional[float] = None
+    vul_watering_modifier: Optional[float] = None
+    vul_electricity_modifier: Optional[float] = None
+    vul_wind_modifier: Optional[float] = None
+    vul_sainting_modifier: Optional[float] = None
+    vul_damning_modifier: Optional[float] = None
+
+    # Recovery
+    health_recovery: Optional[int] = None
+    energy_recovery: Optional[int] = None
+    mana_recovery: Optional[int] = None
+    stamina_recovery: Optional[int] = None
 
 class NpcShopItemAdminRead(NpcShopItemCore):
     """Admin shop editor row (FEAT-183): base prices + the merchant's current market prices.

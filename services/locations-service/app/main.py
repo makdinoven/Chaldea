@@ -9,6 +9,7 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 from sqlalchemy import select, delete
+from pydantic import ValidationError
 from sqlalchemy.orm import selectinload
 from config import settings
 
@@ -4985,10 +4986,19 @@ def _shop_item_fields(item) -> dict:
             key: item.get(key)
             for key in schemas.NpcShopItemPublicRead.__fields__
         }
-    return {
+    fields = {
         key: getattr(item, key, None)
         for key in schemas.NpcShopItemPublicRead.__fields__
     }
+    # The subclass keys are newer than the object-shaped rows (test doubles): an attribute
+    # that was never set is not a subclass.
+    for key in _SHOP_SUBCLASS_KEYS:
+        if not isinstance(fields.get(key), str):
+            fields[key] = None
+    return fields
+
+
+_SHOP_SUBCLASS_KEYS = ("armor_subclass", "weapon_subclass")
 
 
 @router.get("/npcs/{npc_id}/shop", response_model=None)
@@ -5046,6 +5056,76 @@ async def get_npc_shop(
         return result
 
     return [schemas.NpcShopItemPublicRead(**_shop_item_fields(item)) for item in items]
+
+
+SHOP_ROW_NOT_FOUND_MESSAGE = "Товар в магазине не найден"
+SHOP_PREVIEW_ITEM_MISSING_MESSAGE = "Предмет не найден"
+SHOP_PREVIEW_UNAVAILABLE_MESSAGE = "Не удалось загрузить характеристики предмета"
+SHOP_PREVIEW_TIMEOUT_SECONDS = 5.0
+
+
+class ShopPreviewUnavailable(Exception):
+    """inventory-service did not give the item template (down, 5xx, bad body)."""
+
+
+async def _fetch_item_template(item_id: int) -> Optional[dict]:
+    """Full item template from inventory-service's internal twin (FEAT-171 I3i).
+
+    None when the item does not exist (404); ShopPreviewUnavailable on any other failure.
+    """
+    url = f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/items/{item_id}"
+    try:
+        async with httpx.AsyncClient(timeout=SHOP_PREVIEW_TIMEOUT_SECONDS) as client:
+            resp = await client.get(url, headers=_internal_token_headers())
+    except httpx.HTTPError as exc:
+        logger.warning("item template lookup failed for item %s: %s", item_id, exc)
+        raise ShopPreviewUnavailable() from exc
+    if resp.status_code == 404:
+        return None
+    if resp.status_code != 200:
+        logger.warning("item template lookup for item %s answered %s", item_id, resp.status_code)
+        raise ShopPreviewUnavailable()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise ShopPreviewUnavailable() from exc
+    if not isinstance(data, dict):
+        raise ShopPreviewUnavailable()
+    return data
+
+
+@router.get(
+    "/npcs/{npc_id}/shop/{shop_item_id}/item",
+    response_model=schemas.NpcShopItemPreview,
+)
+async def get_npc_shop_item_preview(
+    npc_id: int,
+    shop_item_id: int,
+    session: AsyncSession = Depends(get_db),
+):
+    """Catalogue stats of a good on sale (public, like the shop window).
+
+    The public item card hides stats (FEAT-171: other players' worn gear); a good openly
+    on sale may show its TEMPLATE. 404 unless the row exists, belongs to this NPC and is
+    active; 502 when inventory-service cannot give the template. No character data.
+    """
+    row = await crud.get_shop_item_by_id(session, shop_item_id)
+    if row is None or row.npc_id != npc_id or not row.is_active:
+        raise HTTPException(status_code=404, detail=SHOP_ROW_NOT_FOUND_MESSAGE)
+    try:
+        template = await _fetch_item_template(row.item_id)
+    except ShopPreviewUnavailable:
+        raise HTTPException(status_code=502, detail=SHOP_PREVIEW_UNAVAILABLE_MESSAGE)
+    if template is None:
+        raise HTTPException(status_code=404, detail=SHOP_PREVIEW_ITEM_MISSING_MESSAGE)
+    fields = {key: value for key, value in template.items() if key not in ("id", "npc_id", "shop_item_id")}
+    try:
+        return schemas.NpcShopItemPreview(
+            **fields, shop_item_id=row.id, npc_id=row.npc_id, item_id=row.item_id,
+        )
+    except ValidationError:
+        logger.warning("item template of item %s does not fit the shop preview", row.item_id)
+        raise HTTPException(status_code=502, detail=SHOP_PREVIEW_UNAVAILABLE_MESSAGE)
 
 
 @router.get("/npcs/{npc_id}/shop/sell-offers", response_model=List[schemas.ShopSellOfferRead])

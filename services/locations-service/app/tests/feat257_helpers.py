@@ -98,7 +98,7 @@ async def _extend(conn):
     await conn.run_sync(models.Base.metadata.create_all)
     for ddl in AI_DDL:  # factions, renown, battles: only those the harness above does not have
         await conn.execute(text(ddl.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)))
-    for column in ("item_rarity TEXT", "item_type TEXT", "price INTEGER"):
+    for column in ("item_rarity TEXT", "item_type TEXT", "price INTEGER", "armor_subclass TEXT", "weapon_subclass TEXT"):
         await _add_column(conn, "items", column)
     for column in EXTRA_COLUMNS:
         await _add_column(conn, "characters", column)

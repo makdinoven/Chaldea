@@ -401,6 +401,31 @@ inventory-service и character-attributes-service ходят исключите�
 в ответе гостю нет ни `discounted_buy_price`, ни самого числа, и что `_fetch_charisma`
 за анонима вообще не зовётся.
 
+**Характеристики товара в лавке** — `GET /locations/npcs/{npc_id}/shop/{shop_item_id}/item`
+(публичный, без JWT, как витрина). Публичная карточка `GET /inventory/items/{id}` статы прячет
+(FEAT-171: чужая надетая снаряга), но товар, открыто выставленный на продажу, может показать
+статы **шаблона** из каталога. Маршрут: 404 «Товар в магазине не найден», если строки нет, она
+другого НПС или `is_active = 0`; затем `GET /inventory/internal/items/{item_id}` с
+`X-Internal-Token` (`_internal_token_headers()`); 404 «Предмет не найден», если шаблон удалён;
+**502 «Не удалось загрузить характеристики предмета»** при недоступном inventory-service / 5xx /
+кривом теле (подробности только в лог). Ответ — белый список `schemas.NpcShopItemPreview`:
+`shop_item_id, npc_id, item_id, name, description, image, full_image, item_type, item_rarity,
+item_level, armor_subclass, weapon_subclass, primary_damage_type, max_durability, socket_count`,
+флаги `is_food / is_backpack / is_mask`, поля мебели / семян / трофея / свитка возвращения,
+`consumable_action, coating_*`, `buff_*` (старая книга), `effects[], damage_entries[], xp_buffs[]`,
+все `*_modifier` и `*_recovery`. **Нет** цены каталога, `is_stolen / bale_group`, страниц чтения,
+рецепта и ничего о конкретном экземпляре (заточка, вставки, текущая прочность). Ограничений
+класса в шаблоне нет — «можно ли надеть» клиент считает сам по `armor_subclass` / `weapon_subclass`
+и `GET /inventory/{character_id}/equipment-rules`.
+
+Витрина `GET /locations/npcs/{npc_id}/shop` (обе формы) дополнительно отдаёт `armor_subclass` и
+`weapon_subclass` предмета (поля каталога, ничего о зрителе) — по ним вкладка «Купить» помечает
+«Не для вашего класса/подкласса», не открывая карточку. Строки без этих ключей отдают `null`.
+
+Тесты: `tests/test_shop_item_preview.py` (успех + белый список и заголовок токена, чужой НПС,
+неактивная / несуществующая строка, inventory недоступен / 5xx → чистый 502, удалённый шаблон,
+нечисловые id → 422, подклассы в витрине), `test_econ_locations_flows.py::test_shop_window_carries_item_subclasses`.
+
 ### Добыча ресурсов (FEAT-128)
 
 #### Player-facing

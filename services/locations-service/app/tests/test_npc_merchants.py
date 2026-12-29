@@ -670,7 +670,8 @@ class TestSellOffersHttp:
 
 PUBLIC_KEYS = {"id", "npc_id", "item_id", "buy_price", "sell_price", "stock", "is_active", "item_name",
                "item_image", "item_rarity", "item_type", "created_at", "base_buy_price", "base_sell_price",
-               "in_stock", "market", "price_level", "living"}
+               "in_stock", "market", "price_level", "living",
+               "armor_subclass", "weapon_subclass"}  # catalogue fields for the class/subclass warning
 
 
 class TestShopWindowHttp:
