@@ -1303,7 +1303,10 @@ html.theme-winter .hover\:bg-black\/70:hover { background-color: rgb(var(--winte
 html.theme-winter :is(
     .gray-bg, .modal-content, .dropdown-menu, .site-tooltip,
     .bg-site-bg, [class*="bg-black/"], [class*="bg-gold/"], .chip-outline:not(.chip-outline-active)
-):not(.inset-0):not([class*="bg-gradient"]):not([class*="bg-["]):not(.keep-gold) {
+):not(.inset-0):not([class*="bg-gradient"]):not([class*="bg-["]):not(.keep-gold):not(.gold-text) {
+    /* .gold-text paints its glyphs with a background clipped to text: a frost
+       background-image there would replace that gradient and leave the text
+       the colour of the panel behind it (dark, unreadable). */
     background-image:
         radial-gradient(90px 60px at 0 0, rgb(var(--frost) / calc(0.10 * var(--frost-on))), transparent 70%),
         radial-gradient(70px 46px at 100% 100%, rgb(var(--frost) / calc(0.06 * var(--frost-on))), transparent 70%),
