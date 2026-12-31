@@ -342,10 +342,13 @@ class CumulativeStatsIncrement(BaseModel):
 from pydantic import validator, conlist  # noqa: E402
 from constants import (  # noqa: E402
     SATIETY_DURATION_HOURS, SATIETY_MAX_DURATION_HOURS, SATIETY_MIN_DURATION_HOURS,
+    SATIETY_KIND_FOOD, SATIETY_KINDS,
 )
 
 
 class SatietyInfo(BaseModel):
+    # FEAT-272: which slot — 'food' or 'drink'
+    kind: str = SATIETY_KIND_FOOD
     item_id: Optional[int] = None
     source_item_name: Optional[str] = None
     rarity: str
@@ -362,7 +365,10 @@ class RestStatusResponse(BaseModel):
     busy_reason: Optional[str] = None
     base_regen_percent_per_hour: float
     regen_percent_per_hour: float
+    # The food slot (the name is kept for old clients); FEAT-272: the drink slot apart.
+    # regen_percent_per_hour includes both bonuses: base x (1 + food + drink).
     satiety: Optional[SatietyInfo] = None
+    drink: Optional[SatietyInfo] = None
     # FEAT-180: asleep in a house bedroom since (naive UTC); the rate above includes the sleep multiplier.
     asleep_since: Optional[datetime] = None
     # FEAT-180 stage 6b: a shrine's regen blessing (fraction) and its end; included in the rate above.
@@ -378,6 +384,8 @@ class SatietyRecovery(BaseModel):
 
 
 class SatietyApplyRequest(BaseModel):
+    # FEAT-272: 'food' (default, old callers) or 'drink' — separate slots
+    kind: str = SATIETY_KIND_FOOD
     item_id: Optional[int] = None
     source_item_name: Optional[str] = Field(None, max_length=200)
     rarity: str
@@ -386,6 +394,12 @@ class SatietyApplyRequest(BaseModel):
     # FEAT-180 6a: how long the satiety lasts (inventory-service: longer with a house kitchen)
     duration_hours: int = Field(SATIETY_DURATION_HOURS, ge=SATIETY_MIN_DURATION_HOURS,
                                 le=SATIETY_MAX_DURATION_HOURS)
+
+    @validator("kind")
+    def _known_kind(cls, value):
+        if value not in SATIETY_KINDS:
+            raise ValueError("Недопустимый вид сытости")
+        return value
 
 
 class SatietyApplyResponse(BaseModel):

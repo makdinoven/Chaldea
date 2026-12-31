@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Flame, Home, LibraryBig, Trophy, Hourglass, Utensils } from 'lucide-react';
+import { Flame, GlassWater, Home, LibraryBig, Trophy, Hourglass, Utensils } from 'lucide-react';
 import { useAppDispatch, useAppSelector } from '../../../redux/store';
 import {
   fetchAttributes,
@@ -7,7 +7,7 @@ import {
   selectRestStatus,
   selectRestStatusError,
 } from '../../../redux/slices/profileSlice';
-import type { RestBusyReason } from '../../../redux/slices/profileSlice';
+import type { RestBusyReason, SatietyInfo } from '../../../redux/slices/profileSlice';
 import { RARITY_TEXT_COLORS } from '../../../constants/items';
 import { PERCENTAGE_STATS, STAT_LABELS } from '../constants';
 import { getHouseBuffs, percentText, type HouseBuffs } from '../../../api/houses';
@@ -47,6 +47,51 @@ const formatModifier = (key: string, value: number): string => {
   return `${sign}${shown}${suffix}`;
 };
 
+interface SatietyCardProps {
+  info: SatietyInfo;
+  title: string;
+  Icon: typeof Utensils;
+  remaining: number;
+}
+
+/** One satiety slot (FEAT-272: food and drink are shown apart) */
+const SatietyCard = ({ info, title, Icon, remaining }: SatietyCardProps) => {
+  const modifiers = Object.entries(info.modifiers ?? {}).filter(([, v]) => v !== 0);
+  return (
+    <div className="flex flex-col gap-1 rounded-card bg-white/[0.05] px-3 py-2 min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+        <span className="flex items-center gap-1.5 gold-text text-xs font-medium uppercase tracking-[0.06em]">
+          <Icon size={12} className="text-gold" aria-hidden="true" />
+          {title}
+        </span>
+        <span className="text-white/70 text-xs">
+          {remaining > 0 ? `осталось ${formatHoursMinutes(remaining)}` : 'заканчивается…'}
+        </span>
+      </div>
+      {info.source_item_name && (
+        <span className={`text-sm font-medium break-words ${RARITY_TEXT_COLORS[info.rarity] ?? 'text-white'}`}>
+          {info.source_item_name}
+        </span>
+      )}
+      <span className="text-white text-xs">
+        +{formatPercent(info.regen_bonus_percent)}% к восстановлению
+      </span>
+      {modifiers.length > 0 && (
+        <ul className="flex flex-col gap-0.5 text-xs">
+          {modifiers.map(([key, value]) => (
+            <li key={key} className="flex justify-between gap-2">
+              <span className="text-white/70 break-words">{STAT_LABELS[key] ?? key}</span>
+              <span className={value > 0 ? 'text-site-blue shrink-0' : 'text-site-red shrink-0'}>
+                {formatModifier(key, value)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+};
+
 const RestStatusPanel = () => {
   const dispatch = useAppDispatch();
   const characterId = useAppSelector((state) => state.user.character?.id ?? null);
@@ -56,8 +101,8 @@ const RestStatusPanel = () => {
   // Wall-clock moment the current restStatus snapshot was received
   const [receivedAt, setReceivedAt] = useState(() => Date.now());
   const [now, setNow] = useState(() => Date.now());
-  /** expires_at of the satiety whose expiry already triggered a refetch */
-  const expiryHandledRef = useRef<string | null>(null);
+  /** expires_at values of satieties whose expiry already triggered a refetch */
+  const expiryHandledRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     setReceivedAt(Date.now());
@@ -107,20 +152,27 @@ const RestStatusPanel = () => {
     return () => window.clearInterval(id);
   }, [dispatch, characterId]);
 
+  // FEAT-272: food and drink are separate slots, each with its own countdown
   const satiety = restStatus?.satiety ?? null;
-  const remaining = satiety
-    ? Math.max(0, satiety.remaining_seconds - Math.floor((now - receivedAt) / 1000))
-    : 0;
+  const drink = restStatus?.drink ?? null;
+  const remainingOf = (info: SatietyInfo | null): number =>
+    info ? Math.max(0, info.remaining_seconds - Math.floor((now - receivedAt) / 1000)) : 0;
+  const remaining = remainingOf(satiety);
+  const drinkRemaining = remainingOf(drink);
 
-  // Satiety ran out — reload so the bonus disappears and stats are recomputed
+  // A slot ran out — reload so the bonus disappears and stats are recomputed
   useEffect(() => {
     // Once per satiety: avoids a refetch loop if the server still reports it
-    if (satiety && remaining <= 0 && expiryHandledRef.current !== satiety.expires_at) {
-      expiryHandledRef.current = satiety.expires_at;
+    const ended = [
+      satiety && remaining <= 0 ? satiety.expires_at : null,
+      drink && drinkRemaining <= 0 ? drink.expires_at : null,
+    ].filter((v): v is string => v !== null && !expiryHandledRef.current.has(v));
+    if (ended.length > 0) {
+      ended.forEach((v) => expiryHandledRef.current.add(v));
       refresh();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [satiety, remaining]);
+  }, [satiety, drink, remaining, drinkRemaining]);
 
   if (!restStatus) {
     if (restError) {
@@ -129,7 +181,6 @@ const RestStatusPanel = () => {
     return null;
   }
 
-  const modifiers = Object.entries(satiety?.modifiers ?? {}).filter(([, v]) => v !== 0);
   // Expired blessings drop out locally until the next refetch
   const activeHouseBuffs = (houseBuffs?.buffs ?? []).filter(
     (b) => (parseServerDate(b.expires_at)?.getTime() ?? 0) > now,
@@ -156,41 +207,8 @@ const RestStatusPanel = () => {
         </div>
       </div>
 
-      {satiety && (
-        <div className="flex flex-col gap-1 rounded-card bg-white/[0.05] px-3 py-2 min-w-0">
-          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-            <span className="flex items-center gap-1.5 gold-text text-xs font-medium uppercase tracking-[0.06em]">
-              <Utensils size={12} className="text-gold" aria-hidden="true" />
-              Сытость
-            </span>
-            <span className="text-white/70 text-xs">
-              {remaining > 0 ? `осталось ${formatHoursMinutes(remaining)}` : 'заканчивается…'}
-            </span>
-          </div>
-          {satiety.source_item_name && (
-            <span
-              className={`text-sm font-medium break-words ${RARITY_TEXT_COLORS[satiety.rarity] ?? 'text-white'}`}
-            >
-              {satiety.source_item_name}
-            </span>
-          )}
-          <span className="text-white text-xs">
-            +{formatPercent(satiety.regen_bonus_percent)}% к восстановлению
-          </span>
-          {modifiers.length > 0 && (
-            <ul className="flex flex-col gap-0.5 text-xs">
-              {modifiers.map(([key, value]) => (
-                <li key={key} className="flex justify-between gap-2">
-                  <span className="text-white/70 break-words">{STAT_LABELS[key] ?? key}</span>
-                  <span className={value > 0 ? 'text-site-blue shrink-0' : 'text-site-red shrink-0'}>
-                    {formatModifier(key, value)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
+      {satiety && <SatietyCard info={satiety} title="Сытость" Icon={Utensils} remaining={remaining} />}
+      {drink && <SatietyCard info={drink} title="Напиток" Icon={GlassWater} remaining={drinkRemaining} />}
 
       {(activeHouseBuffs.length > 0 || trophyBonus > 0) && (
         <div className="flex flex-col gap-1 rounded-card bg-white/[0.05] px-3 py-2 min-w-0">

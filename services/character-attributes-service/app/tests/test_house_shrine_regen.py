@@ -71,12 +71,12 @@ class _Attr:
 
 def test_settle_applies_an_expired_blessing_only_up_to_its_end(monkeypatch):
     monkeypatch.setattr(regen, "is_regen_eligible", lambda db, cid: True)
-    monkeypatch.setattr(regen, "get_satiety", lambda db, cid: None)
+    monkeypatch.setattr(regen, "get_satieties", lambda db, cid: [])
     monkeypatch.setattr(regen, "load_busy_intervals", lambda db, cid, a, b: [])
     monkeypatch.setattr(regen, "get_sleep", lambda db, cid: (None, 1.0))
     seen = {}
 
-    def _hours(anchor, now, busy, se, sb, asl, sf, shrine_end=None, shrine_bonus=0.0):
+    def _hours(anchor, now, busy, se, sb, asl, sf, shrine_end=None, shrine_bonus=0.0, **_drink):
         seen.update(end=shrine_end, bonus=shrine_bonus)
         return 0.0
 

@@ -79,6 +79,8 @@ class Items(Base):
 
     # FEAT-164: food — eaten via /eat-food, gives "Сытость" for 24h
     is_food = Column(Boolean, nullable=False, default=False, server_default="0")
+    # FEAT-272: a drink — food that fills its own satiety slot ('drink') next to food
+    is_drink = Column(Boolean, nullable=False, default=False, server_default="0")
     # FEAT-178: a cloak worn as a camp backpack (capacity by rarity, see backpack.py)
     is_backpack = Column(Boolean, nullable=False, default=False, server_default="0")
     # FEAT-199: a head item worn as a mask — witnesses of a crime see "an unknown

@@ -885,6 +885,18 @@ async def _item_name(item_id: int, cache: Optional[Dict[int, Optional[str]]] = N
     return name
 
 
+# FEAT-272: group-inventory rows bought from a dungeon merchant start with this
+# source; everything else in the group inventory is loot (chests, search, fights,
+# events) and is handed out `as_loot` — rare+ gear arrives unidentified.
+MERCHANT_SOURCE_PREFIX = "Торговец: "
+MERCHANT_RETURN_SOURCE = MERCHANT_SOURCE_PREFIX + "возврат"
+LOOT_RETURN_SOURCE = "Возврат: не удалось выдать"
+
+
+def _is_loot_source(source_description: Optional[str]) -> bool:
+    return not (source_description or "").startswith(MERCHANT_SOURCE_PREFIX)
+
+
 async def _add_to_group_inventory(
     db: AsyncSession,
     session_id: int,
@@ -2135,7 +2147,8 @@ async def _deliver_leftovers_to_leader(db: AsyncSession, session_obj: DungeonSes
         await db.delete(row)
         await db.commit()
         try:
-            await http_clients.add_item_to_character(session_obj.leader_character_id, item_id, quantity)
+            await http_clients.add_item_to_character(session_obj.leader_character_id, item_id, quantity,
+                                                     as_loot=_is_loot_source(source))
         except Exception:
             ok = False
             db.add(DungeonSessionInventory(session_id=session_obj.id, item_id=item_id, quantity=quantity,
@@ -4207,7 +4220,8 @@ async def _handle_merchant_buy(
     stock[key] = remaining - buy_quantity
     extra["merchant_stock"] = stock
     room_state.extra_data = extra
-    await _add_to_group_inventory(db, session_obj.id, buy_item_id, buy_quantity, f"Торговец: {room.name}")
+    await _add_to_group_inventory(db, session_obj.id, buy_item_id, buy_quantity,
+                                  f"{MERCHANT_SOURCE_PREFIX}{room.name}")
     await db.flush()
     forms = await econ_ledger.get_currency_forms(db)
     if total_cost > 0 and not await _charge_gold(
@@ -4462,14 +4476,22 @@ async def distribute_loot(
             raise HTTPException(status_code=409, detail=(
                 f"Запрошено {req} единиц предмета {iid}, но в инвентаре только {available_qty.get(iid, 0)}"))
 
+    # FEAT-272: each handout is split by origin — loot vs. bought from a merchant —
+    # so only loot is granted `as_loot` (rare+ gear arrives unidentified).
+    deliveries = []  # (dist, quantity, as_loot)
     for dist in distributions:
         remaining = dist["quantity"]
+        parts = {True: 0, False: 0}
         for row in inventory_map.get(dist["item_id"], []):
             if remaining <= 0:
                 break
             take = min(row.quantity, remaining)
             row.quantity -= take
             remaining -= take
+            parts[_is_loot_source(row.source_description)] += take
+        for as_loot in (True, False):
+            if parts[as_loot] > 0:
+                deliveries.append((dist, parts[as_loot], as_loot))
     for rows in inventory_map.values():
         for row in rows:
             if row.quantity <= 0:
@@ -4478,12 +4500,15 @@ async def distribute_loot(
     await db.commit()
 
     failed = []
-    for dist in distributions:
+    for dist, quantity, as_loot in deliveries:
         try:
-            await http_clients.add_item_to_character(dist["to_character_id"], dist["item_id"], dist["quantity"])
+            await http_clients.add_item_to_character(dist["to_character_id"], dist["item_id"], quantity,
+                                                     as_loot=as_loot)
         except Exception:
-            failed.append(dist)
-            await _add_to_group_inventory(db, session_id, dist["item_id"], dist["quantity"], "Возврат: не удалось выдать")
+            if not failed or failed[-1] is not dist:
+                failed.append(dist)
+            await _add_to_group_inventory(db, session_id, dist["item_id"], quantity,
+                                          LOOT_RETURN_SOURCE if as_loot else MERCHANT_RETURN_SOURCE)
     if failed:
         await db.commit()
 

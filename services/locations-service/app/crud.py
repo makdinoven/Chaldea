@@ -6149,7 +6149,7 @@ async def get_npc_shop_items_player(session: AsyncSession, npc_id: int) -> List[
                si.stock, si.is_active, si.created_at,
                i.name AS item_name, i.image AS item_image,
                i.item_rarity, i.item_type, si.origin,
-               i.armor_subclass, i.weapon_subclass
+               i.armor_subclass, i.weapon_subclass, i.primary_damage_type
         FROM npc_shop_items si
         LEFT JOIN items i ON si.item_id = i.id
         WHERE si.npc_id = :npc_id AND si.is_active = 1
@@ -6189,6 +6189,7 @@ async def get_npc_shop_items_player(session: AsyncSession, npc_id: int) -> List[
             "item_type": row[11],
             "armor_subclass": row[13],
             "weapon_subclass": row[14],
+            "primary_damage_type": row[15],  # FEAT-273: «Тип урона» of a weapon on the shop card
         })
     return out
 
@@ -6267,9 +6268,12 @@ async def quote_bids(session: AsyncSession, market: MerchantMarket, item_ids,
 
 
 async def get_bag_quantities(session: AsyncSession, character_id: int) -> Dict[int, int]:
-    """{item_id: quantity} of the character's bag (character_inventory; equipped items are not there)."""
+    """{item_id: quantity} of the character's bag (character_inventory; equipped items are not there).
+
+    FEAT-272: identified rows only — a merchant or a fence does not buy unidentified gear."""
     rows = (await session.execute(text(
         "SELECT item_id, SUM(quantity) FROM character_inventory WHERE character_id = :c "
+        "AND (is_identified IS NULL OR is_identified = 1) "
         "GROUP BY item_id ORDER BY item_id"), {"c": character_id})).fetchall()
     return {int(r[0]): int(r[1] or 0) for r in rows if int(r[1] or 0) > 0}
 

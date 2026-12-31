@@ -2061,6 +2061,8 @@ class NpcShopItemPublicRead(NpcShopItemCore):
     # (catalogue fields of the item template, nothing about the viewer).
     armor_subclass: Optional[str] = None
     weapon_subclass: Optional[str] = None
+    # FEAT-273: a weapon's damage type («Тип урона» on the shop card)
+    primary_damage_type: Optional[str] = None
 
 class PriceReason(BaseModel):
     """FEAT-197: why a personal price differs from the shop price. `percent` is signed in the player's
@@ -2135,6 +2137,7 @@ class NpcShopItemPreview(BaseModel):
 
     # Flags the type line reads
     is_food: bool = False
+    is_drink: bool = False  # FEAT-272: «Напиток» instead of «Еда»
     is_backpack: bool = False
     is_mask: bool = False
 

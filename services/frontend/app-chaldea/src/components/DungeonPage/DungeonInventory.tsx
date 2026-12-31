@@ -106,7 +106,7 @@ const DungeonInventory = ({
   const freeBelt = pack?.belt.filter((b) => b.item_id === null).length ?? 0;
   const packEntries = (entry: BackpackEntry): MenuEntry[] => [
     {
-      label: entry.is_food ? 'Съесть' : 'Использовать',
+      label: entry.is_drink ? 'Выпить' : entry.is_food ? 'Съесть' : 'Использовать',
       disabled: inBattle,
       hint: inBattle ? BATTLE_HINT : undefined,
       onSelect: () => void run(() => consumeFromBackpack(characterId!, entry.id), `Использовано: ${entry.name}`,

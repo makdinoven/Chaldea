@@ -34,6 +34,7 @@ import {
   DEFAULT_DURABILITY_TYPES,
   DEFAULT_TOOL_DURABILITY,
   FOOD_HINT,
+  DRINK_HINT,
   BACKPACK_HINT,
   MASK_HINT,
   FURNITURE_HALL_HINT,
@@ -90,6 +91,8 @@ interface ItemFormState {
   max_stack_size: number | string;
   is_unique: boolean;
   is_food?: boolean;
+  /** FEAT-272: a drink — food that fills its own satiety slot */
+  is_drink?: boolean;
   is_backpack?: boolean;
   is_mask?: boolean;
   /** FEAT-229: «Краденое» — sold only to a fence, which buys it by `bale_group` (an economy goods group) */
@@ -118,6 +121,7 @@ const initialState = (itemType: string): ItemFormState => {
     max_stack_size: 1,
     is_unique: false,
     is_food: false,
+    is_drink: false,
     is_backpack: false,
     is_mask: false,
     is_stolen: false,
@@ -347,7 +351,10 @@ const ItemForm = ({
     setItem((st) => {
       const next: ItemFormState = { ...st, item_type: nextType };
       if (resetRarity) next.item_rarity = "common";
-      if (nextType !== "consumable") next.is_food = false;
+      if (nextType !== "consumable") {
+        next.is_food = false;
+        next.is_drink = false;
+      }
       if (nextType !== "cloak") next.is_backpack = false;
       if (nextType !== "head") next.is_mask = false;
       if (nextType !== "resource") next.is_elite_trophy = false;
@@ -901,7 +908,21 @@ const ItemForm = ({
             />
             <span className="text-sm text-white">Еда (даёт сытость)</span>
           </label>
-          {Boolean(item.is_food) && <p className="text-white/40 text-xs mt-3">{FOOD_HINT}</p>}
+          {Boolean(item.is_food) && (
+            <label className="flex items-center gap-3 mt-3">
+              <input
+                type="checkbox"
+                name="is_drink"
+                checked={Boolean(item.is_drink)}
+                onChange={handleChange}
+                className="w-5 h-5 accent-site-blue shrink-0"
+              />
+              <span className="text-sm text-white">Напиток (свой слот, пьётся вместе с едой)</span>
+            </label>
+          )}
+          {Boolean(item.is_food) && (
+            <p className="text-white/40 text-xs mt-3">{item.is_drink ? DRINK_HINT : FOOD_HINT}</p>
+          )}
         </fieldset>
       )}
 

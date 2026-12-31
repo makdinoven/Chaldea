@@ -3374,6 +3374,7 @@ async def drop_loot(
         remove_url = (
             f"{settings.INVENTORY_SERVICE_URL}/inventory/{body.character_id}"
             f"/items/{body.item_id}?quantity={body.quantity}"
+            "&identified_only=true"  # FEAT-272: unidentified gear stays in the bag
         )
         remove_resp = await client.delete(
             remove_url,
@@ -4998,7 +4999,7 @@ def _shop_item_fields(item) -> dict:
     return fields
 
 
-_SHOP_SUBCLASS_KEYS = ("armor_subclass", "weapon_subclass")
+_SHOP_SUBCLASS_KEYS = ("armor_subclass", "weapon_subclass", "primary_damage_type")  # FEAT-273
 
 
 @router.get("/npcs/{npc_id}/shop", response_model=None)
@@ -5400,6 +5401,7 @@ async def sell_to_npc(
             remove_url = (
                 f"{settings.INVENTORY_SERVICE_URL}/inventory/{body.character_id}"
                 f"/items/{body.item_id}?quantity={quantity}"
+                "&identified_only=true"  # FEAT-272: a merchant does not buy unidentified gear
             )
             remove_resp = await client.delete(
                 remove_url,
@@ -5533,7 +5535,7 @@ async def sell_to_fence(
         async with httpx.AsyncClient(timeout=5.0) as client:
             remove_resp = await client.delete(
                 f"{settings.INVENTORY_SERVICE_URL}/inventory/{body.character_id}"
-                f"/items/{body.item_id}?quantity={quantity}",
+                f"/items/{body.item_id}?quantity={quantity}&identified_only=true",
                 headers={"Authorization": auth_header},
             )
             if remove_resp.status_code != 200:

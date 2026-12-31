@@ -21,6 +21,7 @@ import ModalShell from '../CommonComponents/ModalShell/ModalShell';
 import ConfirmationModal from '../ui/ConfirmationModal';
 import { getClientPrefs } from '../../utils/clientPrefs';
 import { useCurrency } from '../../hooks/useCurrency';
+import UnidentifiedBadge from './UnidentifiedBadge';
 
 interface AuctionListingDetailProps {
   listingId: number;
@@ -132,6 +133,7 @@ const AuctionListingDetail = ({ listingId, characterId }: AuctionListingDetailPr
                   {listing.quantity > 1 && (
                     <p className="text-white/60 text-sm">Количество: {listing.quantity}</p>
                   )}
+                  <UnidentifiedBadge data={listing.enhancement_data} className="mt-1" />
                   <p className="text-white/50 text-sm mt-1">
                     Продавец: <span className="text-white">{listing.seller_name}</span>
                   </p>

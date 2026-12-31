@@ -57,6 +57,8 @@ export interface ItemData {
   repair_power: number | null;
   /** Food gives satiety when eaten (FEAT-164); older payloads may omit it */
   is_food?: boolean;
+  /** FEAT-272: a drink — food that fills its own slot next to food */
+  is_drink?: boolean;
   /** «Скрывает личность» (FEAT-199/201): head gear only; older payloads may omit it */
   is_mask?: boolean;
   /** FEAT-223: the item has its own text to read (the text itself comes only from the read route) */
@@ -276,8 +278,13 @@ export interface UseBuffItemResult {
   message: string;
 }
 
+/** FEAT-272: food and drink are separate satiety slots */
+export type SatietyKind = 'food' | 'drink';
+
 /* Mirrors character-attributes-service SatietyInfo (FEAT-164) */
 export interface SatietyInfo {
+  /** FEAT-272; older payloads may omit it (= food) */
+  kind?: SatietyKind;
   item_id: number | null;
   source_item_name: string | null;
   rarity: string;
@@ -297,7 +304,10 @@ export interface RestStatus {
   busy_reason: RestBusyReason | null;
   base_regen_percent_per_hour: number;
   regen_percent_per_hour: number;
+  /** The food slot */
   satiety: SatietyInfo | null;
+  /** FEAT-272: the drink slot; `regen_percent_per_hour` includes both bonuses */
+  drink?: SatietyInfo | null;
   /** FEAT-180: when the character fell asleep in a house bedroom (naive UTC); the sleep multiplier is already in `regen_percent_per_hour`. */
   asleep_since?: string | null;
 }
@@ -1120,7 +1130,11 @@ const profileSlice = createSlice({
       // eatFood
       .addCase(eatFood.fulfilled, (state, action) => {
         if (state.restStatus && action.payload.satiety) {
-          state.restStatus.satiety = action.payload.satiety;
+          if (action.payload.satiety.kind === 'drink') {
+            state.restStatus.drink = action.payload.satiety;
+          } else {
+            state.restStatus.satiety = action.payload.satiety;
+          }
         }
       })
       // fetchItemDetail

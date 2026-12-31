@@ -1601,7 +1601,8 @@ MERCHANT_SQLITE_DDL = [
         is_food INTEGER NOT NULL DEFAULT 0,
         price INTEGER NULL,
         armor_subclass VARCHAR(32) NULL,
-        weapon_subclass VARCHAR(32) NULL
+        weapon_subclass VARCHAR(32) NULL,
+        primary_damage_type VARCHAR(32) NULL
     )""",
     """CREATE TABLE econ_item_groups (
         item_id INTEGER PRIMARY KEY,

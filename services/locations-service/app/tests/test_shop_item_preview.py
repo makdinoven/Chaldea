@@ -104,6 +104,20 @@ class TestShopItemPreview:
         headers = http.get.call_args.kwargs["headers"]
         assert "X-Internal-Token" in headers
 
+    def test_preview_carries_damage_type_and_drink_flag(self, mock_row, client):
+        """FEAT-273: «Тип урона» of a weapon; FEAT-272: a drink reads «Напиток»."""
+        mock_row.return_value = _row()
+        template = {**_template(), "primary_damage_type": "catting", "is_food": True, "is_drink": True}
+        ctx, _ = _http_client(_response(200, template))
+        with patch("main.httpx.AsyncClient", return_value=ctx):
+            body = client.get(PATH).json()
+        assert body["primary_damage_type"] == "catting"
+        assert body["is_drink"] is True
+        ctx, _ = _http_client(_response(200, _template()))
+        with patch("main.httpx.AsyncClient", return_value=ctx):
+            body = client.get(PATH).json()
+        assert body["primary_damage_type"] is None and body["is_drink"] is False
+
     def test_wrong_npc_is_404(self, mock_row, client):
         mock_row.return_value = _row(npc_id=NPC_ID + 1)
         with patch("main.httpx.AsyncClient") as http_cls:
@@ -183,6 +197,12 @@ class TestShopListSubclasses:
         assert body["armor_subclass"] is None
         assert "discounted_buy_price" not in body          # still the guest view
 
+    def test_weapon_row_carries_damage_type(self, mock_items, client):
+        """FEAT-273: «Тип урона» on the shop card."""
+        mock_items.return_value = [_list_row(weapon_subclass="sword", primary_damage_type="piercing")]
+        body = client.get(f"/locations/npcs/{NPC_ID}/shop").json()[0]
+        assert body["primary_damage_type"] == "piercing"
+
     def test_rows_without_subclass_keys_stay_valid(self, mock_items, client):
         """Backward compatible: a row (or test double) without the new keys gives nulls."""
         obj = MagicMock()
@@ -194,3 +214,4 @@ class TestShopListSubclasses:
         for body in resp.json():
             assert body["weapon_subclass"] is None
             assert body["armor_subclass"] is None
+            assert body["primary_damage_type"] is None

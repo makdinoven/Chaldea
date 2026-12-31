@@ -16,6 +16,8 @@ export interface BackpackEntry {
   rarity: string | null;
   max_stack_size: number;
   is_food: boolean;
+  /** FEAT-272: a drink (its own satiety slot); older payloads may omit it */
+  is_drink?: boolean;
   health_recovery: number;
   mana_recovery: number;
   energy_recovery: number;

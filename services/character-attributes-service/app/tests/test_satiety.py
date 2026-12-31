@@ -302,6 +302,7 @@ class TestRestStatus:
             "base_regen_percent_per_hour": 5.0,
             "regen_percent_per_hour": 5.0,
             "satiety": None,
+            "drink": None,
             "asleep_since": None,
             "shrine_regen_bonus": 0.0,
             "shrine_regen_until": None,
@@ -314,7 +315,7 @@ class TestRestStatus:
         assert body["regen_percent_per_hour"] == pytest.approx(15.0)
         sat = body["satiety"]
         assert set(sat) == {
-            "item_id", "source_item_name", "rarity", "regen_bonus_percent",
+            "kind", "item_id", "source_item_name", "rarity", "regen_bonus_percent",
             "modifiers", "started_at", "expires_at", "remaining_seconds",
         }
         assert sat["rarity"] == "legendary"

@@ -869,7 +869,7 @@ class TestFenceSell:
         assert (await _balance(fence_db, PLAYER), await _balance(fence_db, FENCE)) == (1120, 880)
         f.client.delete.assert_awaited_once()
         url = f.client.delete.await_args.args[0]
-        assert url.endswith(f"/inventory/{PLAYER}/items/{ORE_BALE}?quantity=3")
+        assert url.endswith(f"/inventory/{PLAYER}/items/{ORE_BALE}?quantity=3&identified_only=true")
         assert f.client.delete.await_args.kwargs["headers"] == {"Authorization": "Bearer t"}
         f.client.post.assert_not_awaited()                                  # nothing given back
         meta = await _one(fence_db, "SELECT metadata FROM econ_operations WHERE op_type = 'npc_shop_sell'")

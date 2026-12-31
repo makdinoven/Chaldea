@@ -87,7 +87,8 @@ class CharacterAttributes(Base):
 
 
 class CharacterSatiety(Base):
-    """FEAT-164: the single active "Сытость" (food effect) of a character.
+    """FEAT-164: an active "Сытость" of a character — FEAT-272: one per ``kind``
+    ('food' and 'drink' are separate slots).
 
     ``modifiers`` were added to the base stat columns when the food was eaten
     and are subtracted (and the row deleted) by settle_regen once expired.
@@ -97,6 +98,8 @@ class CharacterSatiety(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     character_id = Column(Integer, nullable=False)
+    # FEAT-272: constants.SATIETY_KINDS. VARCHAR, not ENUM.
+    kind = Column(String(10), nullable=False, default="food", server_default="food")
     item_id = Column(Integer, nullable=True)
     source_item_name = Column(String(200), nullable=True)
     rarity = Column(String(20), nullable=False)
@@ -106,7 +109,7 @@ class CharacterSatiety(Base):
     expires_at = Column(DateTime, nullable=False)
 
     __table_args__ = (
-        UniqueConstraint("character_id", name="uq_character_satiety_character"),
+        UniqueConstraint("character_id", "kind", name="uq_character_satiety_char_kind"),
         Index("ix_character_satiety_expires_at", "expires_at"),
     )
 

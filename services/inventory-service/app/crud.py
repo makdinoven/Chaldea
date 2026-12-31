@@ -592,7 +592,8 @@ def return_item_to_inventory(db: Session, character_id: int, item_obj: models.It
         inv_slot = db.query(models.CharacterInventory).filter(
             models.CharacterInventory.character_id == character_id,
             models.CharacterInventory.item_id == item_obj.id,
-            models.CharacterInventory.quantity < item_obj.max_stack_size
+            models.CharacterInventory.quantity < item_obj.max_stack_size,
+            _identified_filter(),  # FEAT-272: never into an unidentified stack
         ).order_by(models.CharacterInventory.quantity.desc()).first()
         if inv_slot:
             inv_slot.quantity += 1
@@ -1133,7 +1134,8 @@ def execute_trade(db: Session, trade: models.TradeOffer) -> None:
         total_qty = db.execute(
             text(
                 "SELECT COALESCE(SUM(quantity), 0) FROM character_inventory "
-                "WHERE character_id = :cid AND item_id = :iid"
+                "WHERE character_id = :cid AND item_id = :iid "
+                "AND (is_identified IS NULL OR is_identified = 1)"  # FEAT-272
             ),
             {"cid": ti.character_id, "iid": ti.item_id}
         ).scalar()
@@ -1188,11 +1190,16 @@ def execute_trade(db: Session, trade: models.TradeOffer) -> None:
 def _remove_items_from_inventory(
     db: Session, character_id: int, item_id: int, quantity: int
 ) -> None:
-    """Remove quantity of item from character inventory, respecting stacks."""
+    """Remove quantity of item from character inventory, respecting stacks.
+
+    FEAT-272: identified rows only — a trade moves plain items by item_id, so an
+    unidentified piece would arrive identified; it cannot be traded.
+    """
     remaining = quantity
     slots = db.query(models.CharacterInventory).filter(
         models.CharacterInventory.character_id == character_id,
         models.CharacterInventory.item_id == item_id,
+        _identified_filter(),
     ).order_by(models.CharacterInventory.quantity.asc()).all()
 
     for slot in slots:
@@ -1217,11 +1224,12 @@ def _add_items_to_inventory(
     max_stack = item_obj.max_stack_size
     remaining = quantity
 
-    # Fill existing stacks first
+    # Fill existing stacks first (FEAT-272: identified ones only)
     existing = db.query(models.CharacterInventory).filter(
         models.CharacterInventory.character_id == character_id,
         models.CharacterInventory.item_id == item_id,
         models.CharacterInventory.quantity < max_stack,
+        _identified_filter(),
     ).all()
 
     for slot in existing:
@@ -1319,7 +1327,8 @@ def verify_item_ownership(
         total_qty = db.execute(
             text(
                 "SELECT COALESCE(SUM(quantity), 0) FROM character_inventory "
-                "WHERE character_id = :cid AND item_id = :iid"
+                "WHERE character_id = :cid AND item_id = :iid "
+                "AND (is_identified IS NULL OR is_identified = 1)"  # FEAT-272
             ),
             {"cid": character_id, "iid": entry.item_id}
         ).scalar()
@@ -1986,6 +1995,28 @@ RARITY_IDENTIFY_LEVEL = {
     'epic': 2, 'mythical': 2,
     'legendary': 3, 'divine': 3, 'demonic': 3,
 }
+
+# FEAT-272: loot (mob kills, dungeon chests / search / fights) of these rarities
+# arrives unidentified — only gear: it is what an identify scroll is for, and an
+# unidentified piece cannot be worn, sharpened, socketed or sold to a merchant.
+# Common loot, and anything from quests, shops, crafting, admins or trades,
+# arrives identified.
+UNIDENTIFIED_LOOT_RARITIES = frozenset({'rare', 'epic', 'legendary', 'mythical', 'divine', 'demonic'})
+UNIDENTIFIED_LOOT_ITEM_TYPES = frozenset({
+    'head', 'body', 'cloak', 'belt', 'ring', 'necklace', 'bracelet', 'weapon',
+})
+
+
+def loot_arrives_unidentified(item_obj: models.Items) -> bool:
+    """True when this item, dropped as loot, must come unidentified (FEAT-272)."""
+    return (
+        _enum_str(item_obj.item_type) in UNIDENTIFIED_LOOT_ITEM_TYPES
+        and _enum_str(item_obj.item_rarity) in UNIDENTIFIED_LOOT_RARITIES
+    )
+
+
+def _enum_str(value) -> Optional[str]:
+    return getattr(value, "value", value)
 
 
 def find_identification_scroll(
@@ -2670,6 +2701,7 @@ def _build_listing_response(db: Session, listing: models.AuctionListing) -> dict
             "item_level": item_obj.item_level,
             "weapon_subclass": item_obj.weapon_subclass,
             "armor_subclass": item_obj.armor_subclass,
+            "primary_damage_type": item_obj.primary_damage_type,  # FEAT-273
         }
 
     return {
@@ -3585,6 +3617,7 @@ def get_auction_storage(
                     "item_level": item_obj.item_level,
                     "weapon_subclass": item_obj.weapon_subclass,
                     "armor_subclass": item_obj.armor_subclass,
+                    "primary_damage_type": item_obj.primary_damage_type,  # FEAT-273
                 }
 
         enhancement_data = None

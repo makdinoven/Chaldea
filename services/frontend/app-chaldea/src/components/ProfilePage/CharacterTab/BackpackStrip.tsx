@@ -43,7 +43,7 @@ const BackpackStrip = () => {
     const shut = state.in_dungeon ? 'В подземелье рюкзак не разбирают' : undefined;
     const list: MenuEntry[] = [
       {
-        label: entry.is_food ? 'Съесть' : 'Использовать',
+        label: entry.is_drink ? 'Выпить' : entry.is_food ? 'Съесть' : 'Использовать',
         onSelect: () => void run(() => consumeFromBackpack(characterId, entry.id), `Использовано: ${entry.name}`,
           'Не удалось использовать предмет'),
       },

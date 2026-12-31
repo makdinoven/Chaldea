@@ -123,4 +123,16 @@ SATIETY_MIN_DURATION_HOURS = 1
 SATIETY_MAX_DURATION_HOURS = 72
 # Regen bonus by food rarity (fraction: 0.5 = +50%). Food is capped at legendary.
 SATIETY_REGEN_BONUS_BY_RARITY = {"common": 0.5, "rare": 1.0, "epic": 1.5, "legendary": 2.0}
+# FEAT-272: a drink is its own satiety slot, next to food. A character holds one
+# food effect and one drink effect at once; their stat modifiers and regen
+# bonuses add up (rest rate = base x (1 + food bonus + drink bonus)).
+SATIETY_KIND_FOOD = "food"
+SATIETY_KIND_DRINK = "drink"
+SATIETY_KINDS = (SATIETY_KIND_FOOD, SATIETY_KIND_DRINK)
+# A drink's regen bonus is half the food one of its rarity — the "small" slot.
+SATIETY_DRINK_REGEN_BONUS_BY_RARITY = {"common": 0.25, "rare": 0.5, "epic": 0.75, "legendary": 1.0}
+SATIETY_REGEN_BONUS_BY_KIND = {
+    SATIETY_KIND_FOOD: SATIETY_REGEN_BONUS_BY_RARITY,
+    SATIETY_KIND_DRINK: SATIETY_DRINK_REGEN_BONUS_BY_RARITY,
+}
 REGEN_RESOURCES = ("health", "mana", "energy", "stamina")

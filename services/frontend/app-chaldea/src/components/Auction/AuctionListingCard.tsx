@@ -2,6 +2,7 @@ import { motion } from 'motion/react';
 import type { AuctionListingResponse } from '../../types/auction';
 import { shownRarity } from '../../constants/items';
 import { useCurrency } from '../../hooks/useCurrency';
+import UnidentifiedBadge from './UnidentifiedBadge';
 
 const RARITY_COLOR_MAP: Record<string, string> = {
   common: 'text-rarity-common',
@@ -87,6 +88,7 @@ const AuctionListingCard = ({ listing, onClick }: AuctionListingCardProps) => {
           {listing.quantity > 1 && (
             <span className="text-white/60 text-xs">x{listing.quantity}</span>
           )}
+          <UnidentifiedBadge data={listing.enhancement_data} className={listing.quantity > 1 ? 'ml-2' : ''} />
           <p className="text-white/50 text-xs mt-0.5 truncate">
             {listing.seller_name}
           </p>

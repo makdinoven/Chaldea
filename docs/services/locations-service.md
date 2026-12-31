@@ -3183,3 +3183,16 @@ status pending/done/no_sources/failed, reason, model, tokens, cost_usd, created/
 
 Frontend: `/consultant` (`components/ConsultantPage/`), admin `/admin/consultant` (tile «Консультант», `npcs:read`),
 home bento tile «Консультант». Tests: `app/tests/test_consultant.py`.
+
+## Неопознанные предметы (FEAT-272)
+
+`crud.get_bag_quantities` (предложения торговца `sell-offers` и скупщика `fence/offers`) считает только
+опознанные строки `character_inventory` (`is_identified IS NULL OR = 1`). Удаление предмета при продаже торговцу,
+скупщику и броске на землю идёт с `identified_only=true` — неопознанное снаряжение нельзя продать и нельзя
+«отмыть» через землю. Тесты: `tests/test_feat272_unidentified_sell.py`.
+
+## Тип урона в витрине торговца (FEAT-273)
+
+Строки `GET /locations/npcs/{id}/shop` (`NpcShopItemPublicRead`) несут `primary_damage_type` предмета (как
+`weapon_subclass`, без запроса превью); превью `NpcShopItemPreview` отдавало его и раньше, теперь ещё и `is_drink`
+(FEAT-272). Тесты: `test_shop_item_preview.py`, `test_econ_locations_flows.py`, `test_npc_merchants.py`.

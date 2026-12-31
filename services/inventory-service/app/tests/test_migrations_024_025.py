@@ -127,7 +127,7 @@ class TestRevisionChain:
         parents = [d for d in downs.values() if d]
         assert len(parents) == len(set(parents)), "ветвление в дереве миграций"
         heads = revisions - set(parents)
-        assert heads == {"040_item_read_pages"}
+        assert heads == {"041_item_is_drink"}
 
 
 # ===========================================================================

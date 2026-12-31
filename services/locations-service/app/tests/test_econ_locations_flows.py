@@ -155,7 +155,7 @@ async def shop_db(tmp_path):
         # FEAT-211: inventory-service 037 stolen-goods flag (quote_bids refuses stolen items)
         await s.execute(text("ALTER TABLE items ADD COLUMN is_stolen INTEGER NOT NULL DEFAULT 0"))
         await s.execute(text("CREATE TABLE character_inventory (id INTEGER PRIMARY KEY, character_id INTEGER, "
-                             "item_id INTEGER, quantity INTEGER)"))
+                             "item_id INTEGER, quantity INTEGER, is_identified INTEGER NOT NULL DEFAULT 1)"))  # FEAT-272
         for sql, params in cc.SEED_SQL:
             if "INTO characters" not in sql:
                 await s.execute(text(sql), params)
@@ -620,6 +620,18 @@ class TestLivingMerchant:
         assert by_item[9]["item_type"] == "weapon"
         assert (by_item[9]["weapon_subclass"], by_item[9]["armor_subclass"]) == ("sword", None)
         assert (by_item[7]["weapon_subclass"], by_item[7]["armor_subclass"]) == (None, None)
+
+    async def test_shop_window_carries_weapon_damage_type(self, shop_db):
+        """FEAT-273: the shop card shows «Тип урона» of a weapon from the list alone."""
+        await shop_db.execute(text("UPDATE items SET weapon_subclass = 'axe', primary_damage_type = 'catting' "
+                                   "WHERE id = 9"))
+        await shop_db.execute(text("INSERT INTO npc_shop_items (npc_id, item_id, buy_price, sell_price, stock, "
+                                   "is_active, restock_target, origin) VALUES (:n, 9, 300, 100, NULL, 1, 0, 'admin')"),
+                              {"n": NPC_REGION})
+        await shop_db.commit()
+        by_item = {r["item_id"]: r for r in await crud.get_npc_shop_items_player(shop_db, NPC_REGION)}
+        assert by_item[9]["primary_damage_type"] == "catting"
+        assert by_item[7]["primary_damage_type"] is None
 
 
 # ═══════════════════════════════════════════════════════════════════════════

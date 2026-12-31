@@ -704,3 +704,36 @@ class TestLootGrantIsInternalAndAuthenticated:
             (call.kwargs.get("headers") or {}).get("X-Internal-Token") == "rotated-token"
             for call in item_calls
         )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# FEAT-272: mob loot is granted `as_loot` — rare+ gear arrives unidentified
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestLootGrantIsMarkedAsLoot:
+    @pytest.mark.asyncio
+    @patch("main.httpx.AsyncClient")
+    async def test_every_drop_is_sent_with_as_loot(self, mock_client_cls):
+        battle_state = _make_battle_state()
+        mock_client = AsyncMock()
+        mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+        mock_client.get = AsyncMock(return_value=_mock_httpx_response(200, MOB_REWARD_DATA))
+        mock_client.put = AsyncMock(return_value=_mock_httpx_response(200, {"ok": True}))
+        mock_client.post = AsyncMock(return_value=_mock_httpx_response(200, {}))
+
+        with patch("main.random.random", return_value=0.01), \
+             patch("main.random.randint", return_value=2):
+            rewards = await _distribute_pve_rewards(battle_state, 0, [])
+
+        assert rewards is not None and rewards.items
+        item_calls = [
+            call for call in mock_client.post.call_args_list
+            if call.args and "/inventory/internal/characters/" in call.args[0] and call.args[0].endswith("/items")
+        ]
+        assert len(item_calls) == len(rewards.items)
+        for call in item_calls:
+            body = call.kwargs["json"]
+            assert body["as_loot"] is True
+            assert set(body) == {"item_id", "quantity", "as_loot"}

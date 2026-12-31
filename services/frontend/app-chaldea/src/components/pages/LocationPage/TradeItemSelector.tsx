@@ -4,7 +4,7 @@ import toast from 'react-hot-toast';
 import { motion } from 'motion/react';
 import { ITEM_TYPE_ICONS } from '../../ProfilePage/constants';
 import type { InventoryItem } from '../../../redux/slices/profileSlice';
-import { shownRarity } from '../../../constants/items';
+import { shownRarity, weaponDamageTypeLabel } from '../../../constants/items';
 
 interface SelectedItem {
   item_id: number;
@@ -18,6 +18,12 @@ interface TradeItemSelectorProps {
 }
 
 const MIN_TRADE_CELLS = 16;
+
+/** Hover text of a cell: the name, and «Тип урона» of a weapon (FEAT-273). */
+const tradeCellTitle = (item: InventoryItem['item']): string => {
+  const damageType = weaponDamageTypeLabel(item);
+  return damageType ? `${item.name}\nТип урона: ${damageType}` : item.name;
+};
 
 const getRarityClass = (rarity: string | null | undefined): string => {
   if (!rarity || rarity === 'common') return '';
@@ -58,7 +64,8 @@ const TradeItemSelector = ({
         const { data } = await axios.get<InventoryItem[]>(
           `/inventory/${characterId}/items`,
         );
-        if (!cancelled) setInventory(data);
+        // FEAT-272: unidentified gear is not traded (identify it first)
+        if (!cancelled) setInventory(data.filter((i) => i.is_identified !== false));
       } catch {
         if (!cancelled) toast.error('Не удалось загрузить инвентарь');
       } finally {
@@ -143,7 +150,7 @@ const TradeItemSelector = ({
                   ${getRarityClass(shownRarity(invItem.item.item_type, invItem.item.item_rarity))}
                   ${selected ? 'ring-2 ring-site-blue ring-offset-1 ring-offset-transparent shadow-[0_0_8px_rgba(118,166,189,0.4)]' : ''}
                 `}
-                title={invItem.item.name}
+                title={tradeCellTitle(invItem.item)}
               >
                 {invItem.item.image ? (
                   <img

@@ -203,8 +203,7 @@ def rebuild_derived_stats(db: Session, attr, equipment_mods: dict) -> None:
     )
     for perk in perks:
         sources.append(build_perk_modifiers_dict(perk))
-    satiety = regen.get_satiety(db, attr.character_id)
-    if satiety is not None:
+    for satiety in regen.get_satieties(db, attr.character_id):  # FEAT-272: food + drink
         sources.append(satiety.modifiers or {})
 
     for field, value in _derived_from_primaries(attr, _sum_derived_flats(sources)).items():

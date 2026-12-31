@@ -28,7 +28,11 @@ export type ShopItemPreview = ItemStatsSource & {
   item_level: number;
   armor_subclass?: string | null;
   weapon_subclass?: string | null;
+  /** FEAT-273: a weapon's damage type («Тип урона» under the type line) */
+  primary_damage_type?: string | null;
   is_food?: boolean;
+  /** FEAT-272: a drink reads «Напиток» */
+  is_drink?: boolean;
   is_backpack?: boolean;
   is_mask?: boolean;
   max_durability?: number | null;

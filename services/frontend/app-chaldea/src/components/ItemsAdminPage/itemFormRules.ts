@@ -60,6 +60,12 @@ export const FOOD_HINT =
   "Сытость на 24 ч. Бонус к восстановлению по редкости: обычная +50%, редкая +100%, эпическая +150%, легендарная +200%. " +
   "Характеристики ниже действуют, пока активна сытость; восстановление срабатывает сразу при еде.";
 
+/** FEAT-272: bonuses mirror character-attributes-service SATIETY_DRINK_REGEN_BONUS_BY_RARITY */
+export const DRINK_HINT =
+  "Напиток — отдельный слот рядом с едой: можно быть сытым и под напитком одновременно, бонусы складываются. " +
+  "Действует 24 ч. Бонус к восстановлению по редкости: обычная +25%, редкая +50%, эпическая +75%, легендарная +100%. " +
+  "Характеристики ниже действуют, пока напиток активен; восстановление срабатывает сразу.";
+
 export const FURNITURE_HALL_HINT = "Украшение без бонуса — видно гостям в описании комнаты";
 
 /* ── Seeds (FEAT-180 stage 6a) — bounds mirror inventory-service schemas ── */
@@ -472,6 +478,7 @@ export const buildItemPayload = (item: Record<string, unknown>): Record<string, 
   }
 
   payload.is_food = rules.food && Boolean(item.is_food);
+  payload.is_drink = Boolean(payload.is_food) && Boolean(item.is_drink);
   payload.is_backpack = type === "cloak" && Boolean(item.is_backpack);
   payload.is_mask = type === "head" && Boolean(item.is_mask);
 

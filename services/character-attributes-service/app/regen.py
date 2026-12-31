@@ -19,7 +19,7 @@ from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
 import models
-from constants import REGEN_PERCENT_PER_HOUR, REGEN_RESOURCES
+from constants import REGEN_PERCENT_PER_HOUR, REGEN_RESOURCES, SATIETY_KIND_DRINK, SATIETY_KIND_FOOD, SATIETY_KINDS
 
 logger = logging.getLogger(__name__)
 
@@ -212,12 +212,26 @@ def is_regen_eligible(db: Session, character_id: int) -> bool:
     return not bool(row[0])
 
 
-def get_satiety(db: Session, character_id: int) -> Optional[models.CharacterSatiety]:
+def get_satiety(db: Session, character_id: int,
+                kind: str = SATIETY_KIND_FOOD) -> Optional[models.CharacterSatiety]:
+    """The active satiety of one slot (FEAT-272: 'food' or 'drink'), or None."""
     return (
         db.query(models.CharacterSatiety)
-        .filter(models.CharacterSatiety.character_id == character_id)
+        .filter(models.CharacterSatiety.character_id == character_id,
+                models.CharacterSatiety.kind == kind)
         .first()
     )
+
+
+def get_satieties(db: Session, character_id: int) -> List[models.CharacterSatiety]:
+    """Every active satiety of the character (food and drink), food first."""
+    rows = (
+        db.query(models.CharacterSatiety)
+        .filter(models.CharacterSatiety.character_id == character_id)
+        .all()
+    )
+    order = {kind: i for i, kind in enumerate(SATIETY_KINDS)}
+    return sorted(rows, key=lambda r: order.get(r.kind or SATIETY_KIND_FOOD, len(order)))
 
 
 def negate_modifiers(modifiers) -> dict:
@@ -254,18 +268,27 @@ def get_shrine_regen(db: Session, character_id: int) -> Tuple[Optional[datetime]
 
 def _effective_hours(anchor: datetime, now: datetime, busy, satiety_end: Optional[datetime],
                      satiety_bonus: float, asleep_since: Optional[datetime], sleep_factor: float,
-                     shrine_end: Optional[datetime] = None, shrine_bonus: float = 0.0) -> float:
-    """Rest hours in [anchor, now], each stretch weighted by satiety, sleep and a shrine blessing."""
+                     shrine_end: Optional[datetime] = None, shrine_bonus: float = 0.0,
+                     drink_end: Optional[datetime] = None, drink_bonus: float = 0.0) -> float:
+    """Rest hours in [anchor, now], each stretch weighted by satiety, sleep and a shrine blessing.
+
+    FEAT-272: food (`satiety_*`) and drink (`drink_*`) bonuses add up while both
+    run: weight x (1 + food bonus + drink bonus); sleep and shrine multiply on top.
+    """
     cuts = {anchor, now}
-    for t in (satiety_end, asleep_since, shrine_end):
+    for t in (satiety_end, asleep_since, shrine_end, drink_end):
         if t is not None and anchor < t < now:
             cuts.add(t)
     points = sorted(cuts)
     total = 0.0
     for a, b in zip(points, points[1:]):
         weight = 1.0
+        satiety_sum = 0.0
         if satiety_end is not None and b <= satiety_end:
-            weight *= 1.0 + satiety_bonus
+            satiety_sum += satiety_bonus
+        if drink_end is not None and b <= drink_end:
+            satiety_sum += drink_bonus
+        weight *= 1.0 + satiety_sum
         if asleep_since is not None and a >= asleep_since:
             weight *= sleep_factor
         if shrine_end is not None and b <= shrine_end:
@@ -322,7 +345,7 @@ def settle_regen(db: Session, attr, now: Optional[datetime] = None) -> bool:
         )
         eligible = False
 
-    satiety = get_satiety(db, character_id)
+    satieties = get_satieties(db, character_id)
 
     if eligible:
         anchor = to_datetime(attr.regen_anchor_at)
@@ -348,24 +371,32 @@ def settle_regen(db: Session, attr, now: Optional[datetime] = None) -> bool:
                     )
                     busy = None
                 if busy is not None:
-                    if satiety is not None:
-                        satiety_end = min(max(to_datetime(satiety.expires_at), anchor), now)
-                        regen_bonus = float(satiety.regen_bonus or 0.0)
-                    else:
-                        satiety_end, regen_bonus = None, 0.0
+                    windows = {}
+                    for row in satieties:
+                        windows[row.kind or SATIETY_KIND_FOOD] = (
+                            min(max(to_datetime(row.expires_at), anchor), now),
+                            float(row.regen_bonus or 0.0),
+                        )
+                    satiety_end, regen_bonus = windows.get(SATIETY_KIND_FOOD, (None, 0.0))
+                    drink_end, drink_bonus = windows.get(SATIETY_KIND_DRINK, (None, 0.0))
                     asleep_since, sleep_factor = get_sleep(db, character_id)
                     shrine_end, shrine_bonus = get_shrine_regen(db, character_id)
                     if shrine_end is not None:
                         shrine_end = min(max(shrine_end, anchor), now)
                     hours = _effective_hours(anchor, now, busy, satiety_end, regen_bonus,
-                                             asleep_since, sleep_factor, shrine_end, shrine_bonus)
+                                             asleep_since, sleep_factor, shrine_end, shrine_bonus,
+                                             drink_end=drink_end, drink_bonus=drink_bonus)
                     _credit_regen(attr, hours, 0.0, 0.0)
                     attr.regen_anchor_at = now
 
     # Expiry: subtract the satiety modifiers exactly once (row deleted in the
     # same transaction). FEAT-195: their derived effects are reversed too
     # (eff deltas telescope back to the state without the food).
-    if satiety is not None and to_datetime(satiety.expires_at) <= now:
+    # FEAT-272: each slot (food, drink) expires on its own.
+    expired = False
+    for satiety in satieties:
+        if to_datetime(satiety.expires_at) > now:
+            continue
         import crud  # local import: crud does not import regen at module level
 
         db.flush()
@@ -374,10 +405,11 @@ def settle_regen(db: Session, attr, now: Optional[datetime] = None) -> bool:
             crud._apply_modifiers_internal(db, character_id, reverse)
         db.delete(satiety)
         db.flush()
-        logger.info("Сытость персонажа %s истекла, бонусы сняты", character_id)
-        return True
+        logger.info("Сытость (%s) персонажа %s истекла, бонусы сняты",
+                    satiety.kind or SATIETY_KIND_FOOD, character_id)
+        expired = True
 
-    return False
+    return expired
 
 
 def lock_attributes(db: Session, character_id: int):

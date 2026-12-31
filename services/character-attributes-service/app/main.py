@@ -29,7 +29,14 @@ from datetime import datetime
 import regen
 from constants import (
     REGEN_PERCENT_PER_HOUR, SATIETY_DURATION_HOURS, SATIETY_REGEN_BONUS_BY_RARITY,
+    SATIETY_KIND_DRINK, SATIETY_KIND_FOOD, SATIETY_REGEN_BONUS_BY_KIND,
 )
+
+# FEAT-272: the refusal when the slot is taken, per kind.
+SATIETY_TAKEN_MESSAGES = {
+    SATIETY_KIND_FOOD: "Вы уже наелись",
+    SATIETY_KIND_DRINK: "Вы уже напились",
+}
 
 
 def _internal_token_headers() -> dict:
@@ -457,6 +464,7 @@ def _build_satiety_info(satiety, now: datetime) -> schemas.SatietyInfo:
     expires_at = regen.to_datetime(satiety.expires_at)
     remaining = int((expires_at - now).total_seconds())
     return schemas.SatietyInfo(
+        kind=satiety.kind or SATIETY_KIND_FOOD,
         item_id=satiety.item_id,
         source_item_name=satiety.source_item_name,
         rarity=satiety.rarity,
@@ -507,12 +515,15 @@ def get_rest_status(
         logger.error(f"rest-status: ошибка чтения занятости персонажа {character_id}: {e}")
         raise HTTPException(status_code=500, detail="Не удалось получить состояние восстановления")
 
-    satiety = regen.get_satiety(db, character_id)
-    regen_rate = REGEN_PERCENT_PER_HOUR
-    satiety_info = None
-    if satiety is not None:
-        regen_rate = REGEN_PERCENT_PER_HOUR * (1.0 + float(satiety.regen_bonus or 0.0))
-        satiety_info = _build_satiety_info(satiety, now)
+    # FEAT-272: food and drink are separate slots; their regen bonuses add up.
+    infos = {}
+    satiety_bonus = 0.0
+    for row in regen.get_satieties(db, character_id):
+        infos[row.kind or SATIETY_KIND_FOOD] = _build_satiety_info(row, now)
+        satiety_bonus += float(row.regen_bonus or 0.0)
+    regen_rate = REGEN_PERCENT_PER_HOUR * (1.0 + satiety_bonus)
+    satiety_info = infos.get(SATIETY_KIND_FOOD)
+    drink_info = infos.get(SATIETY_KIND_DRINK)
     asleep_since, sleep_factor = regen.get_sleep(db, character_id)
     regen_rate *= sleep_factor
     shrine_until, shrine_bonus = regen.get_shrine_regen(db, character_id)
@@ -527,6 +538,7 @@ def get_rest_status(
         base_regen_percent_per_hour=REGEN_PERCENT_PER_HOUR,
         regen_percent_per_hour=regen_rate,
         satiety=satiety_info,
+        drink=drink_info,
         asleep_since=asleep_since,
         shrine_regen_bonus=shrine_bonus,
         shrine_regen_until=shrine_until,
@@ -665,12 +677,16 @@ def apply_satiety(
     db: Session = Depends(get_db),
     _internal=Depends(verify_internal_token),
 ):
-    """Internal: eat food — settle, reject if satiated, apply modifiers and
-    instant recovery, create the satiety row. One transaction.
+    """Internal: eat food or drink — settle, reject if that slot is taken, apply
+    modifiers and instant recovery, create the satiety row. One transaction.
+
+    FEAT-272: `kind` picks the slot ('food' | 'drink'); one of each may be active.
 
     Только service-to-service: требует заголовок `X-Internal-Token` (FEAT-169).
     """
-    if payload.rarity not in SATIETY_REGEN_BONUS_BY_RARITY:
+    kind = payload.kind
+    bonus_table = SATIETY_REGEN_BONUS_BY_KIND[kind]
+    if payload.rarity not in bonus_table:
         raise HTTPException(status_code=400, detail="Недопустимая редкость еды")
     unknown = [k for k in payload.modifiers if k not in crud.VALID_FLAT_BONUS_KEYS]
     if unknown:
@@ -691,12 +707,12 @@ def apply_satiety(
             raise HTTPException(status_code=404, detail="Атрибуты персонажа не найдены")
 
         expired = regen.settle_regen(db, attr, now)
-        if regen.get_satiety(db, character_id) is not None:
+        if regen.get_satiety(db, character_id, kind) is not None:
             # Keep the settle result, then reject.
             db.commit()
             if expired:
                 regen.reconcile_perks_after_expiry(db, character_id)
-            raise HTTPException(status_code=409, detail="Вы уже наелись")
+            raise HTTPException(status_code=409, detail=SATIETY_TAKEN_MESSAGES[kind])
 
         if modifiers:
             # FEAT-195: food primaries carry their derived effects like gear;
@@ -712,10 +728,11 @@ def apply_satiety(
 
         satiety = models.CharacterSatiety(
             character_id=character_id,
+            kind=kind,
             item_id=payload.item_id,
             source_item_name=payload.source_item_name,
             rarity=payload.rarity,
-            regen_bonus=SATIETY_REGEN_BONUS_BY_RARITY[payload.rarity],
+            regen_bonus=bonus_table[payload.rarity],
             modifiers=modifiers,
             started_at=now,
             expires_at=regen.satiety_expires_at(now, payload.duration_hours),
@@ -735,7 +752,7 @@ def apply_satiety(
         regen.reconcile_perks_after_expiry(db, character_id)
 
     logger.info(
-        f"Персонаж {character_id} поел (item_id={payload.item_id}), сытость до {info.expires_at}"
+        f"Персонаж {character_id}: сытость {kind} (item_id={payload.item_id}) до {info.expires_at}"
     )
     return schemas.SatietyApplyResponse(satiety=info, stats_changed=stats_changed)
 

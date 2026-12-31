@@ -18,6 +18,7 @@ import AuctionListingDetail from './AuctionListingDetail';
 import type { AuctionListingResponse } from '../../types/auction';
 import { shownRarity } from '../../constants/items';
 import { useCurrency } from '../../hooks/useCurrency';
+import UnidentifiedBadge from './UnidentifiedBadge';
 
 interface AuctionMyListingsTabProps {
   characterId: number;
@@ -76,6 +77,7 @@ const ListingRow = ({
       {/* Info */}
       <div className="flex-1 min-w-0">
         <p className={`${rarityColor} text-sm font-medium truncate`}>{listing.item.name}</p>
+        <UnidentifiedBadge data={listing.enhancement_data} />
         <p className="text-white/40 text-xs">
           {listing.current_bid > 0
             ? `Ставка: ${format(listing.current_bid, true)}`

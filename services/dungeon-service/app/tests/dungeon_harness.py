@@ -122,6 +122,7 @@ class FakeWorld:
         self.spawned: List[dict] = []
         self.despawned: List[int] = []
         self.given: List[tuple] = []             # (character_id, item_id, qty)
+        self.given_as_loot: List[tuple] = []     # (character_id, item_id, qty, as_loot) — FEAT-272
         self.quest_batches: List[List[dict]] = []  # FEAT-219 send_quest_events calls
         self.give_fail_items: set = set()
         self.gold: Dict[int, int] = {}
@@ -274,10 +275,12 @@ class FakeWorld:
     async def pay_gold(self, db, dungeon, cid, amount, **kw):
         self.gold[cid] = self.gold.get(cid, 0) + amount
 
-    async def add_item_to_character(self, cid, item_id, quantity):
+    async def add_item_to_character(self, cid, item_id, quantity, as_loot=False):
         if item_id in self.give_fail_items:
             raise HTTPException(status_code=502, detail="Ошибка при добавлении предмета в инвентарь")
         self.given.append((cid, item_id, quantity))
+        # FEAT-272: whether each grant was sent as loot (rare+ gear arrives unidentified)
+        self.given_as_loot.append((cid, item_id, quantity, as_loot))
         return {}
 
     async def send_quest_events(self, events):

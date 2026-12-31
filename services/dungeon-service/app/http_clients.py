@@ -304,13 +304,15 @@ async def recover_character(
 # Inventory Service  (http://inventory-service:8004)
 # =====================================================================
 
-async def add_item_to_character(character_id: int, item_id: int, quantity: int) -> dict:
+async def add_item_to_character(character_id: int, item_id: int, quantity: int,
+                                as_loot: bool = False) -> dict:
     """
     POST /inventory/internal/characters/{character_id}/items
-    Body: {"item_id": N, "quantity": N}
+    Body: {"item_id": N, "quantity": N, "as_loot": bool}
 
     Adds the item to the character's inventory (with stack support).
     Internal-only route (FEAT-167): requires the `X-Internal-Token` header.
+    FEAT-272: `as_loot` — dungeon loot: rare+ gear arrives unidentified.
     Returns the response from inventory-service.
     """
     url = (
@@ -318,6 +320,8 @@ async def add_item_to_character(character_id: int, item_id: int, quantity: int) 
         f"/inventory/internal/characters/{character_id}/items"
     )
     payload = {"item_id": item_id, "quantity": quantity}
+    if as_loot:
+        payload["as_loot"] = True
     try:
         async with _client() as client:
             resp = await client.post(

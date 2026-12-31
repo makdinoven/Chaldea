@@ -202,20 +202,40 @@ export const WEAPON_KIND_CATEGORY: Record<string, WeaponCategoryKey> = Object.fr
 /** Weapons of these categories take both hands: main hand only, off-hand locked */
 export const TWO_HANDED_WEAPON_CATEGORIES: readonly WeaponCategoryKey[] = ['two_handed', 'polearm'];
 
-export const DAMAGE_TYPE_LABELS: Record<string, string> = {
-  physical: 'Физический',
-  catting: 'Режущий',
-  crushing: 'Дробящий',
-  piercing: 'Колющий',
-  magic: 'Магический',
-  fire: 'Огненный',
-  ice: 'Ледяной',
-  watering: 'Водный',
-  electricity: 'Электрический',
-  wind: 'Воздушный',
-  sainting: 'Святой',
-  damning: 'Проклятый',
+/**
+ * FEAT-273: the one Russian naming of the damage types (`items.primary_damage_type`,
+ * skill and perk damage rows, resists). `label` — the type itself («Тип урона: Режущий»);
+ * `of` — after an amount, «34 режущего» (урона). Every surface — items, skill cards,
+ * battle effect lines — reads these, so a type is called the same everywhere.
+ */
+export const DAMAGE_TYPE_NAMES: Record<string, { label: string; of: string }> = {
+  physical: { label: 'Физический', of: 'физического' },
+  catting: { label: 'Режущий', of: 'режущего' },
+  crushing: { label: 'Дробящий', of: 'дробящего' },
+  piercing: { label: 'Колющий', of: 'колющего' },
+  magic: { label: 'Магический', of: 'магического' },
+  fire: { label: 'Огонь', of: 'огненного' },
+  ice: { label: 'Лёд', of: 'ледяного' },
+  watering: { label: 'Вода', of: 'водного' },
+  electricity: { label: 'Электричество', of: 'электрического' },
+  wind: { label: 'Ветер', of: 'воздушного' },
+  sainting: { label: 'Святой', of: 'святого' },
+  damning: { label: 'Проклятый', of: 'проклятого' },
 };
+
+/** Damage type → its Russian name (the admin item form's select, the item cards). */
+export const DAMAGE_TYPE_LABELS: Record<string, string> = Object.fromEntries(
+  Object.entries(DAMAGE_TYPE_NAMES).map(([key, names]) => [key, names.label]),
+);
+
+/** «Режущий» for a weapon's `primary_damage_type`; null for anything that is not a weapon or has no type. */
+export const weaponDamageTypeLabel = (item: {
+  item_type?: string | null;
+  primary_damage_type?: string | null;
+}): string | null =>
+  item.item_type === 'weapon' && item.primary_damage_type
+    ? DAMAGE_TYPE_NAMES[item.primary_damage_type]?.label ?? null
+    : null;
 
 /* ── Gathering tools ── */
 

@@ -17,6 +17,7 @@ import { RARITY_COLOR_MAP } from './AuctionListingCard';
 import type { AuctionStorageItemResponse } from '../../types/auction';
 import { shownRarity } from '../../constants/items';
 import { useCurrency } from '../../hooks/useCurrency';
+import UnidentifiedBadge from './UnidentifiedBadge';
 
 interface AuctionStorageTabProps {
   characterId: number;
@@ -194,6 +195,7 @@ const StorageRow = ({
               ? format(item.gold_amount)
               : item.item?.name ?? 'Неизвестный предмет'}
           </p>
+          {!isGold && <UnidentifiedBadge data={item.enhancement_data} />}
           <p className="text-white/40 text-xs">
             {SOURCE_LABELS[item.source] ?? item.source}
             {!isGold && item.quantity > 1 && ` x${item.quantity}`}

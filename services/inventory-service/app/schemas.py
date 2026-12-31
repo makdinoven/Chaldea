@@ -586,6 +586,8 @@ class ItemBase(BaseModel):
 
     # FEAT-164: food gives "Сытость" (24h) when eaten via /eat-food
     is_food: bool = False
+    # FEAT-272: a drink — food (is_food) that fills its own satiety slot next to food
+    is_drink: bool = False
     # FEAT-178: a cloak worn as a camp backpack (capacity by rarity)
     is_backpack: bool = False
     # FEAT-199: a head item worn as a mask (hides the face during crimes)
@@ -1002,6 +1004,8 @@ class ItemCreate(ItemBase):
                 raise ValueError("Едой может быть только расходуемый предмет")
             if values.get("buff_type"):
                 raise ValueError("Еда не может быть баффовым предметом")
+        if values.get("is_drink") and not values.get("is_food"):
+            raise ValueError("Напитком может быть только еда: отметьте «Еда»")
 
         if not is_rarity_allowed_for_type(item_type, item_rarity):
             raise ValueError(EQUIPMENT_ONLY_RARITY_ERROR)
@@ -1223,6 +1227,9 @@ class InventoryItem(BaseModel):
     item_id: int
     quantity: int
     operation_key: Optional[constr(min_length=1, max_length=OPERATION_KEY_MAX_LENGTH)] = None
+    # FEAT-272: internal route only (the admin route ignores it) — the item is
+    # loot from a mob kill or a dungeon: rare+ gear arrives unidentified.
+    as_loot: bool = False
 
 
 class InventoryTakeLine(BaseModel):
@@ -2052,6 +2059,7 @@ class BackpackEntry(BaseModel):
     rarity: Optional[str] = None
     max_stack_size: int = 1
     is_food: bool = False
+    is_drink: bool = False
     health_recovery: int = 0
     mana_recovery: int = 0
     energy_recovery: int = 0
@@ -2084,6 +2092,7 @@ class BackpackResponse(BaseModel):
 
 class SatietyInfo(BaseModel):
     """Mirror of character-attributes-service SatietyInfo (FEAT-164)."""
+    kind: str = "food"  # FEAT-272: 'food' | 'drink'
     item_id: Optional[int] = None
     source_item_name: Optional[str] = None
     rarity: str
@@ -2264,6 +2273,8 @@ class AuctionItemInfo(BaseModel):
     item_level: int
     weapon_subclass: Optional[str] = None
     armor_subclass: Optional[str] = None
+    # FEAT-273: a weapon's damage type («Тип урона» on the lot card)
+    primary_damage_type: Optional[str] = None
 
     class Config:
         orm_mode = True

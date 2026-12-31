@@ -602,7 +602,8 @@ async def _distribute_pve_rewards(
                 async with httpx.AsyncClient(timeout=5.0) as client:
                     resp = await client.post(
                         f"{inv_service}/inventory/internal/characters/{winner_id}/items",
-                        json={"item_id": item.item_id, "quantity": item.quantity},
+                        # FEAT-272: mob loot — rare+ gear arrives unidentified
+                        json={"item_id": item.item_id, "quantity": item.quantity, "as_loot": True},
                         headers=_internal_token_headers(),
                     )
                     if resp.status_code == 200:

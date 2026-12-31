@@ -303,10 +303,12 @@ const ItemContextMenu = ({ characterId }: ItemContextMenuProps) => {
       });
     }
 
-    // Съесть — food gives satiety (FEAT-164); replaces «Использовать»
+    // Съесть — food gives satiety (FEAT-164); replaces «Использовать».
+    // FEAT-272: a drink fills its own slot — «Выпить».
     if (itemType === 'consumable' && item.is_food) {
+      const isDrink = Boolean(item.is_drink);
       actions.push({
-        label: 'Съесть',
+        label: isDrink ? 'Выпить' : 'Съесть',
         handler: () => {
           dispatch(closeContextMenu());
           (async () => {
@@ -315,12 +317,12 @@ const ItemContextMenu = ({ characterId }: ItemContextMenuProps) => {
                 eatFood({ characterId, inventoryItemId: inventoryItem.id }),
               );
               if (eatFood.rejected.match(result)) {
-                toast.error(result.payload ?? 'Не удалось съесть предмет');
+                toast.error(result.payload ?? (isDrink ? 'Не удалось выпить напиток' : 'Не удалось съесть предмет'));
               } else if (eatFood.fulfilled.match(result)) {
-                toast.success(result.payload.message || 'Вы поели');
+                toast.success(result.payload.message || (isDrink ? 'Вы выпили' : 'Вы поели'));
               }
             } catch {
-              toast.error('Не удалось съесть предмет');
+              toast.error(isDrink ? 'Не удалось выпить напиток' : 'Не удалось съесть предмет');
             }
           })();
         },
@@ -479,8 +481,9 @@ const ItemContextMenu = ({ characterId }: ItemContextMenuProps) => {
       });
     }
 
-    // Бросить на локацию — only when character has a current location
-    if (currentLocation) {
+    // Бросить на локацию — only when character has a current location.
+    // FEAT-272: not an unidentified piece (it would come back identified from the ground).
+    if (currentLocation && inventoryItem.is_identified !== false) {
       actions.push({
         label: 'Бросить на локацию',
         handler: () => {

@@ -546,6 +546,9 @@ def update_item(item_id: int, item_in: schemas.ItemCreate, background_tasks: Bac
     # FEAT-199: only a head item is a mask (an update that omits the flag may change the type).
     if schemas._enum_value(db_item.item_type) != schemas.MASK_ITEM_TYPE:
         db_item.is_mask = False
+    # FEAT-272: only food is a drink (an update may have turned the food flag off).
+    if not db_item.is_food:
+        db_item.is_drink = False
     db.flush()
     # FEAT-168: replace-all, but only for the lists the client actually sent —
     # a payload that omits them leaves the existing rows untouched.
@@ -704,6 +707,7 @@ def _add_item_to_inventory_core(
     item_data: schemas.InventoryItem,
     db: Session,
     operation_key: Optional[str] = None,
+    as_loot: bool = False,
 ):
     """Положить предмет в инвентарь персонажа с учётом максимального стека.
 
@@ -713,6 +717,10 @@ def _add_item_to_inventory_core(
     FEAT-218: with `operation_key` (internal route only) the receipt and the
     item rows are committed in one transaction; a key that was already used
     adds nothing and returns `[]`.
+
+    FEAT-272: `as_loot` (internal route only) — rare+ gear arrives unidentified
+    (crud.loot_arrives_unidentified). Rows stack only with rows of the same
+    identification state.
     """
     db_item = db.query(models.Items).filter(models.Items.id == item_data.item_id).first()
     if not db_item:
@@ -731,12 +739,18 @@ def _add_item_to_inventory_core(
 
     remaining = item_data.quantity
     inventory_items = []
+    identified = not (as_loot and crud.loot_arrives_unidentified(db_item))
+    same_state = (
+        crud._identified_filter() if identified
+        else models.CharacterInventory.is_identified == False  # noqa: E712
+    )
 
-    # Заполняем имеющиеся слоты
+    # Заполняем имеющиеся слоты (FEAT-272: только с тем же состоянием опознания)
     existing_slots = db.query(models.CharacterInventory).filter(
         models.CharacterInventory.character_id == character_id,
         models.CharacterInventory.item_id == item_data.item_id,
-        models.CharacterInventory.quantity < db_item.max_stack_size
+        models.CharacterInventory.quantity < db_item.max_stack_size,
+        same_state,
     ).all()
 
     for slot in existing_slots:
@@ -755,7 +769,8 @@ def _add_item_to_inventory_core(
         new_slot = models.CharacterInventory(
             character_id=character_id,
             item_id=item_data.item_id,
-            quantity=to_add
+            quantity=to_add,
+            is_identified=identified,
         )
         db.add(new_slot)
         inventory_items.append(new_slot)
@@ -783,9 +798,13 @@ def add_item_to_inventory_internal(
 
     FEAT-218: optional `operation_key` makes the grant exactly-once — a repeat
     with the same key returns 200 and `[]` (nothing added).
+
+    FEAT-272: `as_loot: true` (mob kills, dungeon loot) — rare+ gear arrives
+    unidentified. Omitted / false — identified, as before.
     """
     return _add_item_to_inventory_core(
         character_id, item_data, db, operation_key=item_data.operation_key,
+        as_loot=bool(item_data.as_loot),
     )
 
 
@@ -840,19 +859,39 @@ def add_item_to_inventory(
     return _add_item_to_inventory_core(character_id, item_data, db)
 
 
+UNIDENTIFIED_REMOVE_MESSAGE = "Неопознанный предмет нельзя продать или выбросить — сначала опознайте его"
+
+
 @router.delete("/{character_id}/items/{item_id}", response_model=List[schemas.CharacterInventory])
-def remove_item_from_inventory(character_id: int, item_id: int, quantity: int = 1, db: Session = Depends(get_db), current_user = Depends(get_current_user_via_http)):
+def remove_item_from_inventory(
+    character_id: int, item_id: int, quantity: int = 1,
+    identified_only: bool = Query(False, description="FEAT-272: не трогать неопознанные строки "
+                                                     "(продажа торговцу, выброс на землю)"),
+    db: Session = Depends(get_db), current_user = Depends(get_current_user_via_http),
+):
     """
     Удалить некоторое количество предметов из инвентаря персонажа.
+
+    FEAT-272: `identified_only=true` берёт только опознанные строки — так
+    locations-service продаёт торговцу и выбрасывает на землю: неопознанный
+    предмет торговцу не продать, а с земли он вернулся бы опознанным.
     """
     verify_character_ownership(db, character_id, current_user.id)
     total_remove = quantity
-    slots = db.query(models.CharacterInventory).filter(
+    query = db.query(models.CharacterInventory).filter(
         models.CharacterInventory.character_id == character_id,
         models.CharacterInventory.item_id == item_id
-    ).order_by(models.CharacterInventory.quantity.desc()).all()
+    )
+    if identified_only:
+        query = query.filter(crud._identified_filter())
+    slots = query.order_by(models.CharacterInventory.quantity.desc()).all()
 
     if not slots:
+        if identified_only and db.query(models.CharacterInventory.id).filter(
+            models.CharacterInventory.character_id == character_id,
+            models.CharacterInventory.item_id == item_id,
+        ).first():
+            raise HTTPException(status_code=400, detail=UNIDENTIFIED_REMOVE_MESSAGE)
         raise HTTPException(status_code=404, detail="Нет такого предмета в инвентаре")
 
     updated_items = []
@@ -1459,11 +1498,14 @@ async def equip_item(character_id: int, req: schemas.EquipItemRequest, db: Sessi
                 models.CharacterInventory.item_id == req.item_id,
             ).with_for_update().first()
         else:
-            # Любой экземпляр (обратная совместимость)
+            # Любой экземпляр (обратная совместимость); FEAT-272: опознанный — первым
             inv_slot = db.query(models.CharacterInventory).filter(
                 models.CharacterInventory.character_id == character_id,
                 models.CharacterInventory.item_id == req.item_id
-            ).order_by(models.CharacterInventory.quantity.desc()).with_for_update().first()
+            ).order_by(
+                models.CharacterInventory.is_identified.desc(),
+                models.CharacterInventory.quantity.desc(),
+            ).with_for_update().first()
 
         if not inv_slot or inv_slot.quantity < 1:
             db.rollback()
@@ -4033,6 +4075,10 @@ def use_buff_item(
 FOOD_REJECT_MESSAGE = "Еду нужно съесть"
 SATIETY_HTTP_TIMEOUT = 5.0
 SATIETY_UNAVAILABLE_MESSAGE = "Не удалось применить сытость, попробуйте позже"
+# FEAT-272: satiety slots (character-attributes-service constants.SATIETY_KINDS)
+SATIETY_KIND_FOOD = "food"
+SATIETY_KIND_DRINK = "drink"
+SATIETY_TAKEN_FALLBACK = {SATIETY_KIND_FOOD: "Вы уже наелись", SATIETY_KIND_DRINK: "Вы уже напились"}
 
 
 def _extract_detail(resp: httpx.Response, fallback: str) -> str:
@@ -4073,7 +4119,10 @@ def eat_food(
 
         # FEAT-180 stage 6a: a kitchen of a house the character may use where it stands.
         satiety_hours = house_workshop.kitchen_satiety_hours(db, character_id)
+        # FEAT-272: a drink fills its own slot, next to food.
+        satiety_kind = SATIETY_KIND_DRINK if item_obj.is_drink else SATIETY_KIND_FOOD
         payload = {
+            "kind": satiety_kind,
             "duration_hours": satiety_hours,
             "item_id": item_obj.id,
             "source_item_name": item_obj.name,
@@ -4100,7 +4149,7 @@ def eat_food(
             raise HTTPException(status_code=502, detail=SATIETY_UNAVAILABLE_MESSAGE)
 
         if resp.status_code == 409:
-            raise HTTPException(status_code=409, detail=_extract_detail(resp, "Вы уже наелись"))
+            raise HTTPException(status_code=409, detail=_extract_detail(resp, SATIETY_TAKEN_FALLBACK[satiety_kind]))
         if resp.status_code == 400:
             raise HTTPException(status_code=400, detail=_extract_detail(resp, "Этот предмет нельзя съесть"))
         if resp.status_code != 201:
@@ -4133,9 +4182,13 @@ def eat_food(
         logger.error(f"eat-food error for character {character_id}: {e}")
         raise HTTPException(status_code=500, detail="Ошибка при употреблении еды")
 
+    if satiety_kind == SATIETY_KIND_DRINK:
+        message = f"Вы выпили: {payload['source_item_name']}. Напиток действует {satiety_hours} ч"
+    else:
+        message = f"Вы поели: {payload['source_item_name']}. Сытость на {satiety_hours} ч"
     return {
         "success": True,
-        "message": f"Вы поели: {payload['source_item_name']}. Сытость на {satiety_hours} ч",
+        "message": message,
         "satiety": satiety,
         "satiety_hours": satiety_hours,
     }
@@ -4156,7 +4209,7 @@ def _backpack_state(db: Session, character_id: int) -> dict:
             "id": row.id, "item_id": item.id, "quantity": row.quantity, "name": item.name,
             "description": item.description, "image_url": item.image,
             "rarity": schemas._enum_value(item.item_rarity), "max_stack_size": item.max_stack_size or 1,
-            "is_food": bool(item.is_food),
+            "is_food": bool(item.is_food), "is_drink": bool(item.is_drink),
             "health_recovery": item.health_recovery or 0, "mana_recovery": item.mana_recovery or 0,
             "energy_recovery": item.energy_recovery or 0, "stamina_recovery": item.stamina_recovery or 0,
         })
