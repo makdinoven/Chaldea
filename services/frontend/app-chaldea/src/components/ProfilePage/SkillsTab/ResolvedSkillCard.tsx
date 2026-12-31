@@ -21,7 +21,6 @@ import type {
   EffectEntry,
 } from '../../SkillTreeView/types';
 import {
-  ruDamageType,
   ruTargetSideCard,
   ruSkillType,
   parseEffectName,
@@ -29,7 +28,7 @@ import {
   type EffectCategory,
   type ParsedEffect,
 } from '../../SkillTreeView/skillLabels';
-import { entryDamageNow, type DamageContext } from '../../../utils/skillDamage';
+import { damageAmountText, entryDamageNow, type DamageContext } from '../../../utils/skillDamage';
 import ProfileCard from '../shared/ProfileCard';
 import GoldIconFrame from '../shared/GoldIconFrame';
 import SectionHeader from '../shared/SectionHeader';
@@ -109,7 +108,12 @@ const DamageGroup = ({
   const total = hits.reduce((acc, h) => acc + h.amount, 0);
   const isSelf = targetSide === 'self';
   const label = isSelf ? 'Эффект на себя' : `Урон ${targetSide === 'enemy' ? 'по врагу' : ruTargetSideCard(targetSide).toLowerCase()}`;
-  const sumText = isSelf && total > 0 ? `+${total}` : `${total}`;
+  // FEAT-273: one type → «34 режущего» right in the total; several → the breakdown below.
+  // Without the character's damage an "all" row reads «как у оружия».
+  const onlyType = hits.length > 0 && hits.every((h) => h.type === hits[0].type) ? hits[0].type : null;
+  const sumText = onlyType
+    ? `${isSelf && total > 0 ? '+' : ''}${damageAmountText(total, onlyType)}`
+    : isSelf && total > 0 ? `+${total}` : `${total}`;
 
   // Per-type breakdown (collapse dupes by damage_type).
   const byType = new Map<string, number>();
@@ -117,14 +121,14 @@ const DamageGroup = ({
     byType.set(h.type, (byType.get(h.type) ?? 0) + h.amount);
   });
   const breakdown = Array.from(byType.entries())
-    .map(([type, amount]) => `${amount} ${ruDamageType(type)}`)
+    .map(([type, amount]) => damageAmountText(amount, type))
     .join(' + ');
 
   return (
     <ProfileCard className="px-3 py-2">
       <div className="flex items-baseline justify-between gap-2 flex-wrap">
         <span className="text-white/70 text-sm">{label}:</span>
-        <span className="text-white font-semibold text-base font-mono tabular-nums">{sumText}</span>
+        <span className="text-white font-semibold text-base tabular-nums text-right">{sumText}</span>
       </div>
       {byType.size > 1 && (
         <div className="text-white/40 text-xs mt-1">{breakdown}</div>

@@ -714,6 +714,8 @@ export interface StorageItem {
   image_url: string | null;
   item_type: string | null;
   rarity: string | null;
+  /** FEAT-273: a weapon's damage type */
+  primary_damage_type?: string | null;
   max_stack_size: number;
   is_identified: boolean;
   enhancement_points_spent: number;

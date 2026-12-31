@@ -1,5 +1,5 @@
 import React, { useCallback } from 'react';
-import { shownRarity } from '../../../constants/items';
+import { shownRarity, weaponDamageTypeLabel } from '../../../constants/items';
 import { motion } from 'motion/react';
 import { useDraggable } from '@dnd-kit/core';
 import toast from 'react-hot-toast';
@@ -124,8 +124,10 @@ const ItemCell = ({ inventoryItem, placeholderType }: ItemCellProps) => {
   // battle (FEAT-168). An item without battle effects keeps its old tooltip.
   const battleSummary = isUnidentified ? '' : itemBattleSummary(item);
   const xpSummary = isUnidentified ? '' : describeXpBuffLines(item).join(' · ');
+  const damageType = weaponDamageTypeLabel(item);
   const cellTitle = [
     isForbidden ? `${item.name} — недоступно для вашего класса/подкласса` : item.name,
+    damageType ? `Тип урона: ${damageType}` : '',
     battleSummary,
     xpSummary,
     isUnidentified ? '' : furnitureItemSummary(item),

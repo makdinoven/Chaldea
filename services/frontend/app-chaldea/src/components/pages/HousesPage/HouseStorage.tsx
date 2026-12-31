@@ -23,7 +23,7 @@ import {
 } from '../../../api/houses';
 import { apiErrorMessage } from '../../../api/errors';
 import type { InventoryItem } from '../../../redux/slices/profileSlice';
-import { shownRarity } from '../../../constants/items';
+import { shownRarity, weaponDamageTypeLabel } from '../../../constants/items';
 import { cellsWord } from '../../../utils/furniture';
 import { ITEM_TYPE_ICONS } from '../../ProfilePage/constants';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
@@ -68,6 +68,8 @@ interface CellItem {
 const storageCells = (state: FullStorageState): CellItem[] =>
   state.items.map((i) => {
     const parts: string[] = [];
+    const damageType = weaponDamageTypeLabel({ item_type: i.item_type, primary_damage_type: i.primary_damage_type });
+    if (damageType) parts.push(`тип урона: ${damageType.toLowerCase()}`);
     if (!i.is_identified) parts.push('не опознан');
     if (i.enhancement_points_spent > 0) parts.push(`заточка +${i.enhancement_points_spent}`);
     if (i.current_durability != null && i.max_durability > 0) parts.push(`прочность ${i.current_durability}/${i.max_durability}`);
@@ -87,6 +89,8 @@ const storageCells = (state: FullStorageState): CellItem[] =>
 const bagCells = (bag: InventoryItem[]): CellItem[] =>
   bag.map((row) => {
     const parts: string[] = [];
+    const damageType = weaponDamageTypeLabel(row.item);
+    if (damageType) parts.push(`тип урона: ${damageType.toLowerCase()}`);
     if (row.is_identified === false) parts.push('не опознан');
     if ((row.enhancement_points_spent ?? 0) > 0) parts.push(`заточка +${row.enhancement_points_spent}`);
     const maxDur = row.item.max_durability ?? 0;

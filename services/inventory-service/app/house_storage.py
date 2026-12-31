@@ -151,6 +151,8 @@ def _state(db: Session, house_id: int, rights: dict) -> dict:
             "description": item.description, "image_url": item.image,
             "item_type": schemas._enum_value(item.item_type),
             "rarity": schemas._enum_value(item.item_rarity),
+            # FEAT-273: a weapon's damage type («Тип урона» in the storage panel)
+            "primary_damage_type": schemas._enum_value(item.primary_damage_type),
             "max_stack_size": item.max_stack_size or 1,
             "is_identified": bool(row.is_identified),
             "enhancement_points_spent": row.enhancement_points_spent or 0,

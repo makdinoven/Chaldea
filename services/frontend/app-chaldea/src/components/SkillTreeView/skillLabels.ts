@@ -5,41 +5,32 @@
 // place every surface — battle, items, skills — names an effect.
 
 import { describeEffect, FLAT_STAT_KEYS } from '../pages/BattlePage/battleEffects';
+import { DAMAGE_TYPE_LABELS } from '../../constants/items';
 
-// Canonical values: see AdminSkillsPage/skillConstants.ts DAMAGE_TYPES
+// Canonical values: see AdminSkillsPage/skillConstants.ts DAMAGE_TYPES; their Russian
+// names are the shared constants/items.ts DAMAGE_TYPE_NAMES (FEAT-273).
 const DAMAGE_TYPE_RU: Record<string, string> = {
   all: 'Все типы',
-  physical: 'Физический',
-  catting: 'Режущий',
-  crushing: 'Дробящий',
-  piercing: 'Колющий',
-  magic: 'Магия',
-  fire: 'Огонь',
-  ice: 'Лёд',
-  watering: 'Вода',
-  electricity: 'Электричество',
-  wind: 'Ветер',
-  sainting: 'Святой',
-  damning: 'Тёмный',
+  ...DAMAGE_TYPE_LABELS,
   // legacy aliases (kept for tolerance with old data)
-  slashing: 'Режущий',
-  blunt: 'Дробящий',
-  cold: 'Лёд',
-  frost: 'Лёд',
-  lightning: 'Электричество',
-  electric: 'Электричество',
-  shock: 'Электричество',
-  holy: 'Святой',
-  light: 'Святой',
-  dark: 'Тёмный',
-  shadow: 'Тёмный',
+  slashing: DAMAGE_TYPE_LABELS.catting,
+  blunt: DAMAGE_TYPE_LABELS.crushing,
+  cold: DAMAGE_TYPE_LABELS.ice,
+  frost: DAMAGE_TYPE_LABELS.ice,
+  lightning: DAMAGE_TYPE_LABELS.electricity,
+  electric: DAMAGE_TYPE_LABELS.electricity,
+  shock: DAMAGE_TYPE_LABELS.electricity,
+  holy: DAMAGE_TYPE_LABELS.sainting,
+  light: DAMAGE_TYPE_LABELS.sainting,
+  dark: DAMAGE_TYPE_LABELS.damning,
+  shadow: DAMAGE_TYPE_LABELS.damning,
   poison: 'Яд',
   acid: 'Кислота',
-  arcane: 'Магия',
+  arcane: DAMAGE_TYPE_LABELS.magic,
   nature: 'Природа',
   earth: 'Земля',
-  water: 'Вода',
-  air: 'Ветер',
+  water: DAMAGE_TYPE_LABELS.watering,
+  air: DAMAGE_TYPE_LABELS.wind,
   necrotic: 'Некротика',
   psychic: 'Разум',
   true: 'Чистый',
@@ -275,7 +266,7 @@ const RESIST_FROM: Record<string, string> = {
   electricity: 'электричества',
   wind: 'ветра',
   sainting: 'святого урона',
-  damning: 'тёмного урона',
+  damning: 'проклятого урона',
 };
 
 /** "Усиление …": which damage grows. */

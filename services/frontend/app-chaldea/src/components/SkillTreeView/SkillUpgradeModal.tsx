@@ -9,7 +9,9 @@ import type {
 } from './types';
 import PerkCard, { type PerkCardState } from './PerkCard';
 import { parseServerDate } from '../../utils/serverDate';
-import { ruDamageType, ruEffectName, ruTargetSide } from './skillLabels';
+import { ruEffectName, ruTargetSide } from './skillLabels';
+import useCharacterDamage, { useViewerClassId } from './useCharacterDamage';
+import { skillHitText } from '../../utils/skillDamage';
 import ModalShell from '../CommonComponents/ModalShell/ModalShell';
 
 interface SkillUpgradeModalProps {
@@ -43,6 +45,9 @@ const SkillUpgradeModal = ({
   onClose,
   onRefresh,
 }: SkillUpgradeModalProps) => {
+  // FEAT-273: a hit reads as the character's damage now (the tree page has loaded attributes and gear).
+  const viewerClassId = useViewerClassId();
+  const damage = useCharacterDamage(characterId, viewerClassId, false);
   const [skill, setSkill] = useState<SkillWithPerks | null>(null);
   const [resolved, setResolved] = useState<ResolvedSkill | null>(null);
   const [charState, setCharState] = useState<CharacterSkillState | null>(null);
@@ -245,7 +250,7 @@ const SkillUpgradeModal = ({
                   <div className="rounded-card bg-white/[0.03] border border-white/10 p-3 mb-4 text-xs sm:text-sm">
                     {resolved.damage_entries.map((d, i) => (
                       <div key={`d-${i}`} className="text-red-300/90">
-                        Урон {d.amount} {ruDamageType(d.damage_type)}
+                        Урон {skillHitText(d, damage)}
                         {d.target_side ? ` (${ruTargetSide(d.target_side)})` : ''}
                       </div>
                     ))}

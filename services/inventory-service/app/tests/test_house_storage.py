@@ -130,6 +130,18 @@ def test_a_sharpened_worn_item_keeps_its_state(env):
     assert back.enhancement_bonuses == '{"damage_modifier": 4}'
 
 
+def test_stored_weapon_shows_its_damage_type(env):
+    """FEAT-273: the storage panel shows «Тип урона» of a weapon."""
+    env["sword"].primary_damage_type = "crushing"
+    env["db"].commit()
+    assert env["call"]("put", OWNER, character_id=1, inventory_item_id=env["rows"]["sword"].id,
+                       quantity=1).status_code == 200
+    env["call"]("put", OWNER, character_id=1, inventory_item_id=env["rows"]["ore"].id, quantity=1)
+    by_name = {i["name"]: i for i in env["state"](OWNER, 1).json()["items"]}
+    assert by_name["Меч"]["primary_damage_type"] == "crushing"
+    assert by_name["Руда"]["primary_damage_type"] is None
+
+
 def test_resident_rights_and_strangers(env):
     ore = env["ore"].id
     assert env["call"]("put", RESIDENT, character_id=2, inventory_item_id=env["rows"]["res_ore"].id,

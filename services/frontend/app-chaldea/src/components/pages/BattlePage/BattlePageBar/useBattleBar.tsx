@@ -1342,6 +1342,8 @@ export const useBattleBar = ({
             items: allItems,
             cooldowns,
             characterId: myData.character_id ?? 0,
+            // FEAT-273: the battle snapshot's attributes — skill cards show the damage dealt now.
+            attributes: myData.attributes ?? null,
             weaponCoating:
               pid != null ? runtimeData.participants[pid]?.weapon_coating ?? null : null,
             passiveKey: myPassiveKey,

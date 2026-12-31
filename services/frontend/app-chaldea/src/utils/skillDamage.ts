@@ -10,6 +10,8 @@
  * Buffs, crits and the target's resists are left out: they depend on the fight.
  */
 import type { DamageValues, DamageSlotLike } from '../components/ProfilePage/StatsTab/damage';
+import { DAMAGE_TYPE_NAMES } from '../constants/items';
+import { ruDamageType } from '../components/SkillTreeView/skillLabels';
 
 export interface DamageContext {
   values: DamageValues;
@@ -41,4 +43,34 @@ export const entryDamageNow = (entry: EntryLike, ctx: DamageContext): { amount: 
     type = weapon?.item?.primary_damage_type || 'physical';
   }
   return { amount, type };
+};
+
+/** An "all"-type hit read outside a character: it takes the type of the weapon in its slot. */
+export const WEAPON_DAMAGE_TYPE_TEXT = 'как у оружия';
+
+/** «34 режущего»: an amount and its damage type, one wording for every skill card (FEAT-273). */
+export const damageAmountText = (amount: number, type: string): string => {
+  if (type === 'all') return `${amount} ${WEAPON_DAMAGE_TYPE_TEXT}`;
+  const of = DAMAGE_TYPE_NAMES[type]?.of ?? ruDamageType(type).toLowerCase();
+  return `${amount} ${of}`;
+};
+
+/**
+ * One damage row of a skill as its card shows it (FEAT-273). With the character's
+ * damage — what they would deal now, in the resolved type (an "all" row takes the
+ * weapon's type): «34 режущего». Without it — the skill's own bonus on top of the
+ * attribute + weapon base: «+5 режущего», «+5 как у оружия», or the bare type.
+ */
+export const skillHitText = (entry: EntryLike, ctx: DamageContext | null): string => {
+  if (ctx) {
+    const now = entryDamageNow(entry, ctx);
+    return damageAmountText(now.amount, now.type);
+  }
+  const bonus = Math.round(toNumber(entry.amount) * 100) / 100;
+  if (bonus === 0) {
+    return entry.damage_type === 'all'
+      ? `урон ${WEAPON_DAMAGE_TYPE_TEXT}`
+      : `${(DAMAGE_TYPE_NAMES[entry.damage_type]?.label ?? ruDamageType(entry.damage_type)).toLowerCase()} урон`;
+  }
+  return `${bonus > 0 ? '+' : ''}${damageAmountText(bonus, entry.damage_type)}`;
 };

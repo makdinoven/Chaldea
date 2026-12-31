@@ -23,7 +23,7 @@ import type { ShopItemPreview } from './ShopItemPreviewModal';
 import type { AppDispatch, RootState } from '../../../redux/store';
 import { ITEM_TYPE_ICONS } from '../../ProfilePage/constants';
 import goldCoinsIcon from '../../../assets/icons/gold-coins.svg';
-import { shownRarity } from '../../../constants/items';
+import { shownRarity, weaponDamageTypeLabel } from '../../../constants/items';
 import ModalShell from '../../CommonComponents/ModalShell/ModalShell';
 import ConfirmationModal from '../../ui/ConfirmationModal';
 import { getClientPrefs } from '../../../utils/clientPrefs';
@@ -47,6 +47,8 @@ interface ShopItem {
   /* Catalogue subclasses: the class/subclass warning without opening the preview. */
   armor_subclass?: string | null;
   weapon_subclass?: string | null;
+  /* FEAT-273: a weapon's damage type, shown under the name */
+  primary_damage_type?: string | null;
   discounted_buy_price?: number | null;
   /* FEAT-183: current market prices, base prices from the admin, stock state. */
   base_buy_price?: number;
@@ -553,6 +555,7 @@ const NpcShopModal = ({ npcId, npcName, npcAvatar, onClose }: NpcShopModalProps)
                 equipmentRules,
               );
               const openPreview = () => setPreview({ name, shopItemId: si.id });
+              const damageType = weaponDamageTypeLabel(si);
 
               return (
                 <div
@@ -571,6 +574,11 @@ const NpcShopModal = ({ npcId, npcName, npcAvatar, onClose }: NpcShopModalProps)
                   {/* Item info */}
                   <div className="flex flex-col flex-1 min-w-0 gap-1">
                     <PreviewNameButton name={name} onOpen={openPreview} />
+                    {damageType && (
+                      <span className="text-white/50 text-[11px] leading-tight">
+                        Тип урона: <span className="text-white/80">{damageType}</span>
+                      </span>
+                    )}
                     {forbidden && <ForbiddenHint />}
 
                     {/* Price per unit: current (charisma-discounted) price, base price when the market moved it */}

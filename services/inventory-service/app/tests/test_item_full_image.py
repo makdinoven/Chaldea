@@ -120,3 +120,27 @@ class TestAuctionFullImage:
 
         assert data["item"]["weapon_subclass"] == "sword"
         assert data["item"]["armor_subclass"] is None
+
+    def test_listing_item_carries_damage_type(self, db_session):
+        """FEAT-273: the lot card shows «Тип урона» of a weapon."""
+        import crud
+
+        item = _seed_item(db_session)
+        item.weapon_subclass = "sword"
+        item.primary_damage_type = "catting"
+        db_session.commit()
+        now = datetime.utcnow()
+        listing = models.AuctionListing(
+            seller_character_id=1, item_id=1, quantity=1,
+            start_price=10, buyout_price=None, current_bid=0,
+            status="active", created_at=now, expires_at=now + timedelta(hours=1),
+        )
+        db_session.add(listing)
+        db_session.commit()
+
+        with patch("crud.get_character_name", return_value="Alice"):
+            data = crud._build_listing_response(db_session, listing)
+
+        assert data["item"]["primary_damage_type"] == "catting"
+        import schemas
+        assert schemas.AuctionListingResponse(**data).item.primary_damage_type == "catting"

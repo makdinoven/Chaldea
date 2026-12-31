@@ -8,6 +8,7 @@ import {
   COMPLEX_EFFECTS,
   DAMAGE_TYPES,
 } from "../../AdminSkillsPage/skillConstants";
+import { DAMAGE_TYPE_LABELS } from "../../../constants/items";
 
 export interface EffectLike {
   name?: string;
@@ -102,7 +103,8 @@ const DAMAGE_TYPE_ALIASES: Record<string, string> = {
 
 export const damageLabel = (value: string): string => {
   const key = DAMAGE_TYPE_ALIASES[value] ?? value;
-  return DAMAGE_TYPES.find((d) => d.value === key)?.label ?? value;
+  // FEAT-273: the shared naming (constants/items.ts); the admin list only for "all".
+  return DAMAGE_TYPE_LABELS[key] ?? DAMAGE_TYPES.find((d) => d.value === key)?.label ?? value;
 };
 
 /**

@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import axios from 'axios';
 import { parseServerDate } from '../../utils/serverDate';
-import { compactEffectLines, perkDamageBonusText, ruDamageType, ruTargetSide, skillPropertyLines, type ValueChange } from './skillLabels';
-import { entryDamageNow, type DamageContext } from '../../utils/skillDamage';
+import { compactEffectLines, perkDamageBonusText, ruTargetSide, skillPropertyLines, type ValueChange } from './skillLabels';
+import { skillHitText, type DamageContext } from '../../utils/skillDamage';
 import { toSameOriginMedia } from '../pages/BattlePage/Arena3D/sameOriginMedia';
 import type { SkillPageAction, SkillPageModel, SkillPagePerk, SkillValue } from './Books3D/skillPageModel';
 import type { CharacterSkillState, EffectEntry, ResolvedSkill, SkillPerkRead, SkillWithPerks } from './types';
@@ -79,10 +79,10 @@ const skillValues = (
   const hits = resolved?.damage_entries ?? baseHits;
   if (hits.length > 0) {
     const parts = hits.map((hit) => {
-      const now = damage ? entryDamageNow(hit, damage) : null;
       const side =
         hit.target_side && hit.target_side !== 'enemy' ? ` (${ruTargetSide(hit.target_side).toLowerCase()})` : '';
-      return now ? `${now.amount} ${ruDamageType(now.type).toLowerCase()}${side}` : '…';
+      // FEAT-273: «34 режущего» with the character's damage; the skill's bonus and type without it.
+      return `${skillHitText(hit, damage)}${side}`;
     });
     const changed = hits.some((hit, i) => !baseHits[i] || Number(baseHits[i].amount) !== Number(hit.amount));
     // The hit goes last in the row, where its number and type have room.

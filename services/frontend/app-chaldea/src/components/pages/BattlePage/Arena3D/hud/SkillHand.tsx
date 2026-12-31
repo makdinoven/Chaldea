@@ -5,6 +5,7 @@ import {
   skillId,
   skillImage,
   skillName,
+  useBattleSkillDamage,
   useResolvedSkills,
   useSkillCard,
   type BattleItem,
@@ -16,10 +17,10 @@ import type {
   ResolvedSkill,
 } from "../../../../SkillTreeView/types";
 import {
-  damageLabel,
   describeEffect,
   pluralizeTurn,
 } from "../../battleEffects";
+import { skillHitText, type DamageContext } from "../../../../../utils/skillDamage";
 import {
   COATING_BLOCKED_MESSAGE,
   describeActiveCoating,
@@ -196,9 +197,12 @@ const SkillFace = ({
   onPlay,
   onInfo,
   passiveKey,
+  damage,
 }: {
   skill: BattleSkill;
   resolved: ResolvedSkill | undefined;
+  /** FEAT-273: the viewer's damage — a hit reads «34 режущего»; null: the skill's bonus and type. */
+  damage: DamageContext | null;
   cooldown: number;
   resources: PayerBars;
   /** FEAT-189 — the viewer's passive key: the Caster pays (and sees) less mana. */
@@ -292,11 +296,7 @@ const SkillFace = ({
               <p key={`d${i}`} className="flex items-start gap-1">
                 <Swords size={10} className="mt-px shrink-0 text-[#ff9a7a]" />
                 <span>
-                  {/* `amount` is a bonus on top of the attribute + weapon base */}
-                  {Number(d.amount) !== 0 && (
-                    <span className="font-semibold text-[#ffb8a0]">+{d.amount} </span>
-                  )}
-                  {damageLabel(d.damage_type).toLowerCase()} урон
+                  <span className="font-semibold text-[#ffb8a0]">{skillHitText(d, damage)}</span>
                   {aoe && <span className="text-white/50"> · {aoe}</span>}
                   {chance}
                 </span>
@@ -426,6 +426,7 @@ const SkillHand = ({
   items,
   cooldowns,
   characterId,
+  attributes = null,
   weaponCoating = null,
   selectedId,
   onSelectSkill,
@@ -443,6 +444,8 @@ const SkillHand = ({
   );
   const { cardSkill, cardPerks, cardLoading, openCard, closeCard } =
     useSkillCard();
+  // FEAT-273: the viewer's damage, so a card reads «34 режущего».
+  const damage = useBattleSkillDamage(characterId, attributes, !isItems);
   const [playing, setPlaying] = useState<number | null>(null);
 
   useEffect(() => {
@@ -494,6 +497,7 @@ const SkillHand = ({
               cooldown={cooldowns?.[String(id)] ?? 0}
               resources={resources}
               passiveKey={passiveKey}
+              damage={damage}
               selected={selectedId === id}
               playing={playing === id}
               onInfo={() => openCard(s)}
@@ -603,6 +607,7 @@ const SkillHand = ({
           loading={cardLoading}
           passiveKey={passiveKey}
           resources={resources}
+          damage={damage}
           onClose={closeCard}
         />
       )}

@@ -27,6 +27,8 @@ import {
   turnSlotCost,
   type PayerBars,
 } from "../../../../utils/passiveCosts";
+import type { DamageContext } from "../../../../utils/skillDamage";
+import useCharacterDamage, { useViewerClassId } from "../../../SkillTreeView/useCharacterDamage";
 
 // --- Battle data shapes (flat snapshot rows) ---
 export interface BattleSkill {
@@ -80,6 +82,8 @@ export interface SkillPickerProps {
   items: BattleItem[];
   cooldowns: Record<string, number>;
   characterId: number;
+  /** FEAT-273 — the viewer's attributes from the battle snapshot: a skill's hit reads as what they deal now. */
+  attributes?: Record<string, number> | null;
   /** Poison currently on the viewer's weapon — blocks a second coating (FEAT-168) */
   weaponCoating?: WeaponCoating | null;
   /** FEAT-189 — the viewer's subclass passive key (the Caster's skills cost less mana). */
@@ -99,6 +103,7 @@ const SkillPicker = ({
   items,
   cooldowns,
   characterId,
+  attributes = null,
   weaponCoating = null,
   passiveKey = null,
   resources,
@@ -111,6 +116,8 @@ const SkillPicker = ({
   const isItems = type === "item";
   // skill_id -> resolved (cost / level_requirement / damage / effects)
   const { resolvedById, loading } = useResolvedSkills(skills, characterId, !isItems);
+  // FEAT-273: the viewer's damage, so the skill card reads «34 режущего».
+  const damage = useBattleSkillDamage(characterId, attributes, !isItems);
   // Skill whose full card is open (nested), plus its perks payload.
   const { cardSkill, cardPerks, cardLoading, openCard, closeCard } = useSkillCard();
 
@@ -347,11 +354,26 @@ const SkillPicker = ({
           loading={cardLoading}
           passiveKey={passiveKey}
           resources={resources}
+          damage={damage}
           onClose={closeCard}
         />
       )}
     </>
   );
+};
+
+/**
+ * FEAT-273: the viewer's damage in battle — the battle snapshot's attributes (what the
+ * engine hits with) and the weapons of the profile equipment, fetched once when the
+ * chooser opens. Without the snapshot: the profile attributes. Null until loaded.
+ */
+export const useBattleSkillDamage = (
+  characterId: number,
+  attributes: Record<string, number> | null | undefined,
+  enabled: boolean,
+): DamageContext | null => {
+  const classId = useViewerClassId();
+  return useCharacterDamage(enabled && characterId > 0 ? characterId : null, classId, enabled, attributes ?? null);
 };
 
 /** Resolved stats (cost, level, damage, effects) for each of the viewer's skills. */
@@ -403,6 +425,7 @@ export const SkillCardModal = ({
   loading,
   passiveKey = null,
   resources,
+  damage = null,
   onClose,
 }: {
   resolved: ResolvedSkill | null;
@@ -412,6 +435,8 @@ export const SkillCardModal = ({
   passiveKey?: string | null;
   /** FEAT-190: the viewer's live bars — a Necromancer's card shows the HP top-up. */
   resources?: PayerResources;
+  /** FEAT-273: the viewer's damage — the card's hits read as what they deal now. */
+  damage?: DamageContext | null;
   onClose: () => void;
 }) => (
   <ModalShell open onClose={onClose} title="Карточка навыка" size="sm">
@@ -420,7 +445,7 @@ export const SkillCardModal = ({
           <div className="w-6 h-6 border-2 border-gold border-t-transparent rounded-full animate-spin" />
         </div>
       ) : resolved ? (
-        <ResolvedSkillCard resolved={resolved} skill={perks} passiveKey={passiveKey} resources={resources} />
+        <ResolvedSkillCard resolved={resolved} skill={perks} passiveKey={passiveKey} resources={resources} damage={damage} />
       ) : (
         <p className="text-white/50 text-center py-4">Характеристики навыка недоступны</p>
       )}

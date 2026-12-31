@@ -27,6 +27,8 @@ export interface AuctionItemInfo {
   item_level: number;
   weapon_subclass?: string | null;
   armor_subclass?: string | null;
+  /** FEAT-273: a weapon's damage type */
+  primary_damage_type?: string | null;
 }
 
 // --- Enhancement data snapshot ---
