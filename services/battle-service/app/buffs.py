@@ -92,6 +92,18 @@ def normalize_source(source) -> str | None:
     return f"{kind}:{ident}"
 
 
+# FEAT-275: effects from ANY item share one "family" per (name, attribute,
+# owner) — quality versions of one consumable (and different consumables with
+# the same effect) replace each other instead of stacking.
+ITEM_SOURCE_KIND = "item"
+
+
+def _source_family(source_key: str) -> str:
+    """"item:42" → "item"; any other source (e.g. "passive:bard") unchanged."""
+    kind = source_key.split(":", 1)[0].strip().lower()
+    return ITEM_SOURCE_KIND if kind == ITEM_SOURCE_KIND else source_key
+
+
 def _effect_identity(eff: Dict, list_pid: int) -> tuple | None:
     """Ключ «то же самое применение» для обновления вместо накопления (FEAT-168).
 
@@ -105,12 +117,18 @@ def _effect_identity(eff: Dict, list_pid: int) -> tuple | None:
     атрибут и владелец (кастер). Записи из старого состояния Redis не имеют ни
     source, ни owner_id: source отсутствует ⇒ ключа нет ⇒ такие записи никогда
     не обновляются и не мешают (та же совместимость, что в decrement_durations).
+
+    FEAT-275: для ПРЕДМЕТОВ в ключ идёт не «item:<id>», а только вид источника
+    (`_source_family`). Обычный «Тоник силы» и «Тоник силы мастерской работы» —
+    разные предметы, но эффект у них один и тот же (имя + атрибут), поэтому
+    второй заменяет первый, а не складывается с ним. Пассивки ("passive:...")
+    по-прежнему сравниваются по полному источнику.
     """
     src = eff.get("source")
     if not src:
         return None
     return (
-        str(src),
+        _source_family(str(src)),
         (eff.get("name") or "").strip().lower(),
         (eff.get("attribute") or "").strip().lower(),
         int(eff.get("owner_id", list_pid)),
@@ -146,8 +164,11 @@ def apply_new_effects(
       независимо друг от друга.
     • ПРЕДМЕТЫ (source=("item", item_id)) — не накапливаются: повторное
       применение ТОГО ЖЕ предмета обновляет его собственную запись на месте
-      (duration = max(старая, новая), magnitude = новая). Эффекты другого
-      предмета или навыка с тем же именем не трогаются — ключ включает источник.
+      (duration = max(старая, новая), magnitude = новая). Эффекты навыков
+      с тем же именем не трогаются — ключ включает вид источника.
+    • FEAT-275: ДРУГОЙ предмет с тем же эффектом (имя + атрибут, тот же
+      владелец) — например, «Тоник силы мастерской работы» после обычного —
+      ЗАМЕНЯЕТ запись целиком: новые сила, длительность и источник.
 
     Флаг `fresh` выставляется ТОЛЬКО у по-настоящему новой записи; при
     обновлении уже активного эффекта он не трогается, иначе эффект пропустил бы
@@ -208,6 +229,21 @@ def apply_new_effects(
             )
         if existing is None:
             lst.append(eff)
+            continue
+        if existing.get("source") != eff.get("source"):
+            # FEAT-275: another item with the same effect (e.g. a better-quality
+            # version of the tonic) — the newest one REPLACES the old record:
+            # its own strength, its own duration, its own source. Keeping
+            # max(duration) here would let a short strong potion borrow the
+            # long duration of a weak one. `fresh` is kept as for a refresh.
+            existing["source"] = eff["source"]
+            existing["duration"] = eff.get("duration") or 0
+            existing["magnitude"] = eff["magnitude"]
+            if "secondary_magnitude" in eff:
+                existing["secondary_magnitude"] = eff["secondary_magnitude"]
+            else:
+                existing.pop("secondary_magnitude", None)
+            existing["owner_id"] = owner_id
             continue
         # Refresh-in-place: длительность не суммируется, а продлевается до
         # большей из двух; сила эффекта берётся новая.

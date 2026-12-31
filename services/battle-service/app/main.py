@@ -275,7 +275,7 @@ def _normalize_item_effect_row(row: Dict) -> Dict | None:
     if not effect_name:
         return None
     target_side = (row.get("target_side") or ITEM_TARGET_SELF).strip().lower()
-    return {
+    normalized = {
         "target_side": target_side,
         "effect_name": effect_name,
         "chance": row.get("chance", 100),
@@ -283,6 +283,12 @@ def _normalize_item_effect_row(row: Dict) -> Dict | None:
         "magnitude": row.get("magnitude", 0) or 0,
         "attribute_key": row.get("attribute_key"),
     }
+    # FEAT-275: the second strength of a complex effect (Burn: dodge reduction,
+    # percentage points). It used to be dropped here, so the fire-oil flask's
+    # «−2% уклонения» never applied. Absent/None stays absent, as for skills.
+    if row.get("secondary_magnitude") is not None:
+        normalized["secondary_magnitude"] = row["secondary_magnitude"]
+    return normalized
 
 
 def _is_cleanse_row(row: Dict) -> bool:

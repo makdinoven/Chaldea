@@ -1112,3 +1112,107 @@ class TestPreDeployState:
         slot = self._legacy_state()["participants"][str(ATTACKER_PID)]["fast_slots"][0]
         for key in self.NEW_KEYS:
             assert key not in slot
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FEAT-275: quality versions of a consumable replace each other in a real turn,
+# and the second effect value (Burn: dodge reduction) survives the item path.
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _strength_tonic(item_id, name, magnitude, duration=3):
+    return _slot(
+        item_id=item_id, name=name, quantity=1,
+        effects=[_effect_row("StatModifier", attribute_key="strength",
+                             magnitude=magnitude, duration=duration,
+                             target_side="self")],
+    )
+
+
+def _prior_item_buff(state, item_id, magnitude, duration=3):
+    """An item buff already active from an earlier turn, written by the engine."""
+    buffs.apply_new_effects(
+        state, ATTACKER_PID,
+        [_effect_row("StatModifier", attribute_key="strength",
+                     magnitude=magnitude, duration=duration)],
+        owner_pid=ATTACKER_PID, source=("item", item_id),
+    )
+    for eff in state["active_effects"][str(ATTACKER_PID)]:
+        eff.pop("fresh", None)
+
+
+class TestConsumableVersionsDoNotStack:
+
+    def test_same_item_twice_is_one_buff(self):
+        state = _state(fast_slots=[_strength_tonic(300, "Тоник силы", 3)])
+        _prior_item_buff(state, 300, 3)
+        resp, _, _, saved = _run_turn(state, payload=_payload(item_id=300))
+        assert resp.status_code == 200, resp.text
+        eff, = _effects_of(saved, ATTACKER_PID)
+        assert eff["source"] == "item:300"
+
+    def test_two_versions_of_a_tonic_leave_one_buff(self):
+        state = _state(fast_slots=[
+            _strength_tonic(1361, "Тоник силы мастерской работы", 6)])
+        _prior_item_buff(state, 300, 3)
+        resp, _, _, saved = _run_turn(state, payload=_payload(item_id=1361))
+        assert resp.status_code == 200, resp.text
+        effects = _effects_of(saved, ATTACKER_PID)
+        assert len(effects) == 1, "the master-work tonic replaces the common one"
+        assert effects[0]["source"] == "item:1361"
+        assert buffs.aggregate_modifiers(effects)["strength"] == 6
+
+    def test_item_buff_and_skill_buff_of_the_same_stat_both_stay(self):
+        state = _state(fast_slots=[
+            _strength_tonic(1361, "Тоник силы мастерской работы", 6)])
+        buffs.apply_new_effects(
+            state, ATTACKER_PID,
+            [_effect_row("StatModifier", attribute_key="strength",
+                         magnitude=10, duration=3)],
+            owner_pid=ATTACKER_PID,
+        )
+        resp, _, _, saved = _run_turn(state, payload=_payload(item_id=1361))
+        assert resp.status_code == 200, resp.text
+        effects = _effects_of(saved, ATTACKER_PID)
+        assert len(effects) == 2
+        assert buffs.aggregate_modifiers(effects)["strength"] == 16
+
+
+FIRE_OIL_BURN = dict(
+    _effect_row("Burn", magnitude=4, duration=2, target_side="enemy"),
+    secondary_magnitude=2,
+)
+
+
+class TestItemSecondaryMagnitude:
+    """Regression: `_normalize_item_effect_row` used to drop
+    `secondary_magnitude`, so the fire-oil flask's «−2% уклонения» never applied."""
+
+    def test_normalize_keeps_the_second_value(self):
+        from main import _normalize_item_effect_row
+        assert _normalize_item_effect_row(dict(FIRE_OIL_BURN))["secondary_magnitude"] == 2
+
+    def test_normalize_omits_an_absent_second_value(self):
+        from main import _normalize_item_effect_row
+        row = dict(FIRE_OIL_BURN, secondary_magnitude=None)
+        assert "secondary_magnitude" not in _normalize_item_effect_row(row)
+
+    def test_thrown_fire_oil_lowers_the_target_dodge(self):
+        flask = _slot(item_id=77, name="Склянка огненного масла", quantity=1,
+                      effects=[dict(FIRE_OIL_BURN)])
+        state = _state(fast_slots=[flask])
+        resp, _, _, saved = _run_turn(
+            state, payload=_payload(item_id=77, target_id=DEFENDER_PID))
+        assert resp.status_code == 200, resp.text
+        burn, = _effects_of(saved, DEFENDER_PID)
+        assert burn["secondary_magnitude"] == 2
+        assert buffs.aggregate_modifiers([burn])["dodge"] == -2
+
+    def test_fire_oil_coating_keeps_the_second_value_on_the_blade(self):
+        oil = _slot(item_id=78, name="Огненное масло", quantity=1,
+                    consumable_action="weapon_coating", coating_turns=3,
+                    coating_bonus_damage=5, effects=[dict(FIRE_OIL_BURN)])
+        state = _state(fast_slots=[oil])
+        resp, _, _, saved = _run_turn(state, payload=_payload(item_id=78))
+        assert resp.status_code == 200, resp.text
+        coating = saved["participants"][str(ATTACKER_PID)]["weapon_coating"]
+        assert coating["effects"][0]["secondary_magnitude"] == 2

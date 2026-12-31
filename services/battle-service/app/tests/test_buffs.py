@@ -179,10 +179,16 @@ class TestEffectIdentity:
         """Skill effects have no source ⇒ they can never merge."""
         assert _effect_identity({"name": "Bleeding", "attribute": "bleeding"}, 1) is None
 
-    def test_identity_includes_source_name_attribute_owner(self):
+    def test_identity_includes_source_family_name_attribute_owner(self):
+        """FEAT-275: any item source collapses to the "item" family."""
         eff = {"source": "item:42", "name": "Poison", "attribute": "periodic_damage",
                "owner_id": 1}
-        assert _effect_identity(eff, 2) == ("item:42", "poison", "periodic_damage", 1)
+        assert _effect_identity(eff, 2) == ("item", "poison", "periodic_damage", 1)
+
+    def test_non_item_sources_keep_their_full_identity(self):
+        eff = {"source": "passive:bard", "name": "Poison", "attribute": "periodic_damage",
+               "owner_id": 1}
+        assert _effect_identity(eff, 2)[0] == "passive:bard"
 
     def test_owner_defaults_to_the_list_owner_for_legacy_records(self):
         eff = {"source": "item:42", "name": "Poison", "attribute": "periodic_damage"}
@@ -364,13 +370,15 @@ class TestItemEffectsRefreshInPlace:
         assert len(effects) == 2
         assert sorted(e["owner_id"] for e in effects) == [1, 3]
 
-    def test_a_different_item_gets_its_own_record(self):
+    def test_a_different_item_with_the_same_effect_replaces_the_record(self):
+        """FEAT-275 (was: «a different item gets its own record»)."""
         state = _state()
         self._apply(state, item_id=42, magnitude=5)
         self._apply(state, item_id=43, magnitude=9)
         effects = _effects_of(state, 1)
-        assert len(effects) == 2
-        assert {e["source"] for e in effects} == {"item:42", "item:43"}
+        assert len(effects) == 1
+        assert effects[0]["source"] == "item:43"
+        assert effects[0]["magnitude"] == 9
 
     def test_an_identically_named_skill_effect_is_never_touched(self):
         state = _state()
@@ -404,6 +412,116 @@ class TestItemEffectsRefreshInPlace:
                           owner_pid=1, source=["item", 42])
         assert len(_effects_of(state, 1)) == 1
         assert _effects_of(state, 1)[0]["magnitude"] == 8
+
+
+class TestItemEffectFamilies:
+    """FEAT-275: quality versions of one consumable («Тоник силы» and
+    «Тоник силы мастерской работы», different item ids) must not stack. The
+    family key is the effect itself (name + attribute + owner) among ITEM
+    sources; the newest item replaces the old record entirely."""
+
+    COMMON, MASTER = 300, 1361
+
+    def _tonic(self, state, item_id, *, magnitude, duration, owner=1, pid=1,
+               attribute_key="strength", name="StatModifier"):
+        apply_new_effects(state, pid, [_row(name, attribute_key=attribute_key,
+                                            magnitude=magnitude, duration=duration)],
+                          owner_pid=owner, source=("item", item_id))
+
+    def test_two_versions_of_a_tonic_leave_one_buff(self):
+        state = _state()
+        self._tonic(state, self.COMMON, magnitude=3, duration=3)
+        self._tonic(state, self.MASTER, magnitude=6, duration=3)
+        effects = _effects_of(state, 1)
+        assert len(effects) == 1
+        assert aggregate_modifiers(effects)["strength"] == 6, "not 3 + 6"
+
+    def test_the_newest_version_wins_even_when_weaker(self):
+        state = _state()
+        self._tonic(state, self.MASTER, magnitude=6, duration=3)
+        self._tonic(state, self.COMMON, magnitude=3, duration=3)
+        eff, = _effects_of(state, 1)
+        assert (eff["magnitude"], eff["source"]) == (3, f"item:{self.COMMON}")
+
+    def test_replacement_takes_the_new_duration_not_the_max(self):
+        """A short strong potion must not borrow a weak potion's long duration."""
+        state = _state()
+        self._tonic(state, self.COMMON, magnitude=3, duration=6)
+        self._tonic(state, self.MASTER, magnitude=6, duration=2)
+        eff, = _effects_of(state, 1)
+        assert eff["duration"] == 2
+
+    def test_the_same_item_still_refreshes_with_the_max_duration(self):
+        state = _state()
+        self._tonic(state, self.MASTER, magnitude=6, duration=6)
+        self._tonic(state, self.MASTER, magnitude=6, duration=2)
+        eff, = _effects_of(state, 1)
+        assert eff["duration"] == 6
+
+    def test_different_stats_from_two_items_both_stay(self):
+        state = _state()
+        self._tonic(state, self.COMMON, magnitude=3, duration=3)
+        self._tonic(state, 77, magnitude=4, duration=3, attribute_key="agility")
+        mods = aggregate_modifiers(_effects_of(state, 1))
+        assert len(_effects_of(state, 1)) == 2
+        assert (mods["strength"], mods["agility"]) == (3, 4)
+
+    def test_item_buff_and_skill_buff_of_the_same_stat_both_stay(self):
+        state = _state()
+        apply_new_effects(state, 1, [_row("StatModifier", attribute_key="strength",
+                                          magnitude=10, duration=3)], owner_pid=1)
+        self._tonic(state, self.COMMON, magnitude=3, duration=3)
+        self._tonic(state, self.MASTER, magnitude=6, duration=3)
+        effects = _effects_of(state, 1)
+        assert len(effects) == 2
+        assert aggregate_modifiers(effects)["strength"] == 16
+        skill_eff = next(e for e in effects if "source" not in e)
+        assert skill_eff["magnitude"] == 10
+
+    def test_two_casters_with_two_versions_keep_separate_records(self):
+        state = _state()
+        apply_new_effects(state, 2, [_row("Bleeding", magnitude=5, duration=2)],
+                          is_enemy=True, owner_pid=1, source=("item", self.COMMON))
+        apply_new_effects(state, 2, [_row("Bleeding", magnitude=9, duration=2)],
+                          is_enemy=True, owner_pid=3, source=("item", self.MASTER))
+        assert len(_effects_of(state, 2)) == 2
+
+    def test_enemy_debuff_versions_from_one_caster_replace(self):
+        state = _state()
+        burn = dict(_row("Burn", magnitude=4, duration=3), secondary_magnitude=2)
+        apply_new_effects(state, 2, [burn], is_enemy=True, owner_pid=1,
+                          source=("item", self.COMMON))
+        apply_new_effects(state, 2, [_row("Burn", magnitude=7, duration=3)],
+                          is_enemy=True, owner_pid=1, source=("item", self.MASTER))
+        eff, = _effects_of(state, 2)
+        assert eff["magnitude"] == 7
+        assert "secondary_magnitude" not in eff, \
+            "the replaced version's dodge reduction must not linger"
+
+    def test_passive_sources_still_merge_only_with_themselves(self):
+        state = _state()
+        row = _row("StatModifier", attribute_key="strength", magnitude=2, duration=3)
+        apply_new_effects(state, 1, [dict(row)], owner_pid=1, source=("passive", "bard"))
+        apply_new_effects(state, 1, [dict(row)], owner_pid=1, source=("passive", "etheriad"))
+        assert len(_effects_of(state, 1)) == 2
+
+    def test_a_passive_and_an_item_of_the_same_effect_do_not_merge(self):
+        state = _state()
+        row = _row("StatModifier", attribute_key="strength", magnitude=2, duration=3)
+        apply_new_effects(state, 1, [dict(row)], owner_pid=1, source=("passive", "bard"))
+        self._tonic(state, self.COMMON, magnitude=3, duration=3)
+        assert len(_effects_of(state, 1)) == 2
+
+    def test_a_legacy_item_record_from_redis_is_replaced_too(self):
+        """A record written before FEAT-275 already carries "item:<id>"."""
+        state = _state()
+        state["active_effects"] = {"1": [{
+            "name": "StatModifier", "attribute": "strength", "magnitude": 3,
+            "duration": 2, "owner_id": 1, "source": f"item:{self.COMMON}",
+        }]}
+        self._tonic(state, self.MASTER, magnitude=6, duration=3)
+        eff, = _effects_of(state, 1)
+        assert (eff["magnitude"], eff["source"]) == (6, f"item:{self.MASTER}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════

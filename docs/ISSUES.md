@@ -6,6 +6,18 @@
 
 ## DONE / Learning notes
 
+### ~~Бой: второе значение эффекта предмета терялось — «−2% уклонения» у огненного масла не работало~~ DONE (FEAT-275, 2026-12-31)
+**Сервис:** battle-service
+**Файл:** `services/battle-service/app/main.py` (`_normalize_item_effect_row`)
+**Что было:** inventory-service отдаёт в снапшоте быстрых слотов `item_effects.secondary_magnitude`
+(миграция inventory 026), движок эффектов его понимает (`buffs._normalize_effect`, снижение
+уклонения у Возгорания), но нормализатор строк предмета собирал словарь из фиксированного набора
+полей и `secondary_magnitude` в него не входил. Склянка огненного масла жгла, но уклонение не
+снижала — ни при броске, ни через яд на оружии. Классический «тихий отказ»: ошибки нет, значение
+просто пропадает.
+**Исправление:** поле переносится, если задано (`None` — не переносится, как у навыков). Тесты —
+`tests/test_item_effects.py::TestItemSecondaryMagnitude`.
+
 ### ~~Подземелья: десяток поломок, из-за которых данж ни разу не был пройден~~ DONE (FEAT-175 этап 1, 2026-10-22)
 **Сервисы:** dungeon-service, character-service, battle-service, locations-service, inventory-service, user-service
 **Что было:** телепорт-комната падала 500 (`_get_room_exits` с перепутанными аргументами); отказ при
