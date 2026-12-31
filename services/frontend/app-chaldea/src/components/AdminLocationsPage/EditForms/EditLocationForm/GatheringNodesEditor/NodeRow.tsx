@@ -25,6 +25,7 @@ import type {
   GatheringNodeAdminListItem,
   GatheringNodeAdminUpdate,
 } from '../../../../../types/gathering';
+import SkillRankSelect from './SkillRankSelect';
 
 interface NodeRowProps {
   locationId: number;
@@ -41,6 +42,7 @@ interface EditFormState {
   daily_bank_max: number;
   allow_concurrent_gather: boolean;
   is_enabled: boolean;
+  required_skill_rank: number | null;
 }
 
 const CATEGORY_LABEL: Record<GatheringCategory, string> = {
@@ -73,6 +75,7 @@ const NodeRow = ({ locationId, node, canEdit }: NodeRowProps) => {
     daily_bank_max: node.daily_bank_max,
     allow_concurrent_gather: node.allow_concurrent_gather,
     is_enabled: node.is_enabled,
+    required_skill_rank: node.required_skill_rank ?? null,
   });
 
   const startEdit = () => {
@@ -85,6 +88,7 @@ const NodeRow = ({ locationId, node, canEdit }: NodeRowProps) => {
       daily_bank_max: node.daily_bank_max,
       allow_concurrent_gather: node.allow_concurrent_gather,
       is_enabled: node.is_enabled,
+      required_skill_rank: node.required_skill_rank ?? null,
     });
     setIsEditing(true);
   };
@@ -129,6 +133,7 @@ const NodeRow = ({ locationId, node, canEdit }: NodeRowProps) => {
       daily_bank_max: form.daily_bank_max,
       allow_concurrent_gather: form.allow_concurrent_gather,
       is_enabled: form.is_enabled,
+      required_skill_rank: form.required_skill_rank,
     };
 
     try {
@@ -249,6 +254,14 @@ const NodeRow = ({ locationId, node, canEdit }: NodeRowProps) => {
             <div className="text-white/50 uppercase">Запас (тек./макс.)</div>
             <div>
               {node.current_bank} / {node.daily_bank_max}
+            </div>
+          </div>
+          <div>
+            <div className="text-white/50 uppercase">Ранг навыка</div>
+            <div>
+              {node.required_skill_rank && node.required_skill_rank > 1
+                ? `с ранга ${node.required_skill_rank}`
+                : 'Без порога'}
             </div>
           </div>
           <div>
@@ -384,6 +397,13 @@ const NodeRow = ({ locationId, node, canEdit }: NodeRowProps) => {
             className="w-full p-2 bg-black/30 border border-white/10 rounded text-[#d4e6f3] focus:border-site-blue/50 focus:outline-none"
           />
         </label>
+
+        <SkillRankSelect
+          value={form.required_skill_rank}
+          onChange={(rank) =>
+            setForm((p) => ({ ...p, required_skill_rank: rank }))
+          }
+        />
 
         <label className="flex items-center gap-2 text-[#d4e6f3] cursor-pointer">
           <input

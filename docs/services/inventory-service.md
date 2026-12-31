@@ -77,6 +77,7 @@ inventory-service/app/
 | Метод | Путь | Описание |
 |-------|------|----------|
 | GET | `/inventory/characters/{character_id}/gathering-skills` | Навыки добычи из БД (Горное дело/Травничество/Лесорубство/Собирательство), lazy-create rows на первом запросе. Видимо read-only на чужих профилях |
+| GET | `/inventory/internal/characters/{character_id}/gathering-skills` | FEAT-276: тот же ответ для locations-service (бонусы ранга и порог ранга узла), под `X-Internal-Token` вместо JWT игрока |
 
 #### Internal (FEAT-169: `verify_internal_token` в самом сервисе, Nginx — второй слой)
 Все `/inventory/internal/*` требуют заголовок `X-Internal-Token`. Fail-closed: пустой
@@ -195,7 +196,7 @@ FEAT-171 §3.4 D9).
 - id, source_item_id (FK items CASCADE), profession_id (FK professions CASCADE), source_quantity, result_item_id (FK items CASCADE), result_quantity (оба 1..100, CHECK), created_at, updated_at. UNIQUE(source_item_id, profession_id)
 
 ### gathering_skill_ranks (FEAT-128)
-- id, skill_id (FK CASCADE), rank_number (1..5), required_experience (XP для входа в ранг: 0/10/25/50/100), double_chance_bonus, speed_bonus_pct, stamina_bonus_pct (значения 0/4/8/12/20). UNIQUE(skill_id, rank_number)
+- id, skill_id (FK CASCADE), rank_number (1..5), required_experience (накопительный XP для входа в ранг: 0/25/75/150/300 с FEAT-276, миграция 043; было 0/10/25/50/100), double_chance_bonus, speed_bonus_pct, stamina_bonus_pct (значения 0/4/8/12/20). UNIQUE(skill_id, rank_number)
 
 ### character_gathering_skills (FEAT-128)
 - id, character_id, skill_id (FK CASCADE), current_rank (default 1), experience (toward NEXT rank, resets on rank-up), experience_total (lifetime), created_at, updated_at. UNIQUE(character_id, skill_id). Lazy-создаётся на первом обращении/первом начислении XP.
@@ -251,11 +252,26 @@ FEAT-171 §3.4 D9).
 
 **Переработка** (константы в `crud.py`):
 - `REFINING_RULES` (slug → подкатегория сырья, подкатегория результата): кузнец руда→слитки, ювелир руда→магическая пыль, алхимик реагенты→эссенции, повар ингредиенты→реагенты, Мистик (`scholar`) трофеи→материалы. У зачарователя переработки нет.
-- `REFINE_DOUBLE_CHANCE_BY_RANK = {1: 0.05, 2: 0.10, 3: 0.20}` — шанс удвоения, бросается на каждый шаг (ранги выше таблицы берут верхнее значение); `REFINE_XP_BY_RARITY = {common: 5, rare: 12, epic: 25, legendary: 50}` — опыт за шаг по редкости результата.
+- `REFINE_DOUBLE_CHANCE_BY_RANK = {1: 0.05, 2: 0.10, 3: 0.20, 4: 0.25}` — шанс удвоения, бросается на каждый шаг (ранги выше таблицы берут верхнее значение); `REFINE_XP_BY_RARITY = {common: 5, rare: 12, epic: 25, legendary: 50}` — опыт за шаг по редкости результата.
 - `GET /crafting/refining-rules` (JWT) — правила, привязанные к активным профессиям.
 - `GET /crafting/{cid}/refine-info` (JWT + владелец) — сырьё из инвентаря (опознанные стопки, суммарно) с настроенным результатом для профессии персонажа; без профессии/правила → `can_refine: false` (200).
 - `POST /crafting/{cid}/refine` `{source_item_id, quantity 1..9999}` (JWT + владелец, не в бою, не на сборе): одна транзакция, `FOR UPDATE` на стопках сырья; `шаги = quantity // source_quantity`, остаток не тратится; результат `result_quantity × (шаги + удвоенные)`; всегда успешно; без проверки места в инвентаре (как крафт). Ошибки до любой записи: 400 (нет профессии/правила, не та подкатегория, нет настройки, нет результата, не хватает сырья, меньше одного шага), 404 (нет предмета), 500 «Ошибка при переработке».
 - `GET/PUT /admin/items/{id}/conversions` — проверки: сырьё = ресурс сырьевой подкатегории, которую принимает профессия; результат ≠ сырью, ресурс нужной подкатегории; без повторов профессий; не больше числа правил (5); количества 1..100 (422).
+
+**Ранги профессий (FEAT-276):** строки `profession_ranks`, у всех 6 профессий одинаковые:
+
+| Ранг | Название | Опыт (накопительный) | Дубль переработки | Сохранение камня/руны при извлечении |
+|---|---|---|---|---|
+| 1 | Ученик | 0 | 5 % | 10 % |
+| 2 | Подмастерье | 500 | 10 % | 40 % |
+| 3 | Мастер | 2000 | 20 % | 70 % |
+| 4 | Грандмастер | 6000 | 25 % | 90 % |
+
+Ранг 4 добавлен миграцией `042_grandmaster_rank` (идемпотентно; персонажи на ранге 3 с опытом ≥ 6000 повышены сразу, базовые рецепты ранга 4 выдаются ленивой досинхронизацией). Повышение (`award_profession_xp`) ищет следующую строку ранга, поэтому ранг 4 подхватывается без кода; `required_rank` и `auto_learn_rank` рецепта сверху не ограничены. Таблицы перков: `REFINE_DOUBLE_CHANCE_BY_RANK`, `GEM_PRESERVATION_CHANCES` + `crud.gem_preservation_pct(rank)` — ранги выше таблицы берут её верхнюю строку (раньше ранг 4 у сохранения камня проваливался в 10 %).
+
+**Админка рецептов (FEAT-276):**
+- `PUT /inventory/admin/recipes/{id}`: явный `null` очищает nullable-поля (`description`, `icon`, `xp_reward`, `auto_learn_rank`; `crud.RECIPE_NULLABLE_FIELDS`), неотправленное поле не трогается, `null` в NOT NULL-полях игнорируется. Предмет-рецепт синхронизируется по итоговому состоянию: `auto_learn_rank` задан → предмет-рецепт удаляется; пуст → создаётся (если его нет) или обновляется. Так базовый рецепт снова становится «из предмета».
+- `recipe_item_price` (необязательный, ≥ 0) в `POST` и `PUT /admin/recipes` — цена авто-созданного предмета «Рецепт: …» (`items.price`); для базовых рецептов игнорируется; в `PUT` `null` очищает цену. Отдаётся в ответах админки рецептов. Редкость предмета-рецепта по-прежнему `common` (FEAT-164); поменять её можно через `PUT /inventory/items/{id}`.
 
 **Заточка:** точить может любой персонаж (без профессии тоже). Камень должен подходить к предмету: `SHARPEN_GROUP_TYPES` — `weapon_armor` (оружие, броня, шлем), `cloak_belt` (плащ, пояс), `jewelry` (кольцо, ожерелье, браслет). `sharpen-info` отдаёт `sharpen_group` и только подходящие камни (`whetstone_group` у каждого). Неподходящий камень → 400 «Этот камень не подходит для этого предмета», камень не тратится. Бюджет 15 очков, +5 на стат, шансы по `whetstone_level` — без изменений. Ответ без полей опыта.
 

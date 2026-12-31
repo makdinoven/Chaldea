@@ -11,6 +11,10 @@
  *  - occupied   → "Занято: <name>" when single-gather slot is held
  *  - disabled   → "Недоступна" stub
  *
+ * FEAT-276: a node gated by the gathering-skill rank shows a «с навыка N»
+ * plaque; below that rank the plaque turns red with a lock and the button is
+ * disabled with the reason.
+ *
  * Active gatherer avatars are shown when the node has any in-flight
  * sessions (regardless of mode) so the player can see who is busy.
  *
@@ -38,6 +42,9 @@ interface GatheringNodeCardProps {
   isCharacterHere: boolean;
   actionsLocked: boolean;
   isStarting: boolean;
+  /** FEAT-276: the viewer's rank in this node's gathering skill; null while
+   *  unknown (not loaded / failed) — the server still enforces the gate. */
+  playerSkillRank: number | null;
   /**
    * Called by the card when the user has picked a tool (or chosen to gather
    * without one). Returns true on success so the card can close its modal,
@@ -55,6 +62,14 @@ const CATEGORY_LABELS: Record<GatheringCategory, string> = {
   herb: 'Травы',
   wood: 'Дерево',
   ingredient: 'Ингредиенты',
+};
+
+/** FEAT-276: gathering skill that gates each node category. */
+const SKILL_NAME_BY_CATEGORY: Record<GatheringCategory, string> = {
+  ore: 'Горное дело',
+  herb: 'Травничество',
+  wood: 'Лесорубство',
+  ingredient: 'Собирательство',
 };
 
 const formatHhMmSs = (totalSeconds: number): string => {
@@ -106,6 +121,7 @@ const GatheringNodeCard = ({
   isCharacterHere,
   actionsLocked,
   isStarting,
+  playerSkillRank,
   onRequestStart,
 }: GatheringNodeCardProps) => {
   const [modalOpen, setModalOpen] = useState(false);
@@ -127,14 +143,29 @@ const GatheringNodeCard = ({
       ? `${Math.floor(baseTimeMinutes / 60)} ч ${baseTimeMinutes % 60} мин`
       : `${baseTimeMinutes} мин`;
 
+  // FEAT-276: rank gate (rank 1 is everyone's start, so only 2+ is a gate)
+  const requiredRank =
+    node.required_skill_rank != null && node.required_skill_rank > 1
+      ? node.required_skill_rank
+      : null;
+  const skillName = SKILL_NAME_BY_CATEGORY[node.category];
+  const rankLocked =
+    requiredRank !== null &&
+    playerSkillRank !== null &&
+    playerSkillRank < requiredRank;
+
   const canGather =
     vm.status === 'available' &&
     !actionsLocked &&
+    !rankLocked &&
     isCharacterHere &&
     characterId !== null &&
     inventoryId !== null;
 
   const blockedReason: string | null = (() => {
+    if (rankLocked) {
+      return `Нужен навык «${skillName}» с ранга ${requiredRank} (у вас ${playerSkillRank})`;
+    }
     if (!isCharacterHere) return 'Перейдите на эту локацию, чтобы добывать';
     if (actionsLocked) return 'Действие заблокировано';
     return null;
@@ -219,6 +250,32 @@ const GatheringNodeCard = ({
         </span>
         {node.allow_concurrent_gather && (
           <span className="text-site-blue">Совместная добыча</span>
+        )}
+        {requiredRank !== null && (
+          <span
+            title={`Нужен навык «${skillName}» с ранга ${requiredRank}`}
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
+              rankLocked
+                ? 'border-site-red/40 text-site-red'
+                : 'border-gold/40 text-gold'
+            }`}
+          >
+            {rankLocked && (
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                className="w-3 h-3 shrink-0"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+                aria-hidden="true"
+              >
+                <rect x="5" y="11" width="14" height="10" rx="2" />
+                <path strokeLinecap="round" d="M8 11V7a4 4 0 018 0v4" />
+              </svg>
+            )}
+            {`с навыка ${requiredRank}`}
+          </span>
         )}
       </div>
 

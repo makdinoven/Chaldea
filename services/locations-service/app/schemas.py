@@ -4834,6 +4834,20 @@ class ShipDeckOut(BaseModel):
 # FEAT-165: "ingredient" is gathered without a tool (see crud.TOOLLESS_GATHER_CATEGORIES).
 GatheringCategory = Literal["ore", "herb", "wood", "ingredient"]
 
+# FEAT-276: gathering skills have ranks 1..5 (inventory-service gathering_skill_ranks)
+GATHER_SKILL_RANK_MIN = 1
+GATHER_SKILL_RANK_MAX = 5
+
+
+def _validate_required_skill_rank(v):
+    if v is None:
+        return v
+    if v < GATHER_SKILL_RANK_MIN or v > GATHER_SKILL_RANK_MAX:
+        raise ValueError(
+            f"Ранг навыка сбора должен быть от {GATHER_SKILL_RANK_MIN} до {GATHER_SKILL_RANK_MAX}"
+        )
+    return v
+
 
 class GatheringNodeAdminCreate(BaseModel):
     """Admin payload for creating a gathering node on a location."""
@@ -4846,6 +4860,8 @@ class GatheringNodeAdminCreate(BaseModel):
     daily_bank_max: int
     allow_concurrent_gather: bool = False
     is_enabled: bool = True
+    # FEAT-276: minimum gathering-skill rank for this node; None = no gate
+    required_skill_rank: Optional[int] = None
 
     @validator('node_name')
     def _vname(cls, v):
@@ -4879,6 +4895,10 @@ class GatheringNodeAdminCreate(BaseModel):
             raise ValueError("daily_bank_max должно быть >= 1")
         return v
 
+    @validator('required_skill_rank')
+    def _vskill_rank(cls, v):
+        return _validate_required_skill_rank(v)
+
 
 class GatheringNodeAdminUpdate(BaseModel):
     """Admin payload for partial-update of a gathering node. All fields optional."""
@@ -4891,6 +4911,8 @@ class GatheringNodeAdminUpdate(BaseModel):
     daily_bank_max: Optional[int] = None
     allow_concurrent_gather: Optional[bool] = None
     is_enabled: Optional[bool] = None
+    # FEAT-276: null removes the gate
+    required_skill_rank: Optional[int] = None
 
     @validator('node_name')
     def _vname(cls, v):
@@ -4934,6 +4956,10 @@ class GatheringNodeAdminUpdate(BaseModel):
             raise ValueError("daily_bank_max должно быть >= 1")
         return v
 
+    @validator('required_skill_rank')
+    def _vskill_rank(cls, v):
+        return _validate_required_skill_rank(v)
+
 
 class GatheringNodeAdmin(BaseModel):
     """Admin read-shape for a gathering node, enriched with cross-service item info."""
@@ -4952,6 +4978,7 @@ class GatheringNodeAdmin(BaseModel):
     restore_at: Optional[datetime] = None
     is_enabled: bool
     created_at: Optional[datetime] = None
+    required_skill_rank: Optional[int] = None
     updated_at: Optional[datetime] = None
     # Cross-service joined fields from items table (inventory-service-owned)
     result_item_name: Optional[str] = None
@@ -5013,6 +5040,8 @@ class GatheringNodeClient(BaseModel):
     depleted_at: Optional[datetime] = None
     restore_at: Optional[datetime] = None
     is_enabled: bool
+    # FEAT-276: minimum gathering-skill rank; None = no gate
+    required_skill_rank: Optional[int] = None
     active_sessions: List[ActiveGatherer] = []
 
     class Config:

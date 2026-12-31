@@ -13884,6 +13884,7 @@ def _serialize_gathering_node(
         "depleted_at": _ensure_aware_utc(node.depleted_at),
         "restore_at": _ensure_aware_utc(node.restore_at),
         "is_enabled": bool(node.is_enabled),
+        "required_skill_rank": getattr(node, "required_skill_rank", None),
         "created_at": _ensure_aware_utc(node.created_at),
         "updated_at": _ensure_aware_utc(node.updated_at),
         "result_item_name": (item_brief or {}).get("name"),
@@ -13933,6 +13934,7 @@ async def create_gathering_node_admin(
         depleted_at=None,
         restore_at=None,
         is_enabled=bool(data.is_enabled),
+        required_skill_rank=data.required_skill_rank,
     )
     session.add(node)
     await session.commit()
@@ -14796,6 +14798,7 @@ async def fetch_gathering_nodes_with_active_sessions(
             "depleted_at": _ensure_aware_utc(n.depleted_at),
             "restore_at": _ensure_aware_utc(n.restore_at),
             "is_enabled": bool(n.is_enabled),
+            "required_skill_rank": getattr(n, "required_skill_rank", None),
             "active_sessions": active_payload,
         })
 
@@ -15029,11 +15032,11 @@ async def _fetch_rank_bonuses_for_category(
 
     url = (
         f"{settings.INVENTORY_SERVICE_URL}"
-        f"/inventory/characters/{character_id}/gathering-skills"
+        f"/inventory/internal/characters/{character_id}/gathering-skills"
     )
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(url)
+            resp = await client.get(url, headers=_internal_token_headers())
         if resp.status_code != 200:
             logger.warning(
                 "gathering-skills lookup returned %s for char %s: %s",
@@ -15057,6 +15060,85 @@ async def _fetch_rank_bonuses_for_category(
             }
 
     return {"speed_pct": 0.0, "stamina_pct": 0.0, "double_chance_pct": 0.0}
+
+
+# FEAT-276: Russian skill names for the rank-gate error (inventory gathering_skills.name).
+_GATHER_SKILL_NAME_BY_CATEGORY = {
+    "ore": "Горное дело",
+    "herb": "Травничество",
+    "wood": "Лесорубство",
+    "ingredient": "Собирательство",
+}
+
+
+async def _fetch_gathering_skill_rank(
+    character_id: int, node_category: str
+) -> Optional[int]:
+    """FEAT-276: the character's current rank of the gathering skill for this
+    node category, read from inventory-service (`current_rank` of
+    GET /inventory/internal/characters/{id}/gathering-skills, X-Internal-Token).
+
+    Returns None when the rank cannot be read (HTTP error, bad payload). Unlike
+    `_fetch_rank_bonuses_for_category` this must NOT degrade to a default: the
+    caller uses it for a gate and has to fail closed. A skill missing from a
+    good answer means the character never gathered — rank 1, as the
+    inventory side lazily creates it.
+    """
+    skill_slug = _GATHER_NODE_CATEGORY_TO_SKILL_SLUG.get(node_category)
+    if skill_slug is None:
+        return None
+    url = (
+        f"{settings.INVENTORY_SERVICE_URL}"
+        f"/inventory/internal/characters/{character_id}/gathering-skills"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(url, headers=_internal_token_headers())
+        if resp.status_code != 200:
+            logger.warning(
+                "gathering-skills rank lookup returned %s for char %s",
+                resp.status_code, character_id,
+            )
+            return None
+        data = resp.json() or {}
+        for skill in (data.get("skills") or []):
+            if skill.get("slug") == skill_slug:
+                return int(skill.get("current_rank") or 1)
+        return 1
+    except Exception as exc:
+        logger.warning(
+            "gathering-skills rank lookup failed for char %s: %s", character_id, exc,
+        )
+        return None
+
+
+async def _ensure_gathering_skill_rank(node, character_id: int) -> None:
+    """FEAT-276: refuse to start on a node gated by the gathering-skill rank
+    when the character's rank is lower. Nodes without a gate (NULL or 1) skip
+    the lookup entirely and behave as before. If the rank cannot be read the
+    start is refused (fail closed)."""
+    required = getattr(node, "required_skill_rank", None)
+    if required is None or int(required) <= 1:
+        return
+    category = str(node.category)
+    skill_name = _GATHER_SKILL_NAME_BY_CATEGORY.get(category, "навык сбора")
+    rank = await _fetch_gathering_skill_rank(character_id, category)
+    if rank is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Не удалось проверить навык «{skill_name}». "
+                "Попробуйте начать добычу чуть позже"
+            ),
+        )
+    if rank < int(required):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Нужен навык «{skill_name}» не ниже ранга {int(required)} "
+                f"(у вас ранг {rank})"
+            ),
+        )
 
 
 def _compute_effective_gather_params(
@@ -15306,6 +15388,9 @@ async def start_gathering(
     )
     if is_depleted:
         raise HTTPException(status_code=400, detail="Нода истощена")
+
+    # 7b. FEAT-276: gathering-skill rank gate (no lookup for ungated nodes).
+    await _ensure_gathering_skill_rank(node, character_id)
 
     # 8. Concurrency guard: if the node disallows concurrent gathering, refuse
     # if any other active (non-overdue) session exists.

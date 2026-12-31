@@ -2866,6 +2866,7 @@ faction_debts → faction_donation_days → faction_pvp_kills → faction_qm_pur
 | GET | `/characters/admin/mob-templates` | `mobs:manage` | `q, tier, page, page_size ≤100` + FEAT-210 `country_id ≥1`, `region_id ≥1`, `ready` (bool). `MobTemplateResponse` дополнен `spawn_count` (число строк `location_mob_spawns` шаблона, включённых и нет; один сгруппированный запрос по странице) и `admin_ready`, `admin_ready_at`, `admin_ready_by` |
 | GET | `/characters/admin/mob-templates/{id}` | `mobs:manage` | Детали; FEAT-210 — те же три ключа `admin_ready*` |
 | PUT | `/characters/admin/mob-templates/{id}/ready` | `mobs:manage` | `NpcReadyUpdate {ready: bool}` (лишние поля → 422) → `MobReadyResponse {id, admin_ready, admin_ready_at, admin_ready_by}`. Нет шаблона → 404 «Шаблон моба не найден». Идемпотентность — как у НПС |
+| PUT | `/characters/admin/mob-templates/{id}/loot` | `mobs:manage` | ⚠️ **Заменяет лут-таблицу целиком** (`crud.replace_mob_loot`): строки, которых нет в теле, удаляются. Чтобы дописать добычу — сначала `GET` шаблона, добавить строки к существующим и отправить всё (FEAT-276, заметка для массовой заливки). Так же целиком работает `PUT …/spawns` |
 
 **Гео-фильтр** — та же семантика, что у НПС (`admin_geo_location_ids`), но по местам спавна: шаблон попадает, если
 хоть одна его строка `location_mob_spawns` (в т.ч. выключенная) стоит в локации области

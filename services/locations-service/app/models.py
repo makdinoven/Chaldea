@@ -1351,6 +1351,8 @@ class GatheringNode(Base):
         default=True,
         server_default=text('1'),
     )
+    # FEAT-276: minimum gathering-skill rank (1-5) for the node category; NULL = no gate
+    required_skill_rank = Column(Integer, nullable=True)
     created_at = Column(
         TIMESTAMP,
         nullable=False,

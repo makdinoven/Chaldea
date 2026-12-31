@@ -167,6 +167,7 @@ export interface AdminRecipe {
   ingredients: AdminRecipeIngredient[];
   recipe_item_id: number | null;
   recipe_item_name: string | null;
+  recipe_item_price?: number | null;
 }
 
 // --- Admin ---
@@ -224,6 +225,8 @@ export interface RecipeCreateRequest {
   auto_learn_rank?: number | null;
   xp_reward?: number | null;
   ingredients: RecipeIngredientInput[];
+  /** FEAT-276: price of the auto-created recipe item (item-learned recipes only) */
+  recipe_item_price?: number | null;
 }
 
 export interface RecipeUpdateRequest {
@@ -238,6 +241,8 @@ export interface RecipeUpdateRequest {
   xp_reward?: number | null;
   is_active?: boolean;
   ingredients?: RecipeIngredientInput[];
+  /** FEAT-276: null clears the recipe item price */
+  recipe_item_price?: number | null;
 }
 
 export interface RecipesPaginatedResponse {

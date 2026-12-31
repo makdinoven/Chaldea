@@ -18,12 +18,14 @@
  *
  * Tailwind only, no React.FC, mobile responsive.
  */
-import { useEffect } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import { useAppDispatch, useAppSelector } from '../../../../redux/store';
 import {
   startGathering,
+  loadGatheringSkills,
   selectGatheringIsStarting,
+  selectGatheringSkills,
   selectLastFinishedSession,
   clearLastFinishedSession,
 } from '../../../../redux/slices/gatheringSlice';
@@ -69,6 +71,30 @@ const GatheringSection = ({
   const dispatch = useAppDispatch();
   const isStarting = useAppSelector(selectGatheringIsStarting);
   const lastFinished = useAppSelector(selectLastFinishedSession);
+  const skills = useAppSelector(selectGatheringSkills);
+
+  // ── FEAT-276: gathering-skill rank gates ─────────────────────────────────
+  // Skills are only needed when some node here is gated (rank > 1). They are
+  // re-read after every finished gather, since that is when a rank goes up.
+  const hasGatedNodes = nodes.some((n) => (n.required_skill_rank ?? 0) > 1);
+  const [skillsReloadKey, setSkillsReloadKey] = useState(0);
+  useEffect(() => {
+    if (!hasGatedNodes || characterId === null) return;
+    dispatch(loadGatheringSkills(characterId))
+      .unwrap()
+      .catch((err: unknown) => {
+        toast.error(
+          typeof err === 'string' ? err : 'Не удалось загрузить навыки сбора',
+        );
+      });
+  }, [hasGatedNodes, characterId, skillsReloadKey, dispatch]);
+
+  // category -> the viewer's current rank in the matching gathering skill
+  const rankByCategory = useMemo(() => {
+    const map: Partial<Record<string, number>> = {};
+    for (const s of skills) map[s.category] = s.current_rank;
+    return map;
+  }, [skills]);
 
   // ── One-shot completion toast ────────────────────────────────────────────
   // The slice stores `lastFinishedSession` exactly once after the next
@@ -101,6 +127,8 @@ const GatheringSection = ({
 
     // Refresh location data so the bank counter / active sessions update.
     onGatherSucceeded?.();
+    // FEAT-276: a finished gather may raise the skill rank (rank gates)
+    setSkillsReloadKey((k) => k + 1);
     dispatch(clearLastFinishedSession());
   }, [lastFinished, dispatch, onGatherSucceeded]);
 
@@ -168,6 +196,7 @@ const GatheringSection = ({
             isCharacterHere={isCharacterHere}
             actionsLocked={actionsLocked}
             isStarting={isStarting}
+            playerSkillRank={rankByCategory[node.category] ?? null}
             onRequestStart={handleRequestStart}
           />
         ))}

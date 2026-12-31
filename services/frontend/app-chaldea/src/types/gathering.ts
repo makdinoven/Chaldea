@@ -49,6 +49,8 @@ export interface GatheringNode {
   daily_bank_max: number;
   allow_concurrent_gather: boolean;
   is_enabled: boolean;
+  /** FEAT-276: minimum gathering-skill rank for this node; null = no gate */
+  required_skill_rank?: number | null;
   depleted_at: string | null;
   restore_at: string | null;
   active_sessions: ActiveGatherer[];
@@ -230,6 +232,7 @@ export interface GatheringNodeAdminListItem {
   current_bank: number;
   allow_concurrent_gather: boolean;
   is_enabled: boolean;
+  required_skill_rank?: number | null;
   depleted_at: string | null;
   restore_at: string | null;
   created_at: string;
@@ -245,6 +248,7 @@ export interface GatheringNodeAdminCreate {
   daily_bank_max: number;
   allow_concurrent_gather: boolean;
   is_enabled: boolean;
+  required_skill_rank?: number | null;
 }
 
 export interface GatheringNodeAdminUpdate {
@@ -256,4 +260,5 @@ export interface GatheringNodeAdminUpdate {
   daily_bank_max?: number;
   allow_concurrent_gather?: boolean;
   is_enabled?: boolean;
+  required_skill_rank?: number | null;
 }

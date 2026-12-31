@@ -85,7 +85,15 @@ JEWELRY_TYPES = frozenset({'ring', 'necklace', 'bracelet'})
 RUNE_INSERT_TYPES = frozenset({'head', 'body', 'cloak', 'weapon'})
 RUNE_EXTRACT_TYPES = RUNE_INSERT_TYPES | {'belt'}
 SOCKETABLE_TYPES = JEWELRY_TYPES | RUNE_INSERT_TYPES
-GEM_PRESERVATION_CHANCES = {1: 10, 2: 40, 3: 70}  # % chance gem/rune survives extraction, by profession rank
+# % chance gem/rune survives extraction, by profession rank (FEAT-276: rank 4 «Грандмастер»).
+# Ranks above the table use its top row, see gem_preservation_pct().
+GEM_PRESERVATION_CHANCES = {1: 10, 2: 40, 3: 70, 4: 90}
+
+
+def gem_preservation_pct(rank: int) -> int:
+    """Preservation chance at this rank; ranks above the table use its top row."""
+    eligible = [r for r in GEM_PRESERVATION_CHANCES if r <= (rank or 0)]
+    return GEM_PRESERVATION_CHANCES[max(eligible)] if eligible else GEM_PRESERVATION_CHANCES[1]
 # FEAT-165: who may EXTRACT (insertion is open to anyone holding the gem/rune)
 SOCKET_EXTRACTOR_BY_INSERTABLE = {'gem': 'jeweler', 'rune': 'enchanter'}
 
@@ -126,7 +134,7 @@ REFINING_RULES = {
 }
 # Chance that one refining step gives double result, by profession rank.
 # Ranks above the table use the highest listed rank.
-REFINE_DOUBLE_CHANCE_BY_RANK = {1: 0.05, 2: 0.10, 3: 0.20}
+REFINE_DOUBLE_CHANCE_BY_RANK = {1: 0.05, 2: 0.10, 3: 0.20, 4: 0.25}  # FEAT-276: 4 = «Грандмастер»
 # Profession XP per refining step, by result item rarity
 REFINE_XP_BY_RARITY = {"common": 5, "rare": 12, "epic": 25, "legendary": 50}
 CONVERSION_QTY_MIN = schemas.CONVERSION_QTY_MIN
@@ -1643,6 +1651,27 @@ def _result_item_rarity(db: Session, result_item_id: int) -> str:
     return rarity.value if hasattr(rarity, "value") else rarity
 
 
+# FEAT-276: nullable Recipe columns — an explicit null in PUT clears them. The
+# other fields are NOT NULL, so a null there is ignored as before.
+RECIPE_NULLABLE_FIELDS = frozenset({"description", "icon", "xp_reward", "auto_learn_rank"})
+
+
+def _new_recipe_item(recipe: models.Recipe, price: Optional[int] = None) -> models.Items:
+    """The «Рецепт: {name}» item a player studies to learn an item-learned recipe."""
+    return models.Items(
+        name=f"Рецепт: {recipe.name}",
+        item_type="recipe",
+        item_rarity=RECIPE_ITEM_RARITY,
+        item_level=0,
+        max_stack_size=99,
+        is_unique=False,
+        description=recipe.description or f"Рецепт для изучения: {recipe.name}",
+        blueprint_recipe_id=recipe.id,
+        image=recipe.icon,
+        price=price,
+    )
+
+
 def create_recipe(db: Session, data: schemas.RecipeCreate) -> models.Recipe:
     recipe = models.Recipe(
         name=data.name,
@@ -1667,20 +1696,9 @@ def create_recipe(db: Session, data: schemas.RecipeCreate) -> models.Recipe:
         )
         db.add(ingredient)
 
-    # Auto-create recipe item if not auto-learn
+    # Auto-create recipe item if not auto-learn (FEAT-276: optional price)
     if not data.auto_learn_rank:
-        recipe_item = models.Items(
-            name=f"Рецепт: {data.name}",
-            item_type="recipe",
-            item_rarity=RECIPE_ITEM_RARITY,
-            item_level=0,
-            max_stack_size=99,
-            is_unique=False,
-            description=data.description or f"Рецепт для изучения: {data.name}",
-            blueprint_recipe_id=recipe.id,
-            image=data.icon,
-        )
-        db.add(recipe_item)
+        db.add(_new_recipe_item(recipe, price=data.recipe_item_price))
 
     db.commit()
     db.refresh(recipe)
@@ -1691,10 +1709,14 @@ def update_recipe(db: Session, recipe: models.Recipe, data: schemas.RecipeUpdate
     update_data = data.dict(exclude_unset=True)
     ingredients_data = update_data.pop("ingredients", None)
     update_data.pop("rarity", None)  # FEAT-164: derived from the result item, payload ignored
+    # FEAT-276: the price belongs to the recipe item, not to the recipe row
+    price_sent = "recipe_item_price" in update_data
+    recipe_item_price = update_data.pop("recipe_item_price", None)
 
     for field, value in update_data.items():
-        if value is not None:
-            setattr(recipe, field, value)
+        if value is None and field not in RECIPE_NULLABLE_FIELDS:
+            continue
+        setattr(recipe, field, value)
     recipe.rarity = _result_item_rarity(db, recipe.result_item_id)
     recipe.updated_at = datetime.utcnow()
 
@@ -1711,37 +1733,27 @@ def update_recipe(db: Session, recipe: models.Recipe, data: schemas.RecipeUpdate
             )
             db.add(ingredient)
 
-    # Sync corresponding recipe item (if exists)
+    # Sync corresponding recipe item (if exists) with the recipe's final state
     recipe_item = (
         db.query(models.Items)
         .filter(models.Items.blueprint_recipe_id == recipe.id, models.Items.item_type == "recipe")
         .first()
     )
 
-    new_auto_learn = update_data.get("auto_learn_rank")
-    # If recipe becomes auto-learn, delete the recipe item
-    if new_auto_learn and recipe_item:
-        db.delete(recipe_item)
-    # If recipe becomes non-auto-learn, create the recipe item
-    elif not recipe.auto_learn_rank and not recipe_item:
-        recipe_item = models.Items(
-            name=f"Рецепт: {recipe.name}",
-            item_type="recipe",
-            item_rarity=RECIPE_ITEM_RARITY,
-            item_level=0,
-            max_stack_size=99,
-            is_unique=False,
-            description=recipe.description or f"Рецепт для изучения: {recipe.name}",
-            blueprint_recipe_id=recipe.id,
-            image=recipe.icon,
-        )
-        db.add(recipe_item)
-    # If recipe item exists and recipe is still non-auto-learn, update it
-    elif recipe_item and not recipe.auto_learn_rank:
+    if recipe.auto_learn_rank:
+        # Base recipe (learned by rank): no recipe item
+        if recipe_item:
+            db.delete(recipe_item)
+    elif not recipe_item:
+        # Item-learned recipe without its item (e.g. a base recipe turned back): create it
+        db.add(_new_recipe_item(recipe, price=recipe_item_price))
+    else:
         recipe_item.name = f"Рецепт: {recipe.name}"
         recipe_item.item_rarity = RECIPE_ITEM_RARITY
         recipe_item.description = recipe.description or f"Рецепт для изучения: {recipe.name}"
         recipe_item.image = recipe.icon
+        if price_sent:
+            recipe_item.price = recipe_item_price
 
     db.commit()
     db.refresh(recipe)

@@ -1671,6 +1671,8 @@ class RecipeCreate(BaseModel):
     auto_learn_rank: Optional[int] = None
     xp_reward: Optional[int] = None
     ingredients: List[RecipeIngredientCreate] = []
+    # FEAT-276: price of the auto-created «Рецепт: …» item (item-learned recipes only)
+    recipe_item_price: Optional[conint(ge=0)] = None
 
 
 class RecipeUpdate(BaseModel):
@@ -1686,6 +1688,8 @@ class RecipeUpdate(BaseModel):
     is_active: Optional[bool] = None
     xp_reward: Optional[int] = None
     ingredients: Optional[List[RecipeIngredientCreate]] = None
+    # FEAT-276: sets the recipe item price; null clears it
+    recipe_item_price: Optional[conint(ge=0)] = None
 
 
 class CraftRequest(BaseModel):
@@ -1725,6 +1729,7 @@ class RecipeAdminOut(BaseModel):
     ingredients: List[RecipeIngredientOut] = []
     recipe_item_id: Optional[int] = None
     recipe_item_name: Optional[str] = None
+    recipe_item_price: Optional[int] = None
 
     class Config:
         orm_mode = True

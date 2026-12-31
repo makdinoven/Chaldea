@@ -85,7 +85,7 @@ class TestMigration067:
             m = _load_migration(name)
             revs.add(m.revision)
             downs.add(m.down_revision)
-        assert revs - downs == {"096_quest_ending_wanted"}  # FEAT-271 moved the head; 067 stays a parent
+        assert revs - downs == {"097_gather_node_skill_rank"}  # FEAT-276 moved the head; 067 stays a parent
         assert REV in downs
 
     def test_upgrade_twice_then_downgrade(self, tmp_path):

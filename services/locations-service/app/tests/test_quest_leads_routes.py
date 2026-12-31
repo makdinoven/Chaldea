@@ -289,7 +289,7 @@ class TestMigration:
             revisions.add(mod.revision)
             down = mod.down_revision
             downs.update(down if isinstance(down, (tuple, list)) else [down])
-        assert revisions - downs == {"096_quest_ending_wanted"}  # FEAT-271 moved the head
+        assert revisions - downs == {"097_gather_node_skill_rank"}  # FEAT-276 moved the head
 
     def test_fresh_upgrade_creates_the_index_before_the_fk(self):
         mod = _migration()

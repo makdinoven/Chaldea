@@ -648,10 +648,8 @@ class TestAdminRecipeXpReward:
     def test_update_recipe_xp_reward_preserved_when_not_sent(self, admin_env):
         """Not sending xp_reward in update should preserve the existing value.
 
-        Note: the generic update_recipe pattern (`if value is not None: setattr`)
-        means that explicitly sending null does NOT clear the field. This is a
-        pre-existing limitation of the update pattern in crud.py (applies to all
-        nullable Optional fields). Tracked as a known limitation, not a FEAT-082 issue.
+        FEAT-276: an explicit null now clears nullable fields (see
+        test_feat276_crafting_engine.py); a field that is not sent is kept.
         """
         db = admin_env["db"]
         c = admin_env["client"]

@@ -623,6 +623,35 @@ class TestGatheringSkillsRead:
             app.dependency_overrides.pop(get_current_user_via_http, None)
 
 
+class TestGatheringSkillsReadInternal:
+    """GET /inventory/internal/characters/{cid}/gathering-skills — the twin
+    locations-service calls (no player JWT on a service-to-service call)."""
+
+    def test_internal_token_returns_same_payload(self, unauthed_client, db_session):
+        _seed_gathering_skills(db_session)
+        response = unauthed_client.get(
+            "/inventory/internal/characters/1/gathering-skills",
+            headers=_INTERNAL_HEADERS,
+        )
+        assert response.status_code == 200, response.text
+        skills = response.json()["skills"]
+        assert {s["slug"] for s in skills} == {"mining", "herbalism", "woodcutting"}
+        assert all(s["current_rank"] == 1 for s in skills)
+
+    def test_without_token_401(self, unauthed_client, db_session):
+        _seed_gathering_skills(db_session)
+        response = unauthed_client.get("/inventory/internal/characters/1/gathering-skills")
+        assert response.status_code == 401
+
+    def test_wrong_token_401(self, unauthed_client, db_session):
+        _seed_gathering_skills(db_session)
+        response = unauthed_client.get(
+            "/inventory/internal/characters/1/gathering-skills",
+            headers={"X-Internal-Token": "wrong"},
+        )
+        assert response.status_code == 401
+
+
 # ===========================================================================
 # 4. Internal `award` endpoint (task #7) — the big one
 # ===========================================================================

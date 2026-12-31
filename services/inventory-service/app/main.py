@@ -2821,6 +2821,23 @@ def get_character_gathering_skills(
     return crud.build_gathering_skills_response(db, character_id)
 
 
+@router.get(
+    "/internal/characters/{character_id}/gathering-skills",
+    response_model=schemas.CharacterGatheringSkillsResponse,
+)
+def get_character_gathering_skills_internal(
+    character_id: int,
+    db: Session = Depends(get_db),
+    _internal=Depends(verify_internal_token),
+):
+    """
+    Внутренний близнец GET /characters/{id}/gathering-skills для
+    locations-service (бонусы ранга и порог ранга узла, FEAT-276): у
+    межсервисного вызова нет JWT игрока. Требует заголовок `X-Internal-Token`.
+    """
+    return crud.build_gathering_skills_response(db, character_id)
+
+
 # ---------------------------------------------------------------------------
 # Crafting endpoints — PUBLIC
 # ---------------------------------------------------------------------------
@@ -3040,6 +3057,7 @@ def admin_list_recipes(
             "ingredients": ingredients,
             "recipe_item_id": recipe_item.id if recipe_item else None,
             "recipe_item_name": recipe_item.name if recipe_item else None,
+            "recipe_item_price": recipe_item.price if recipe_item else None,
         })
 
     return {"items": items, "total": total, "page": page, "per_page": per_page}
@@ -3124,6 +3142,7 @@ def admin_create_recipe(
         ],
         "recipe_item_id": recipe_item.id if recipe_item else None,
         "recipe_item_name": recipe_item.name if recipe_item else None,
+        "recipe_item_price": recipe_item.price if recipe_item else None,
     }
 
 
@@ -3202,6 +3221,7 @@ def admin_update_recipe(
         ],
         "recipe_item_id": recipe_item.id if recipe_item else None,
         "recipe_item_name": recipe_item.name if recipe_item else None,
+        "recipe_item_price": recipe_item.price if recipe_item else None,
     }
 
 
@@ -3627,7 +3647,7 @@ def get_socket_info(
     cp = crud.get_character_profession(db, character_id)
     can_extract = _can_extract(cp, insertable_type)
     preservation_pct = (
-        crud.GEM_PRESERVATION_CHANCES.get(cp.current_rank, 10) if can_extract else None
+        crud.gem_preservation_pct(cp.current_rank) if can_extract else None
     )
 
     # Load gem items for filled slots
@@ -3829,7 +3849,7 @@ async def extract_gem(
         raise HTTPException(status_code=400, detail="Камень не найден в базе данных")
 
     # 4. Preservation chance by rank
-    preservation_pct = crud.GEM_PRESERVATION_CHANCES.get(cp.current_rank, 10)
+    preservation_pct = crud.gem_preservation_pct(cp.current_rank)
 
     try:
         gem_preserved = random.random() < (preservation_pct / 100.0)

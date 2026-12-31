@@ -35,6 +35,7 @@ import type {
 } from '../../../../../types/gathering';
 import useDebounce from '../../../../../hooks/useDebounce';
 import NodeRow from './NodeRow';
+import SkillRankSelect from './SkillRankSelect';
 
 interface GatheringNodesEditorProps {
   locationId: number;
@@ -56,6 +57,7 @@ interface CreateFormState {
   daily_bank_max: number;
   allow_concurrent_gather: boolean;
   is_enabled: boolean;
+  required_skill_rank: number | null;
 }
 
 const CATEGORY_OPTIONS: { value: GatheringCategory; label: string }[] = [
@@ -75,6 +77,7 @@ const INITIAL_FORM: CreateFormState = {
   daily_bank_max: 10,
   allow_concurrent_gather: false,
   is_enabled: true,
+  required_skill_rank: null,
 };
 
 const GatheringNodesEditor = ({ locationId }: GatheringNodesEditorProps) => {
@@ -202,6 +205,7 @@ const GatheringNodesEditor = ({ locationId }: GatheringNodesEditorProps) => {
       daily_bank_max: form.daily_bank_max,
       allow_concurrent_gather: form.allow_concurrent_gather,
       is_enabled: form.is_enabled,
+      required_skill_rank: form.required_skill_rank,
     };
     try {
       await dispatch(
@@ -388,6 +392,13 @@ const GatheringNodesEditor = ({ locationId }: GatheringNodesEditorProps) => {
                 className="w-full p-2 bg-black/30 border border-white/10 rounded text-[#d4e6f3] focus:border-site-blue/50 focus:outline-none"
               />
             </label>
+
+            <SkillRankSelect
+              value={form.required_skill_rank}
+              onChange={(rank) =>
+                setForm((p) => ({ ...p, required_skill_rank: rank }))
+              }
+            />
 
             <label className="flex items-center gap-2 text-[#d4e6f3] cursor-pointer">
               <input

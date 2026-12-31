@@ -482,6 +482,7 @@ class _Client:
 
     async def get(self, url, **kwargs):
         self.captured["get_url"] = url
+        self.captured["get_headers"] = kwargs.get("headers")
         return self.get_response
 
     async def post(self, url, json=None, **kwargs):

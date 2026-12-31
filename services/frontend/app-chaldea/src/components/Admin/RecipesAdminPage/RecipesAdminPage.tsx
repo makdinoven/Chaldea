@@ -56,6 +56,7 @@ interface RecipeFormState {
   icon: string;
   auto_learn_rank: number | "";
   xp_reward: number | "";
+  recipe_item_price: number | "";
   ingredients: IngredientRow[];
   is_active: boolean;
 }
@@ -70,6 +71,7 @@ const INITIAL_FORM: RecipeFormState = {
   icon: "",
   auto_learn_rank: "",
   xp_reward: "",
+  recipe_item_price: "",
   ingredients: [{ item_id: "", quantity: 1 }],
   is_active: true,
 };
@@ -204,6 +206,7 @@ const RecipesAdminPage = () => {
       icon: r.icon ?? "",
       auto_learn_rank: r.auto_learn_rank ?? "",
       xp_reward: r.xp_reward ?? "",
+      recipe_item_price: r.recipe_item_price ?? "",
       ingredients: r.ingredients.length
         ? r.ingredients.map((ing) => ({
             item_id: ing.item_id,
@@ -313,6 +316,7 @@ const RecipesAdminPage = () => {
           auto_learn_rank: form.auto_learn_rank !== "" ? Number(form.auto_learn_rank) : null,
           xp_reward: form.xp_reward !== "" ? Number(form.xp_reward) : null,
           is_active: form.is_active,
+          recipe_item_price: form.recipe_item_price !== "" ? Number(form.recipe_item_price) : null,
           ingredients: validIngredients,
         };
         const updated = await updateRecipe(editingRecipe.id, payload);
@@ -329,6 +333,7 @@ const RecipesAdminPage = () => {
           icon: form.icon.trim() || null,
           auto_learn_rank: form.auto_learn_rank !== "" ? Number(form.auto_learn_rank) : null,
           xp_reward: form.xp_reward !== "" ? Number(form.xp_reward) : null,
+          recipe_item_price: form.recipe_item_price !== "" ? Number(form.recipe_item_price) : null,
           ingredients: validIngredients,
         };
         const result = await createRecipe(payload);
@@ -532,6 +537,27 @@ const RecipesAdminPage = () => {
                 Базовый рецепт: выдаётся автоматически всем с этим рангом (и уже имеющим его)
               </span>
             </label>
+
+            {/* FEAT-276: recipe item price (item-learned recipes only) */}
+            {form.auto_learn_rank === "" && (
+              <label className="flex flex-col gap-1">
+                <span className="text-white/50 text-xs font-medium uppercase tracking-[0.06em]">
+                  Цена предмета-рецепта
+                </span>
+                <input
+                  type="number"
+                  name="recipe_item_price"
+                  value={form.recipe_item_price}
+                  onChange={handleChange}
+                  min={0}
+                  placeholder="Без цены"
+                  className="input-underline"
+                />
+                <span className="text-white/40 text-xs">
+                  Цена «Рецепт: …» у торговцев; пусто — без цены
+                </span>
+              </label>
+            )}
 
             {/* XP reward override */}
             <label className="flex flex-col gap-1">

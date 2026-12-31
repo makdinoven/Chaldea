@@ -602,7 +602,7 @@ class TestMigration039:
                     revisions.add(line.split("=", 1)[1].strip().strip("'\""))
                 if line.startswith("down_revision = "):
                     downs.add(line.split("=", 1)[1].strip().strip("'\""))
-        assert revisions - downs == {"041_item_is_drink"}
+        assert revisions - downs == {"043_gather_rank_thresholds"}
 
     def test_upgrade_adds_nullable_text_idempotently(self):
         m = _load_039()

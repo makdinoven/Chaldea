@@ -221,7 +221,7 @@ class TestDoublingRoll:
         # 2 per batch, (2 batches + 1 doubled) * 2
         assert owned_quantity(db, 1, REAGENT) == 6
 
-    @pytest.mark.parametrize("rank,expected", [(1, 0.05), (2, 0.10), (3, 0.20), (4, 0.20), (0, 0.0)])
+    @pytest.mark.parametrize("rank,expected", [(1, 0.05), (2, 0.10), (3, 0.20), (4, 0.25), (5, 0.25), (0, 0.0)])
     def test_chance_table(self, rank, expected):
         assert crud.refine_double_chance(rank) == expected
 
