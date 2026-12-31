@@ -6,7 +6,7 @@ import threading
 import random
 from datetime import datetime
 import httpx
-from typing import List, Optional
+from typing import Dict, List, Optional
 from fastapi import FastAPI, Depends, HTTPException, APIRouter, Query, BackgroundTasks, Response
 from sqlalchemy.orm import Session, selectinload
 import models
@@ -4081,6 +4081,36 @@ SATIETY_KIND_DRINK = "drink"
 SATIETY_TAKEN_FALLBACK = {SATIETY_KIND_FOOD: "Вы уже наелись", SATIETY_KIND_DRINK: "Вы уже напились"}
 
 
+# FEAT-274: harmful food / drinks — the resource names in the loss message (genitive).
+HARM_RESOURCE_GENITIVE = (
+    ("health", "здоровья"),
+    ("mana", "маны"),
+    ("energy", "энергии"),
+    ("stamina", "выносливости"),
+)
+
+
+def _int_deltas(raw) -> Dict[str, int]:
+    """The attributes service's `recovery_applied`, ints only (absent from old builds)."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key, value in raw.items():
+        if isinstance(key, str) and isinstance(value, (int, float)) and not isinstance(value, bool) and value:
+            out[key] = int(value)
+    return out
+
+
+def _harm_phrase(recovery_applied: Dict[str, int]) -> str:
+    """«Вы теряете 25 здоровья, 10 маны» — only the resources that went down."""
+    parts = [
+        f"{-recovery_applied[key]} {word}"
+        for key, word in HARM_RESOURCE_GENITIVE
+        if recovery_applied.get(key, 0) < 0
+    ]
+    return f"Вы теряете {', '.join(parts)}" if parts else ""
+
+
 def _extract_detail(resp: httpx.Response, fallback: str) -> str:
     try:
         detail = resp.json().get("detail")
@@ -4129,10 +4159,12 @@ def eat_food(
             "rarity": schemas._enum_value(item_obj.item_rarity),
             "modifiers": crud.build_modifiers_dict(item_obj),
             "recovery": {
-                "health_recovery": max(0, item_obj.health_recovery or 0),
-                "mana_recovery": max(0, item_obj.mana_recovery or 0),
-                "energy_recovery": max(0, item_obj.energy_recovery or 0),
-                "stamina_recovery": max(0, item_obj.stamina_recovery or 0),
+                # FEAT-274: a negative value is harmful food / drink; the attributes
+                # service takes it away with a floor (HP never below 1).
+                "health_recovery": item_obj.health_recovery or 0,
+                "mana_recovery": item_obj.mana_recovery or 0,
+                "energy_recovery": item_obj.energy_recovery or 0,
+                "stamina_recovery": item_obj.stamina_recovery or 0,
             },
         }
 
@@ -4158,7 +4190,9 @@ def eat_food(
             )
             raise HTTPException(status_code=502, detail=SATIETY_UNAVAILABLE_MESSAGE)
 
-        satiety = resp.json().get("satiety")
+        resp_body = resp.json()
+        satiety = resp_body.get("satiety")
+        recovery_applied = _int_deltas(resp_body.get("recovery_applied"))
 
         # Satiety applied — now consume exactly one item.
         inv_row.quantity -= 1
@@ -4186,11 +4220,15 @@ def eat_food(
         message = f"Вы выпили: {payload['source_item_name']}. Напиток действует {satiety_hours} ч"
     else:
         message = f"Вы поели: {payload['source_item_name']}. Сытость на {satiety_hours} ч"
+    harm = _harm_phrase(recovery_applied)
+    if harm:
+        message = f"{message}. {harm}"
     return {
         "success": True,
         "message": message,
         "satiety": satiety,
         "satiety_hours": satiety_hours,
+        "recovery_applied": recovery_applied,
     }
 
 

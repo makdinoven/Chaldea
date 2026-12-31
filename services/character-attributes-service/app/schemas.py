@@ -405,6 +405,8 @@ class SatietyApplyRequest(BaseModel):
 class SatietyApplyResponse(BaseModel):
     satiety: SatietyInfo
     stats_changed: bool
+    # FEAT-274: the real instant change per resource ('health' → -25), floors and caps applied
+    recovery_applied: Dict[str, int] = {}
 
 
 class SettleRegenRequest(BaseModel):

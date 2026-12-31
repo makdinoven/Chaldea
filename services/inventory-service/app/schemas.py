@@ -42,6 +42,9 @@ EQUIPMENT_ONLY_RARITY_ERROR = (
     "Мифическая, божественная и демоническая редкость доступны только для снаряжения"
 )
 FOOD_ITEM_TYPE = "consumable"
+# FEAT-274: a negative instant recovery (harmful food / drink) is for food only.
+RECOVERY_FIELDS = ("health_recovery", "mana_recovery", "energy_recovery", "stamina_recovery")
+NEGATIVE_RECOVERY_NOT_FOOD_ERROR = "Отрицательное восстановление бывает только у еды и напитков"
 # FEAT-199: only a head item can be a mask (it takes the helmet slot)
 MASK_ITEM_TYPE = "head"
 
@@ -1006,6 +1009,9 @@ class ItemCreate(ItemBase):
                 raise ValueError("Еда не может быть баффовым предметом")
         if values.get("is_drink") and not values.get("is_food"):
             raise ValueError("Напитком может быть только еда: отметьте «Еда»")
+        # FEAT-274: only food / drinks hurt on consumption; elsewhere a minus would do nothing.
+        if not values.get("is_food") and any((values.get(key) or 0) < 0 for key in RECOVERY_FIELDS):
+            raise ValueError(NEGATIVE_RECOVERY_NOT_FOOD_ERROR)
 
         if not is_rarity_allowed_for_type(item_type, item_rarity):
             raise ValueError(EQUIPMENT_ONLY_RARITY_ERROR)
@@ -2109,6 +2115,8 @@ class EatFoodResponse(BaseModel):
     satiety: SatietyInfo
     # FEAT-180 stage 6a: how long this satiety lasts (24 h, more with a house kitchen)
     satiety_hours: int = 24
+    # FEAT-274: the real instant change per resource ('health' → -25 for harmful food)
+    recovery_applied: Dict[str, int] = {}
 
 
 class XpMultiplierResponse(BaseModel):

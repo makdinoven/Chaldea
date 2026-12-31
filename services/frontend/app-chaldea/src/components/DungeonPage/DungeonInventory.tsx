@@ -14,7 +14,9 @@ import ItemSlot from '../CommonComponents/ItemSlot/ItemSlot';
 import PopoverMenu, { type MenuEntry } from '../CommonComponents/ItemSlot/PopoverMenu';
 import useBackpack from '../CommonComponents/ItemSlot/useBackpack';
 import DungeonKeys from './DungeonKeys';
-import { recoveryLine, useItemCards } from './dungeonItems';
+import { useItemCards } from './dungeonItems';
+import RecoveryLine from '../CommonComponents/RecoveryLine';
+import { recoveryParts } from '../../utils/foodRecovery';
 
 /*
   The run's things (FEAT-178), as cells with a menu on a click:
@@ -234,7 +236,7 @@ const DungeonInventory = ({
         <PopoverMenu
           at={menu}
           title={menu.entry.name}
-          details={recoveryLine(menu.entry) || menu.entry.description}
+          details={recoveryParts(menu.entry).length ? <RecoveryLine item={menu.entry} /> : menu.entry.description}
           entries={packEntries(menu.entry)}
           onClose={() => setMenu(null)}
         />

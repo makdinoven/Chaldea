@@ -318,6 +318,8 @@ export interface EatFoodResult {
   satiety: SatietyInfo;
   /** How long this meal keeps the character fed (longer at a house with a kitchen). */
   satiety_hours?: number;
+  /** FEAT-274: the real instant change per resource ({ health: -25 } for harmful food). */
+  recovery_applied?: Record<string, number>;
 }
 
 export interface RepairItemRequest {

@@ -3,7 +3,8 @@ FEAT-164 — satiety & rest-status endpoints (character-attributes-service).
 
   * POST /attributes/internal/{id}/satiety — 201 (modifiers + capped recovery +
     row), 409 «Вы уже наелись» (no double bonus), 400 (rarity above legendary,
-    unknown modifier, negative recovery), 404, 422, re-eat after expiry;
+    unknown modifier), 404, 422, re-eat after expiry; negative recovery
+    (harmful food, FEAT-274) takes HP with a floor of 1 HP;
   * GET /attributes/{id}/rest-status — shape, rate by rarity, busy_reason for
     battle / dungeon / gathering, dungeon lobby = resting, NPC, 404;
   * POST /attributes/internal/settle-regen — settled/missing, validation;
@@ -236,13 +237,6 @@ class TestApplySatiety:
         assert resp.status_code == 400
         assert reload(db).current_health == 50
 
-    def test_negative_recovery_rejected(self, client, db):
-        seed(db)
-        resp = client.post(SATIETY_URL, json=payload(recovery={"health_recovery": -10}), headers=INTERNAL_HEADERS)
-        assert resp.status_code == 400
-        assert reload(db).current_health == 50
-        assert regen.get_satiety(db, CID) is None
-
     def test_long_name_rejected(self, client, db):
         seed(db)
         resp = client.post(SATIETY_URL, json=payload(source_item_name="x" * 201), headers=INTERNAL_HEADERS)
@@ -283,6 +277,70 @@ class TestApplySatiety:
         resp = client.post(SATIETY_URL, json=payload(duration_hours=hours), headers=INTERNAL_HEADERS)
         assert resp.status_code == 422
         assert regen.get_satiety(db, CID) is None
+
+
+class TestHarmfulFood:
+    """FEAT-274: a negative instant recovery takes the resource away (HP floor 1)."""
+
+    def _eat(self, client, **recovery):
+        body = {"health_recovery": 0, "mana_recovery": 0, "energy_recovery": 0, "stamina_recovery": 0}
+        body.update(recovery)
+        return client.post(SATIETY_URL, json=payload(modifiers={}, recovery=body), headers=INTERNAL_HEADERS)
+
+    def test_negative_health_takes_hp(self, client, db):
+        seed(db)  # 50 / 100 HP
+        resp = self._eat(client, health_recovery=-25)
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["recovery_applied"] == {"health": -25}
+        assert reload(db).current_health == 25
+        assert regen.get_satiety(db, CID) is not None
+
+    def test_negative_health_floors_at_one(self, client, db):
+        from constants import HARMFUL_FOOD_MIN_HEALTH
+
+        seed(db, current_health=10)
+        resp = self._eat(client, health_recovery=-500)
+        assert resp.status_code == 201, resp.text
+        assert reload(db).current_health == HARMFUL_FOOD_MIN_HEALTH == 1
+        assert resp.json()["recovery_applied"] == {"health": -9}
+
+    def test_health_already_at_one_is_kept(self, client, db):
+        seed(db, current_health=1)
+        resp = self._eat(client, health_recovery=-25)
+        assert resp.status_code == 201, resp.text
+        assert reload(db).current_health == 1
+        assert resp.json()["recovery_applied"] == {}
+
+    def test_health_below_floor_is_not_raised(self, client, db):
+        seed(db, current_health=0)
+        resp = self._eat(client, health_recovery=-25)
+        assert resp.status_code == 201
+        assert reload(db).current_health == 0
+
+    def test_other_resources_floor_at_zero(self, client, db):
+        seed(db, current_mana=10, current_energy=50, current_stamina=0)
+        resp = self._eat(client, mana_recovery=-30, energy_recovery=-20, stamina_recovery=-5)
+        assert resp.status_code == 201, resp.text
+        attr = reload(db)
+        assert (attr.current_mana, attr.current_energy, attr.current_stamina) == (0, 30, 0)
+        assert attr.current_health == 50
+        assert resp.json()["recovery_applied"] == {"mana": -10, "energy": -20}
+
+    def test_positive_recovery_still_restores(self, client, db):
+        seed(db)
+        resp = self._eat(client, health_recovery=30, mana_recovery=5)
+        assert resp.status_code == 201, resp.text
+        attr = reload(db)
+        assert attr.current_health == 80
+        assert attr.current_mana == 75  # capped at max
+        assert resp.json()["recovery_applied"] == {"health": 30}
+
+    def test_mixed_harm_and_restore(self, client, db):
+        seed(db, current_mana=10)
+        resp = self._eat(client, health_recovery=-20, mana_recovery=40)
+        assert resp.status_code == 201
+        attr = reload(db)
+        assert (attr.current_health, attr.current_mana) == (30, 50)
 
 
 # ---------------------------------------------------------------------------

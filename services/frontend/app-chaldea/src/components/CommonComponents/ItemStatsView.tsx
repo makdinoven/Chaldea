@@ -7,6 +7,7 @@ import { seedItemSummary } from '../../utils/seeds';
 import type { SeedItemFields } from '../../utils/seeds';
 import { houseItemSummary } from '../../utils/houseItems';
 import type { HouseItemFields } from '../../utils/houseItems';
+import { isRecoveryField, recoveryText } from '../../utils/foodRecovery';
 
 /** Modifier field keys that are numeric on an item template */
 export const MODIFIER_FIELDS = [
@@ -248,6 +249,14 @@ const ItemStatsView = ({
           ) : (
             <div className="flex flex-col gap-0.5">
               {modifiers.map((mod) => {
+                // FEAT-274: harmful food / drink — a minus to a resource right away, not a restore
+                if (mod.totalValue < 0 && isRecoveryField(mod.field)) {
+                  return (
+                    <div key={mod.field} className="py-0.5 text-xs sm:text-sm font-medium text-site-red break-words">
+                      {recoveryText(mod.field, mod.totalValue)}
+                    </div>
+                  );
+                }
                 const hasBonuses = mod.enhBonus !== 0 || mod.gemBonus !== 0;
                 const isNewStat = mod.baseValue === 0 && hasBonuses;
                 const suffix = mod.isPercentage ? '%' : '';

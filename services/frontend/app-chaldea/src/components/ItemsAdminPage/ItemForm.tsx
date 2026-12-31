@@ -37,6 +37,7 @@ import {
   DRINK_HINT,
   BACKPACK_HINT,
   MASK_HINT,
+  HARMFUL_FOOD_HINT,
   FURNITURE_HALL_HINT,
   IDENTIFY_LEVEL_OPTIONS,
   RARITY_CAP_MESSAGE,
@@ -966,11 +967,26 @@ const ItemForm = ({
       {rules.recovery && (
         <Section
           title="Восстановление"
-          hint={item.item_type === "scroll" ? "Срабатывает, если свиток лежит в быстром слоте." : undefined}
+          hint={
+            item.item_type === "scroll"
+              ? "Срабатывает, если свиток лежит в быстром слоте."
+              : item.is_food
+                ? HARMFUL_FOOD_HINT
+                : undefined
+          }
         >
-          {RECOVERY_FIELDS.map(({ key, label }) => (
-            <Field key={key} label={label}>{numberInput(key, { min: 0 })}</Field>
-          ))}
+          {RECOVERY_FIELDS.map(({ key, label }) => {
+            // FEAT-274: food / drinks may hurt — a negative value is allowed only there
+            const harmful = Boolean(item.is_food) && Number(item[key]) < 0;
+            return (
+              <Field key={key} label={label}>
+                {numberInput(key, {
+                  min: item.is_food ? undefined : 0,
+                  className: harmful ? "input-underline text-site-red" : "input-underline",
+                })}
+              </Field>
+            );
+          })}
         </Section>
       )}
 

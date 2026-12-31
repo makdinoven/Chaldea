@@ -8,7 +8,8 @@ import ItemSlot from '../../CommonComponents/ItemSlot/ItemSlot';
 import PopoverMenu, { type MenuEntry } from '../../CommonComponents/ItemSlot/PopoverMenu';
 import useBackpack from '../../CommonComponents/ItemSlot/useBackpack';
 import { useInventoryCharacterId } from '../InventoryTab/dnd/InventoryDndContext';
-import { recoveryLine } from '../../DungeonPage/dungeonItems';
+import RecoveryLine from '../../CommonComponents/RecoveryLine';
+import { recoveryParts } from '../../../utils/foodRecovery';
 
 /*
   FEAT-178: the camp backpack under the inventory — its slots with what is
@@ -104,7 +105,7 @@ const BackpackStrip = () => {
         <PopoverMenu
           at={{ x: menu.x, y: menu.y }}
           title={menu.entry.name}
-          details={recoveryLine(menu.entry) || menu.entry.description}
+          details={recoveryParts(menu.entry).length ? <RecoveryLine item={menu.entry} /> : menu.entry.description}
           entries={entries(menu.entry)}
           onClose={() => setMenu(null)}
         />

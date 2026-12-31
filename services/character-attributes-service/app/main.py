@@ -30,6 +30,7 @@ import regen
 from constants import (
     REGEN_PERCENT_PER_HOUR, SATIETY_DURATION_HOURS, SATIETY_REGEN_BONUS_BY_RARITY,
     SATIETY_KIND_DRINK, SATIETY_KIND_FOOD, SATIETY_REGEN_BONUS_BY_KIND,
+    HARMFUL_FOOD_MIN_HEALTH, HARMFUL_FOOD_MIN_OTHER,
 )
 
 # FEAT-272: the refusal when the slot is taken, per kind.
@@ -694,9 +695,9 @@ def apply_satiety(
             status_code=400,
             detail=f"Недопустимые модификаторы еды: {', '.join(sorted(unknown))}",
         )
+    # FEAT-274: a negative value is harmful food / drink — it takes the resource away.
     recovery = payload.recovery.dict()
-    if any(v < 0 for v in recovery.values()):
-        raise HTTPException(status_code=400, detail="Восстановление не может быть отрицательным")
+    recovery_applied = {}
 
     modifiers = {k: v for k, v in payload.modifiers.items() if v}
     now = datetime.utcnow()
@@ -724,7 +725,10 @@ def apply_satiety(
             if amount:
                 current = int(getattr(attr, f"current_{resource}") or 0)
                 maximum = int(getattr(attr, f"max_{resource}") or 0)
-                setattr(attr, f"current_{resource}", max(0, min(current + amount, maximum)))
+                after = _apply_food_recovery(resource, current, maximum, amount)
+                setattr(attr, f"current_{resource}", after)
+                if after != current:
+                    recovery_applied[resource] = after - current
 
         satiety = models.CharacterSatiety(
             character_id=character_id,
@@ -754,7 +758,25 @@ def apply_satiety(
     logger.info(
         f"Персонаж {character_id}: сытость {kind} (item_id={payload.item_id}) до {info.expires_at}"
     )
-    return schemas.SatietyApplyResponse(satiety=info, stats_changed=stats_changed)
+    return schemas.SatietyApplyResponse(
+        satiety=info, stats_changed=stats_changed, recovery_applied=recovery_applied,
+    )
+
+
+def _apply_food_recovery(resource: str, current: int, maximum: int, amount: int) -> int:
+    """FEAT-274: the resource value after an instant food / drink recovery.
+
+    A positive amount restores up to the maximum. A negative one (harmful food)
+    takes the resource away with a floor, like the ship storm: HP never drops
+    below `HARMFUL_FOOD_MIN_HEALTH` and a character already at / below it keeps
+    their HP; mana, energy and stamina floor at `HARMFUL_FOOD_MIN_OTHER`.
+    """
+    if amount >= 0:
+        return max(0, min(current + amount, maximum))
+    floor = HARMFUL_FOOD_MIN_HEALTH if resource == "health" else HARMFUL_FOOD_MIN_OTHER
+    if current <= floor:
+        return current
+    return max(floor, current + amount)
 
 # -----------------------------
 # 4. Прокачка (upgrade)

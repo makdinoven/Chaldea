@@ -119,6 +119,11 @@ export const validateHouseFlags = (item: Record<string, unknown>): string | null
   return null;
 };
 
+// FEAT-274: harmful food / drink — a negative instant recovery takes the resource away.
+export const HARMFUL_FOOD_HINT =
+  "У еды и напитков можно указать минус — это вред: при употреблении ресурс сразу уменьшается " +
+  "(здоровье не опускается ниже 1, остальное — ниже 0). Карточка покажет его красным: «−25 здоровья сразу».";
+
 export const MASK_HINT =
   "Носится в слоте головы как обычный шлем. Свидетели видят преступника, но не узнают его: дело не приписывается " +
   "персонажу сразу, слава не учитывается. Скрытность предмет даёт только через модификатор «Скрытность».";

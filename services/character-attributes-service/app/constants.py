@@ -136,3 +136,8 @@ SATIETY_REGEN_BONUS_BY_KIND = {
     SATIETY_KIND_DRINK: SATIETY_DRINK_REGEN_BONUS_BY_RARITY,
 }
 REGEN_RESOURCES = ("health", "mana", "energy", "stamina")
+# FEAT-274: harmful food / drinks — a negative instant recovery takes the resource
+# away. HP never drops below this floor (like the ship storm `min_health`) and a
+# character already at / below it keeps their HP; mana, energy and stamina floor at 0.
+HARMFUL_FOOD_MIN_HEALTH = 1
+HARMFUL_FOOD_MIN_OTHER = 0

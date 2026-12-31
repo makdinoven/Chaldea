@@ -37,20 +37,3 @@ export const useItemCards = (ids: number[]): Map<number, ItemCard> => {
   }, [key]);
   return cards;
 };
-
-/** What a consumable restores, in a few words: "+50 здоровья, +20 маны". */
-export const recoveryLine = (item: {
-  health_recovery?: number;
-  mana_recovery?: number;
-  energy_recovery?: number;
-  stamina_recovery?: number;
-}): string =>
-  [
-    [item.health_recovery, 'здоровья'],
-    [item.mana_recovery, 'маны'],
-    [item.energy_recovery, 'энергии'],
-    [item.stamina_recovery, 'выносливости'],
-  ]
-    .filter(([v]) => typeof v === 'number' && v > 0)
-    .map(([v, what]) => `+${v} ${what}`)
-    .join(', ');

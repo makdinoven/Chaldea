@@ -163,7 +163,7 @@ class TestEatFood:
         assert sent["modifiers"] == {"strength": 2, "res_fire": 1.5, "health": 1}
         assert sent["recovery"] == {
             "health_recovery": 30, "mana_recovery": 0,
-            "energy_recovery": 0,  # negative clamped
+            "energy_recovery": -5,  # FEAT-274: harmful values pass through
             "stamina_recovery": 4,
         }
         assert post.call_args.kwargs.get("timeout")
@@ -275,6 +275,110 @@ class TestEatFood:
         with patch("main.httpx.post") as post:
             assert _eat(env).status_code == 404
         post.assert_not_called()
+
+
+def _satiety_with(recovery_applied):
+    body = {**SATIETY_OK, "recovery_applied": recovery_applied}
+    return _resp(201, body)
+
+
+class TestHarmfulFood:
+    """FEAT-274: a negative instant recovery on food / drink hurts on consumption."""
+
+    def _make_harmful(self, env, health=-25, **extra):
+        db = env["db"]
+        item = db.query(models.Items).get(FOOD_ID)
+        item.health_recovery = health
+        for key, value in extra.items():
+            setattr(item, key, value)
+        db.commit()
+
+    def test_negative_health_sent_unclamped(self, env):
+        self._make_harmful(env)
+        with patch("main.httpx.post", return_value=_satiety_with({"health": -25})) as post:
+            resp = _eat(env)
+        assert resp.status_code == 200, resp.text
+        assert post.call_args.kwargs["json"]["recovery"]["health_recovery"] == -25
+
+    def test_loss_message_and_applied_deltas(self, env):
+        self._make_harmful(env)
+        with patch("main.httpx.post", return_value=_satiety_with({"health": -25})):
+            body = _eat(env).json()
+        assert body["message"] == "Вы поели: Жаркое из кабана. Сытость на 24 ч. Вы теряете 25 здоровья"
+        assert body["recovery_applied"] == {"health": -25}
+        assert _qty(env["db"], env["food_row"]) == 2
+
+    def test_message_uses_real_loss_after_floor(self, env):
+        # 10 HP, -500: the attributes service stops at 1 HP and reports -9
+        self._make_harmful(env, health=-500)
+        with patch("main.httpx.post", return_value=_satiety_with({"health": -9})):
+            body = _eat(env).json()
+        assert body["message"].endswith("Вы теряете 9 здоровья")
+
+    def test_hp_already_at_one_no_loss_line(self, env):
+        self._make_harmful(env)
+        with patch("main.httpx.post", return_value=_satiety_with({})):
+            body = _eat(env).json()
+        assert body["message"] == "Вы поели: Жаркое из кабана. Сытость на 24 ч"
+        assert body["recovery_applied"] == {}
+
+    def test_several_resources_in_one_line(self, env):
+        self._make_harmful(env)
+        with patch("main.httpx.post", return_value=_satiety_with({"health": -25, "mana": -10, "stamina": 4})):
+            body = _eat(env).json()
+        assert body["message"].endswith("Вы теряете 25 здоровья, 10 маны")
+
+    def test_drink_loss_message(self, env):
+        self._make_harmful(env, is_drink=True)
+        with patch("main.httpx.post", return_value=_satiety_with({"health": -25})):
+            body = _eat(env).json()
+        assert body["message"] == "Вы выпили: Жаркое из кабана. Напиток действует 24 ч. Вы теряете 25 здоровья"
+
+    def test_positive_restore_unchanged(self, env):
+        with patch("main.httpx.post", return_value=_satiety_with({"health": 30})):
+            body = _eat(env).json()
+        assert body["message"] == "Вы поели: Жаркое из кабана. Сытость на 24 ч"
+        assert body["recovery_applied"] == {"health": 30}
+
+    def test_old_attributes_answer_without_deltas(self, env):
+        self._make_harmful(env)
+        with patch("main.httpx.post", return_value=_resp(201, SATIETY_OK)):
+            body = _eat(env).json()
+        assert body["recovery_applied"] == {}
+
+    @pytest.mark.parametrize("junk", [None, [], "x", {"health": "a"}, {"health": True}])
+    def test_malformed_deltas_ignored(self, env, junk):
+        with patch("main.httpx.post", return_value=_satiety_with(junk)):
+            resp = _eat(env)
+        assert resp.status_code == 200
+        assert resp.json()["recovery_applied"] == {}
+
+
+class TestNegativeRecoveryOnlyOnFood:
+    """FEAT-274: ItemCreate accepts a negative instant recovery on food only."""
+
+    def _payload(self, **kw):
+        body = {"name": "Аквавита", "item_level": 1, "item_type": "consumable", "item_rarity": "common",
+                "max_stack_size": 10, "is_unique": False, "description": ""}
+        body.update(kw)
+        return body
+
+    def test_food_with_negative_health_valid(self):
+        import schemas
+        item = schemas.ItemCreate(**self._payload(is_food=True, is_drink=True, health_recovery=-25))
+        assert item.health_recovery == -25
+
+    @pytest.mark.parametrize("field", ["health_recovery", "mana_recovery", "energy_recovery", "stamina_recovery"])
+    def test_non_food_negative_refused(self, field):
+        import schemas
+        from pydantic import ValidationError
+        with pytest.raises(ValidationError) as exc:
+            schemas.ItemCreate(**self._payload(**{field: -5}))
+        assert schemas.NEGATIVE_RECOVERY_NOT_FOOD_ERROR in str(exc.value)
+
+    def test_non_food_positive_still_valid(self):
+        import schemas
+        assert schemas.ItemCreate(**self._payload(health_recovery=40)).health_recovery == 40
 
 
 class TestEatFoodSecurity:
