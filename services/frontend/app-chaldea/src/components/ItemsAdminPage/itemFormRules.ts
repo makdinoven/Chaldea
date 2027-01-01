@@ -164,6 +164,8 @@ export const ATTR_MODS: ModDef[] = [
   { key: "dodge_modifier", label: "Уклонение" },
   { key: "critical_hit_chance_modifier", label: "Шанс крит. удара", fractional: true },
   { key: "critical_damage_modifier", label: "Урон крит. удара", fractional: true },
+  // FEAT-277: percent, applied by battle-service only when the target is a player character
+  { key: "pvp_damage_bonus", label: "Урон по игрокам, %", fractional: true },
 ];
 
 export const RES_MODS: ModDef[] = [
@@ -447,6 +449,12 @@ export const buildItemPayload = (item: Record<string, unknown>): Record<string, 
   payload.item_level = num(item.item_level);
   payload.price = num(item.price);
   payload.max_stack_size = Math.max(1, num(item.max_stack_size));
+  // FEAT-277: «Тираж» — an empty field means unlimited (null); the live count is response-only
+  payload.max_copies = maxCopiesValue(item.max_copies);
+  delete payload.copies_alive;
+  // FEAT-279: «Край происхождения» — a region id or null (not regional)
+  const originRegion = numOrNull(item.origin_region_id);
+  payload.origin_region_id = originRegion !== null && originRegion > 0 ? originRegion : null;
 
   for (const { key } of [...ATTR_MODS, ...RES_MODS, ...VUL_MODS]) {
     payload[key] = rules.modifiers ? num(item[key]) : 0;
@@ -557,4 +565,11 @@ export const buildItemPayload = (item: Record<string, unknown>): Record<string, 
   payload.is_home_teleport = type === "scroll" && Boolean(item.is_home_teleport);
 
   return payload;
+};
+
+/** FEAT-277: «Тираж» field → payload value: empty / not a positive whole number → null (unlimited) */
+export const maxCopiesValue = (raw: unknown): number | null => {
+  if (raw === null || raw === undefined || String(raw).trim() === "") return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 ? n : null;
 };

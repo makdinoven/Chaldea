@@ -19,6 +19,7 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import httpx
 import pytest_asyncio
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -335,7 +336,8 @@ async def test_accept_issues_the_items_once(cdb):
     assert result["issued_items"] == [{"item_id": PARCEL, "quantity": 2, "item_name": "Посылка"}]
     assert result["issued_pending"] is False
     assert net.gives() == [{"item_id": PARCEL, "quantity": 2,
-                            "operation_key": f"quest_reward:grant:issue:{cq}:{PARCEL}"}]
+                            "operation_key": f"quest_reward:grant:issue:{cq}:{PARCEL}",
+                            "check_copies": False}]  # FEAT-277: an issued prop is not a limited copy
     assert await _grants(cdb, cq) == [("issue", PARCEL, 2, "granted", f"issue:{cq}:{PARCEL}", None)]
     # a repeated delivery (journal retry, a second call) gives nothing again
     again = Services()
@@ -370,6 +372,65 @@ async def test_quest_without_items_issues_nothing(cdb):
     net = Services()
     result = await _accept(cdb, plain, net)
     assert result["issued_items"] == [] and result["issued_pending"] is False and net.gives() == []
+
+
+class ClaimServices(Services):
+    """FEAT-277 follow-up: `claim` = the answer of inventory `claim-copies` (a status, or an Exception)."""
+
+    def __init__(self, claim=200, **kw):
+        super().__init__(**kw)
+        self.claim = claim
+
+    async def post(self, url, json=None, headers=None, **kw):
+        if not url.endswith("/claim-copies"):
+            return await super().post(url, json=json, headers=headers, **kw)
+        self.calls.append((url, json, headers))
+        if isinstance(self.claim, Exception):
+            raise self.claim
+        resp = MagicMock(status_code=self.claim)
+        body = ({"detail": "x", "code": "copies_exhausted", "item_id": PARCEL, "item_name": "Посылка", "price": 10}
+                if self.claim == 409 else {"item_id": PARCEL, "limited": False})
+        resp.json = MagicMock(return_value=body)
+        return resp
+
+    def claims(self):
+        return [(u, b) for u, b, _h in self.calls if u.endswith("/claim-copies")]
+
+
+@pytest.mark.asyncio
+async def test_accept_reserves_the_issued_copies_first(cdb):
+    qid = await _courier(cdb)
+    net = ClaimServices()
+    await _accept(cdb, qid, net)
+    assert [(u.split("/inventory/", 1)[1], b) for u, b in net.claims()] == [
+        (f"internal/items/{PARCEL}/claim-copies", {"quantity": 2})]
+    urls = [u for u, _b, _h in net.calls]
+    claim_at = next(i for i, u in enumerate(urls) if u.endswith("/claim-copies"))
+    give_at = next(i for i, u in enumerate(urls) if u.endswith("/items") and "/inventory/internal/" in u)
+    assert claim_at < give_at  # reserved before the accept is written and the parcel delivered
+
+
+@pytest.mark.asyncio
+async def test_accept_is_refused_when_the_issued_item_is_gone(cdb):
+    qid = await _courier(cdb)
+    net = ClaimServices(claim=409)
+    with pytest.raises(HTTPException) as exc:
+        await _accept(cdb, qid, net)
+    assert exc.value.status_code == 409
+    assert exc.value.detail == ("Для этого задания нужен предмет «Посылка», но он уже разошёлся по миру — "
+                                "взять задание нельзя")
+    assert await scalar(cdb, "SELECT COUNT(*) FROM character_quests WHERE quest_id = :q", q=qid) == 0
+    assert await scalar(cdb, "SELECT COUNT(*) FROM quest_reward_grants WHERE quest_id = :q", q=qid) == 0
+    assert net.gives() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim", [httpx.ConnectError("down"), 503])
+async def test_claim_outage_fails_open(cdb, claim):
+    qid = await _courier(cdb)
+    net = ClaimServices(claim=claim)
+    result = await _accept(cdb, qid, net)
+    assert result["issued_items"] == [{"item_id": PARCEL, "quantity": 2, "item_name": "Посылка"}]
 
 
 def test_issued_message():
@@ -544,7 +605,8 @@ async def test_parcel_in_the_bag_turns_stolen(cdb):
     assert net.takes() == [{"operation_key": f"quest_stolen_take:{cq}:{PARCEL}",
                             "items": [{"item_id": PARCEL, "quantity": 2}]}]
     assert net.gives() == [{"item_id": STOLEN, "quantity": 2,
-                            "operation_key": f"quest_reward:grant:stolen:{cq}:{PARCEL}"}]
+                            "operation_key": f"quest_reward:grant:stolen:{cq}:{PARCEL}",
+                            "check_copies": False}]  # FEAT-277: a stolen parcel is not a new copy
     assert ("stolen", STOLEN, 2, "granted", f"stolen:{cq}:{PARCEL}", PARCEL) in await _grants(cdb, cq)
     page = await crud.get_failed_quests(cdb, CHAR)
     entry = [i for i in page["items"] if i["character_quest_id"] == cq][0]

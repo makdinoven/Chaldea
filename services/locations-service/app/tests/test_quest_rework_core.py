@@ -541,7 +541,8 @@ class TestCollectAndTurnIn:
         assert result["reward_items"][0]["item_name"] == "Шкура волка"
         grant_key = (await db.execute(text("SELECT grant_key FROM quest_reward_grants"))).scalar()
         assert len(grant_key) == 36, "a UUID, not the AUTO_INCREMENT id"
-        assert inv.adds() == [{"item_id": PELT, "quantity": 2, "operation_key": f"quest_reward:grant:{grant_key}"}]
+        assert inv.adds() == [{"item_id": PELT, "quantity": 2, "operation_key": f"quest_reward:grant:{grant_key}",
+                               "check_copies": True}]  # FEAT-277: a reward is a new copy
         assert (await db.execute(text("SELECT status FROM quest_reward_grants"))).scalar() == "granted"
 
     async def test_failed_grant_stays_pending_and_retry_delivers_it(self, db):

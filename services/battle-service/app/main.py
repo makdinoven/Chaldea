@@ -64,6 +64,7 @@ from skills_client import character_has_skill, get_resolved_skill, get_item, cha
 from passives import passive_damage_bonus, PASSIVE_SABER
 import passives
 import faction_passives
+import pvp_bonus  # FEAT-277
 import httpx
 import logging
 import activity_lock
@@ -485,6 +486,21 @@ async def _saber_seed(snap: dict, dungeon_session_id) -> dict:
     return {"saber_kills": stacks} if stacks else {}
 
 
+# FEAT-277: inventory-service refuses a new copy of a limited item at its limit with this 409 code
+COPIES_EXHAUSTED_CODE = "copies_exhausted"
+
+
+def _copies_exhausted(resp) -> bool:
+    """A 409 `copies_exhausted` answer of the inventory grant (any other answer is not)."""
+    if getattr(resp, "status_code", None) != 409:
+        return False
+    try:
+        body = resp.json()
+    except Exception:
+        return False
+    return isinstance(body, dict) and body.get("code") == COPIES_EXHAUSTED_CODE
+
+
 async def _distribute_pve_rewards(
     battle_state: dict,
     winner_team: int,
@@ -565,6 +581,10 @@ async def _distribute_pve_rewards(
         except httpx.RequestError as e:
             logger.error(f"Ошибка при обновлении статуса моба char_id={mob_char_id}: {e}")
 
+    # FEAT-277: limited items refused by inventory-service (not granted to anyone after that)
+    exhausted_item_ids: set = set()
+    received_item_ids: set = set()
+
     # Distribute rewards to each winner
     for winner_id in winner_char_ids:
         # Add XP and gold
@@ -604,16 +624,24 @@ async def _distribute_pve_rewards(
 
         # Add dropped items to inventory
         for item in dropped_items:
+            if item.item_id in exhausted_item_ids:
+                continue  # FEAT-277: the last copy is gone — the next winner would be refused too
             try:
                 async with httpx.AsyncClient(timeout=5.0) as client:
                     resp = await client.post(
                         f"{inv_service}/inventory/internal/characters/{winner_id}/items",
-                        # FEAT-272: mob loot — rare+ gear arrives unidentified
-                        json={"item_id": item.item_id, "quantity": item.quantity, "as_loot": True},
+                        # FEAT-272: mob loot — rare+ gear arrives unidentified;
+                        # FEAT-277: a new copy — a limited item at its limit simply does not drop
+                        json={"item_id": item.item_id, "quantity": item.quantity, "as_loot": True,
+                              "check_copies": True},
                         headers=_internal_token_headers(),
                     )
                     if resp.status_code == 200:
                         logger.info(f"Предмет {item.item_id} x{item.quantity} добавлен в инвентарь {winner_id}")
+                        received_item_ids.add(item.item_id)
+                    elif _copies_exhausted(resp):
+                        exhausted_item_ids.add(item.item_id)
+                        logger.info(f"Предмет {item.item_id} не выпал: тираж исчерпан")
                     else:
                         logger.error(f"Ошибка при добавлении предмета {item.item_id} для {winner_id}: {resp.status_code}")
             except httpx.RequestError as e:
@@ -631,6 +659,10 @@ async def _distribute_pve_rewards(
                     )
             except httpx.RequestError as e:
                 logger.error(f"Ошибка записи kill для бестиария char={winner_id}, mob={mob_char_id}: {e}")
+
+    # FEAT-277: an item nobody could receive (limit reached) did not drop — keep it out of the rewards
+    dropped_items = [i for i in dropped_items
+                     if i.item_id not in exhausted_item_ids or i.item_id in received_item_ids]
 
     # Try to resolve item names for the reward response
     for item in dropped_items:
@@ -4440,6 +4472,13 @@ async def _make_action_core(
             if redirect_from is None:
                 log["aoe_falloff"] = mult
         target_state = battle_state["participants"][str(target_pid)]
+        # FEAT-277: «Урон по игрокам» — after the whole normal calculation, multiplicative, players only.
+        # A blow «Обман» redirected into the attacker's own ally is not the attacker's attack: no bonus.
+        if redirect_from is None:
+            _pvp_pct = pvp_bonus.bonus_pct(attacker_attrs, target_state)
+            if _pvp_pct and dealt > 0:
+                dealt = pvp_bonus.apply(dealt, _pvp_pct)
+                log = {**log, "final": round(dealt, 2), pvp_bonus.PVP_BONUS_LOG_KEY: _pvp_pct}
         # FEAT-190 E7 (replaces `hp -= dealt`). Not direct → shields only.
         _hit = passives.land_hit(
             battle_state, actor_pid, target_pid, dealt, log.get("damage_type"),

@@ -106,6 +106,7 @@ FLAT_MODIFIER_KEYS = (
     "vul_effects", "vul_physical", "vul_catting", "vul_crushing", "vul_piercing",
     "vul_magic", "vul_fire", "vul_ice", "vul_watering",
     "vul_electricity", "vul_sainting", "vul_wind", "vul_damning",
+    "pvp_damage_bonus",  # FEAT-277: «Урон по игрокам», % (battle-service applies it vs players only)
 )
 
 # Derived fields a rebuild re-creates from flat sources + eff(primary)

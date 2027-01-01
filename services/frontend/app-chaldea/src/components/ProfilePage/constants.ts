@@ -122,6 +122,7 @@ export const STAT_LABELS: Record<string, string> = {
   charisma: 'Харизма',
   luck: 'Удача',
   stealth: 'Скрытность',
+  pvp_damage_bonus: 'Урон по игрокам',
   damage: 'Урон',
   dodge: 'Уклонение',
   critical_hit_chance: 'Шанс крит. удара',
@@ -157,6 +158,7 @@ export const STAT_LABELS: Record<string, string> = {
 // --- Stats that display as percentages ---
 
 export const PERCENTAGE_STATS = new Set([
+  'pvp_damage_bonus',
   'dodge',
   'critical_hit_chance',
   'critical_damage',

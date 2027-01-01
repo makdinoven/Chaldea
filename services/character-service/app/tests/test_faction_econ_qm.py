@@ -215,7 +215,8 @@ class TestBuy:
                             "message": "Покупка выполнена — предмет в инвентаре"}
         assert qm_stock(shop, shop.ids["sword"]) == 1
         assert treasury(shop, shop.ids["fid"]) == 90 and cash(shop, ALPHA) == 910
-        assert shop.http.calls == [(faction_rewards.inventory_url(ALPHA), {"item_id": ITEM_SWORD, "quantity": 2})]
+        assert shop.http.calls == [(faction_rewards.inventory_url(ALPHA), {"item_id": ITEM_SWORD, "quantity": 2,
+                                                                          "check_copies": True})]
         assert [(p["status"], p["attempts"]) for p in purchases(shop)] == [("done", 1)]
         (op,) = rows(shop, "SELECT idempotency_key, location_id FROM econ_operations WHERE op_type = 'faction_qm_sale'")
         assert op[0] == "faction_qm:c1:buy-00001" and int(op[1]) == 100

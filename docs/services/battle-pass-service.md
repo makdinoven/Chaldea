@@ -142,3 +142,9 @@ Frontend: `/events/tarot` (`/events/roulette` redirects), `/events/calendar`, ad
 - Admin `GET/POST /battle-pass/admin/site-themes`, `PUT/DELETE /battle-pass/admin/site-themes/{id}` —
   `themes:manage` (user-service migration `0044`, granted to no role → Admin only). Delete is refused (409) once
   any gift was claimed. Frontend: `/admin/site-themes` («Оформление сайта», group «Система»).
+
+## Тираж (FEAT-277)
+
+`crud._deliver_item` шлёт `check_copies: true`. При 409 `copies_exhausted` награда считается выданной, а игрок
+получает `price × COPIES_COMPENSATION_MULTIPLIER (2) × quantity` марок через `_deliver_gold_xp` (мир → персонаж),
+ключ `copies:<operation_key | ключ получения награды>` — повторное получение не платит дважды.

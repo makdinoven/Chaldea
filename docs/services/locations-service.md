@@ -35,7 +35,7 @@ locations-service/app/
 | GET | `/locations/search?q=` | Поиск в шапке сайта (публично): до 8 локаций по вхождению в имя (сначала совпадения с начала), `q` 2–50 символов (иначе 422), `%`/`_` экранируются. Только видимые игрокам: страна над локацией (через район/край, свой или родителя) существует и не скрыта, морские зоны исключены. Поля: id, name, image_url, region_name, country_name |
 | GET | `/rules/search?q=` | Поиск в шапке (публично): до 8 статей Руководства по заголовку — id, title, section, без `content`; те же правила `q` |
 | GET | `/districts/lookup` | id+name всех районов |
-| GET | `/regions/lookup` | id+name всех регионов, по имени (FEAT-219, выбор региона в редакторе заданий; публичный, как районы) |
+| GET | `/regions/lookup` | id+name+country_id всех регионов, по имени (FEAT-219, выбор региона в редакторе заданий; FEAT-279: + `country_id` для «Края происхождения» и меню рецептов; публичный, как районы) |
 | GET | `/countries/lookup` | id+name всех стран |
 
 ### Countries
@@ -3203,3 +3203,30 @@ home bento tile «Консультант». Tests: `app/tests/test_consultant.py
 Строки `GET /locations/npcs/{id}/shop` (`NpcShopItemPublicRead`) несут `primary_damage_type` предмета (как
 `weapon_subclass`, без запроса превью); превью `NpcShopItemPreview` отдавало его и раньше, теперь ещё и `is_drink`
 (FEAT-272). Тесты: `test_shop_item_preview.py`, `test_econ_locations_flows.py`, `test_npc_merchants.py`.
+
+## Тираж: марки вместо разошедшегося предмета (FEAT-277)
+
+`copies_limit.py`. Выдачи НОВЫХ копий идут в inventory-service с `check_copies: true`: награды заданий
+(`main._deliver_reward_grants`, `quest_courier.deliver_grants` — только `kind = reward`; реквизит курьеров и
+краденые посылки не ограничиваются), подарок за ответ в диалоге (`_action_give_item`), подарок поста-решения
+(`quest_choices._grant_item`), покупка у НПС.
+
+При 409 `copies_exhausted`:
+- награда задания → `price × COPIES_COMPENSATION_MULTIPLIER (2) × quantity` марок из казны региона персонажа (op
+  `quest_reward`, ключ `copies:quest_reward:grant:<grant_key>`), строка `quest_reward_grants.status = 'compensated'`
+  (закрыта, считается полученной, не повторяется); оплата в SAVEPOINT — упавшая оплата оставляет строку `failed`
+  для повтора без полного rollback сессии; после коммита — личное уведомление «Этот предмет уже разошёлся по миру —
+  вместо него вы получили N марок»;
+- подарки жителей → те же марки (op `npc_dialogue_gift`, казна места жителя / персонажа, ключ от ключа подарка),
+  подарок помечается выданным, текст ответа — то же сообщение;
+- покупка у НПС → 409 «Этот предмет уже разошёлся по миру», деньги и запас возвращаются (`npc_shop_buy_refund`).
+
+Реквизит курьеров (`issue_items`, ревью FEAT-277): до записи взятия `quest_courier.reserve_issue_copies` вызывает
+inventory `POST /inventory/internal/items/{id}/claim-copies` на каждую строку (безлимитный — ничего не пишет;
+лимитный — держит копию до 120 с, пока выданная не окажется в сумке). Тираж исчерпан → 409 «Для этого задания нужен
+предмет «…», но он уже разошёлся по миру — взять задание нельзя», ничего не записано (взять курьерку без посылки —
+тупик). Недоступность inventory / иной ответ — пропуск проверки (как лут данжа). Сама выдача реквизита идёт без
+`check_copies` (копия уже зарезервирована).
+
+Бесплатный предмет (цена 0) компенсации не даёт: «…получить его больше нельзя». Витрина торговца
+(`NpcShopItemPreview`) отдаёт `pvp_damage_bonus`, `max_copies`, `copies_alive`.

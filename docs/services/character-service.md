@@ -3979,3 +3979,15 @@ CASCADE, индекс `ix_umd_template`), `active_mob_id`, `mob_character_id`, `
 - `POST /characters/internal/npc-escort/stop` `{npc_id, character_id, return_location_id?}` → `{stopped, returned, reason}`; снимает указатель, только если он на этого игрока; с `return_location_id` отправляет живого жителя домой (в бою — 409, LS повторит). Идемпотентно.
 - Указатель снимается: админ сменил локацию или статус НПС (`PUT /characters/admin/npcs/{id}`), смерть в бою (`/internal/npc-status`), судьба FEAT-252 со смертью / переездом / уходом.
 - `GET /characters/npcs/by_location` — поле `escorted_by: {id, name} | null` («В пути с …»).
+
+## Тираж наград фракций (FEAT-277)
+
+`faction_rewards._deliver_item` шлёт `check_copies: true`. При 409 `copies_exhausted` доставка закрывается (`done`),
+а персонаж получает `price × 2 × quantity` марок: op `faction_payout`, мир → персонаж, ключ
+`copies:faction:<delivery_id>` (повтор не платит дважды). Иной 409 — обычный повтор. После коммита игрок получает
+уведомление «Этот предмет уже разошёлся по миру — вместо него вы получили N марок» (как за награды заданий; через
+сборщик `faction_hooks.collecting`, повторная оплата того же ключа уведомление не повторяет).
+
+Покупка у интенданта (`faction_qm_crud.deliver`) — тоже новая копия: шлёт `check_copies: true`. При 409
+`copies_exhausted` покупка сразу возвращается (`refund_after_commit`: запас и марки назад, уведомление), без пяти
+повторов; ответ покупки — «Этот предмет уже разошёлся по миру — покупка отменена, марки возвращены».

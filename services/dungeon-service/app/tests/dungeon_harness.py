@@ -125,6 +125,9 @@ class FakeWorld:
         self.given_as_loot: List[tuple] = []     # (character_id, item_id, qty, as_loot) — FEAT-272
         self.quest_batches: List[List[dict]] = []  # FEAT-219 send_quest_events calls
         self.give_fail_items: set = set()
+        # FEAT-277: limited items at their «Тираж» (claim-copies refuses) + every claim asked
+        self.copies_exhausted: set = set()
+        self.copy_claims: list = []
         self.gold: Dict[int, int] = {}
         self.stamina_spent: Dict[int, int] = {}
         self.knockouts: List[dict] = []
@@ -286,6 +289,10 @@ class FakeWorld:
     async def send_quest_events(self, events):
         self.quest_batches.append(list(events))
 
+    async def claim_item_copies(self, item_id, quantity):
+        self.copy_claims.append((item_id, quantity))
+        return item_id not in self.copies_exhausted
+
     async def get_item_info(self, item_id):
         return {"name": f"Предмет{item_id}"}
 
@@ -303,6 +310,7 @@ class FakeWorld:
             "get_battle_state", "get_battle_result", "get_character_attributes",
             "consume_stamina", "recover_character",
             "add_item_to_character", "get_item_info",
+            "claim_item_copies",  # FEAT-277
             "check_faction_access", "faction_access_labels",  # FEAT-207
             "send_quest_events",  # FEAT-219
         ):

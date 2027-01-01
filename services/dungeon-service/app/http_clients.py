@@ -340,6 +340,37 @@ async def add_item_to_character(character_id: int, item_id: int, quantity: int,
         raise HTTPException(status_code=503, detail="Сервис инвентаря недоступен")
 
 
+COPIES_EXHAUSTED_CODE = "copies_exhausted"  # FEAT-277
+
+
+async def claim_item_copies(item_id: int, quantity: int) -> bool:
+    """
+    POST /inventory/internal/items/{item_id}/claim-copies (FEAT-277)
+
+    Before a NEW copy enters the group loot: False = a limited item is at its limit (the item does not drop).
+    True = granted (or the item is unlimited). inventory-service unreachable / other errors -> True with an
+    error log: loot is never lost to an outage (the limit is re-checked by every later gated grant).
+    """
+    url = f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/items/{int(item_id)}/claim-copies"
+    try:
+        async with _client() as client:
+            resp = await client.post(url, json={"quantity": int(quantity)}, headers=_internal_token_headers())
+    except httpx.RequestError as e:
+        logger.error("claim-copies: inventory-service недоступен (предмет %d): %s", item_id, e)
+        return True
+    if resp.status_code == 200:
+        return True
+    if resp.status_code == 409:
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and body.get("code") == COPIES_EXHAUSTED_CODE:
+            return False
+    logger.error("claim-copies: inventory-service ответил %d для предмета %d", resp.status_code, item_id)
+    return True
+
+
 async def add_to_backpack(character_id: int, item_id: int, quantity: int) -> dict:
     """
     POST /inventory/internal/characters/{character_id}/backpack/add (FEAT-178)

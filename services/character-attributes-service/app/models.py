@@ -76,6 +76,9 @@ class CharacterAttributes(Base):
     vul_wind = Column(Float, default=0.0)
     vul_damning = Column(Float, default=0.0)
 
+    # FEAT-277: «Урон по игрокам», % — flat bonus from worn items; battle applies it only vs player characters
+    pvp_damage_bonus = Column(Float, default=0.0, nullable=False, server_default="0")
+
     # FEAT-164: passive regen bookkeeping. NULL anchor = clock not started yet
     # (first settle starts it — no retroactive heal). Carries hold the
     # fractional remainder of regen per resource.

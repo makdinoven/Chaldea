@@ -155,7 +155,7 @@ class TestMigrations:
             mig = _load_migration(name)
             revisions.add(mig.revision)
             down_revisions.add(mig.down_revision)
-        assert revisions - down_revisions == {"043_gather_rank_thresholds"}
+        assert revisions - down_revisions == {"046_choice_chest"}  # FEAT-278 moved the head
 
 
 # ===========================================================================

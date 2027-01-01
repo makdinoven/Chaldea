@@ -79,6 +79,10 @@ import { ITEM_TAB_LABELS, isItemTabKey, itemTabsFor, type ItemTabKey } from "./i
 import ItemQuestTab from "./ItemQuestTab";
 import ReadPagesEditor, { cleanReadPages, readPagesProblem, sameReadPages, toEditableReadPages } from "./ReadPagesEditor";
 import type { ItemReadPage } from "../../api/items";
+import ItemCopiesCounter from "./ItemCopiesCounter";
+import OriginRegionSelect from "./OriginRegionSelect";
+import ChoiceChestSection, { choiceChestPayload, choiceChestProblem } from "./ChoiceChestSection";
+import type { ChoiceOptionAdmin } from "../../api/choiceChest";
 import { ECON_GOODS_GROUPS } from "../../types/economy";
 
 /* ── State ── */
@@ -120,6 +124,8 @@ const initialState = (itemType: string): ItemFormState => {
     item_level: 0,
     price: 0,
     max_stack_size: 1,
+    max_copies: null,
+    origin_region_id: null,
     is_unique: false,
     is_food: false,
     is_drink: false,
@@ -129,6 +135,8 @@ const initialState = (itemType: string): ItemFormState => {
     bale_group: null,
     is_elite_trophy: false,
     is_home_teleport: false,
+    is_choice_chest: false,
+    choice_options: [],
     description: "",
     read_pages: [],
     fast_slot_bonus: 0,
@@ -360,6 +368,11 @@ const ItemForm = ({
       if (nextType !== "head") next.is_mask = false;
       if (nextType !== "resource") next.is_elite_trophy = false;
       if (nextType !== "scroll") next.is_home_teleport = false;
+      if (nextType !== "misc") {
+        // FEAT-278: only a misc item is a choice chest
+        next.is_choice_chest = false;
+        next.choice_options = [];
+      }
       if (DEFAULT_DURABILITY_TYPES.includes(nextType) && Number(st.max_durability) === 0) {
         next.max_durability = DEFAULT_DURABILITY;
       }
@@ -513,6 +526,11 @@ const ItemForm = ({
       failOn("general", STOLEN_GROUP_MESSAGE);
       return;
     }
+    const chestError = choiceChestProblem(item, targetId); // FEAT-278
+    if (chestError) {
+      failOn("general", chestError);
+      return;
+    }
     const pagesError = readPagesProblem(item.read_pages);
     if (pagesError) {
       failOn("general", pagesError);
@@ -522,7 +540,7 @@ const ItemForm = ({
     setConversionsError(null);
     let saved: { id: number };
     try {
-      const payload = buildItemPayload(item);
+      const payload = { ...buildItemPayload(item), ...choiceChestPayload(item) }; // FEAT-278
       // FEAT-225: `read_pages` only when edited here — an explicit null clears them, an omitted key keeps the
       // stored pages (they may have been changed meanwhile from the quest editor); the flag is response-only.
       delete payload.has_read_text;
@@ -700,6 +718,21 @@ const ItemForm = ({
         <Field label="Уровень предмета">{numberInput("item_level", { min: 0 })}</Field>
         <Field label="Цена">{numberInput("price", { min: 0 })}</Field>
         <Field label="Максимум в стаке">{numberInput("max_stack_size", { min: 1 })}</Field>
+        {/* FEAT-277: «Тираж» — how many copies may exist in the world; empty = unlimited */}
+        <Field label="Тираж">
+          <div className="flex flex-col gap-1 min-w-0">
+            {numberInput("max_copies", { min: 1, step: 1, placeholder: "без ограничения" })}
+            {targetId !== undefined && <ItemCopiesCounter key={`${targetId}:${justSaved}`} itemId={targetId} />}
+          </div>
+        </Field>
+        {/* FEAT-279: the region a regional dish / drink / resource comes from; the cook's recipe menu groups by it */}
+        <Field label="Край происхождения">
+          <OriginRegionSelect
+            value={item.origin_region_id == null || item.origin_region_id === "" ? null : Number(item.origin_region_id)}
+            onChange={(regionId) => setField("origin_region_id", regionId)}
+            optionClass={optionClass}
+          />
+        </Field>
 
         <label className="flex items-center gap-3 self-end pb-2">
           <input
@@ -733,6 +766,17 @@ const ItemForm = ({
           </span>
         </div>
       </div>
+
+      {/* ── FEAT-278: «Сундук с выбором» (misc only) ── */}
+      {item.item_type === "misc" && (
+        <ChoiceChestSection
+          enabled={Boolean(item.is_choice_chest)}
+          options={(item.choice_options as ChoiceOptionAdmin[] | undefined) ?? []}
+          ownId={targetId}
+          onToggle={(on) => setField("is_choice_chest", on)}
+          onChange={(rows) => setField("choice_options", rows)}
+        />
+      )}
 
       {/* ── Recipe items are generated ── */}
       {rules.recipeAuto && (

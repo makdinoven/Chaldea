@@ -87,7 +87,7 @@ class TestDeliverItem:
             "battle-pass dropped X-Internal-Token — inventory-service would "
             "answer 401 and the season reward would be lost"
         )
-        assert kwargs["json"] == {"item_id": 331, "quantity": 2}
+        assert kwargs["json"] == {"item_id": 331, "quantity": 2, "check_copies": True}  # FEAT-277
 
     @pytest.mark.asyncio
     async def test_does_not_use_the_old_open_path(self, monkeypatch, token_env):

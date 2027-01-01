@@ -25,6 +25,8 @@ export const MODIFIER_FIELDS = [
   'stealth_modifier',
   'damage_modifier',
   'dodge_modifier',
+  // FEAT-277: «Урон по игрокам», % (only against player characters)
+  'pvp_damage_bonus',
   // Combat
   'critical_hit_chance_modifier',
   'critical_damage_modifier',
@@ -80,7 +82,19 @@ export type ItemStatsSource = ItemBattleConfig &
   FurnitureItemFields &
   SeedItemFields &
   HouseItemFields &
-  Partial<Record<ModifierField, number | null>>;
+  Partial<Record<ModifierField, number | null>> & {
+    /** FEAT-277: «Тираж» — null/absent = unlimited */
+    max_copies?: number | null;
+    /** FEAT-277: copies in the world (cached by inventory-service) */
+    copies_alive?: number | null;
+  };
+
+/** FEAT-277: «Тираж: X из N» of a limited item, null for an unlimited one. */
+export const copiesLine = (item: Pick<ItemStatsSource, 'max_copies' | 'copies_alive'>): string | null => {
+  const max = item.max_copies;
+  if (max === null || max === undefined) return null;
+  return `Тираж: ${Math.max(0, item.copies_alive ?? 0)} из ${max}`;
+};
 
 /** A filled socket: its stat keys may come with or without the `_modifier` suffix */
 export interface ItemStatsSocket {
@@ -192,9 +206,17 @@ const ItemStatsView = ({
   const furniture = furnitureItemSummary(item);
   const seed = seedItemSummary(item);
   const house = houseItemSummary(item);
+  const copies = copiesLine(item);
 
   return (
     <>
+      {/* FEAT-277: a limited item — how many copies exist out of the limit */}
+      {copies && (
+        <p className="mb-4 text-xs sm:text-sm text-white/60" title="Сколько копий предмета существует в мире">
+          {copies}
+        </p>
+      )}
+
       {/* Furniture (FEAT-180): its room and bonus */}
       {furniture && <p className="mb-4 text-gold-light text-sm">{furniture}</p>}
 

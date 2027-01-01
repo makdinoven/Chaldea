@@ -111,9 +111,9 @@ def test_admin_route_ignores_operation_key(client, db_session, monkeypatch):
     captured = {}
     real_core = main._add_item_to_inventory_core
 
-    def spy(character_id, item_data, db, operation_key=None):
+    def spy(character_id, item_data, db, operation_key=None, **kwargs):  # FEAT-277: check_copies / force / detail
         captured["operation_key"] = operation_key
-        return real_core(character_id, item_data, db, operation_key=operation_key)
+        return real_core(character_id, item_data, db, operation_key=operation_key, **kwargs)
 
     monkeypatch.setattr(main, "_add_item_to_inventory_core", spy)
     # Call the route function directly: the dependency is a fresh closure.

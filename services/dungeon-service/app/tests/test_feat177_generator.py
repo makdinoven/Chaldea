@@ -214,7 +214,8 @@ async def catalog_tables(db_session):
         "CREATE TABLE mob_templates (id INTEGER PRIMARY KEY, name TEXT, tier TEXT, level INTEGER)"))
     await db_session.execute(text(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, item_type TEXT, item_rarity TEXT, "
-        "item_level INTEGER, price INTEGER, max_stack_size INTEGER, is_unique INTEGER, blueprint_recipe_id INTEGER)"))
+        "item_level INTEGER, price INTEGER, max_stack_size INTEGER, is_unique INTEGER, blueprint_recipe_id INTEGER, "
+        "is_choice_chest INTEGER NOT NULL DEFAULT 0)"))
     for m in MOBS:
         await db_session.execute(text("INSERT INTO mob_templates (id, tier, level) VALUES (:id, :tier, :level)"), m)
     for i in ITEMS:
@@ -222,11 +223,14 @@ async def catalog_tables(db_session):
             "INSERT INTO items (id, item_type, item_rarity, item_level, price, max_stack_size, is_unique, "
             "blueprint_recipe_id) VALUES (:id, :item_type, :item_rarity, :item_level, :price, :max_stack_size, 0, NULL)"
         ), i)
-    # Never offered: a one-of-a-kind item and a recipe.
+    # Never offered: a one-of-a-kind item, a recipe and a choice chest (FEAT-278: its contents are hand-picked).
     await db_session.execute(text(
         "INSERT INTO items (id, item_type, item_rarity, item_level, price, max_stack_size, is_unique, "
         "blueprint_recipe_id) VALUES (9001, 'consumable', 'common', 0, 1, 1, 1, NULL), "
         "(9002, 'recipe', 'common', 0, 1, 1, 0, NULL)"))
+    await db_session.execute(text(
+        "INSERT INTO items (id, item_type, item_rarity, item_level, price, max_stack_size, is_unique, "
+        "blueprint_recipe_id, is_choice_chest) VALUES (9003, 'misc', 'common', 0, 1, 5, 0, NULL, 1)"))
     await db_session.commit()
     yield
     await db_session.execute(text("DROP TABLE mob_templates"))
@@ -236,6 +240,15 @@ async def catalog_tables(db_session):
 
 async def _generate(client, dungeon_id, **body):
     return await client.post(f"/dungeons/admin/dungeons/{dungeon_id}/generate", json=body)
+
+
+@pytest.mark.asyncio
+async def test_catalog_leaves_out_unique_recipes_and_choice_chests(db_session, catalog_tables):
+    import crud
+    catalog = await crud.load_generator_catalog(db_session)
+    ids = {i["id"] for i in catalog.items}
+    assert ids == {i["id"] for i in ITEMS}
+    assert not ids & {9001, 9002, 9003}
 
 
 @pytest.mark.asyncio
@@ -260,7 +273,7 @@ async def test_generate_writes_a_valid_draft_and_switches_the_dungeon_off(admin_
             offered.add(e["item_id"])
         if r["room_type"] == "teleport":
             assert cfg["target_room_id"] in {x["id"] for x in detail["rooms"]}
-    assert not offered & {9001, 9002}
+    assert not offered & {9001, 9002, 9003}
 
 
 @pytest.mark.asyncio

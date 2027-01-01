@@ -23,3 +23,14 @@ export const fetchCountryRegionOptions = async (countryId: number): Promise<GeoO
   const { data } = await axios.get<{ regions?: GeoOption[] }>(`/locations/countries/${countryId}/details`);
   return (data.regions ?? []).map((r) => ({ id: r.id, name: r.name })).sort(byName);
 };
+
+/** FEAT-279: a region with its country (`GET /locations/regions/lookup`). */
+export interface RegionLookupOption extends GeoOption {
+  country_id: number | null;
+}
+
+/** All regions with their country — the «Край происхождения» select and the recipe menu. */
+export const fetchRegionLookup = async (): Promise<RegionLookupOption[]> => {
+  const { data } = await axios.get<RegionLookupOption[]>('/locations/regions/lookup');
+  return data.map((r) => ({ id: r.id, name: r.name, country_id: r.country_id ?? null }));
+};

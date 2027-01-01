@@ -891,6 +891,8 @@ async def _item_name(item_id: int, cache: Optional[Dict[int, Optional[str]]] = N
 MERCHANT_SOURCE_PREFIX = "Торговец: "
 MERCHANT_RETURN_SOURCE = MERCHANT_SOURCE_PREFIX + "возврат"
 LOOT_RETURN_SOURCE = "Возврат: не удалось выдать"
+# FEAT-277: a limited item at its limit (dungeon merchant)
+MSG_COPIES_EXHAUSTED = "Этот предмет уже разошёлся по миру"
 
 
 def _is_loot_source(source_description: Optional[str]) -> bool:
@@ -904,13 +906,29 @@ async def _add_to_group_inventory(
     quantity: int,
     source_description: str,
 ) -> None:
-    """Add an item to the dungeon group inventory (DB)."""
+    """Add an item to the dungeon group inventory (DB). A MOVE (refund back to the group) — new copies go
+    through `_add_new_to_group_inventory`."""
     db.add(DungeonSessionInventory(
         session_id=session_id,
         item_id=item_id,
         quantity=quantity,
         source_description=source_description,
     ))
+
+
+async def _add_new_to_group_inventory(
+    db: AsyncSession,
+    session_id: int,
+    item_id: int,
+    quantity: int,
+    source_description: str,
+) -> bool:
+    """FEAT-277: a NEW copy (chest, room loot, event, mana core) — claimed in inventory-service first; a limited
+    item at its limit does not drop (False, nothing added)."""
+    if not await http_clients.claim_item_copies(item_id, quantity):
+        return False
+    await _add_to_group_inventory(db, session_id, item_id, quantity, source_description)
+    return True
 
 
 async def _inventory_rows(db: AsyncSession, session_id: int, lock: bool = False) -> List[DungeonSessionInventory]:
@@ -2918,7 +2936,8 @@ async def _grant_loot(db: AsyncSession, session_obj: DungeonSession, dungeon: Du
                      * _floor_factor(dungeon.floor_loot_step, _room_floor(room)), 1.0)
         if random.random() < chance:
             quantity = int(e.get("quantity", 1) or 1)
-            await _add_to_group_inventory(db, session_obj.id, e["item_id"], quantity, source)
+            if not await _add_new_to_group_inventory(db, session_obj.id, e["item_id"], quantity, source):
+                continue  # FEAT-277: limit reached — the item does not drop
             gained.append({"item_id": e["item_id"], "item_name": await _item_name(e["item_id"], cache),
                            "quantity": quantity})
     return gained
@@ -3779,7 +3798,9 @@ async def _handle_open_chest(
         adjusted_chance = min(float(entry.get("chance", 1.0)) * (dungeon.loot_multiplier or 1.0)
                               * _floor_factor(dungeon.floor_loot_step, _room_floor(room)), 1.0)
         if entry_item_id and random.random() < adjusted_chance:
-            await _add_to_group_inventory(db, session_id, entry_item_id, entry_quantity, f"Сундук: {room.name}")
+            if not await _add_new_to_group_inventory(db, session_id, entry_item_id, entry_quantity,
+                                                     f"Сундук: {room.name}"):
+                continue  # FEAT-277: limit reached — the item does not drop
             loot_gained.append({"item_id": entry_item_id, "item_name": await _item_name(entry_item_id, cache),
                                 "quantity": entry_quantity})
     room_state.loot_collected = True
@@ -3928,7 +3949,8 @@ async def _handle_event_choice(
         for entry in outcome_data.get("items", []) or []:
             eid, eq = entry.get("item_id"), entry.get("quantity", 1)
             if eid:
-                await _add_to_group_inventory(db, session_id, eid, eq, f"Событие: {room.name}")
+                if not await _add_new_to_group_inventory(db, session_id, eid, eq, f"Событие: {room.name}"):
+                    continue  # FEAT-277: limit reached — the item does not drop
                 loot_list.append({"item_id": eid, "item_name": await _item_name(eid, cache), "quantity": eq})
         gold = int(outcome_data.get("gold", 0) or 0)
         if gold > 0:
@@ -4216,6 +4238,9 @@ async def _handle_merchant_buy(
     if remaining < buy_quantity:
         raise HTTPException(status_code=409, detail=f"Недостаточно товара. Осталось: {remaining}")
     total_cost = price * buy_quantity
+    # FEAT-277: a merchant sale is a new copy — a limited item at its limit is not sold (nothing reserved yet)
+    if not await http_clients.claim_item_copies(buy_item_id, buy_quantity):
+        raise HTTPException(status_code=409, detail=MSG_COPIES_EXHAUSTED)
 
     stock[key] = remaining - buy_quantity
     extra["merchant_stock"] = stock
@@ -4300,13 +4325,17 @@ async def _handle_search_mana_core(
     room_state.extra_data = extra
     loot = None
     if extra["mana_core_destroyed"]:
-        await _add_to_group_inventory(db, session_obj.id, dungeon.mana_core_item_id, 1,
-                                      "Ядро маны: Кристалл подземелья")
         dungeon.is_active = False
-        loot = [{"item_id": dungeon.mana_core_item_id,
-                 "item_name": await _item_name(dungeon.mana_core_item_id), "quantity": 1}]
-        message = ("Ядро маны уничтожено! Получен Кристалл подземелья. Подземелье угасает — "
-                   "после этого забега в него больше не войти.")
+        # FEAT-277: the crystal is a new copy — at its limit it does not drop (the core is destroyed all the same)
+        if await _add_new_to_group_inventory(db, session_obj.id, dungeon.mana_core_item_id, 1,
+                                             "Ядро маны: Кристалл подземелья"):
+            loot = [{"item_id": dungeon.mana_core_item_id,
+                     "item_name": await _item_name(dungeon.mana_core_item_id), "quantity": 1}]
+            message = ("Ядро маны уничтожено! Получен Кристалл подземелья. Подземелье угасает — "
+                       "после этого забега в него больше не войти.")
+        else:
+            message = ("Ядро маны уничтожено, но кристалл рассыпался: он уже разошёлся по миру. "
+                       "Подземелье угасает — после этого забега в него больше не войти.")
     else:
         message = "Ядро маны ускользнуло — здесь лишь угасающие отблески."
 

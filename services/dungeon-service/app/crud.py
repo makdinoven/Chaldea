@@ -569,6 +569,8 @@ _GEN_MOBS_SQL = "SELECT id, tier, level FROM mob_templates"
 _GEN_ITEMS_SQL = (
     "SELECT id, item_type, item_rarity, item_level, price, max_stack_size FROM items "
     "WHERE is_unique = 0 AND blueprint_recipe_id IS NULL AND item_type <> 'recipe'"
+    # FEAT-278: a «Сундук с выбором» is a misc item with hand-picked contents — never a random find
+    " AND is_choice_chest = 0"
 )
 
 

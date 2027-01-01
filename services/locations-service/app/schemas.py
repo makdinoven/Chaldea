@@ -849,9 +849,10 @@ class DistrictLookup(BaseModel):
 
 
 class RegionLookup(BaseModel):
-    """FEAT-219: region picker of the quest editor."""
+    """FEAT-219: region picker of the quest editor (FEAT-279: + country, for the recipe menu)."""
     id: int
     name: str
+    country_id: Optional[int] = None
 
 
 class CountryDistrictRead(BaseModel):
@@ -2208,6 +2209,10 @@ class NpcShopItemPreview(BaseModel):
     vul_wind_modifier: Optional[float] = None
     vul_sainting_modifier: Optional[float] = None
     vul_damning_modifier: Optional[float] = None
+    # FEAT-277: «Урон по игрокам» and «Тираж»
+    pvp_damage_bonus: Optional[float] = None
+    max_copies: Optional[int] = None
+    copies_alive: int = 0
 
     # Recovery
     health_recovery: Optional[int] = None

@@ -736,4 +736,57 @@ class TestLootGrantIsMarkedAsLoot:
         for call in item_calls:
             body = call.kwargs["json"]
             assert body["as_loot"] is True
-            assert set(body) == {"item_id", "quantity", "as_loot"}
+            assert body["check_copies"] is True  # FEAT-277: a drop is a new copy — gated by «Тираж»
+            assert set(body) == {"item_id", "quantity", "as_loot", "check_copies"}
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# FEAT-277: a limited item at its «Тираж» simply does not drop
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestLimitedLootDoesNotDrop:
+    @pytest.mark.asyncio
+    @patch("main.httpx.AsyncClient")
+    async def test_exhausted_item_is_left_out_of_the_rewards(self, mock_client_cls):
+        battle_state = _make_battle_state()
+        mock_client = AsyncMock()
+        mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+        mock_client.get = AsyncMock(return_value=_mock_httpx_response(200, MOB_REWARD_DATA))
+        mock_client.put = AsyncMock(return_value=_mock_httpx_response(200, {"ok": True}))
+        refused = _mock_httpx_response(409, {"detail": "Этот предмет уже разошёлся по миру",
+                                             "code": "copies_exhausted", "price": 100})
+
+        async def _post(url, **kwargs):
+            if url.endswith("/items"):
+                return refused
+            return _mock_httpx_response(200, {})
+
+        mock_client.post = AsyncMock(side_effect=_post)
+
+        with patch("main.random.random", return_value=0.01), \
+             patch("main.random.randint", return_value=2):
+            rewards = await _distribute_pve_rewards(battle_state, 0, [])
+
+        # XP and gold still go out; no item is reported as dropped
+        assert rewards is not None
+        assert rewards.items == []
+        assert rewards.xp == MOB_REWARD_DATA["xp_reward"]
+
+    @pytest.mark.asyncio
+    @patch("main.httpx.AsyncClient")
+    async def test_other_errors_do_not_count_as_exhausted(self, mock_client_cls):
+        battle_state = _make_battle_state()
+        mock_client = AsyncMock()
+        mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+        mock_client.get = AsyncMock(return_value=_mock_httpx_response(200, MOB_REWARD_DATA))
+        mock_client.put = AsyncMock(return_value=_mock_httpx_response(200, {"ok": True}))
+        mock_client.post = AsyncMock(return_value=_mock_httpx_response(409, {"detail": "занято"}))
+
+        with patch("main.random.random", return_value=0.01), \
+             patch("main.random.randint", return_value=2):
+            rewards = await _distribute_pve_rewards(battle_state, 0, [])
+
+        assert rewards is not None and rewards.items  # unchanged behaviour: still listed

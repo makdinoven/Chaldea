@@ -28,6 +28,8 @@ interface ItemTypeLineProps {
     is_backpack?: boolean;
     is_mask?: boolean;
     furniture_room_type?: string | null;
+    /** FEAT-278: a misc item opened for one of its variants */
+    is_choice_chest?: boolean;
   };
 }
 
@@ -51,7 +53,9 @@ const ItemTypeLine = ({ item }: ItemTypeLineProps) => {
         ? (item.is_drink ? 'Напиток' : 'Еда')
         : item.item_type === 'cloak' && item.is_backpack
           ? 'Походный рюкзак'
-          : ITEM_TYPE_LABELS[item.item_type] ?? item.item_type;
+          : item.item_type === 'misc' && item.is_choice_chest
+            ? 'Сундук с выбором'
+            : ITEM_TYPE_LABELS[item.item_type] ?? item.item_type;
     segments.push({ text: typeLabel, className: 'text-white/80' });
     // FEAT-201: «Скрывает личность» is a property of the head gear, not a type of its own.
     if (item.item_type === 'head' && item.is_mask) {

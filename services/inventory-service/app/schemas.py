@@ -194,6 +194,7 @@ GATHERING_TOOL_FORBIDDEN_STAT_FIELDS = (
     "charisma_modifier",
     "luck_modifier",
     "stealth_modifier",
+    "pvp_damage_bonus",
     "damage_modifier",
     "dodge_modifier",
     "res_effects_modifier",
@@ -682,6 +683,68 @@ class ItemBase(BaseModel):
     vul_wind_modifier: Optional[float] = None
     vul_damning_modifier: Optional[float] = None
 
+    # FEAT-277: «Урон по игрокам», % (only against player characters, battle-service)
+    pvp_damage_bonus: Optional[float] = None
+    # FEAT-277: «Тираж» — NULL = unlimited. A partial PUT that omits the key keeps it; explicit null clears it.
+    max_copies: Optional[int] = None
+    # FEAT-279: «Край происхождения» — `Regions.id` (locations-service); NULL = not regional.
+    # A partial PUT that omits the key keeps it; explicit null clears it.
+    origin_region_id: Optional[int] = None
+    # FEAT-278: «Сундук с выбором» (misc only) — its variants are `ItemCreate.choice_options`
+    is_choice_chest: bool = False
+
+
+# FEAT-277
+MAX_COPIES_LIMIT = 100000
+PVP_DAMAGE_BONUS_MAX = 100.0
+MSG_MAX_COPIES_RANGE = f"Тираж — целое число от 1 до {MAX_COPIES_LIMIT} (пусто — без ограничений)"
+MSG_PVP_BONUS_RANGE = f"«Урон по игрокам» — от 0 до {PVP_DAMAGE_BONUS_MAX:g} %"
+# FEAT-279
+MSG_ORIGIN_REGION_INVALID = "Край происхождения — идентификатор края (пусто — без края)"
+
+
+# FEAT-278: «Сундук с выбором»
+CHOICE_CHEST_ITEM_TYPE = "misc"
+CHOICE_CHEST_MIN_OPTIONS = 2
+CHOICE_CHEST_MAX_OPTIONS = 20
+CHOICE_OPTION_MAX_QUANTITY = 100
+MSG_CHEST_TYPE = "Сундуком с выбором может быть только предмет типа «Разное»"
+MSG_CHEST_NO_LIMIT = "У сундука с выбором не может быть тиража"
+MSG_CHEST_OPTIONS_COUNT = (f"В сундуке с выбором должно быть от {CHOICE_CHEST_MIN_OPTIONS} "
+                           f"до {CHOICE_CHEST_MAX_OPTIONS} вариантов")
+MSG_CHEST_OPTION_DUPLICATE = "Один предмет можно положить в сундук только один раз"
+MSG_CHEST_OPTION_QUANTITY = f"Количество варианта — от 1 до {CHOICE_OPTION_MAX_QUANTITY}"
+MSG_CHEST_OPTIONS_NOT_CHEST = "Варианты задаются только у сундука с выбором"
+
+
+class ChoiceOptionIn(BaseModel):
+    item_id: int
+    quantity: int = 1
+
+    @validator("item_id")
+    def _check_item_id(cls, value):
+        if value <= 0:
+            raise ValueError("Укажите предмет варианта")
+        return value
+
+    @validator("quantity")
+    def _check_quantity(cls, value):
+        if not 1 <= value <= CHOICE_OPTION_MAX_QUANTITY:
+            raise ValueError(MSG_CHEST_OPTION_QUANTITY)
+        return value
+
+
+class ChoiceOptionOut(BaseModel):
+    """A variant in the item editor: the stored row + what the editor shows of the item."""
+    item_id: int
+    quantity: int
+    sort_order: int = 0
+    name: Optional[str] = None
+    image: Optional[str] = None
+    item_type: Optional[str] = None
+    item_rarity: Optional[str] = None
+    max_copies: Optional[int] = None
+
 
 # FEAT-225 (was FEAT-223 `read_text`): item read pages («Прочитать», a book).
 # Stored in `items.read_pages` JSON as [{"title": str | None, "text": str}].
@@ -787,6 +850,30 @@ class ItemCreate(ItemBase):
     # partial PUT; a non-stolen item drops its group. The pair is checked on the stored state.
     is_stolen: Optional[bool] = None
     bale_group: Optional[str] = None
+    # FEAT-278: the variants of a «Сундук с выбором». Replace-all; a PUT that omits the key keeps the stored list
+    # (the chest flag is checked against it in the endpoint). Existence / limits are checked in choice_chest.py.
+    choice_options: Optional[List[ChoiceOptionIn]] = None
+
+    @root_validator
+    def _validate_choice_chest(cls, values):
+        """FEAT-278: a chest is a misc item without a limit; variants belong to a chest only, each item once."""
+        item_type = _enum_value(values.get("item_type"))
+        options = values.get("choice_options")
+        if not values.get("is_choice_chest"):
+            if options:
+                raise ValueError(MSG_CHEST_OPTIONS_NOT_CHEST)
+            return values
+        if item_type is not None and item_type != CHOICE_CHEST_ITEM_TYPE:
+            raise ValueError(MSG_CHEST_TYPE)
+        if values.get("max_copies") is not None:
+            raise ValueError(MSG_CHEST_NO_LIMIT)
+        if options is not None:
+            if not CHOICE_CHEST_MIN_OPTIONS <= len(options) <= CHOICE_CHEST_MAX_OPTIONS:
+                raise ValueError(MSG_CHEST_OPTIONS_COUNT)
+            ids = [row.item_id for row in options]
+            if len(set(ids)) != len(ids):
+                raise ValueError(MSG_CHEST_OPTION_DUPLICATE)
+        return values
 
     @validator("bale_group", pre=True)
     def _check_bale_group(cls, value):
@@ -797,6 +884,24 @@ class ItemCreate(ItemBase):
             return None
         if value not in STOLEN_GOODS_GROUPS:
             raise ValueError(MSG_BALE_GROUP_UNKNOWN)
+        return value
+
+    @validator("max_copies")
+    def _check_max_copies(cls, value):
+        if value is not None and not (1 <= value <= MAX_COPIES_LIMIT):
+            raise ValueError(MSG_MAX_COPIES_RANGE)
+        return value
+
+    @validator("origin_region_id")
+    def _check_origin_region_id(cls, value):
+        if value is not None and value <= 0:
+            raise ValueError(MSG_ORIGIN_REGION_INVALID)
+        return value
+
+    @validator("pvp_damage_bonus")
+    def _check_pvp_damage_bonus(cls, value):
+        if value is not None and not (0 <= value <= PVP_DAMAGE_BONUS_MAX):
+            raise ValueError(MSG_PVP_BONUS_RANGE)
         return value
 
     @validator("read_pages", pre=True)
@@ -1093,6 +1198,8 @@ class Item(ItemBase):
     # FEAT-223/225: only the flag — the pages are a lore spoiler and these
     # bodies are public (`GET /items`, `GET /{character_id}/items`).
     has_read_text: bool = False
+    # FEAT-277: cached copies in the world (meaningful only with `max_copies`) — «Тираж: X из N»
+    copies_alive: int = 0
 
     class Config:
         orm_mode = True
@@ -1102,6 +1209,8 @@ class ItemAdminRead(Item):
     """Item body for the item editor (`items:read` / `items:create` / `items:update`):
     `Item` + the read pages (FEAT-225; FEAT-223 had a single `read_text`)."""
     read_pages: Optional[List[ReadPageOut]] = None
+    # FEAT-278: the variants of a «Сундук с выбором» (choice_chest.attach_admin_options)
+    choice_options: List[ChoiceOptionOut] = []
 
 
 class ItemReadPagesUpdate(BaseModel):
@@ -1205,6 +1314,7 @@ class ItemResponse(BaseModel):
     vul_sainting_modifier: Optional[float] = None
     vul_wind_modifier: Optional[float] = None
     vul_damning_modifier: Optional[float] = None
+    pvp_damage_bonus: Optional[float] = None  # FEAT-277
 
 class InventoryResponse(BaseModel):
     """
@@ -1236,6 +1346,11 @@ class InventoryItem(BaseModel):
     # FEAT-272: internal route only (the admin route ignores it) — the item is
     # loot from a mob kill or a dungeon: rare+ gear arrives unidentified.
     as_loot: bool = False
+    # FEAT-277 (internal route): this grant creates NEW copies — respect `items.max_copies` (409 `copies_exhausted`
+    # at the limit). Off for moves that go through the same route (ground pickup, refunds, dungeon distribution).
+    check_copies: bool = False
+    # FEAT-277 (admin route only): grant past the limit after the admin saw the warning.
+    force: bool = False
 
 
 class InventoryTakeLine(BaseModel):
@@ -2644,3 +2759,66 @@ class ItemReadyResponse(BaseModel):
 
     class Config:
         orm_mode = True
+
+
+# -----------------------------------------------------------------------------
+# FEAT-277: limited copies («Тираж»)
+# -----------------------------------------------------------------------------
+
+class ItemCopiesOut(BaseModel):
+    """`GET /inventory/admin/items/{id}/copies`, rows of the recount — `copies_in_world` is counted live."""
+    item_id: int
+    max_copies: Optional[int] = None
+    copies_in_world: int
+    copies_alive: int
+
+
+class ItemCopiesRecountRequest(BaseModel):
+    """`POST /inventory/admin/items/recount-copies` — one item, or every limited item when omitted."""
+    item_id: Optional[int] = None
+
+
+class ClaimCopiesRequest(BaseModel):
+    quantity: conint(ge=1, le=10000) = 1
+
+
+class ClaimCopiesResponse(BaseModel):
+    """`limited: false` — the item has no limit (no hold was written)."""
+    item_id: int
+    limited: bool
+    copies_alive: Optional[int] = None
+
+
+# -----------------------------------------------------------------------------
+# FEAT-278: «Сундук с выбором»
+# -----------------------------------------------------------------------------
+
+class ChoiceChestOption(BaseModel):
+    """A variant as the player sees it: the full item card + whether the character's class/subclass can wear it
+    (`fits_class: false` — still allowed, e.g. to sell it; the level never restricts the choice)."""
+    item_id: int
+    quantity: int
+    fits_class: bool = True
+    item: Item
+
+
+class ChoiceChestView(BaseModel):
+    """`GET /inventory/{character_id}/choice-chest/{inventory_item_id}`."""
+    inventory_item_id: int
+    chest: Item
+    options: List[ChoiceChestOption] = []
+
+
+class ChoiceChestOpenRequest(BaseModel):
+    """`POST /inventory/{character_id}/choice-chest/{inventory_item_id}/open` — the picked variant's item id."""
+    item_id: int
+
+
+class ChoiceChestOpenResponse(BaseModel):
+    success: bool = True
+    message: str
+    chest_item_id: int
+    item_id: int
+    item_name: str
+    quantity: int
+    fits_class: bool = True

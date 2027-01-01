@@ -10,6 +10,7 @@ from sqlalchemy import text, and_, or_, func
 from sqlalchemy.exc import IntegrityError
 import activity_lock
 import account_links  # FEAT-239
+import copies  # FEAT-277
 import econ_ledger
 import house_workshop
 import models
@@ -378,6 +379,10 @@ def admin_equip_npc_item(db: Session, character_id: int, slot_type: str, item_id
         old_item = db.query(models.Items).filter(models.Items.id == slot.item_id).first()
         if old_item:
             old_mods = build_modifiers_dict(old_item, negative=True, slot_type=slot_type)
+
+    # FEAT-277: a catalogue item on an NPC is a new copy — counted, never refused (admin action)
+    if slot.item_id != db_item.id:
+        copies.reserve_copies(db, db_item.id, 1, force=True)
 
     # 7) Обновляем слот
     slot.item_id = db_item.id
@@ -755,6 +760,11 @@ def build_modifiers_dict(item_obj: models.Items, negative: bool = False, enhance
         mods["vul_wind"] = item_obj.vul_wind_modifier
     if item_obj.vul_damning_modifier:
         mods["vul_damning"] = item_obj.vul_damning_modifier
+
+    # FEAT-277: «Урон по игрокам», % — a flat key of character_attributes (battle applies it vs players only).
+    # Not sharpenable, not from gems: only the item's own value.
+    if getattr(item_obj, "pvp_damage_bonus", None):
+        mods["pvp_damage_bonus"] = item_obj.pvp_damage_bonus
 
     # Add enhancement bonuses from sharpening
     # Per-stat increment overrides
@@ -1232,13 +1242,8 @@ def _add_items_to_inventory(
     max_stack = item_obj.max_stack_size
     remaining = quantity
 
-    # Fill existing stacks first (FEAT-272: identified ones only)
-    existing = db.query(models.CharacterInventory).filter(
-        models.CharacterInventory.character_id == character_id,
-        models.CharacterInventory.item_id == item_id,
-        models.CharacterInventory.quantity < max_stack,
-        _identified_filter(),
-    ).all()
+    # Fill existing stacks first (FEAT-272: identified ones only); locked and re-read fresh (lost update)
+    existing = lock_open_stacks(db, character_id, item_id, max_stack, _identified_filter())
 
     for slot in existing:
         if remaining <= 0:
@@ -1819,6 +1824,23 @@ def get_available_recipes_for_character(
     ]
 
 
+# FEAT-279: result-item fields the recipe menu sorts and groups by (level, category, cook's region).
+RECIPE_RESULT_MENU_FIELDS = (
+    "item_level",
+    "is_food",
+    "is_drink",
+    "consumable_action",
+    "weapon_subclass",
+    "armor_subclass",
+    "resource_subcategory",
+    "health_recovery",
+    "mana_recovery",
+    "energy_recovery",
+    "stamina_recovery",
+    "origin_region_id",
+)
+
+
 def _build_recipe_out(
     db: Session,
     recipe: models.Recipe,
@@ -1863,7 +1885,11 @@ def _build_recipe_out(
         "image": result_item.image,
         "item_type": result_item.item_type,
         "item_rarity": result_item.item_rarity,
-    } if result_item else {"id": 0, "name": "???", "image": None, "item_type": "misc", "item_rarity": "common"}
+        **{field: getattr(result_item, field) for field in RECIPE_RESULT_MENU_FIELDS},
+    } if result_item else {
+        "id": 0, "name": "???", "image": None, "item_type": "misc", "item_rarity": "common",
+        **{field: None for field in RECIPE_RESULT_MENU_FIELDS},
+    }
 
     return {
         "id": recipe.id,
@@ -1943,6 +1969,12 @@ def execute_craft(
     if result_item is None:
         # _add_items_to_inventory would silently do nothing
         raise ValueError("Результат рецепта не найден")
+    # FEAT-277: a recipe result is never limited (item editor + recipe editor refuse it); a legacy row that is
+    # limited is still gated — crafting never creates copies past the limit.
+    try:
+        copies.reserve_copies(db, recipe.result_item_id, recipe.result_quantity)
+    except copies.CopiesExhausted:
+        raise ValueError(copies.MSG_COPIES_EXHAUSTED)
     _add_items_to_inventory(db, character_id, recipe.result_item_id, recipe.result_quantity)
 
     db.flush()
@@ -2232,6 +2264,39 @@ def _identified_filter():
     )
 
 
+def lock_open_stacks(db: Session, character_id: int, item_id: int, max_stack: int, state_filter) -> list:
+    """The character's unfilled stacks of `item_id` (matching `state_filter`), locked and re-read fresh, by id.
+
+    A plain read of them and a write of «old + n» from Python loses an addition when two grants of the same item
+    to the same character run at once (MySQL REPEATABLE READ: both see the old quantity). So: a plain probe finds
+    the candidate ids, then they are read again `FOR UPDATE` by primary key (record locks only — no gap locks, so
+    two grants that both end up inserting a new row do not deadlock) with `populate_existing` (the locking read
+    returns the latest committed row, not the session's cached one) and re-filtered by the fresh quantity.
+    A stack created meanwhile by the other grant is simply not used (a new row is added instead — nothing lost)."""
+    Row = models.CharacterInventory
+    # The session has autoflush off: write the caller's pending changes first, or `populate_existing` would
+    # discard an unflushed change to one of these rows (e.g. a stack the caller just took from).
+    db.flush()
+    ids = [r[0] for r in db.query(Row.id).filter(
+        Row.character_id == int(character_id),
+        Row.item_id == int(item_id),
+        Row.quantity < max_stack,
+        state_filter,
+    ).all()]
+    if not ids:
+        return []
+    rows = (
+        db.query(Row)
+        .filter(Row.id.in_(ids), Row.character_id == int(character_id), Row.item_id == int(item_id),
+                state_filter)
+        .order_by(Row.id.asc())
+        .with_for_update()
+        .populate_existing()
+        .all()
+    )
+    return [r for r in rows if (r.quantity or 0) < max_stack]
+
+
 def get_refine_info(db: Session, character_id: int) -> dict:
     empty = {
         "can_refine": False,
@@ -2377,6 +2442,11 @@ def refine_items(db: Session, character_id: int, source_item_id: int, quantity: 
     chance = refine_double_chance(cp.current_rank) + workshop["refine"]
     doubled_batches = sum(1 for _ in range(batches) if random.random() < chance)
     total = conversion.result_quantity * (batches + doubled_batches)
+    # FEAT-277: refining output respects a limit like any other new copy
+    try:
+        copies.reserve_copies(db, result_item.id, total)
+    except copies.CopiesExhausted:
+        raise ValueError(copies.MSG_COPIES_EXHAUSTED)
     _add_items_to_inventory(db, character_id, result_item.id, total)
 
     xp = award_profession_xp(db, cp, int(round(
@@ -2496,7 +2566,7 @@ def replace_item_conversions(
 # ---------------------------------------------------------------------------
 
 # Fields of the nested payloads that are not columns of the item itself.
-ITEM_NESTED_EFFECT_FIELDS = ("effects", "damage_entries", "xp_buffs")
+ITEM_NESTED_EFFECT_FIELDS = ("effects", "damage_entries", "xp_buffs", "choice_options")  # FEAT-278: choice_options
 
 
 def replace_item_effects(db: Session, db_item: models.Items, effects) -> None:
@@ -4306,9 +4376,12 @@ def award_gathering(
     requested_qty = int(payload.result_quantity)
     actual_added = 0
     if requested_qty > 0:
-        actual_added = _add_items_with_capacity(
-            db, character_id, payload.result_item_id, requested_qty
-        )
+        # FEAT-277: a limited result yields only what still fits in the world (0 at the limit)
+        allowed_qty = copies.available_copies(db, payload.result_item_id, requested_qty)
+        if allowed_qty > 0:
+            actual_added = _add_items_with_capacity(
+                db, character_id, payload.result_item_id, allowed_qty
+            )
 
     items_added = actual_added > 0
     inventory_full = (requested_qty > 0) and (actual_added < requested_qty)

@@ -135,6 +135,18 @@ const DerivedStatsSection = ({ attributes, classId, equipment }: DerivedStatsSec
       highlighted: false,
     },
   ];
+  // FEAT-277: «Урон по игрокам» from mythical gear — shown only when the character has it
+  const pvpBonus = Number(attributes.pvp_damage_bonus ?? 0);
+  if (pvpBonus > 0) {
+    combatCards.push({
+      key: 'pvp_damage_bonus',
+      value: pvpBonus,
+      isPercent: true,
+      highlighted: false,
+      fullWidth: true,
+      tooltip: 'Урон по игрокам — на сколько процентов больше урона получают от вас персонажи игроков (не мобы и не НПС)',
+    });
+  }
 
   return (
     <div>

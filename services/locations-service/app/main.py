@@ -39,6 +39,7 @@ import quest_world
 import quest_leads  # FEAT-249
 import quest_letters  # FEAT-249 stage 3
 import quest_choices  # FEAT-257
+import copies_limit  # FEAT-277
 import quest_handover  # FEAT-259
 import movement_feed  # FEAT-250
 import movement_notify  # FEAT-250
@@ -4458,10 +4459,20 @@ async def _action_give_item(session, character_id: int, node_id: int, claim_key:
     resp = await _internal_post(
         f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/characters/{character_id}/items",
         {"item_id": item_id, "quantity": quantity,
-         "operation_key": crud.dialogue_gift_key(character_id, claim_key)},
+         "operation_key": crud.dialogue_gift_key(character_id, claim_key), "check_copies": True},
         MSG_ITEM_GIFT_RETRY)
     if resp.status_code == 404:
         raise HTTPException(status_code=400, detail="Этот предмет больше не существует")
+    exhausted = copies_limit.exhausted_info(resp)
+    if exhausted is not None:
+        # FEAT-277: the gift is gone from the world — marks instead (the claim is done: never paid twice)
+        message = await copies_limit.compensate(
+            session, character_id, exhausted, quantity, op_type=econ_core.OP_NPC_DIALOGUE_GIFT,
+            location_id=await crud.get_character_location(session, character_id),
+            idempotency_key=crud.dialogue_gift_key(character_id, claim_key), metadata={"node_id": node_id})
+        await crud.finish_gift_claim(session, claim_id)
+        await session.commit()
+        return {"message": message, "item": None}
     if resp.status_code != 200:
         logger.warning("Dialogue item gift (claim %s) failed: status %s", claim_id, resp.status_code)
         raise HTTPException(status_code=502, detail=MSG_ITEM_GIFT_RETRY)
@@ -5301,9 +5312,13 @@ async def buy_from_npc(
             )
             add_resp = await client.post(
                 add_url,
-                json={"item_id": shop_item.item_id, "quantity": quantity},
+                # FEAT-277: a purchase is a new copy — a limited item at its limit is refused (money back)
+                json={"item_id": shop_item.item_id, "quantity": quantity, "check_copies": True},
                 headers=_internal_token_headers(),
             )
+            if copies_limit.exhausted_info(add_resp) is not None:
+                await _refund("copies exhausted")
+                raise HTTPException(status_code=409, detail=copies_limit.MSG_COPIES_GONE)
             if add_resp.status_code != 200:
                 # Compensate: stock + currency back
                 await _refund("inventory add failed")
@@ -6901,32 +6916,56 @@ async def _deliver_reward_grants(session: AsyncSession, character_id: int, grant
     granted: List[int] = []
     if not grants:
         return granted
+    notices: List[str] = []
     async with httpx.AsyncClient(timeout=QUEST_GRANT_TIMEOUT) as client:
         for grant in grants:
             grant_id = int(grant["grant_id"])
             status, error = crud.REWARD_GRANT_FAILED, None
+            # FEAT-277: a reward is a NEW copy (issued props / stolen parcels are not limited)
+            is_reward = (grant.get("kind") or quest_courier.KIND_REWARD) == quest_courier.KIND_REWARD
             try:
                 resp = await client.post(
                     f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/characters/{character_id}/items",
                     json={"item_id": int(grant["item_id"]), "quantity": int(grant["quantity"]),
-                          "operation_key": crud.reward_grant_op_key(grant["grant_key"])},
+                          "operation_key": crud.reward_grant_op_key(grant["grant_key"]),
+                          "check_copies": is_reward},
                     headers=_internal_token_headers(),
                 )
+                exhausted = copies_limit.exhausted_info(resp) if is_reward else None
                 if resp.status_code == 200:
                     status = crud.REWARD_GRANT_GRANTED
+                elif exhausted is not None:
+                    try:
+                        async with copies_limit.savepoint(session):
+                            notices.append(await _compensate_reward_grant(session, character_id, grant, exhausted))
+                        status = copies_limit.REWARD_GRANT_COMPENSATED
+                    except Exception as exc:  # noqa: BLE001 — stays retryable (same keys: never paid twice)
+                        error = f"compensation: {type(exc).__name__}"
                 elif resp.status_code == 404:
                     status, error = crud.REWARD_GRANT_FAILED_PERMANENT, "Предмет больше не существует"
                 else:
                     error = f"HTTP {resp.status_code}"
             except httpx.HTTPError as exc:
                 error = type(exc).__name__
-            if status == crud.REWARD_GRANT_GRANTED:
+            if status in (crud.REWARD_GRANT_GRANTED, copies_limit.REWARD_GRANT_COMPENSATED):
                 granted.append(grant_id)
             else:
                 logger.warning("Quest reward grant %s for character %s failed: %s", grant_id, character_id, error)
             await crud.mark_reward_grant(session, grant_id, status, error)
     await session.commit()
+    for notice in notices:
+        await copies_limit.notify(session, character_id, notice)
     return granted
+
+
+async def _compensate_reward_grant(session: AsyncSession, character_id: int, grant: dict, info: dict) -> str:
+    """FEAT-277: the reward item is gone from the world — marks instead (the player's region treasury, op
+    `quest_reward`, key per grant: a retry never pays twice). No commit — the caller commits with the status."""
+    return await copies_limit.compensate(
+        session, character_id, info, int(grant["quantity"]), op_type="quest_reward",
+        location_id=await crud.get_character_location(session, character_id),
+        idempotency_key=crud.reward_grant_op_key(grant["grant_key"]),
+        metadata={"quest_id": grant.get("quest_id"), "grant_id": int(grant["grant_id"])})
 
 
 @router.post("/quests/{quest_id}/complete", response_model=schemas.QuestCompleteResponse)

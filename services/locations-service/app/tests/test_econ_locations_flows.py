@@ -316,6 +316,20 @@ class TestNpcBuy:
         assert await _stock(shop_db) == 5                        # taken before payment, given back
         assert await _world_sum(shop_db) == 0
 
+    async def test_limited_item_at_its_limit_is_refused_and_refunded(self, shop_db):
+        """FEAT-277: a purchase is a new copy (`check_copies`); «тираж» exhausted → 409, money and stock back."""
+        with _Shop(item=_shop_item(NPC_REGION, price=200, stock=5), post_status=409) as shop:
+            shop.client.post.return_value.json.return_value = {
+                "detail": "Этот предмет уже разошёлся по миру", "code": "copies_exhausted", "price": 200}
+            with pytest.raises(HTTPException) as exc:
+                await _buy(shop_db, NPC_REGION)
+        assert exc.value.status_code == 409 and exc.value.detail == "Этот предмет уже разошёлся по миру"
+        assert shop.client.post.await_args.kwargs["json"]["check_copies"] is True
+        assert await _balance(shop_db, PLAYER) == 1000
+        assert (await _ops(shop_db, "npc_shop_buy"), await _ops(shop_db, "npc_shop_buy_refund")) == (1, 1)
+        assert await _stock(shop_db) == 5
+        assert await _world_sum(shop_db) == 0
+
     async def test_inventory_unreachable_refunds_and_answers_503(self, shop_db):
         import httpx
         with _Shop(item=_shop_item(NPC_REGION, price=200), post_exc=httpx.ConnectError("down")):

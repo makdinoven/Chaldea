@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { fetchCharactersList } from "../../api/charactersPublic";
-import { fetchItems, issueItem } from "../../api/items";
+import { COPIES_EXHAUSTED_CODE, fetchItems, issueItem } from "../../api/items";
+import type { ApiError } from "../../api/client";
 import useDebounce from "../../hooks/useDebounce";
 import toast from "react-hot-toast";
 import { itemGrantErrorMessage } from "../../api/errors";
@@ -72,7 +73,18 @@ const IssueItemModal = ({ open, onClose, initialItem }: IssueItemModalProps) => 
     setIssuing(true);
     setIssueError(null);
     try {
-      await issueItem(selectedChar.id, selectedItem.id, qty);
+      try {
+        await issueItem(selectedChar.id, selectedItem.id, qty);
+      } catch (first: unknown) {
+        // FEAT-277: a limited item at its «Тираж» — the admin may still grant it, after confirming
+        if ((first as ApiError)?.code !== COPIES_EXHAUSTED_CODE) throw first;
+        const reason = first instanceof Error ? first.message : "Тираж предмета исчерпан";
+        if (!window.confirm(`${reason}.\n\nВыдать всё равно, сверх тиража?`)) {
+          setIssueError(reason);
+          return;
+        }
+        await issueItem(selectedChar.id, selectedItem.id, qty, true);
+      }
       toast.success(`Предмет «${selectedItem.name}» выдан персонажу «${selectedChar.name}»`);
       onClose();
     } catch (e: unknown) {

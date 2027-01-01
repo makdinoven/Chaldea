@@ -13,6 +13,8 @@ import models
 import schemas
 import crud
 import activity_lock
+import copies  # FEAT-277
+import choice_chest  # FEAT-278
 import account_links  # FEAT-239
 import backpack
 import equipment_rules
@@ -245,9 +247,10 @@ def create_item(item_in: schemas.ItemCreate, db: Session = Depends(get_db), curr
     # `buff_type/buff_value/buff_duration_minutes` must keep working.
     if "xp_buffs" in item_in.__fields_set__:
         crud.replace_item_xp_buffs(db, db_item, item_in.xp_buffs)
+    choice_chest.save_admin_options(db, db_item, item_in)  # FEAT-278
     db.commit()
     db.refresh(db_item)
-    return db_item
+    return choice_chest.attach_admin_options(db, db_item)
 
 MAX_BULK_IDS = 100
 
@@ -461,8 +464,9 @@ def get_item_admin(
     `damage_entries` и `xp_buffs`. Форма редактирования читает предмет отсюда,
     а затем шлёт `PUT /inventory/items/{id}` — если урезать это тело, PUT
     запишет обратно значения по умолчанию и затрёт данные предмета.
+    FEAT-278: + `choice_options` — варианты сундука с выбором.
     """
-    return _get_item_core(db, item_id)
+    return choice_chest.attach_admin_options(db, _get_item_core(db, item_id))
 
 
 def _worn_modifiers(db: Session, item: models.Items) -> dict:
@@ -526,6 +530,12 @@ def update_item(item_id: int, item_in: schemas.ItemCreate, background_tasks: Bac
     # new ones; without settling the difference now, editing a worn item left
     # its wearers' attributes drifting by it for good.
     worn_before = _worn_modifiers(db, db_item)
+    # FEAT-277: crafted items are never limited
+    limit_sent = "max_copies" in item_in.__fields_set__
+    if limit_sent and item_in.max_copies is not None and copies.is_recipe_result(db, item_id):
+        raise HTTPException(status_code=400, detail=copies.MSG_ITEM_IS_RECIPE_RESULT)
+    if limit_sent and item_in.max_copies is not None:
+        choice_chest.ensure_not_in_a_chest(db, item_id)  # FEAT-278: chest contents are never limited
     for field, value in item_in.dict(exclude_unset=True).items():
         if field in crud.ITEM_NESTED_EFFECT_FIELDS:
             continue  # FEAT-168: child tables, written below
@@ -560,8 +570,14 @@ def update_item(item_id: int, item_in: schemas.ItemCreate, background_tasks: Bac
         crud.replace_item_xp_buffs(db, db_item, item_in.xp_buffs)
     # FEAT-165: refining config must keep matching the item's subcategory
     crud.delete_stale_conversions(db, db_item)
+    choice_chest.save_admin_options(db, db_item, item_in)  # FEAT-278
     db.commit()
     db.refresh(db_item)
+    if limit_sent and db_item.max_copies is not None:
+        # FEAT-277: a new / changed limit starts from the real figure (existing copies are never taken away)
+        copies.refresh_cached_count(db, db_item)
+        db.commit()
+        db.refresh(db_item)
 
     # Before the wear check below: an item that no longer fits gets unequipped
     # there, subtracting the new numbers — the wearer must hold them first.
@@ -576,7 +592,7 @@ def update_item(item_id: int, item_in: schemas.ItemCreate, background_tasks: Bac
         ]
         if wearer_ids:
             background_tasks.add_task(_revalidate_characters, wearer_ids)
-    return db_item
+    return choice_chest.attach_admin_options(db, db_item)  # FEAT-278
 
 
 # --- Refining config (FEAT-165) ---
@@ -708,6 +724,9 @@ def _add_item_to_inventory_core(
     db: Session,
     operation_key: Optional[str] = None,
     as_loot: bool = False,
+    check_copies: bool = False,
+    force: bool = False,
+    exhausted_detail=None,
 ):
     """Положить предмет в инвентарь персонажа с учётом максимального стека.
 
@@ -721,6 +740,10 @@ def _add_item_to_inventory_core(
     FEAT-272: `as_loot` (internal route only) — rare+ gear arrives unidentified
     (crud.loot_arrives_unidentified). Rows stack only with rows of the same
     identification state.
+
+    FEAT-277: `check_copies` — the grant creates NEW copies: a limited item is gated under its row lock
+    (copies.reserve_copies); past the limit → 409 `code: copies_exhausted` (nothing added, the operation key is
+    not used up). `force` grants past it. `exhausted_detail(exc)` — the 409 text (default «разошёлся по миру»).
     """
     db_item = db.query(models.Items).filter(models.Items.id == item_data.item_id).first()
     if not db_item:
@@ -737,6 +760,14 @@ def _add_item_to_inventory_core(
         if existing is not None:
             return []
 
+    if check_copies:
+        try:
+            copies.reserve_copies(db, db_item.id, item_data.quantity, force=force)
+        except copies.CopiesExhausted as exc:
+            db.rollback()
+            detail = exhausted_detail(exc) if exhausted_detail else copies.MSG_COPIES_EXHAUSTED
+            return JSONResponse(status_code=409, content=exc.body(detail))
+
     remaining = item_data.quantity
     inventory_items = []
     identified = not (as_loot and crud.loot_arrives_unidentified(db_item))
@@ -745,13 +776,9 @@ def _add_item_to_inventory_core(
         else models.CharacterInventory.is_identified == False  # noqa: E712
     )
 
-    # Заполняем имеющиеся слоты (FEAT-272: только с тем же состоянием опознания)
-    existing_slots = db.query(models.CharacterInventory).filter(
-        models.CharacterInventory.character_id == character_id,
-        models.CharacterInventory.item_id == item_data.item_id,
-        models.CharacterInventory.quantity < db_item.max_stack_size,
-        same_state,
-    ).all()
+    # Заполняем имеющиеся слоты (FEAT-272: только с тем же состоянием опознания).
+    # Locked and re-read fresh: two simultaneous grants of the same item must not both write «old + n».
+    existing_slots = crud.lock_open_stacks(db, character_id, item_data.item_id, db_item.max_stack_size, same_state)
 
     for slot in existing_slots:
         if remaining == 0:
@@ -801,11 +828,68 @@ def add_item_to_inventory_internal(
 
     FEAT-272: `as_loot: true` (mob kills, dungeon loot) — rare+ gear arrives
     unidentified. Omitted / false — identified, as before.
+
+    FEAT-277: `check_copies: true` — a NEW copy (reward, loot, purchase): a limited item past `max_copies` →
+    409 `{detail, code: "copies_exhausted", item_id, item_name, price, max_copies, copies_in_world}`.
+    Omitted — a move (pickup, refund): never gated.
     """
     return _add_item_to_inventory_core(
         character_id, item_data, db, operation_key=item_data.operation_key,
-        as_loot=bool(item_data.as_loot),
+        as_loot=bool(item_data.as_loot), check_copies=bool(item_data.check_copies),
     )
+
+
+@router.post("/internal/items/{item_id}/claim-copies", response_model=schemas.ClaimCopiesResponse)
+def claim_copies_internal(
+    item_id: int,
+    req: schemas.ClaimCopiesRequest,
+    db: Session = Depends(get_db),
+    _internal=Depends(verify_internal_token),
+):
+    """FEAT-277: dungeon group loot — reserve `quantity` new copies of a limited item before the dungeon puts them
+    into its own `dungeon_session_inventory` (a hold row keeps them counted for `COPY_HOLD_TTL_SECONDS`).
+    Unlimited → 200 `limited: false` (nothing written). Past the limit → 409 `code: copies_exhausted`."""
+    if not db.query(models.Items.id).filter(models.Items.id == item_id).first():
+        raise HTTPException(status_code=404, detail="Предмет не найден")
+    try:
+        new_count = copies.claim_hold(db, item_id, req.quantity)
+    except copies.CopiesExhausted as exc:
+        db.rollback()
+        return JSONResponse(status_code=409, content=exc.body())
+    db.commit()
+    return {"item_id": item_id, "limited": new_count is not None, "copies_alive": new_count}
+
+
+def _admin_exhausted_detail(exc: "copies.CopiesExhausted") -> str:
+    return (f"Тираж исчерпан: в мире {exc.in_world} из {exc.max_copies}. "
+            f"Выдать сверх тиража можно только с подтверждением")
+
+
+@router.get("/admin/items/{item_id}/copies", response_model=schemas.ItemCopiesOut)
+def admin_item_copies(
+    item_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("items:read")),
+):
+    """FEAT-277: «в мире: X / max» — live count (and the cached `copies_alive` refreshed with it)."""
+    item = db.query(models.Items).filter(models.Items.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Предмет не найден")
+    live = copies.refresh_cached_count(db, item)
+    db.commit()
+    return copies.copies_view(item, live)
+
+
+@router.post("/admin/items/recount-copies", response_model=List[schemas.ItemCopiesOut])
+def admin_recount_copies(
+    req: schemas.ItemCopiesRecountRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("items:update")),
+):
+    """FEAT-277: rebuild `items.copies_alive` from the holder tables — one item or every limited item."""
+    if req.item_id is not None and not db.query(models.Items.id).filter(models.Items.id == req.item_id).first():
+        raise HTTPException(status_code=404, detail="Предмет не найден")
+    return copies.recount(db, req.item_id)
 
 
 @router.post(
@@ -855,8 +939,14 @@ def add_item_to_inventory(
     """Админская выдача предмета в инвентарь персонажа (FEAT-167 §3.2.3).
 
     Требует JWT и разрешение `items:update`.
+
+    FEAT-277: a limited item past its limit → 409 `code: copies_exhausted` with the warning; the admin resends
+    with `force: true` to grant anyway (counted, logged).
     """
-    return _add_item_to_inventory_core(character_id, item_data, db)
+    return _add_item_to_inventory_core(
+        character_id, item_data, db, check_copies=True, force=bool(item_data.force),
+        exhausted_detail=_admin_exhausted_detail,
+    )
 
 
 UNIDENTIFIED_REMOVE_MESSAGE = "Неопознанный предмет нельзя продать или выбросить — сначала опознайте его"
@@ -1472,6 +1562,10 @@ async def equip_item(character_id: int, req: schemas.EquipItemRequest, db: Sessi
             # FEAT-164: food cannot be eaten in battle, so no fast slot for it
             db.rollback()
             raise HTTPException(status_code=400, detail="Еду нельзя положить в быстрый слот")
+        if db_item.is_choice_chest:
+            # FEAT-278: a chest is opened from the bag, never used in battle
+            db.rollback()
+            raise HTTPException(status_code=400, detail=choice_chest.MSG_CHEST_FAST_SLOT)
 
         # FEAT-178: belt items come from the camp backpack in a dungeon run — the bag is closed there
         to_belt = db_item.item_type not in BELT_EXEMPT_TYPES
@@ -1796,6 +1890,9 @@ async def use_item(character_id: int, req: schemas.InventoryItem, db: Session = 
     if db_item.is_home_teleport:
         # FEAT-180 6b: read through POST /{id}/home-teleport, never spent for nothing here
         raise HTTPException(status_code=400, detail="Свиток возвращения домой читают через «Вернуться домой»")
+    if db_item.is_choice_chest:
+        # FEAT-278: opened through POST /{id}/choice-chest/{row}/open, never spent for nothing here
+        raise HTTPException(status_code=400, detail=choice_chest.MSG_CHEST_USE)
 
     inv_slot = db.query(models.CharacterInventory).filter(
         models.CharacterInventory.character_id == character_id,
@@ -3079,6 +3176,9 @@ def _ensure_recipe_rarity_allowed(result_item) -> None:
     """
     if not schemas.is_rarity_allowed_for_type(result_item.item_type, result_item.item_rarity):
         raise HTTPException(status_code=400, detail=RECIPE_RARITY_CAP_ERROR)
+    # FEAT-277: crafted items are never limited (recipe create and update both pass here)
+    if isinstance(getattr(result_item, "max_copies", None), int):
+        raise HTTPException(status_code=400, detail=copies.MSG_RECIPE_RESULT_LIMITED)
 
 
 @router.post("/admin/recipes", status_code=201)
@@ -4250,6 +4350,51 @@ def eat_food(
         "satiety_hours": satiety_hours,
         "recovery_applied": recovery_applied,
     }
+
+
+# -----------------------------------------------------------------------------
+# FEAT-278: «Сундук с выбором»
+# -----------------------------------------------------------------------------
+
+@router.get("/{character_id}/choice-chest/{inventory_item_id}", response_model=schemas.ChoiceChestView)
+def get_choice_chest(
+    character_id: int,
+    inventory_item_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user_via_http),
+):
+    """Варианты сундука из сумки своего персонажа: полные карточки предметов + `fits_class`
+    (может ли класс/подкласс это надеть — только подсказка, выбрать можно любой вариант)."""
+    verify_character_ownership(db, character_id, current_user.id)
+    return choice_chest.chest_view(db, character_id, inventory_item_id)
+
+
+@router.post("/{character_id}/choice-chest/{inventory_item_id}/open", response_model=schemas.ChoiceChestOpenResponse)
+def open_choice_chest(
+    character_id: int,
+    inventory_item_id: int,
+    req: schemas.ChoiceChestOpenRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user_via_http),
+):
+    """Открыть сундук: один сундук из стака уходит, выбранный вариант ложится в сумку — одной транзакцией
+    (строка сундука блокируется, повторный/параллельный запрос второй награды не даст).
+
+    Любой вариант, в том числе неподходящий классу; уровень не ограничивает. Вариант с тиражом (испорченные
+    данные) — 409, сундук остаётся. В бою и на добыче — нельзя; в походе сумка закрыта (409)."""
+    verify_character_ownership(db, character_id, current_user.id)
+    check_not_in_battle(db, character_id, choice_chest.MSG_CHEST_IN_BATTLE)
+    check_not_gathering(db, character_id, "Нельзя открывать сундуки во время добычи")
+    backpack.check_bag_open(db, character_id)
+    try:
+        return choice_chest.open_chest(db, character_id, inventory_item_id, req.item_id)
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        logger.error(f"open choice chest error for character {character_id}: {e}")
+        raise HTTPException(status_code=500, detail="Не удалось открыть сундук")
 
 
 # -----------------------------------------------------------------------------

@@ -90,6 +90,9 @@ class CharacterAttributesResponse(CharacterAttributesBase):
     vul_wind: Optional[float] = 0.0
     vul_damning: Optional[float] = 0.0
 
+    # FEAT-277: «Урон по игрокам», % — battle-service reads it from GET /attributes/internal/{id}
+    pvp_damage_bonus: Optional[float] = 0.0
+
     class Config:
         orm_mode = True
 
@@ -219,6 +222,8 @@ class AdminAttributeUpdate(BaseModel):
     vul_sainting: Optional[float] = None
     vul_wind: Optional[float] = None
     vul_damning: Optional[float] = None
+    # FEAT-277
+    pvp_damage_bonus: Optional[float] = None
 
 
 # --- Perk Schemas ---

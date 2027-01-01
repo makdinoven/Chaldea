@@ -77,6 +77,23 @@ export interface RecipeResultItem {
   image: string | null;
   item_type: string;
   item_rarity: string;
+  /**
+   * FEAT-279: sorting/category hints for the recipe menu (crud.RECIPE_RESULT_MENU_FIELDS).
+   * Optional so an older response still works: the menu then falls back to name rules.
+   */
+  item_level?: number | null;
+  is_food?: boolean | null;
+  is_drink?: boolean | null;
+  consumable_action?: string | null;
+  weapon_subclass?: string | null;
+  armor_subclass?: string | null;
+  resource_subcategory?: string | null;
+  health_recovery?: number | null;
+  mana_recovery?: number | null;
+  energy_recovery?: number | null;
+  stamina_recovery?: number | null;
+  /** «Край происхождения» — `Regions.id`; the cook's dishes are grouped country → region by it */
+  origin_region_id?: number | null;
 }
 
 export interface Recipe {

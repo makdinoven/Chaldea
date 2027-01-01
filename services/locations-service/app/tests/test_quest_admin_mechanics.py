@@ -471,4 +471,5 @@ class TestAdminRouteGuards:
 
     async def test_regions_lookup(self, db):
         assert await main.regions_lookup(session=db) == [
-            {"id": REGION_A, "name": "Долина"}, {"id": 502, "name": "Предгорья"}]
+            {"id": REGION_A, "name": "Долина", "country_id": 1},
+            {"id": 502, "name": "Предгорья", "country_id": 1}]  # FEAT-279 added country_id

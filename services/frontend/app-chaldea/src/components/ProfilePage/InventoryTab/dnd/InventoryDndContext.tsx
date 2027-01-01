@@ -82,6 +82,8 @@ function getCompatibleSlots(
     if (item && !armorAllowed(item, rules)) return [];
     return [EQUIPMENT_ITEM_TYPES[itemType]];
   }
+  // FEAT-278: a choice chest is opened from the bag, never put on the belt
+  if (item?.is_choice_chest) return [];
   // Fast-slot items are compatible with all fast slots
   if (FAST_SLOT_ITEM_TYPES.has(itemType)) {
     return Array.from({ length: 10 }, (_, i) => `fast_slot_${i + 1}`);

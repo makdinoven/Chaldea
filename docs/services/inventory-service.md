@@ -738,3 +738,107 @@ law_encounter > unconscious > dungeon > asleep > reading); SELECT читает `
 (`AuctionItemInfo`, `crud._build_listing_response` и склад) и в строках кладовой дома
 (`GET /inventory/houses/{id}/storage`). Инвентарь отдавал его и раньше. Тесты: `test_item_full_image.py`,
 `test_house_storage.py`.
+
+## Тираж — ограниченное число копий (FEAT-277)
+
+Миграция `044_item_copies_pvp_bonus`: `items.max_copies` (INT NULL — NULL = без ограничения), `items.copies_alive`
+(INT NOT NULL DEFAULT 0 — кэш для показа), `items.pvp_damage_bonus` (FLOAT, см. ниже) и таблица `item_copy_holds`
+(id, item_id, quantity, expires_at, created_at; индекс `ix_item_copy_holds_item`).
+
+**Что считается копией** (`copies.py`, `QUANTITY_HOLDERS`): сумка (`character_inventory.quantity`), надетое
+(`equipment_slots`), походный рюкзак, хранилище дома, мебель дома (`house_furniture`, по строке), активные лоты
+аукциона и его склад, земля (`location_loot`), общий лут группы в данже (`dungeon_session_inventory`),
+невыгоревшие `item_copy_holds`. Камни и руны дополнительно считаются в JSON `socketed_gems` (сумка, надетое, дом) и
+`enhancement_data.socketed_gems` (аукцион). Не считаются: предметы в обмене (они остаются в сумке), обещания
+(`quest_reward_grants`, доставки фракций), абстрактные товары караванов.
+
+**Как проверяется.** `copies.reserve_copies(db, item_id, qty, force=False)` внутри транзакции выдачи:
+1. безлимитный предмет — выход без блокировок;
+2. `SELECT … FOR UPDATE` строки `items` — параллельные выдачи одного предмета идут по очереди;
+3. живой пересчёт копий (на MySQL — отдельным свежим соединением: один снимок REPEATABLE READ после блокировки,
+   видит закоммиченные переносы целиком и не ставит блокировок на таблицы без индекса по `item_id`);
+4. условный `UPDATE items SET copies_alive = :new WHERE id = :i AND max_copies >= :new` — 0 строк = `CopiesExhausted`.
+
+Уменьшать счётчик не нужно: съеденная / проданная НПС / уничтоженная копия просто не найдётся при следующем пересчёте.
+Крафт (`execute_craft`, переработка) вызывает ту же проверку; у результата рецепта тираж ставить нельзя (400 и при
+правке предмета, и при сохранении рецепта). Сбор ресурсов (`award_gathering`) при упоре отдаёт столько, сколько
+влезает (`available_copies`).
+
+**Контракт для вызывающих.** `POST /inventory/internal/characters/{cid}/items` с `"check_copies": true` — выдача
+НОВОЙ копии; без флага — перенос (подбор с земли, возвраты, раздача лута данжа) и не проверяется. При упоре —
+`409 {"detail": "Этот предмет уже разошёлся по миру", "code": "copies_exhausted", "item_id", "item_name", "price",
+"max_copies", "copies_in_world", "requested"}`; ключ операции при этом не сгорает (транзакция откатывается).
+
+| Путь | Сервис | При упоре |
+|---|---|---|
+| Награда задания (в т.ч. выбор награды, курьерские), подарок за ответ в диалоге, подарок поста-решения | locations | марки: `price × 2 × qty` (`COPIES_COMPENSATION_MULTIPLIER`), уведомление «…вместо него вы получили N марок», строка награды `compensated` |
+| Покупка у НПС | locations | 409, деньги и запас возвращаются |
+| Лут мобов | battle | просто не выпадает |
+| Сундуки, лут комнат, события, кристалл маны | dungeon (`claim-copies`) | не выпадает |
+| Торговец в данже | dungeon | 409, деньги не списываются |
+| Награда боевого пропуска | battle-pass | марки `price × 2 × qty` |
+| Награда звания фракции | character | марки `price × 2 × qty` (`faction_payout`, мир → персонаж) |
+| Выдача админом | inventory | 409 с предупреждением; повтор с `force: true` выдаёт сверх тиража |
+
+Новые эндпоинты:
+- `POST /inventory/internal/items/{item_id}/claim-copies` (`X-Internal-Token`, тело `{quantity}`) — для данжа:
+  резервирует копии и пишет `item_copy_holds` на `COPY_HOLD_TTL_SECONDS = 120`, пока данж вставляет свою строку.
+  Безлимитный → `{limited: false}`, ничего не пишет.
+- `GET /inventory/admin/items/{item_id}/copies` (`items:read`) — живой счёт «в мире: X / max», обновляет кэш.
+- `POST /inventory/admin/items/recount-copies` (`items:update`, тело `{item_id?}`) — пересобрать `copies_alive` одного
+  или всех ограниченных предметов.
+
+## Урон по игрокам (FEAT-277)
+
+`items.pvp_damage_bonus` (%, 0..100) — собственный модификатор предмета (не заточка и не камни). При надевании
+уходит в `apply_modifiers` ключом `pvp_damage_bonus` и складывается в `character_attributes.pvp_damage_bonus`;
+battle-service умножает итоговый урон на `1 + pct/100`, только если цель — персонаж игрока. Запрещён для
+инструментов сбора (`GATHERING_TOOL_FORBIDDEN_STAT_FIELDS`).
+
+## FEAT-279: меню рецептов и «Край происхождения»
+
+- Миграция `045_item_origin_region`: `items.origin_region_id INT NULL` — край (`Regions.id` locations-service, без FK:
+  таблица чужая). NULL — не региональный предмет. Поле в `ItemBase`/`ItemCreate` (частичный PUT без ключа его сохраняет,
+  явный null очищает, id ≤ 0 → 422 «Край происхождения — идентификатор края…»), в админке предметов — селект
+  «Край происхождения» (края по странам из `GET /locations/regions/lookup` + `/countries/lookup`).
+- `GET /inventory/crafting/{character_id}/recipes`: `result_item` дополнительно несёт `crud.RECIPE_RESULT_MENU_FIELDS` —
+  `item_level, is_food, is_drink, consumable_action, weapon_subclass, armor_subclass, resource_subcategory,
+  health/mana/energy/stamina_recovery, origin_region_id` (у «???»-заглушки все null). По ним фронт раскладывает рецепты
+  по категориям, сортирует по силе и делит блюда Повара по стране → краю.
+- План заливки на прод (не применён): `chaldea_demo_quests/crafting/apply/origin_region_plan.json`.
+
+## FEAT-278: «Сундук с выбором» (миграция 046)
+
+- Миграция `046_choice_chest`: `items.is_choice_chest BOOL NOT NULL DEFAULT 0` + таблица `item_choice_options`
+  (`chest_item_id` → `items.id`, `option_item_id` → `items.id`, оба `ON DELETE CASCADE`; `quantity`, `sort_order`;
+  уникальна пара (сундук, вариант)). Без изменения ENUM `item_type`. Логика — `app/choice_chest.py`.
+- Сундук — предмет типа `misc` с флагом. Неоткрытый — обычный предмет: стакается по `max_stack_size`, продаётся,
+  передаётся в обмене, лежит в кладовой, бросается на землю, выставляется на аукцион, выдаётся любым путём выдачи
+  (награды заданий, лут мобов и боссов, сундуки и комнаты данжей, БП) без особых правил. Неопознанным не бывает
+  (`misc` не снаряжение, FEAT-272). Не используется: `use_item` → 400 «Сундук с выбором открывают через «Открыть»»,
+  в быстрый слот не кладётся (`equip` → 400), в рюкзак не пакуется (только расходники).
+- Редактор (`POST /inventory/items`, `PUT /inventory/items/{id}`): `is_choice_chest` + `choice_options:
+  [{item_id, quantity}]` (replace-all; PUT без ключа сохраняет список). Проверки: только `misc` (422), у сундука нет
+  `max_copies` (422 по телу / 400 по сохранённому состоянию), 2–20 вариантов, без повторов, количество 1–100,
+  вариант существует, не сам сундук, без `max_copies` (400 с названием). Обратно: вариант какого-либо сундука не
+  получает тираж (400 с названием сундука). Снятие флага или смена типа удаляет варианты. `ItemAdminRead.choice_options`
+  (с названием, картинкой, редкостью, `max_copies` варианта) — только в админском теле, в internal/публичных нет.
+- Игрок:
+  - `GET /inventory/{character_id}/choice-chest/{inventory_item_id}` (JWT, свой персонаж) → `{inventory_item_id, chest:
+    Item, options: [{item_id, quantity, fits_class, item: Item}]}`; `fits_class` — `equipment_rules` (класс/подкласс),
+    только подсказка.
+  - `POST /inventory/{character_id}/choice-chest/{inventory_item_id}/open` `{item_id}` → `{message, item_id, item_name,
+    quantity, fits_class, …}`. Одна транзакция: строка сундука `SELECT … FOR UPDATE`, −1 сундук (строка удаляется на 0),
+    вариант ложится в сумку опознанным; стопки, на которые он ложится, тоже читаются `FOR UPDATE` (без этого на MySQL
+    параллельные открытия теряли начисление — поймано живьём). Любой вариант, в том числе неподходящий классу;
+    уровень не ограничивает. Отказы с сохранением сундука: чужая/нет строки 404, не сундук 400, варианта нет в сундуке 400,
+    вариант или сундук с тиражом (испорченные данные) 409, в бою 400, на добыче 400, в походе сумка закрыта 409.
+- Тираж (FEAT-277): содержимое и сам сундук без тиража, поэтому открытие создаёт копию безлимитного предмета; строка
+  сундука — обычный держатель в `character_inventory`, после открытия просто не считается.
+- Генератор данжей (dungeon-service, FEAT-177) сундуки не берёт (`is_choice_chest = 0` в выборке каталога) —
+  сундук кладут в комнату только руками.
+- Стопки при выдаче (ревью FEAT-278): `crud.lock_open_stacks` — обычная выборка id незаполненных стопок, затем их
+  чтение `FOR UPDATE` по первичному ключу с `populate_existing` (только блокировки записей, без gap-блокировок: две
+  выдачи, которые обе создают новую строку, не упираются в deadlock). Используется в общем пути выдачи
+  (`main._add_item_to_inventory_core` — internal и админский роуты), в `crud._add_items_to_inventory` (обмен, крафт,
+  переработка, рюкзак, кладовая, магазин) и при открытии сундука. Перед чтением — `db.flush()` (autoflush выключен).

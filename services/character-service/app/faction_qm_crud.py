@@ -82,6 +82,8 @@ MSG_NO_STOCK = "Недостаточно товара у интенданта"
 MSG_DONE = "Покупка уже выполнена"
 MSG_DELIVERED = "Покупка выполнена — предмет в инвентаре"
 MSG_DELIVERY_LATER = "Предмет будет доставлен в инвентарь в ближайшее время"
+# FEAT-277: the item is limited and all its copies are out in the world — the purchase is refunded at once
+MSG_COPIES_REFUNDED = "Этот предмет уже разошёлся по миру — покупка отменена, марки возвращены"
 MSG_GATE_CLOSED = "Нужен пост-намерение «Диалог с НПС» с этим персонажем"
 MSG_GATE_UNAVAILABLE = "Не удалось проверить обращение к интенданту, попробуйте позже"
 MSG_PURCHASE_NOT_FOUND = "Покупка не найдена"
@@ -346,6 +348,15 @@ def _inventory_url(character_id: int) -> str:
     return faction_rewards.inventory_url(character_id)
 
 
+# FEAT-277: inventory-service refuses a new copy of a limited item at its limit with this 409 code
+COPIES_EXHAUSTED_CODE = "copies_exhausted"
+
+
+def _copies_exhausted(response) -> bool:
+    import faction_rewards
+    return faction_rewards._copies_exhausted(response) is not None
+
+
 def _set(db: Session, purchase_id: int, now: datetime, status: str, *, error: Optional[str] = None,
          next_attempt_at: Optional[datetime] = None, expect: Optional[str] = None) -> int:
     params = {"s": status, "now": now, "id": int(purchase_id), "err": (error or None) and str(error)[:255]}
@@ -376,7 +387,8 @@ def deliver(factory: Callable[[], Session], purchase_id: int, now: Optional[date
         if row is None:
             return None
         url = _inventory_url(row.character_id)
-        payload = {"item_id": int(row.item_id), "quantity": int(row.quantity)}
+        # FEAT-277: a purchase is a NEW copy — a limited item at its limit is refused (refunded right away below)
+        payload = {"item_id": int(row.item_id), "quantity": int(row.quantity), "check_copies": True}
         attempts = int(row.attempts)
         db.rollback()                                       # nothing open while the HTTP call runs
         try:
@@ -397,6 +409,16 @@ def deliver(factory: Callable[[], Session], purchase_id: int, now: Optional[date
             _set(db, purchase_id, now, P_DONE, expect=P_SENDING)
             db.commit()
             return P_DONE
+        if _copies_exhausted(response):
+            # FEAT-277: no retry can succeed while the copies are out in the world — refund now
+            _set(db, purchase_id, now, P_FAILED, error=COPIES_EXHAUSTED_CODE, expect=P_SENDING)
+            db.commit()
+            try:
+                refund_after_commit(factory, purchase_id, now)
+            except Exception:
+                logger.exception("quartermaster purchase %s: auto-refund failed", purchase_id)
+                return P_FAILED
+            return P_REFUNDED
         return _retry_or_refund(factory, db, purchase_id, attempts, f"http {response.status_code}", now)
     finally:
         db.close()

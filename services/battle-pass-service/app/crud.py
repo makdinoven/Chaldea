@@ -598,7 +598,7 @@ async def deliver_reward(
             character_id, xp=xp, gold=gold, idempotency_key=idempotency_key,
         )
     elif reward.reward_type == "item":
-        await _deliver_item(character_id, reward.item_id, 1)
+        await _deliver_item(character_id, reward.item_id, 1, compensation_key=idempotency_key)
     elif reward.reward_type == "diamonds":
         await _deliver_diamonds(user_id, reward.reward_value)
     elif reward.reward_type in ("frame", "chat_background"):
@@ -614,6 +614,10 @@ BATTLE_PASS_XP_SOURCE = "character_xp_pass_bonus"
 # — a season reward has no natural location/region treasury.
 BATTLE_PASS_GOLD_OP_TYPE = "battle_pass_reward"
 BATTLE_PASS_GOLD_PAYER = "world"
+
+# FEAT-277: a limited reward item at its limit is paid out as marks: price × this × quantity
+COPIES_COMPENSATION_MULTIPLIER = 2
+COPIES_EXHAUSTED_CODE = "copies_exhausted"
 
 
 async def _deliver_gold_xp(
@@ -662,11 +666,27 @@ def _item_body(item_id: int, quantity: int, operation_key: Optional[str]) -> Dic
     return body
 
 
+def _copies_exhausted(resp) -> Optional[dict]:
+    """FEAT-277: the 409 body of inventory-service's «limited item at its limit» refusal, else None.
+
+    `_deliver_item` then pays price × COPIES_COMPENSATION_MULTIPLIER × quantity from the world account instead
+    (`add_rewards`, key `copies:<operation_key | compensation_key>`: a retry never pays twice); counts as delivered.
+    """
+    if resp.status_code != 409:
+        return None
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) and body.get("code") == COPIES_EXHAUSTED_CODE else None
+
+
 async def _deliver_item(
     character_id: int,
     item_id: int,
     quantity: int = 1,
     operation_key: Optional[str] = None,
+    compensation_key: Optional[str] = None,
 ):
     """POST to inventory-service /inventory/internal/characters/{char_id}/items.
 
@@ -680,13 +700,23 @@ async def _deliver_item(
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 url,
-                json=_item_body(item_id, quantity, operation_key),
+                json={**_item_body(item_id, quantity, operation_key), "check_copies": True},
                 headers=_internal_token_headers(),
             )
-            resp.raise_for_status()
+            exhausted = _copies_exhausted(resp)  # FEAT-277: gated; at the limit — marks instead
+            if exhausted is None:
+                resp.raise_for_status()
     except Exception as e:
         logger.error(f"Failed to deliver item {item_id} to character {character_id}: {e}")
         raise
+    if exhausted is not None:
+        amount = max(0, int(exhausted.get("price") or 0)) * COPIES_COMPENSATION_MULTIPLIER * max(1, int(quantity))
+        base = operation_key or compensation_key
+        logger.info("FEAT-277: item %s is at its limit — %s marks to character %s instead", item_id, amount,
+                    character_id)
+        if amount > 0:
+            await _deliver_gold_xp(character_id, xp=0, gold=amount,
+                                   idempotency_key=f"copies:{base}"[:128] if base else None)
 
 
 async def _deliver_diamonds(user_id: int, amount: int):

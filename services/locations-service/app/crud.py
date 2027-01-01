@@ -8566,9 +8566,12 @@ async def quest_admin_list_view(session: AsyncSession, quests) -> List[dict]:
 
 
 async def get_regions_lookup(session: AsyncSession) -> List[dict]:
-    """FEAT-219: [{id, name}] of all regions (admin region picker)."""
-    rows = (await session.execute(select(Region.id, Region.name).order_by(Region.name, Region.id))).all()
-    return [{"id": r[0], "name": r[1]} for r in rows]
+    """FEAT-219: [{id, name, country_id}] of all regions (admin region picker; FEAT-279: the recipe
+    menu groups the cook's dishes country → region, the country comes from here)."""
+    rows = (await session.execute(
+        select(Region.id, Region.name, Region.country_id).order_by(Region.name, Region.id)
+    )).all()
+    return [{"id": r[0], "name": r[1], "country_id": r[2]} for r in rows]
 
 
 async def create_quest(session: AsyncSession, data: dict) -> Quest:
@@ -10521,6 +10524,8 @@ async def accept_quest(
     block = await _take_block(session, quest, character_id, now, bypass_requirements=bypass_requirements)
     if block is not None:
         raise block
+    # FEAT-277: a limited item issued at accept must still have a free copy (409, nothing written)
+    await quest_courier.reserve_issue_copies(getattr(quest, "issue_items", None))
 
     try:
         cq = await _new_character_quest(session, quest, character_id, now,

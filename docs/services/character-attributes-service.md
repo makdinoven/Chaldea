@@ -385,3 +385,10 @@ locations-service досчитывает восстановление (`/interna
 перед пробуждением, поэтому весь отрезок от якоря (или от засыпания) — сон. `GET /{id}/rest-status`
 отдаёт `asleep_since`, а `regen_percent_per_hour` уже включает множитель сна. Тесты:
 `tests/test_house_sleep_regen.py`.
+
+## Урон по игрокам (FEAT-277)
+
+Миграция `012_pvp_damage_bonus`: `character_attributes.pvp_damage_bonus` (FLOAT NOT NULL DEFAULT 0, %). Ключ в
+`FLAT_MODIFIER_KEYS` — `apply_modifiers` складывает его при надевании / снятии предмета (иначе ключ молча
+отбросился бы). Отдаётся в `CharacterAttributesResponse` (в т.ч. `GET /attributes/internal/{id}` для боя) и
+правится в админке (`AdminAttributeUpdate`). Пересборка производных статов (`rebuild_derived_stats`) его не трогает.

@@ -13,6 +13,8 @@ import { attachAuthInterceptors } from './axiosSetup';
  */
 export interface ApiError extends Error {
   status?: number;
+  /** FEAT-277: machine-readable `code` of the body (e.g. `copies_exhausted`), when the backend sends one */
+  code?: string;
 }
 
 const client = axios.create({
@@ -30,7 +32,7 @@ attachAuthInterceptors(client);
 // ── Response interceptor: normalize errors to readable messages ──
 client.interceptors.response.use(
   (r) => r,
-  (e: AxiosError<{ detail?: string | { msg?: string }[] }>) => {
+  (e: AxiosError<{ detail?: string | { msg?: string }[]; code?: string }>) => {
     if (e.response) {
       // возврат читаемого текста ошибки
       const detail = e.response.data?.detail;
@@ -40,6 +42,7 @@ client.interceptors.response.use(
         : detail;
       const normalized = new Error(text || e.response.statusText) as ApiError;
       normalized.status = e.response.status;
+      if (typeof e.response.data?.code === 'string') normalized.code = e.response.data.code;
       throw normalized;
     }
     throw e;

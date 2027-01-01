@@ -39,6 +39,7 @@ import { apiErrorMessage } from '../../../api/errors';
 import useBackpack from '../../CommonComponents/ItemSlot/useBackpack';
 import { isHomeTeleportScroll } from '../../../utils/houseItems';
 import HomeTeleportModal from './HomeTeleportModal';
+import ChoiceChestModal from './ChoiceChestModal';
 import ItemReadModal from './ItemReadModal';
 import { fetchReadableItemIds } from '../../../api/questSources';
 import { QUEST_UPDATED_EVENT } from '../../../types/quests';
@@ -96,6 +97,8 @@ const ItemContextMenu = ({ characterId }: ItemContextMenuProps) => {
   const [socketTarget, setSocketTarget] = useState<JewelryItemRef | null>(null);
   // Home teleport scroll dialog (FEAT-180 stage 6b)
   const [homeScroll, setHomeScroll] = useState<{ rowId: number; name: string } | null>(null);
+  // «Открыть» a choice chest (FEAT-278)
+  const [chestTarget, setChestTarget] = useState<{ rowId: number; name: string } | null>(null);
   // «Прочитать» (FEAT-223): a note with its own text or one that opens a quest
   const [readTarget, setReadTarget] = useState<{ itemId: number; name: string } | null>(null);
   const inventory = useAppSelector(selectInventory);
@@ -402,6 +405,17 @@ const ItemContextMenu = ({ characterId }: ItemContextMenuProps) => {
       });
     }
 
+    // Открыть — a choice chest: pick one of its variants (FEAT-278); bag items only
+    if (!contextMenu.slotType && item.is_choice_chest && inventoryItem.id > 0 && inventoryItem.is_identified !== false) {
+      actions.push({
+        label: 'Открыть',
+        handler: () => {
+          dispatch(closeContextMenu());
+          setChestTarget({ rowId: inventoryItem.id, name: item.name });
+        },
+      });
+    }
+
     // Прочитать — a note with its own text, or one that opens a quest (FEAT-223); bag items only
     if (!contextMenu.slotType && (item.has_read_text || readableIds.has(item.id))) {
       actions.push({
@@ -598,6 +612,15 @@ const ItemContextMenu = ({ characterId }: ItemContextMenuProps) => {
           characterId={characterId}
           item={sharpenTarget}
           onClose={() => setSharpenTarget(null)}
+        />
+      )}
+
+      {chestTarget && (
+        <ChoiceChestModal
+          characterId={characterId}
+          inventoryItemId={chestTarget.rowId}
+          chestName={chestTarget.name}
+          onClose={() => setChestTarget(null)}
         />
       )}
 

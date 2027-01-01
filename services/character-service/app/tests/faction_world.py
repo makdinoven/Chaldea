@@ -92,8 +92,14 @@ def now():
 
 
 class Resp:
-    def __init__(self, status_code=200):
+    def __init__(self, status_code=200, body=None):
         self.status_code = status_code
+        self.body = body  # FEAT-277: a JSON body (the 409 «copies_exhausted» refusal)
+
+    def json(self):
+        if self.body is None:
+            raise ValueError("no JSON body")
+        return self.body
 
 
 class HttpFake:
@@ -112,7 +118,7 @@ class HttpFake:
         outcome = self.queue.pop(0) if self.queue else 200
         if isinstance(outcome, BaseException):
             raise outcome
-        return Resp(outcome)
+        return outcome if isinstance(outcome, Resp) else Resp(outcome)
 
     def urls(self):
         return [u for u, _p in self.calls]

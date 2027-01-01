@@ -11,6 +11,8 @@ interface ItemParams {
 }
 
 interface IssueItemPayload {
+  /** FEAT-277: grant past the «Тираж» after the admin confirmed */
+  force?: boolean;
   item_id: number;
   quantity: number;
 }
@@ -136,11 +138,36 @@ export const recropItemImage = async (itemId: number | string, crop: ItemImageCr
   return data;
 };
 
-export const issueItem = async (characterId: number, itemId: number, quantity: number) => {
+export const issueItem = async (characterId: number, itemId: number, quantity: number, force = false) => {
   return client.post(`/${characterId}/items`, {
     item_id: itemId,
     quantity,
+    ...(force ? { force: true } : {}),
   } as IssueItemPayload);
+};
+
+/* ── FEAT-277: «Тираж» (limited copies) ── */
+
+/** inventory 409 `code` of a limited item at its limit */
+export const COPIES_EXHAUSTED_CODE = "copies_exhausted";
+
+/** `GET /inventory/admin/items/{id}/copies` — `copies_in_world` is counted live */
+export interface ItemCopies {
+  item_id: number;
+  max_copies: number | null;
+  copies_in_world: number;
+  copies_alive: number;
+}
+
+export const fetchItemCopies = async (itemId: number): Promise<ItemCopies> => {
+  const { data } = await client.get<ItemCopies>(`/admin/items/${itemId}/copies`);
+  return data;
+};
+
+/** Rebuilds the cached count of one item from every table that holds copies */
+export const recountItemCopies = async (itemId: number): Promise<ItemCopies[]> => {
+  const { data } = await client.post<ItemCopies[]>(`/admin/items/recount-copies`, { item_id: itemId });
+  return data;
 };
 
 /* ── FEAT-225: the pages a player reads on an item (a book / note; was FEAT-223 `read_text`) ── */

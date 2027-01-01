@@ -643,7 +643,9 @@ class TestRewards:
         assert passive_xp(fw, ALPHA) == 50
         assert q(fw, "SELECT COUNT(*) FROM character_titles WHERE character_id = :c AND title_id = :t",
                  c=ALPHA, t=TITLE_KNIGHT) == 1
-        assert fw.http.calls == [(faction_rewards.inventory_url(ALPHA), {"item_id": ITEM_SWORD, "quantity": 2})]
+        # FEAT-277: a rank reward is a new copy — gated by «Тираж»
+        assert fw.http.calls == [(faction_rewards.inventory_url(ALPHA),
+                                  {"item_id": ITEM_SWORD, "quantity": 2, "check_copies": True})]
         join_notice = [n["message"] for n in notices(fw) if "Награда за звание" in n["message"]]
         assert join_notice == ["Награда за звание «Послушник» во фракции «Орден Зари»: +50 опыта, "
                                "титул «Рыцарь Зари», предметы ×2"]

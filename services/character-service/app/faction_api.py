@@ -222,8 +222,14 @@ def _qm_commit_and_deliver(db: Session, npc_id: int, body, user_id: int) -> dict
         logger.exception("quartermaster purchase %s: delivery failed", data["purchase_id"])
     fec.settle_after_commit([data["faction_id"]], _factory_of(db))
     delivered = status == fqm.P_DONE
+    if delivered:
+        message = fqm.MSG_DELIVERED
+    elif status == fqm.P_REFUNDED:
+        message = fqm.MSG_COPIES_REFUNDED  # FEAT-277: only a limited item at its limit is refunded right away
+    else:
+        message = fqm.MSG_DELIVERY_LATER
     return {"purchase_id": data["purchase_id"], "delivered": delivered, "price_total": data["price_total"],
-            "new_balance": data["new_balance"], "message": fqm.MSG_DELIVERED if delivered else fqm.MSG_DELIVERY_LATER}
+            "new_balance": data["new_balance"], "message": message}
 
 
 @router.post("/factions/quartermaster/npc/{npc_id}/buy")

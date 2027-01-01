@@ -128,6 +128,22 @@ class Items(Base):
     # none_as_null: Python None is stored as SQL NULL, not the JSON literal 'null'.
     read_pages = Column(JSON(none_as_null=True), nullable=True)
 
+    # FEAT-277: limited copies. NULL = unlimited; otherwise at most this many copies may exist in the world
+    # (every holder table counts, see copies.py). `copies_alive` is a CACHED count written at each gated grant,
+    # on the admin copies read and by the recount — the gate itself always counts live under the row lock.
+    max_copies = Column(Integer, nullable=True)
+    copies_alive = Column(Integer, nullable=False, default=0, server_default="0")
+    # FEAT-277: «Урон по игрокам», % — multiplies the damage the wearer deals to player characters only
+    # (battle-service). Enters character_attributes.pvp_damage_bonus through build_modifiers_dict.
+    pvp_damage_bonus = Column(Float, nullable=True, default=0.0, server_default="0")
+
+    # FEAT-279: «Край происхождения» — `Regions.id` (locations-service, so no FK). NULL = not regional.
+    # The recipe menu groups the cook's dishes country → region by it.
+    origin_region_id = Column(Integer, nullable=True)
+    # FEAT-278: «Сундук с выбором» — a misc item opened for ONE of its variants (`item_choice_options`,
+    # see choice_chest.py). Never limited itself, and its variants never carry a limit either.
+    is_choice_chest = Column(Boolean, nullable=False, default=False, server_default="0")
+
     @property
     def has_read_text(self) -> bool:
         return any(
@@ -707,6 +723,22 @@ class CharacterGatheringSkill(Base):
 
 
 
+class ItemCopyHold(Base):
+    """FEAT-277: a short hold on copies of a limited item, claimed by a service that puts the copy into a table of
+    its own (dungeon-service group loot). Counted as live until `expires_at`, so the claim and the caller's insert
+    cannot be overtaken by another grant; afterwards the caller's row is counted instead."""
+    __tablename__ = "item_copy_holds"
+    __table_args__ = (
+        Index('ix_item_copy_holds_item', 'item_id'),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    item_id = Column(Integer, nullable=False)
+    quantity = Column(Integer, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
 class ItemOperationReceipt(Base):
     """FEAT-218: exactly-once receipt of an internal item grant / take.
 
@@ -725,3 +757,19 @@ class ItemOperationReceipt(Base):
     character_id = Column(Integer, nullable=False)
     payload = Column(JSON, nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class ItemChoiceOption(Base):
+    """FEAT-278: one variant of a «Сундук с выбором» (`items.is_choice_chest`). Opening the chest grants
+    `quantity` of `option_item_id`; the player picks one variant. See choice_chest.py."""
+    __tablename__ = "item_choice_options"
+    __table_args__ = (
+        UniqueConstraint("chest_item_id", "option_item_id", name="uq_item_choice_option"),
+        Index("ix_item_choice_options_option", "option_item_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    chest_item_id = Column(Integer, ForeignKey("items.id", ondelete="CASCADE"), nullable=False)
+    option_item_id = Column(Integer, ForeignKey("items.id", ondelete="CASCADE"), nullable=False)
+    quantity = Column(Integer, nullable=False, default=1, server_default="1")
+    sort_order = Column(Integer, nullable=False, default=0, server_default="0")

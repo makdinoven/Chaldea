@@ -287,6 +287,42 @@ async def create_issue_grants(session: AsyncSession, character_quest_id: int, ch
     return len(lines)
 
 
+def msg_issue_copies_gone(item_name: Optional[str]) -> str:
+    name = f"предмет «{item_name}»" if item_name else "предмет"
+    return f"Для этого задания нужен {name}, но он уже разошёлся по миру — взять задание нельзя"
+
+
+async def reserve_issue_copies(issue_raw) -> None:
+    """FEAT-277 follow-up: before the accept writes anything, reserve the NEW copies the accept will issue
+    (inventory `claim-copies`: unlimited items write nothing; a limited one keeps a short hold counted until the
+    issued copy is in the bag). A limited item at its limit -> 409 with a Russian message, nothing is accepted —
+    safer than accepting a courier quest whose parcel can never arrive. The issue delivery itself stays ungated
+    (the copy is already reserved here). inventory unreachable / any other answer -> fail open (same policy as the
+    dungeon loot claim): an outage never blocks quests."""
+    import copies_limit
+    import crud
+    from config import settings
+    lines = parse_issue_items(issue_raw)
+    if not lines:
+        return
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        for line in lines:
+            try:
+                resp = await client.post(
+                    f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/items/{line['item_id']}/claim-copies",
+                    json={"quantity": int(line["quantity"])}, headers=crud._internal_token_headers())
+            except httpx.HTTPError as exc:
+                logger.warning("Issue copies claim for item %s failed open: %s", line["item_id"],
+                               type(exc).__name__)
+                continue
+            exhausted = copies_limit.exhausted_info(resp)
+            if exhausted is not None:
+                raise HTTPException(status_code=409, detail=msg_issue_copies_gone(exhausted.get("item_name")))
+            if resp.status_code != 200:
+                logger.warning("Issue copies claim for item %s answered %s — failed open", line["item_id"],
+                               resp.status_code)
+
+
 async def _grant_rows(session: AsyncSession, character_quest_id: int, kinds: Iterable[str],
                       statuses: Optional[Iterable[str]] = None) -> List[dict]:
     kinds_ph, params = _in("gk", list(kinds))
@@ -306,34 +342,55 @@ async def deliver_grants(session: AsyncSession, character_id: int, grants: List[
     """Hand each grant row to inventory-service (`operation_key = "quest_reward:grant:{grant_key}"`, exactly once)
     and record the outcome (granted / failed / failed_permanent). Commits. Returns the ids granted now. Never raises
     for a downstream failure (same contract as `main._deliver_reward_grants`)."""
+    import copies_limit  # FEAT-277
     import crud
     from config import settings
     granted: List[int] = []
     if not grants:
         return granted
+    notices: List[str] = []
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         for grant in grants:
             status, error = crud.REWARD_GRANT_FAILED, None
+            # FEAT-277: a reward is a NEW copy (gated here); issued props were reserved at accept
+            # (reserve_issue_copies); stolen parcels replace a taken copy — neither is gated here
+            is_reward = (grant.get("kind") or KIND_REWARD) == KIND_REWARD
             try:
                 resp = await client.post(
                     f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/characters/{int(character_id)}/items",
                     json={"item_id": int(grant["item_id"]), "quantity": int(grant["quantity"]),
-                          "operation_key": crud.reward_grant_op_key(grant["grant_key"])},
+                          "operation_key": crud.reward_grant_op_key(grant["grant_key"]),
+                          "check_copies": is_reward},
                     headers=crud._internal_token_headers())
+                exhausted = copies_limit.exhausted_info(resp) if is_reward else None
                 if resp.status_code == 200:
                     status = crud.REWARD_GRANT_GRANTED
+                elif exhausted is not None:
+                    try:
+                        async with copies_limit.savepoint(session):
+                            notices.append(await copies_limit.compensate(
+                                session, int(character_id), exhausted, int(grant["quantity"]),
+                                op_type="quest_reward",
+                                location_id=await crud.get_character_location(session, int(character_id)),
+                                idempotency_key=crud.reward_grant_op_key(grant["grant_key"]),
+                                metadata={"grant_id": int(grant["grant_id"])}))
+                        status = copies_limit.REWARD_GRANT_COMPENSATED
+                    except Exception as exc:  # noqa: BLE001 — stays retryable (same keys: never paid twice)
+                        error = f"compensation: {type(exc).__name__}"
                 elif resp.status_code == 404:
                     status, error = crud.REWARD_GRANT_FAILED_PERMANENT, "Предмет больше не существует"
                 else:
                     error = f"HTTP {resp.status_code}"
             except httpx.HTTPError as exc:
                 error = type(exc).__name__
-            if status == crud.REWARD_GRANT_GRANTED:
+            if status in (crud.REWARD_GRANT_GRANTED, copies_limit.REWARD_GRANT_COMPENSATED):
                 granted.append(int(grant["grant_id"]))
             else:
                 logger.warning("Quest grant %s for character %s failed: %s", grant["grant_id"], character_id, error)
             await crud.mark_reward_grant(session, int(grant["grant_id"]), status, error)
     await session.commit()
+    for notice in notices:
+        await copies_limit.notify(session, int(character_id), notice)
     return granted
 
 
@@ -533,7 +590,7 @@ async def convert_to_stolen(session: AsyncSession, character_id: int, quest_id: 
     if status in crud.REWARD_GRANT_RETRYABLE_STATUSES:
         # a failed delivery stays in the journal banner (retry with the same key) — the conversion itself is done
         await deliver_grants(session, character_id, [{"grant_id": grant_id, "item_id": int(stolen_item_id),
-                                                      "quantity": quantity, "grant_key": key}])
+                                                      "quantity": quantity, "grant_key": key, "kind": KIND_STOLEN}])
     return True
 
 

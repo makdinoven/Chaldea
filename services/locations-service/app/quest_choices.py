@@ -29,6 +29,7 @@ from sqlalchemy import bindparam, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import crud
+import copies_limit  # FEAT-277
 import econ_core
 import econ_ledger
 import models
@@ -675,8 +676,21 @@ async def _grant_item(session: AsyncSession, row: ChoiceRow, claim_id: int) -> G
         resp = await client.post(
             f"{settings.INVENTORY_SERVICE_URL}/inventory/internal/characters/{row.character_id}/items",
             json={"item_id": item_id, "quantity": quantity,
-                  "operation_key": crud.dialogue_gift_key(row.character_id, row.answer_claim_key)},
+                  "operation_key": crud.dialogue_gift_key(row.character_id, row.answer_claim_key),
+                  "check_copies": True},
             headers=crud._internal_token_headers())
+    exhausted = copies_limit.exhausted_info(resp)
+    if exhausted is not None:
+        # FEAT-277: the gift is gone from the world — marks instead (NPC region treasury, claim done once)
+        message = await copies_limit.compensate(
+            session, row.character_id, exhausted, quantity, op_type=econ_core.OP_NPC_DIALOGUE_GIFT,
+            location_id=await crud.get_npc_location(session, row.npc_id),
+            idempotency_key=crud.dialogue_gift_key(row.character_id, row.answer_claim_key),
+            metadata={"npc_id": row.npc_id, "post_id": row.post_id})
+        await crud.finish_gift_claim(session, claim_id)
+        await _set_gift_state(session, row.post_id, ACTION_DONE)
+        await session.commit()
+        return GiftResult(ACTION_DONE, True, message)
     if resp.status_code == 404:
         logger.error("FEAT-257: the gift of decision post %s cannot be given: item %s is gone", row.post_id, item_id)
         await _set_gift_state(session, row.post_id, ACTION_FAILED)

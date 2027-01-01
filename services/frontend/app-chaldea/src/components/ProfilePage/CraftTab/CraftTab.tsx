@@ -235,6 +235,8 @@ const CraftTab = ({ characterId }: CraftTabProps) => {
 
           {/* Right: recipes panel (toolbar search + scrolling grid) */}
           <RecipeList
+            characterId={characterId}
+            currentRank={characterProfession.current_rank}
             recipes={safeRecipes}
             loading={recipesLoading}
             error={recipesError}

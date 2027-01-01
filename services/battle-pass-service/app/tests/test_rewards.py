@@ -2,7 +2,7 @@
 
 import pytest
 from datetime import datetime, timedelta
-from unittest.mock import patch, AsyncMock, MagicMock
+from unittest.mock import ANY, patch, AsyncMock, MagicMock
 
 from models import (
     BpSeason, BpLevel, BpReward, BpUserProgress, BpUserReward,
@@ -122,7 +122,8 @@ class TestClaimRewardTypes:
         assert resp.status_code == 200
         data = resp.json()
         assert data["reward_type"] == "item"
-        mock_deliver.assert_called_once_with(100, 42, 1)
+        # FEAT-277: the claim key doubles as the compensation key (marks instead of a limited item at its limit)
+        mock_deliver.assert_called_once_with(100, 42, 1, compensation_key=ANY)
 
     @patch("crud._deliver_diamonds", new_callable=AsyncMock)
     async def test_claim_diamonds_reward(

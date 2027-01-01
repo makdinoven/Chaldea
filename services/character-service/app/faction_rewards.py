@@ -168,10 +168,12 @@ def _deliver_item(db: Session, delivery, now: datetime) -> None:
     payload = delivery.payload or {}
     url = inventory_url(delivery.character_id)             # read before the rollback expires the row
     db.rollback()                                           # nothing open while the HTTP call runs
+    quantity = int(payload.get("quantity") or 0)
     try:
         response = http_post(url,
                              {"item_id": int(payload.get("item_id") or 0),
-                              "quantity": int(payload.get("quantity") or 0)})
+                              "quantity": quantity,
+                              "check_copies": True})        # FEAT-277: a rank reward is a new copy
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
         raise _Retry(f"connect: {type(exc).__name__}")
     except httpx.HTTPError as exc:                          # read / write timeout, broken response: maybe applied
@@ -180,7 +182,69 @@ def _deliver_item(db: Session, delivery, now: datetime) -> None:
         _set(db, delivery.id, now, fc.DLV_DONE)
         db.commit()
         return
+    exhausted = _copies_exhausted(response)
+    if exhausted is not None:
+        _compensate_item(db, delivery, exhausted, quantity)
+        _set(db, delivery.id, now, fc.DLV_DONE)
+        db.commit()
+        return
     raise _Retry(f"http {response.status_code}")
+
+
+# FEAT-277: a limited rank item at its limit is replaced by marks (price × this × quantity)
+COPIES_COMPENSATION_MULTIPLIER = 2
+COPIES_EXHAUSTED_CODE = "copies_exhausted"
+
+
+def _copies_exhausted(response) -> Optional[dict]:
+    if response.status_code != 409:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) and body.get("code") == COPIES_EXHAUSTED_CODE else None
+
+
+def _compensate_item(db: Session, delivery, info: dict, quantity: int) -> None:
+    """World account -> character, op `faction_payout`, key per delivery (never paid twice). No commit."""
+    import econ_ledger
+    amount = max(0, int(info.get("price") or 0)) * COPIES_COMPENSATION_MULTIPLIER * max(1, int(quantity))
+    if amount <= 0:
+        return
+    try:
+        econ_ledger.post_operation(
+            db, op_type="faction_payout",
+            legs=[econ_ledger.Leg(econ_ledger.AccountRef.world(),
+                                  econ_ledger.AccountRef.character(int(delivery.character_id)), amount)],
+            source_service="character-service",
+            metadata={"reason": "copies_exhausted", "item_id": info.get("item_id"), "delivery_id": int(delivery.id)},
+            idempotency_key=f"copies:faction:{int(delivery.id)}",
+        )
+    except econ_ledger.DuplicateOperation:
+        return                                             # paid (and told) by an earlier attempt
+    logger.info("FEAT-277: faction delivery %s — item %s at its limit, %s marks instead",
+                delivery.id, info.get("item_id"), amount)
+    _queue_copies_notice(db, int(delivery.character_id), amount)
+
+
+MSG_COPIES_GONE = "Этот предмет уже разошёлся по миру — вместо него вы получили {amount}"
+
+
+def _queue_copies_notice(db: Session, character_id: int, amount: int) -> None:
+    """The same notice quest compensations send (locations copies_limit), into the collector of
+    `deliver_pending` — published after the commit together with the other faction notices. Never raises."""
+    try:
+        import econ_ledger
+        from faction_notify import CATEGORY_PROGRESS, Notice
+        bucket = faction_hooks._collector.get()
+        user_id = db.execute(text("SELECT user_id FROM characters WHERE id = :c"), {"c": character_id}).scalar()
+        if bucket is None or not user_id:
+            return
+        money = econ_ledger.format_currency(amount, econ_ledger.get_currency_forms(db))
+        bucket.notices.append(Notice(int(user_id), MSG_COPIES_GONE.format(amount=money), CATEGORY_PROGRESS))
+    except Exception:
+        logger.warning("FEAT-277: copies notice for character %s not queued", character_id, exc_info=True)
 
 
 def _deliver_voucher(db: Session, delivery, now: datetime) -> None:

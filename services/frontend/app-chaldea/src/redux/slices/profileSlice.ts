@@ -37,6 +37,11 @@ export interface ItemData {
   luck_modifier: number;
   /** FEAT-201; absent on payloads from before the column existed */
   stealth_modifier?: number;
+  /** FEAT-277: «Урон по игрокам», % — only against player characters */
+  pvp_damage_bonus?: number | null;
+  /** FEAT-277: «Тираж» — null = unlimited; `copies_alive` = copies in the world (cached) */
+  max_copies?: number | null;
+  copies_alive?: number;
   damage_modifier: number;
   dodge_modifier: number;
   // recovery
@@ -90,6 +95,8 @@ export interface ItemData {
   is_elite_trophy?: boolean;
   /** FEAT-180 stage 6b: a scroll that carries its reader home to a return circle */
   is_home_teleport?: boolean;
+  /** FEAT-278: «Сундук с выбором» (misc) — «Открыть» trades it for one of its variants */
+  is_choice_chest?: boolean;
 }
 
 export interface InventoryItem {
@@ -195,6 +202,8 @@ export interface CharacterAttributes {
   luck: number;
   /** FEAT-201: out-of-battle stat (witnesses, flight, jail escape); 0 by default */
   stealth: number;
+  /** FEAT-277: «Урон по игрокам», % from worn gear (absent on old payloads) */
+  pvp_damage_bonus?: number;
   damage: number;
   dodge: number;
   critical_hit_chance: number;
