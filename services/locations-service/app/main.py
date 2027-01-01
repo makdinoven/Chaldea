@@ -5010,7 +5010,8 @@ def _shop_item_fields(item) -> dict:
     return fields
 
 
-_SHOP_SUBCLASS_KEYS = ("armor_subclass", "weapon_subclass", "primary_damage_type")  # FEAT-273
+_SHOP_SUBCLASS_KEYS = ("armor_subclass", "weapon_subclass", "primary_damage_type",  # FEAT-273
+                      "recipe_result_image", "recipe_result_name")  # FEAT-280
 
 
 @router.get("/npcs/{npc_id}/shop", response_model=None)

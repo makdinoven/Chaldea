@@ -124,6 +124,8 @@ const AuctionListingDetail = ({ listingId, characterId }: AuctionListingDetailPr
                     name={listing.item.name}
                     fullImage={listing.item.full_image}
                     image={listing.item.image}
+                    recipeResultImage={listing.item.recipe_result_image}
+                    recipeResultName={listing.item.recipe_result_name}
                   />
                 </div>
                 <div className="min-w-0 max-w-full">

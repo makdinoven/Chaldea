@@ -26,6 +26,9 @@ export type ShopItemPreview = ItemStatsSource & {
   item_type: string;
   item_rarity: string;
   item_level: number;
+  /** FEAT-280: icon / name of the item a recipe item teaches (null for other items) */
+  recipe_result_image?: string | null;
+  recipe_result_name?: string | null;
   armor_subclass?: string | null;
   weapon_subclass?: string | null;
   /** FEAT-273: a weapon's damage type («Тип урона» under the type line) */
@@ -105,7 +108,13 @@ const ShopItemPreviewModal = ({
       ) : (
         <div className="overflow-hidden">
           <div className="flex flex-col items-center gap-3 mb-4 text-center">
-            <ItemArtwork name={item.name} fullImage={item.full_image} image={item.image} />
+            <ItemArtwork
+              name={item.name}
+              fullImage={item.full_image}
+              image={item.image}
+              recipeResultImage={item.recipe_result_image}
+              recipeResultName={item.recipe_result_name}
+            />
             <div className="min-w-0 max-w-full">
               <ItemTypeLine item={item} />
             </div>

@@ -12,6 +12,9 @@ export interface ItemData {
   id: number;
   name: string;
   image: string | null;
+  /** FEAT-280: icon / name of the item a recipe item teaches (null for other items) */
+  recipe_result_image?: string | null;
+  recipe_result_name?: string | null;
   /** Uncropped original; `image` is the square icon cut from it */
   full_image?: string | null;
   item_level: number;

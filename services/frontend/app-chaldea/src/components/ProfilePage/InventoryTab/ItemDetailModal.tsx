@@ -146,7 +146,13 @@ const ItemDetailModalInner = ({ characterId }: ItemDetailModalInnerProps) => {
               <div className="overflow-hidden">
                 {/* Header: full picture + enhancement + type (the name is the modal title) */}
                 <div className="flex flex-col items-center gap-3 mb-4 text-center">
-                  <ItemArtwork name={item.name} fullImage={item.full_image} image={item.image} />
+                  <ItemArtwork
+                    name={item.name}
+                    fullImage={item.full_image}
+                    image={item.image}
+                    recipeResultImage={item.recipe_result_image}
+                    recipeResultName={item.recipe_result_name}
+                  />
                   <div className="min-w-0 max-w-full">
                     {enhancementSpent > 0 && (
                       <span className="text-gold text-sm font-medium bg-gold/10 px-2 py-0.5 rounded-full">

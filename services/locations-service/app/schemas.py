@@ -2064,6 +2064,9 @@ class NpcShopItemPublicRead(NpcShopItemCore):
     weapon_subclass: Optional[str] = None
     # FEAT-273: a weapon's damage type («Тип урона» on the shop card)
     primary_damage_type: Optional[str] = None
+    # FEAT-280: a recipe item's result — the badge on its generic icon (NULL for other items)
+    recipe_result_image: Optional[str] = None
+    recipe_result_name: Optional[str] = None
 
 class PriceReason(BaseModel):
     """FEAT-197: why a personal price differs from the shop price. `percent` is signed in the player's
@@ -2134,6 +2137,9 @@ class NpcShopItemPreview(BaseModel):
     weapon_subclass: Optional[str] = None
     primary_damage_type: Optional[str] = None
     max_durability: int = 0
+    # FEAT-280: passed through from the inventory-service template (the recipe badge)
+    recipe_result_image: Optional[str] = None
+    recipe_result_name: Optional[str] = None
     socket_count: int = 0
 
     # Flags the type line reads

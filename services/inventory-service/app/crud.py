@@ -2784,6 +2784,8 @@ def _build_listing_response(db: Session, listing: models.AuctionListing) -> dict
             "weapon_subclass": item_obj.weapon_subclass,
             "armor_subclass": item_obj.armor_subclass,
             "primary_damage_type": item_obj.primary_damage_type,  # FEAT-273
+            "recipe_result_image": item_obj.recipe_result_image,  # FEAT-280
+            "recipe_result_name": item_obj.recipe_result_name,
         }
 
     return {
@@ -3700,6 +3702,8 @@ def get_auction_storage(
                     "weapon_subclass": item_obj.weapon_subclass,
                     "armor_subclass": item_obj.armor_subclass,
                     "primary_damage_type": item_obj.primary_damage_type,  # FEAT-273
+                    "recipe_result_image": item_obj.recipe_result_image,  # FEAT-280
+                    "recipe_result_name": item_obj.recipe_result_name,
                 }
 
         enhancement_data = None

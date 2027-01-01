@@ -1,5 +1,6 @@
 from sqlalchemy import Column, Integer, String, Enum, Boolean, DECIMAL, Text, ForeignKey, Float, DateTime, UniqueConstraint, Index, CheckConstraint, BigInteger, JSON
-from sqlalchemy.orm import relationship
+from sqlalchemy import select
+from sqlalchemy.orm import relationship, aliased, column_property
 from database import Base
 from datetime import datetime
 
@@ -773,3 +774,24 @@ class ItemChoiceOption(Base):
     option_item_id = Column(Integer, ForeignKey("items.id", ondelete="CASCADE"), nullable=False)
     quantity = Column(Integer, nullable=False, default=1, server_default="1")
     sort_order = Column(Integer, nullable=False, default=0, server_default="0")
+
+
+# FEAT-280: a recipe item (`blueprint_recipe_id`) shows the icon of the item its recipe produces as a
+# badge on its own (shared, generic) picture. Correlated scalar subqueries, so every `Items` load
+# carries them in the same SELECT — no extra query per item, whatever endpoint serialises it.
+# NULL for every non-recipe item and for a recipe whose result has no picture / name.
+_RecipeResultItem = aliased(Items)
+
+
+def _recipe_result_column(column_name: str):
+    return column_property(
+        select(getattr(_RecipeResultItem, column_name))
+        .where(Recipe.id == Items.blueprint_recipe_id)
+        .where(_RecipeResultItem.id == Recipe.result_item_id)
+        .correlate_except(Recipe, _RecipeResultItem)
+        .scalar_subquery()
+    )
+
+
+Items.recipe_result_image = _recipe_result_column("image")
+Items.recipe_result_name = _recipe_result_column("name")

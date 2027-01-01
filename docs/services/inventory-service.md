@@ -842,3 +842,14 @@ battle-service умножает итоговый урон на `1 + pct/100`, т
   выдачи, которые обе создают новую строку, не упираются в deadlock). Используется в общем пути выдачи
   (`main._add_item_to_inventory_core` — internal и админский роуты), в `crud._add_items_to_inventory` (обмен, крафт,
   переработка, рюкзак, кладовая, магазин) и при открытии сундука. Перед чтением — `db.flush()` (autoflush выключен).
+
+## FEAT-280: значок результата у предмета-рецепта
+
+- `Items.recipe_result_image` / `recipe_result_name` — коррелированные скалярные подзапросы (`models._recipe_result_column`:
+  `items.blueprint_recipe_id → recipes.result_item_id → items.image/name`). Едут в том же SELECT, что и предмет, —
+  ни одного запроса на предмет; колонок в БД нет, миграции нет. NULL у всего, что не рецепт.
+- Отдаются в `schemas.Item` (все ответы с ним: `GET /inventory/items`, `GET /inventory/{cid}/items`, карточка предмета,
+  `GET /inventory/internal/items/{id}`) и в `AuctionItemInfo` (лоты и склад аукциона).
+- Витрина торговца (locations-service `get_npc_shop_items_player`) берёт те же поля одним пакетным запросом
+  `crud.get_recipe_results` (только если в продаже есть рецепты), превью товара —
+  из шаблона `internal/items/{id}`. Тесты: `tests/test_feat280_recipe_result_badge.py`.

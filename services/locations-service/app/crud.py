@@ -6136,6 +6136,26 @@ def effective_stock(market: MerchantMarket, stock: Optional[int]) -> Optional[in
     return econ_core.effective_shop_stock(market.living, stock)
 
 
+async def get_recipe_results(session: AsyncSession, item_ids: List[int]) -> Dict[int, tuple]:
+    """FEAT-280: {recipe item id: (result image, result name)} in one query — the badge on a recipe's
+    generic icon (`items.blueprint_recipe_id → recipes.result_item_id → items`, inventory-service tables).
+    No ids (no recipe on sale) = no query."""
+    ids = sorted({int(i) for i in item_ids})
+    if not ids:
+        return {}
+    rows = (await session.execute(
+        text("""
+            SELECT i.id, ri.image, ri.name
+            FROM items i
+            JOIN recipes r ON r.id = i.blueprint_recipe_id
+            JOIN items ri ON ri.id = r.result_item_id
+            WHERE i.id IN :ids
+        """).bindparams(bindparam("ids", expanding=True)),
+        {"ids": ids},
+    )).fetchall()
+    return {int(r[0]): (r[1], r[2]) for r in rows}
+
+
 async def get_npc_shop_items_player(session: AsyncSession, npc_id: int) -> List[dict]:
     """Active shop rows of an NPC for the player shop window (FEAT-183 3.6).
 
@@ -6162,6 +6182,7 @@ async def get_npc_shop_items_player(session: AsyncSession, npc_id: int) -> List[
     if market.reason == econ_core.MERCHANT_REASON_DEAD:
         return []                        # a dead merchant's shop is closed; [] hides the «Магазин» button
     items = await get_item_markets(session, [row[2] for row in rows])
+    recipe_results = await get_recipe_results(session, [row[2] for row in rows if row[11] == "recipe"])
     out = []
     for row in rows:
         stock = effective_stock(market, row[5])
@@ -6190,6 +6211,9 @@ async def get_npc_shop_items_player(session: AsyncSession, npc_id: int) -> List[
             "armor_subclass": row[13],
             "weapon_subclass": row[14],
             "primary_damage_type": row[15],  # FEAT-273: «Тип урона» of a weapon on the shop card
+            # FEAT-280: a recipe item's result — the badge on its generic icon
+            "recipe_result_image": recipe_results.get(row[2], (None, None))[0],
+            "recipe_result_name": recipe_results.get(row[2], (None, None))[1],
         })
     return out
 

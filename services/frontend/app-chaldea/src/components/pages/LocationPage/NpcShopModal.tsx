@@ -29,6 +29,7 @@ import ConfirmationModal from '../../ui/ConfirmationModal';
 import { getClientPrefs } from '../../../utils/clientPrefs';
 import { useCurrency } from '../../../hooks/useCurrency';
 import type { PriceReason } from '../../../api/reputation';
+import RecipeResultBadge from '../../CommonComponents/RecipeResultBadge';
 
 /* ── Types ── */
 
@@ -42,6 +43,9 @@ interface ShopItem {
   is_active: boolean;
   item_name: string | null;
   item_image: string | null;
+  /** FEAT-280: icon / name of the item a recipe item teaches (null for other items) */
+  recipe_result_image?: string | null;
+  recipe_result_name?: string | null;
   item_rarity: string | null;
   item_type: string | null;
   /* Catalogue subclasses: the class/subclass warning without opening the preview. */
@@ -205,12 +209,17 @@ const PreviewIconButton = ({
   rarityClass,
   forbidden,
   onOpen,
+  recipeResultImage,
+  recipeResultName,
 }: {
   name: string;
   icon: string | null;
   rarityClass: string;
   forbidden: boolean;
   onOpen: () => void;
+  /** FEAT-280: a recipe item — the icon of the item it makes */
+  recipeResultImage?: string | null;
+  recipeResultName?: string | null;
 }) => (
   <button
     type="button"
@@ -228,6 +237,7 @@ const PreviewIconButton = ({
         <span className="text-white/30 text-xs">?</span>
       )}
     </span>
+    <RecipeResultBadge image={recipeResultImage} name={recipeResultName} />
     {forbidden && <ForbiddenLockBadge />}
   </button>
 );
@@ -569,6 +579,8 @@ const NpcShopModal = ({ npcId, npcName, npcAvatar, onClose }: NpcShopModalProps)
                     rarityClass={getRarityClass(shownRarity(si.item_type, si.item_rarity))}
                     forbidden={forbidden}
                     onOpen={openPreview}
+                    recipeResultImage={si.recipe_result_image}
+                    recipeResultName={si.recipe_result_name}
                   />
 
                   {/* Item info */}
@@ -707,6 +719,8 @@ const NpcShopModal = ({ npcId, npcName, npcAvatar, onClose }: NpcShopModalProps)
                       rarityClass={rarityClass}
                       forbidden={forbidden}
                       onOpen={openPreview}
+                      recipeResultImage={inv?.item.recipe_result_image}
+                      recipeResultName={inv?.item.recipe_result_name}
                     />
                   ) : (
                     <div className={`item-cell !w-14 !h-14 sm:!w-16 sm:!h-16 shrink-0 ${rarityClass}`}>

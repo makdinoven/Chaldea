@@ -7,6 +7,7 @@ import { useAppDispatch, useAppSelector } from '../../../redux/store';
 import { openContextMenu, equipItem, InventoryItem, selectEquipmentRules } from '../../../redux/slices/profileSlice';
 import { isForbiddenForCharacter } from '../../../utils/equipmentRules';
 import { ForbiddenLockBadge } from '../../CommonComponents/EquipForbidden';
+import RecipeResultBadge, { recipeResultTitle } from '../../CommonComponents/RecipeResultBadge';
 import { ITEM_TYPE_ICONS } from '../constants';
 import { EQUIPMENT_ITEM_TYPES, FAST_SLOT_ITEM_TYPES } from './dnd/constants';
 import { useInventoryCharacterId } from './dnd/InventoryDndContext';
@@ -60,6 +61,8 @@ const ItemCell = ({ inventoryItem, placeholderType }: ItemCellProps) => {
   const isEquippable =
     item.item_type in EQUIPMENT_ITEM_TYPES || FAST_SLOT_ITEM_TYPES.has(item.item_type);
   const isForbidden = isForbiddenForCharacter(item, equipmentRules);
+  // FEAT-280: a recipe item shows what it makes; the count then moves to the other corner
+  const hasRecipeBadge = !isUnidentified && Boolean(item.recipe_result_image);
 
   // --- Draggable setup ---
   const dragData: DragItemData = {
@@ -128,6 +131,7 @@ const ItemCell = ({ inventoryItem, placeholderType }: ItemCellProps) => {
   const cellTitle = [
     isForbidden ? `${item.name} — недоступно для вашего класса/подкласса` : item.name,
     damageType ? `Тип урона: ${damageType}` : '',
+    recipeResultTitle(item),
     battleSummary,
     xpSummary,
     isUnidentified ? '' : furnitureItemSummary(item),
@@ -175,6 +179,11 @@ const ItemCell = ({ inventoryItem, placeholderType }: ItemCellProps) => {
         )}
       </motion.div>
 
+      {/* FEAT-280: what the recipe makes */}
+      {hasRecipeBadge && (
+        <RecipeResultBadge image={item.recipe_result_image} name={item.recipe_result_name} />
+      )}
+
       {/* Class/subclass cannot wear it */}
       {isForbidden && <ForbiddenLockBadge />}
 
@@ -196,13 +205,13 @@ const ItemCell = ({ inventoryItem, placeholderType }: ItemCellProps) => {
 
       {quantity > 1 && (
         <span
-          className="
-            absolute -bottom-1 -right-1 z-10 min-w-[20px] h-[20px]
+          className={`
+            absolute -bottom-1 ${hasRecipeBadge ? '-left-1' : '-right-1'} z-10 min-w-[20px] h-[20px]
             flex items-center justify-center
             text-[10px] font-medium text-white
             bg-site-bg rounded-full
             border border-white/30 px-1
-          "
+          `}
         >
           {quantity}
         </span>

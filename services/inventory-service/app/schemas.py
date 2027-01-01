@@ -1200,6 +1200,9 @@ class Item(ItemBase):
     has_read_text: bool = False
     # FEAT-277: cached copies in the world (meaningful only with `max_copies`) — «Тираж: X из N»
     copies_alive: int = 0
+    # FEAT-280: a recipe item's result (models._recipe_result_column) — the badge on its generic icon
+    recipe_result_image: Optional[str] = None
+    recipe_result_name: Optional[str] = None
 
     class Config:
         orm_mode = True
@@ -2403,6 +2406,9 @@ class AuctionItemInfo(BaseModel):
     armor_subclass: Optional[str] = None
     # FEAT-273: a weapon's damage type («Тип урона» on the lot card)
     primary_damage_type: Optional[str] = None
+    # FEAT-280: icon / name of the item a recipe item teaches to make (NULL for other items)
+    recipe_result_image: Optional[str] = None
+    recipe_result_name: Optional[str] = None
 
     class Config:
         orm_mode = True

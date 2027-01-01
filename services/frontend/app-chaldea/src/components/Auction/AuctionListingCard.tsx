@@ -3,6 +3,7 @@ import type { AuctionListingResponse } from '../../types/auction';
 import { shownRarity } from '../../constants/items';
 import { useCurrency } from '../../hooks/useCurrency';
 import UnidentifiedBadge from './UnidentifiedBadge';
+import RecipeResultBadge from '../CommonComponents/RecipeResultBadge';
 
 const RARITY_COLOR_MAP: Record<string, string> = {
   common: 'text-rarity-common',
@@ -68,16 +69,19 @@ const AuctionListingCard = ({ listing, onClick }: AuctionListingCardProps) => {
       {/* Item image + info */}
       <div className="flex items-start gap-3">
         {/* Image */}
-        <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-white/5 flex-shrink-0 flex items-center justify-center overflow-hidden">
-          {listing.item.image ? (
-            <img
-              src={listing.item.image}
-              alt={listing.item.name}
-              className="w-full h-full object-cover"
-            />
-          ) : (
-            <span className="text-white/30 text-2xl">?</span>
-          )}
+        <div className="relative w-14 h-14 sm:w-16 sm:h-16 flex-shrink-0">
+          <div className="w-full h-full rounded-full bg-white/5 flex items-center justify-center overflow-hidden">
+            {listing.item.image ? (
+              <img
+                src={listing.item.image}
+                alt={listing.item.name}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <span className="text-white/30 text-2xl">?</span>
+            )}
+          </div>
+          <RecipeResultBadge image={listing.item.recipe_result_image} name={listing.item.recipe_result_name} />
         </div>
 
         {/* Info */}

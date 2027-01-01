@@ -154,6 +154,9 @@ async def shop_db(tmp_path):
                 await s.execute(text(ddl))
         # FEAT-211: inventory-service 037 stolen-goods flag (quote_bids refuses stolen items)
         await s.execute(text("ALTER TABLE items ADD COLUMN is_stolen INTEGER NOT NULL DEFAULT 0"))
+        # FEAT-280: the shop window joins a recipe item's result (inventory-service recipes)
+        await s.execute(text("ALTER TABLE items ADD COLUMN blueprint_recipe_id INTEGER"))
+        await s.execute(text("CREATE TABLE recipes (id INTEGER PRIMARY KEY, result_item_id INTEGER NOT NULL)"))
         await s.execute(text("CREATE TABLE character_inventory (id INTEGER PRIMARY KEY, character_id INTEGER, "
                              "item_id INTEGER, quantity INTEGER, is_identified INTEGER NOT NULL DEFAULT 1)"))  # FEAT-272
         for sql, params in cc.SEED_SQL:
@@ -646,6 +649,21 @@ class TestLivingMerchant:
         by_item = {r["item_id"]: r for r in await crud.get_npc_shop_items_player(shop_db, NPC_REGION)}
         assert by_item[9]["primary_damage_type"] == "catting"
         assert by_item[7]["primary_damage_type"] is None
+
+    async def test_shop_window_carries_recipe_result(self, shop_db):
+        """FEAT-280: a recipe item on sale carries the picture / name of the item its recipe makes."""
+        await shop_db.execute(text("UPDATE items SET image = 'sword.png' WHERE id = 9"))
+        await shop_db.execute(text("INSERT INTO recipes (id, result_item_id) VALUES (5, 9)"))
+        await shop_db.execute(text(
+            "INSERT INTO items (id, name, image, item_type, item_rarity, resource_subcategory, is_food, price, "
+            "blueprint_recipe_id) VALUES (20, 'Рецепт: Меч', 'scroll.png', 'recipe', 'common', NULL, 0, 50, 5)"))
+        await shop_db.execute(text("INSERT INTO npc_shop_items (npc_id, item_id, buy_price, sell_price, stock, "
+                                   "is_active, restock_target, origin) VALUES (:n, 20, 50, 20, NULL, 1, 0, 'admin')"),
+                              {"n": NPC_REGION})
+        await shop_db.commit()
+        by_item = {r["item_id"]: r for r in await crud.get_npc_shop_items_player(shop_db, NPC_REGION)}
+        assert (by_item[20]["recipe_result_image"], by_item[20]["recipe_result_name"]) == ("sword.png", "Меч")
+        assert (by_item[7]["recipe_result_image"], by_item[7]["recipe_result_name"]) == (None, None)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
